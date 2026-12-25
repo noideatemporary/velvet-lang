@@ -755,14 +755,14 @@ fn ptx_scan_module() cap(io) -> u32 =
                     let p7: u8 = reg_p[7]
                     if p7 < 16 { p_ptr[u32(p7)] = 1 }
                     reg_p[0] = 255; reg_u32[0] = 0
-                } else if opc == 188 or opc == 189 or opc == 190 {
+                } else if opc == 188 or opc == 189 or opc == 190 or opc == 244 or opc == 245 {
                     let pi: u32 = 0
                     loop {
                         if pi >= np { break }
                         if ptx_fn_pslot[fid * 16 + pi] == imm8 { p_ptr[pi] = 1; break }
                         pi = pi + 1
                     }
-                    if opc != 189 { reg_p[u32(dst)] = 255; reg_u32[u32(dst)] = 0 }
+                    if opc != 189 and opc != 244 and opc != 245 { reg_p[u32(dst)] = 255; reg_u32[u32(dst)] = 0 }
                 } else if (opc >= 151 and opc <= 156) or opc == 169 or opc == 195 {
                     let p7: u8 = reg_p[7]
                     let p6: u8 = reg_p[6]
@@ -1739,6 +1739,116 @@ fn ptx_emit_insn(k: u32, fe: u32, fid: u32) cap(io) -> u32 =
     }
     if opc >= 210 and opc <= 237 {
         _ = ptx_emit_insn_gpu_op(opc, imm8)
+        return 1
+    }
+    if opc == 242 {
+        // ADD_SCALED: mad.lo.u64 (+ disp32 + optional u32 mask)
+        let rd: u32 = ptx_vreg(dst & 15)
+        let is_u32: u32 = (u32(dst) >> 4) & 1
+        let idx_v: u32 = ptx_vreg(src & 15)
+        let base_v: u32 = ptx_vreg((src >> 4) & 15)
+        let sc: u32 = u32(imm8) & 3
+        let mode: u32 = (u32(imm8) >> 4) & 3
+        let t: u32 = ptx_alloc_rd()
+        if mode == 1 {
+            let mult: u64 = u64(1) + (u64(1) << u64(sc))
+            _ = ptx_puts(1, "    mul.lo.u64 "); _ = ptx_erd(t); _ = ptx_puts(1, ", "); _ = ptx_erd(base_v); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, mult); _ = ptx_putln(1, ";")
+        } else {
+            let bv: u32 =
+                if mode == 2 { ptx_vreg(12) }
+                else if mode == 3 {
+                    let bp_t: u32 = ptx_alloc_rd()
+                    _ = ptx_puts(1, "    cvta.local.u64 "); _ = ptx_erd(bp_t); _ = ptx_putln(1, ", lframe;")
+                    bp_t
+                } else { base_v }
+            let sc_m: u64 = u64(1) << u64(sc)
+            _ = ptx_puts(1, "    mad.lo.u64 "); _ = ptx_erd(t); _ = ptx_puts(1, ", "); _ = ptx_erd(idx_v); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, sc_m); _ = ptx_puts(1, ", "); _ = ptx_erd(bv); _ = ptx_putln(1, ";")
+        }
+        if imm32 != 0 {
+            let dv: i64 = if imm32 >= 0x80000000 { i64(imm32) - 4294967296 } else { i64(imm32) }
+            _ = ptx_puts(1, "    add.s64 "); _ = ptx_erd(t); _ = ptx_puts(1, ", "); _ = ptx_erd(t); _ = ptx_puts(1, ", "); _ = ptx_put_i64(1, dv); _ = ptx_putln(1, ";")
+        }
+        if is_u32 != 0 {
+            _ = ptx_puts(1, "    and.b64 "); _ = ptx_erd(rd); _ = ptx_puts(1, ", "); _ = ptx_erd(t); _ = ptx_putln(1, ", 4294967295;")
+        } else {
+            _ = ptx_b_rd2("mov.b64", rd, t)
+        }
+        return 1
+    }
+    if opc == 243 {
+        // SELECT_CT: setp + selp.u64
+        let rd: u32 = ptx_vreg(dst & 15)
+        let cc_id: u32 = (u32(dst) >> 4) & 15
+        let rt: u32 = ptx_vreg(src & 15)
+        let rf: u32 = ptx_vreg((src >> 4) & 15)
+        let mode: u32 = u32(imm8) & 1
+        let is_u32: u32 = (u32(imm8) >> 6) & 1
+        let pr: u32 = ptx_alloc_p()
+        if mode == 1 {
+            let rc: u32 = ptx_vreg(u8(imm32 & 15))
+            _ = ptx_puts(1, "    setp.ne.u64 "); _ = ptx_ep(pr); _ = ptx_puts(1, ", "); _ = ptx_erd(rc); _ = ptx_putln(1, ", 0;")
+        } else {
+            if ptx_cmp_st[2] == 0 {
+                ptx_cmp_st[0] = ptx_alloc_rd()
+                ptx_cmp_st[1] = ptx_alloc_rd()
+                ptx_cmp_st[2] = 1
+            }
+            let jopc: u8 =
+                if cc_id == 0 { 26 } else if cc_id == 1 { 27 }
+                else if cc_id == 2 { 28 } else if cc_id == 3 { 29 }
+                else if cc_id == 4 { 45 } else if cc_id == 5 { 46 }
+                else if cc_id == 6 { 76 } else if cc_id == 7 { 77 }
+                else if cc_id == 8 { 78 } else { 79 }
+            _ = ptx_puts(1, "    "); _ = ptx_puts(1, ptx_jcc_setp_op(jopc)); _ = ptx_putc(1, 32)
+            _ = ptx_ep(pr); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_cmp_st[0]); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_cmp_st[1]); _ = ptx_putln(1, ";")
+        }
+        let t: u32 = ptx_alloc_rd()
+        _ = ptx_puts(1, "    selp.u64 "); _ = ptx_erd(t); _ = ptx_puts(1, ", "); _ = ptx_erd(rt); _ = ptx_puts(1, ", "); _ = ptx_erd(rf); _ = ptx_puts(1, ", "); _ = ptx_ep(pr); _ = ptx_putln(1, ";")
+        if is_u32 != 0 {
+            _ = ptx_puts(1, "    and.b64 "); _ = ptx_erd(rd); _ = ptx_puts(1, ", "); _ = ptx_erd(t); _ = ptx_putln(1, ", 4294967295;")
+        } else {
+            _ = ptx_b_rd2("mov.b64", rd, t)
+        }
+        return 1
+    }
+    if opc == 244 or opc == 245 {
+        // SIMD_LOAD_ALIGNED / SIMD_STORE_ALIGNED: ld.global.v4.f32 / st.global.v4.f32
+        let addr: u32 = ptx_alloc_rd()
+        _ = ptx_b_rd2("mov.b64", addr, ptx_vslot(imm8))
+        if imm32 != 0 {
+            let dv: i64 = if imm32 >= 0x80000000 { i64(imm32) - 4294967296 } else { i64(imm32) }
+            _ = ptx_puts(1, "    add.s64 "); _ = ptx_erd(addr); _ = ptx_puts(1, ", "); _ = ptx_erd(addr); _ = ptx_puts(1, ", "); _ = ptx_put_i64(1, dv); _ = ptx_putln(1, ";")
+        }
+        let f0: u32 = ptx_alloc_f(); let f1: u32 = ptx_alloc_f(); let f2: u32 = ptx_alloc_f(); let f3: u32 = ptx_alloc_f()
+        if opc == 244 {
+            _ = ptx_puts(1, "    ld.global.v4.f32 {"); _ = ptx_ef(f0); _ = ptx_puts(1, ", "); _ = ptx_ef(f1); _ = ptx_puts(1, ", "); _ = ptx_ef(f2); _ = ptx_puts(1, ", "); _ = ptx_ef(f3); _ = ptx_puts(1, "}, ["); _ = ptx_erd(addr); _ = ptx_putln(1, "];")
+        } else {
+            _ = ptx_puts(1, "    st.global.v4.f32 ["); _ = ptx_erd(addr); _ = ptx_puts(1, "], {"); _ = ptx_ef(f0); _ = ptx_puts(1, ", "); _ = ptx_ef(f1); _ = ptx_puts(1, ", "); _ = ptx_ef(f2); _ = ptx_puts(1, ", "); _ = ptx_ef(f3); _ = ptx_putln(1, "};")
+        }
+        return 1
+    }
+    if opc == 246 {
+        // EXT_WIDTH: and.b64 (unsigned) / cvt.s64.s32|s16 or shl+shr.s64 (signed)
+        let rd: u32 = ptx_vreg(dst & 15)
+        let rs: u32 = ptx_vreg(src & 15)
+        let wb: u32 = u32(imm8) & 0x7F
+        let sg: u32 = (u32(imm8) >> 7) & 1
+        if sg == 0 {
+            let msk: u64 = if wb == 8 { 255 } else if wb == 16 { 65535 } else { 4294967295 }
+            _ = ptx_puts(1, "    and.b64 "); _ = ptx_erd(rd); _ = ptx_puts(1, ", "); _ = ptx_erd(rs); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, msk); _ = ptx_putln(1, ";")
+        } else if wb == 32 {
+            let rt32: u32 = ptx_alloc_r()
+            _ = ptx_puts(1, "    cvt.s32.s64 "); _ = ptx_er(rt32); _ = ptx_puts(1, ", "); _ = ptx_erd(rs); _ = ptx_putln(1, ";")
+            _ = ptx_puts(1, "    cvt.s64.s32 "); _ = ptx_erd(rd); _ = ptx_puts(1, ", "); _ = ptx_er(rt32); _ = ptx_putln(1, ";")
+        } else if wb == 16 {
+            let rt16: u32 = ptx_alloc_rs()
+            _ = ptx_puts(1, "    cvt.s16.s64 "); _ = ptx_ers(rt16); _ = ptx_puts(1, ", "); _ = ptx_erd(rs); _ = ptx_putln(1, ";")
+            _ = ptx_puts(1, "    cvt.s64.s16 "); _ = ptx_erd(rd); _ = ptx_puts(1, ", "); _ = ptx_ers(rt16); _ = ptx_putln(1, ";")
+        } else {
+            let t8: u32 = ptx_alloc_rd()
+            _ = ptx_puts(1, "    shl.b64 "); _ = ptx_erd(t8); _ = ptx_puts(1, ", "); _ = ptx_erd(rs); _ = ptx_putln(1, ", 56;")
+            _ = ptx_puts(1, "    shr.s64 "); _ = ptx_erd(rd); _ = ptx_puts(1, ", "); _ = ptx_erd(t8); _ = ptx_putln(1, ", 56;")
+        }
         return 1
     }
     _ = ptx_emit_insn_mem_fp(opc, dst, src, imm8, imm32)

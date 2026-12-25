@@ -15,12 +15,35 @@ const OUT_UNK_R3:     [u8] = "abstract_domain_inconclusive"
 const OUT_ERROR_JSON:          [u8] = "{\"status\":\"error\",\"msg\":\"malformed_json\"}\n"
 const OUT_ERROR_TOO_MANY_VARS: [u8] = "{\"status\":\"error\",\"msg\":\"too_many_vars\"}\n"
 const OUT_CLOSE_WIT:  [u8] = "}}"
+const OUT_PF_OPEN:    [u8] = ",\"proved_facts\":{"
+const OUT_PF_DB_KEY:  [u8] = "\"dead_branches\":["
+const OUT_PF_BC_KEY:  [u8] = "\"bc_safe\":["
 const OUT_PF_HDR:     [u8] = ",\"proved_facts\":{\"dead_branches\":["
 const OUT_PF_ID:      [u8] = "{\"id\":"
 const OUT_PF_TRUE:    [u8] = ",\"always\":true}"
 const OUT_PF_FALSE:   [u8] = ",\"always\":false}"
 const OUT_PF_END:     [u8] = "]}"
 const OUT_NAME_HDR:   [u8] = ",\"name\":\""
+
+// Wave 36: Proved bounds-check AST IDs recorded per query (emitted as `proved_facts.bc_safe` on proved queries)
+state pf_bc_ast:  [u64; 256]
+state pf_bc_cnt:  [u64; 1]
+
+fn pf_bc_push(aid: u64) cap(io) -> u64 =
+    if aid == 0 { return 0 }
+    let n: u64 = pf_bc_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= n or i >= 256 { break }
+        if pf_bc_ast[i] == aid { return 0 }
+        i = i + 1
+    }
+    if n < 256 {
+        pf_bc_ast[n] = aid
+        pf_bc_cnt[0] = n + 1
+        return 1
+    }
+    0
 
 // Iterative JSON expression parser stack (max depth 1024)
 state jp_node:    [u64; 1024]
@@ -223,7 +246,7 @@ fn expr_intern(cur: u64) cap(io) -> u64 =
             hc_id[slot] = u32(cur)
             if opk == OpKind.If and bid != 0 {
                 let nc: u64 = qm[21]
-                if nc < 64 { pf_if_nd[nc] = cur }
+                if nc < 256 { pf_if_nd[nc] = cur }
                 qm[21] = nc + 1
             }
             return cur
@@ -244,7 +267,7 @@ fn expr_intern(cur: u64) cap(io) -> u64 =
     }
     if opk == OpKind.If and bid != 0 {
         let nc2: u64 = qm[21]
-        if nc2 < 64 { pf_if_nd[nc2] = cur }
+        if nc2 < 256 { pf_if_nd[nc2] = cur }
         qm[21] = nc2 + 1
     }
     cur
@@ -840,6 +863,10 @@ fn json_parse_expr() cap(io) -> u64 =
             } else if kl == 6 and in_match_lit(ko, 4, 118, 105, 114, 95) == 1
                       and in_byte(ko + 4) == 105 and in_byte(ko + 5) == 100 {
                 let _vid_e: u64 = in_parse_nonneg_u64()
+            } else if kl == 6 and in_match_lit(ko, 4, 97, 115, 116, 95) == 1
+                      and in_byte(ko + 4) == 105 and in_byte(ko + 5) == 100 {
+                let aid_e: u64 = in_parse_nonneg_u64()
+                let _ap: u64 = pf_bc_push(aid_e)
             } else {
                 qm[11] = 1
                 break
@@ -859,6 +886,7 @@ fn json_parse_expr() cap(io) -> u64 =
 
 fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
     let _rs: u64 = prover_reset_query()
+    pf_bc_cnt[0] = 0
     jlet_cnt[0] = 0
     jlet_cnt[1] = 0
     jlet_guard_nd[0] = 0
@@ -1115,6 +1143,28 @@ fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
                 if (seen_keys & 128) != 0 { qm[11] = 1; break }
                 seen_keys = seen_keys | 128
                 let _nfp_t: u64 = in_parse_nonneg_u64()
+            } else if kl == 10 and in_match_lit(ko, 4, 98, 99, 95, 97) == 1
+                      and in_byte(ko + 4) == 115 and in_byte(ko + 5) == 116 and in_byte(ko + 6) == 95
+                      and in_byte(ko + 7) == 105 and in_byte(ko + 8) == 100 and in_byte(ko + 9) == 115 {
+                if (seen_keys & 256) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 256
+                if in_byte(qm[12]) != 91 { qm[11] = 1; break }
+                qm[12] = qm[12] + 1
+                let bci: u64 = 0
+                let bc_closed: u64 = 0
+                loop {
+                    if qm[11] != 0 or bci >= 512 { break }
+                    bci = bci + 1
+                    let _wbc: u64 = in_skip_ws()
+                    let bch: u64 = in_byte(qm[12])
+                    if bch == 93 { qm[12] = qm[12] + 1; bc_closed = 1; break }
+                    if bch == 44 { qm[12] = qm[12] + 1 }
+                    else if bch >= 48 and bch <= 57 {
+                        let aid_b: u64 = in_parse_nonneg_u64()
+                        let _apb: u64 = pf_bc_push(aid_b)
+                    } else { qm[11] = 1; break }
+                }
+                if bc_closed == 0 { qm[11] = 1 }
             } else {
                 qm[11] = 1
                 break
@@ -1235,8 +1285,8 @@ fn out_emit_proved(paths: u64) cap(io) -> u64 =
         i = i + 1
     }
     let _d: u64 = out_push_dec(paths)
-    // Emit proved_facts.dead_branches when any non-zero branch_id was proved dead across all feasible leaves!
-    let nbf: u64 = if qm[16] <= 32 { qm[16] } else { 32 }
+    // Emit proved_facts (dead_branches up to 256 and/or bc_safe up to 256) on proved queries!
+    let nbf: u64 = if qm[16] <= 256 { qm[16] } else { 256 }
     let has_dead: u64 = 0
     let dk: u64 = 0
     loop {
@@ -1244,52 +1294,74 @@ fn out_emit_proved(paths: u64) cap(io) -> u64 =
         if pf_reach[dk] == 1 or pf_reach[dk] == 2 { has_dead = 1 }
         dk = dk + 1
     }
-    if has_dead == 1 {
-        let h: u64 = 0
+    let nbc: u64 = if pf_bc_cnt[0] <= 256 { pf_bc_cnt[0] } else { 256 }
+    if has_dead == 1 or nbc > 0 {
+        let h0: u64 = 0
         loop {
-            if h >= OUT_PF_HDR.len { break }
-            let _w: u64 = out_push_u8(u64(OUT_PF_HDR[h]))
-            h = h + 1
+            if h0 >= OUT_PF_OPEN.len { break }
+            let _w: u64 = out_push_u8(u64(OUT_PF_OPEN[h0]))
+            h0 = h0 + 1
         }
-        let first_d: u64 = 1
-        let k2: u64 = 0
-        loop {
-            if k2 >= nbf { break }
-            let r: u8 = pf_reach[k2]
-            if r == 1 or r == 2 {
-                if first_d == 0 { let _cm: u64 = out_push_u8(44) }
-                first_d = 0
-                let p0: u64 = 0
-                loop {
-                    if p0 >= OUT_PF_ID.len { break }
-                    let _w: u64 = out_push_u8(u64(OUT_PF_ID[p0]))
-                    p0 = p0 + 1
-                }
-                let _di: u64 = out_push_dec(pf_bid[k2])
-                if r == 1 {
-                    let p1: u64 = 0
-                    loop {
-                        if p1 >= OUT_PF_TRUE.len { break }
-                        let _w: u64 = out_push_u8(u64(OUT_PF_TRUE[p1]))
-                        p1 = p1 + 1
-                    }
-                } else {
-                    let p2: u64 = 0
-                    loop {
-                        if p2 >= OUT_PF_FALSE.len { break }
-                        let _w: u64 = out_push_u8(u64(OUT_PF_FALSE[p2]))
-                        p2 = p2 + 1
-                    }
-                }
+        if has_dead == 1 {
+            let h1: u64 = 0
+            loop {
+                if h1 >= OUT_PF_DB_KEY.len { break }
+                let _w: u64 = out_push_u8(u64(OUT_PF_DB_KEY[h1]))
+                h1 = h1 + 1
             }
-            k2 = k2 + 1
+            let first_d: u64 = 1
+            let k2: u64 = 0
+            loop {
+                if k2 >= nbf { break }
+                let r: u8 = pf_reach[k2]
+                if r == 1 or r == 2 {
+                    if first_d == 0 { let _cm: u64 = out_push_u8(44) }
+                    first_d = 0
+                    let p0: u64 = 0
+                    loop {
+                        if p0 >= OUT_PF_ID.len { break }
+                        let _w: u64 = out_push_u8(u64(OUT_PF_ID[p0]))
+                        p0 = p0 + 1
+                    }
+                    let _di: u64 = out_push_dec(pf_bid[k2])
+                    if r == 1 {
+                        let p1: u64 = 0
+                        loop {
+                            if p1 >= OUT_PF_TRUE.len { break }
+                            let _w: u64 = out_push_u8(u64(OUT_PF_TRUE[p1]))
+                            p1 = p1 + 1
+                        }
+                    } else {
+                        let p2: u64 = 0
+                        loop {
+                            if p2 >= OUT_PF_FALSE.len { break }
+                            let _w: u64 = out_push_u8(u64(OUT_PF_FALSE[p2]))
+                            p2 = p2 + 1
+                        }
+                    }
+                }
+                k2 = k2 + 1
+            }
+            let _db_cl: u64 = out_push_u8(93)
         }
-        let e0: u64 = 0
-        loop {
-            if e0 >= OUT_PF_END.len { break }
-            let _w: u64 = out_push_u8(u64(OUT_PF_END[e0]))
-            e0 = e0 + 1
+        if nbc > 0 {
+            if has_dead == 1 { let _cm_bc: u64 = out_push_u8(44) }
+            let h2: u64 = 0
+            loop {
+                if h2 >= OUT_PF_BC_KEY.len { break }
+                let _w: u64 = out_push_u8(u64(OUT_PF_BC_KEY[h2]))
+                h2 = h2 + 1
+            }
+            let bci2: u64 = 0
+            loop {
+                if bci2 >= nbc { break }
+                if bci2 > 0 { let _cmb: u64 = out_push_u8(44) }
+                let _dbi: u64 = out_push_dec(pf_bc_ast[bci2])
+                bci2 = bci2 + 1
+            }
+            let _bc_cl: u64 = out_push_u8(93)
         }
+        let _pf_cl: u64 = out_push_u8(125)
     }
     let _nf: u64 = out_emit_name_field()
     let _c0: u64 = out_push_u8(125)

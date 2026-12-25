@@ -86,7 +86,7 @@ fn win64_op_group_b(opc: u8) -> u32
     if opc == 103 or opc == 106 or opc == 107 or (opc >= 130 and opc <= 145) or opc == 148
        or (opc >= 151 and opc <= 156) or (opc >= 162 and opc <= 170) or opc == 176 or opc == 177
        or (opc >= 179 and opc <= 182) or (opc >= 184 and opc <= 191) or (opc >= 193 and opc <= 198)
-       or opc == 205 or opc == 206
+       or opc == 205 or opc == 206 or (opc >= 242 and opc <= 246)
     { 1 } else { 0 }
 
 // Opcodes this backend lowers. Everything else is rejected (exit 3), never
@@ -522,7 +522,7 @@ fn prepass() cap(io) -> u32 =
             }
         } else if opc == 185 and u32(w64_ir_in[p + 3]) > 127 {
             g[14] = 3; g[15] = 185; return 0
-        } else if opc == 179 or opc == 187 {
+        } else if opc == 179 or opc == 187 or opc == 244 or opc == 245 {
             g[19] = 1
         }
         i = i + 1
@@ -552,7 +552,7 @@ fn scan_fn(p0: u32) cap(io) -> u32 =
         if q >= end { break }
         let o: u8 = w64_ir_in[q]
         if o == 30 { break }
-        if o == 33 or o == 34 or (o >= 187 and o <= 190) {
+        if o == 33 or o == 34 or (o >= 187 and o <= 190) or o == 244 or o == 245 {
             let s: u32 = u32(w64_ir_in[q + 3])
             if w64_slot_map[s] == 0xFFFF { w64_slot_map[s] = u16(n); n = n + 1 }
             if o == 190 {
@@ -574,7 +574,7 @@ fn scan_fn(p0: u32) cap(io) -> u32 =
         if o == 179 {
             // operands: dst vreg, src vreg, 3rd vreg / shift amount (counted conservatively)
             if (w64_ir_in[q + 1] & 15) >= 6 or (w64_ir_in[q + 2] & 15) >= 6 or (w64_ir_in[q + 3] & 15) >= 6 { xmm = 1 }
-        } else if o == 187 {
+        } else if o == 187 or o == 244 or o == 245 {
             if (w64_ir_in[q + 1] & 15) >= 6 { xmm = 1 }
         }
         q = q + 8
@@ -1169,6 +1169,8 @@ fn w64_emit_insn(p: u32) cap(io) -> u32 =
         _ = emit_simd(dst, src, imm8, u32(w64_ir_in[p + 4]))
     } else if opc == 187 {
         _ = emit_simd_mem(dst, u32(w64_ir_in[p + 2]), imm8, imm32)
+    } else if opc >= 242 and opc <= 246 {
+        _ = w64_emit_canon(opc, u32(w64_ir_in[p + 1]), u32(w64_ir_in[p + 2]), imm8, imm32)
     }
     0
 
@@ -1183,8 +1185,8 @@ fn vex2(b1: u32, op: u32, modrm: u32) cap(io) -> u32 = eb4(0xC5, b1, op, modrm)
 fn emit_simd(vd: u32, va: u32, sh: u32, sub: u32) cap(io) -> u32 =
     let vb: u32 = sh & 15
     let hi: u32 =
-        if sub == 0 or sub == 1 or sub == 2 or sub == 11 or sub == 14 { (if vd >= 8 { 1 } else { 0 }) }
-        else if sub >= 17 and sub <= 20 { (if vd >= 8 or va >= 8 { 1 } else { 0 }) }
+        if sub == 0 or sub == 1 or sub == 2 or sub == 11 or sub == 14 or sub == 23 or sub == 24 or sub == 30 or sub == 31 or sub == 39 or sub == 45 or sub == 48 { (if vd >= 8 { 1 } else { 0 }) }
+        else if (sub >= 17 and sub <= 20) or sub == 37 or sub == 42 or sub == 43 or sub == 49 { (if vd >= 8 or va >= 8 { 1 } else { 0 }) }
         else { (if vd >= 8 or va >= 8 or vb >= 8 { 1 } else { 0 }) }
     let r_d: u32 = ((vd >> 3) ^ 1) << 7
     let b_d: u32 = ((vd >> 3) ^ 1) << 5
@@ -1199,6 +1201,10 @@ fn emit_simd(vd: u32, va: u32, sh: u32, sub: u32) cap(io) -> u32 =
         // vmovdqu ymm_d, [rdi] / vmovdqu [rdi], ymm_d
         let op: u32 = if sub == 0 { 0x6F } else { 0x7F }
         if hi == 0 { _ = vex2(0xFE, op, (vd3 << 3) | 7) } else { _ = vex3(r_d | 0x61, 0x7E, op, (vd3 << 3) | 7) }
+    } else if sub == 39 or sub == 45 {
+        // vmovdqu xmm_d, [rdi] / [rdi], xmm_d (128-bit)
+        let op: u32 = if sub == 39 { 0x6F } else { 0x7F }
+        if hi == 0 { _ = vex2(0xFA, op, (vd3 << 3) | 7) } else { _ = vex3(r_d | 0x61, 0x7A, op, (vd3 << 3) | 7) }
     } else if sub == 2 {
         // vmovd xmm_d, edi; vpbroadcastb ymm_d, xmm_d
         if vd < 8 {
@@ -1212,21 +1218,45 @@ fn emit_simd(vd: u32, va: u32, sh: u32, sub: u32) cap(io) -> u32 =
         // vmovq xmm_d, rdi; vpbroadcastq ymm_d, xmm_d
         _ = vex3(r_d | 0x61, 0xF9, 0x6E, 0xC0 | (vd3 << 3) | 7)
         _ = vex3(r_d | 0x42 | b_d, 0x7D, 0x59, 0xC0 | (vd3 << 3) | vd3)
-    } else if (sub >= 4 and sub <= 9) or sub == 15 or sub == 16 {
-        // vpcmpeqb / vpcmpgtb / vpand / vpandn / vpor / vpxor / vpaddb / vpsubb ymm_d, ymm_a, ymm_b
-        let opb: u32 = if sub == 4 { 0x74 } else if sub == 5 { 0x64 } else if sub == 6 { 0xDB } else if sub == 7 { 0xDF }
-            else if sub == 8 { 0xEB } else if sub == 9 { 0xEF } else if sub == 15 { 0xFC } else { 0xF8 }
+    } else if sub == 23 or sub == 24 {
+        // vbroadcastss / vpbroadcastd ymm_d, edi
+        let bop: u32 = if sub == 23 { 0x18 } else { 0x58 }
+        if vd < 8 {
+            _ = vex2(0xF9, 0x6E, 0xC0 | (vd3 << 3) | 7)
+            _ = vex3(0xE2, 0x7D, bop, 0xC0 | (vd3 << 3) | vd3)
+        } else {
+            _ = vex3(r_d | 0x61, 0x79, 0x6E, 0xC0 | (vd3 << 3) | 7)
+            _ = vex3(r_d | 0x42 | b_d, 0x7D, bop, 0xC0 | (vd3 << 3) | vd3)
+        }
+    } else if (sub >= 4 and sub <= 9) or sub == 15 or sub == 16 or sub == 35 or sub == 36 or sub == 44 or sub == 47 or (sub >= 56 and sub <= 61) {
+        // map=1, pp=1, L=1 integer / f64 packed 256-bit ALU
+        let opb: u32 =
+            if sub == 4 { 0x74 } else if sub == 5 { 0x64 } else if sub == 6 { 0xDB } else if sub == 7 { 0xDF }
+            else if sub == 8 { 0xEB } else if sub == 9 { 0xEF } else if sub == 15 { 0xFC } else if sub == 16 { 0xF8 }
+            else if sub == 35 { 0xF5 } else if sub == 36 { 0xFE } else if sub == 44 { 0xFA } else if sub == 47 { 0xD5 }
+            else if sub == 56 { 0xD4 } else if sub == 57 { 0xFB } else if sub == 58 { 0x58 } else if sub == 59 { 0x5C }
+            else if sub == 60 { 0x59 } else { 0x5E }
         if hi == 0 { _ = vex2(0x85 | vvvv, opb, 0xC0 | (vd3 << 3) | vb3) }
         else { _ = vex3(r_d | 0x41 | b_b, 0x05 | vvvv, opb, 0xC0 | (vd3 << 3) | vb3) }
-    } else if sub == 10 or sub == 21 {
-        // vpshufb (0F38 00) / vpmaddubsw (0F38 04)
-        _ = vex3(r_d | 0x42 | b_b, 0x05 | vvvv, if sub == 10 { 0x00 } else { 0x04 }, 0xC0 | (vd3 << 3) | vb3)
+    } else if (sub >= 25 and sub <= 28) or sub == 41 or sub == 62 {
+        // vaddps / vsubps / vmulps / vmaxps / vdivps / vminps (map=1, pp=0, L=1)
+        let opb: u32 = if sub == 25 { 0x58 } else if sub == 26 { 0x5C } else if sub == 27 { 0x59 } else if sub == 28 { 0x5F } else if sub == 41 { 0x5E } else { 0x5D }
+        if hi == 0 { _ = vex2(0x84 | vvvv, opb, 0xC0 | (vd3 << 3) | vb3) }
+        else { _ = vex3(r_d | 0x41 | b_b, 0x04 | vvvv, opb, 0xC0 | (vd3 << 3) | vb3) }
+    } else if sub == 10 or sub == 21 or sub == 29 or sub == 34 or sub == 38 or sub == 46 {
+        // map=2, pp=1, L=1 (vpshufb / vpmaddubsw / vfmadd231ps / vpsignb / vpdpbusd / vpmulld)
+        let opb: u32 = if sub == 10 { 0x00 } else if sub == 21 { 0x04 } else if sub == 29 { 0xB8 } else if sub == 34 { 0x08 } else if sub == 38 { 0x50 } else { 0x40 }
+        _ = vex3(r_d | 0x42 | b_b, 0x05 | vvvv, opb, 0xC0 | (vd3 << 3) | vb3)
+    } else if sub == 63 {
+        // vfmadd231pd ymm_d, ymm_a, ymm_b (map=2, pp=1, W=1, L=1)
+        _ = vex3(r_d | 0x42 | b_b, 0x85 | vvvv, 0xB8, 0xC0 | (vd3 << 3) | vb3)
     } else if sub == 11 {
         // vpmovmskb eax, ymm_d
         if hi == 0 { _ = vex2(0xFD, 0xD7, 0xC0 | vd3) } else { _ = vex3(0xC1 | b_d, 0x7D, 0xD7, 0xC0 | vd3) }
-    } else if sub == 12 or sub == 22 {
-        // vpmovzxbq / vpmovzxbw ymm_d, [rdi]
-        _ = vex3(r_d | 0x62, 0x7D, if sub == 12 { 0x32 } else { 0x30 }, (vd3 << 3) | 7)
+    } else if sub == 12 or sub == 22 or sub == 32 or sub == 33 {
+        // vpmovzxbq / vpmovzxbw / vcvtph2ps / vbroadcastss ymm_d, [rdi]
+        let opb: u32 = if sub == 12 { 0x32 } else if sub == 22 { 0x30 } else if sub == 32 { 0x13 } else { 0x18 }
+        _ = vex3(r_d | 0x62, 0x7D, opb, (vd3 << 3) | 7)
     } else if sub == 13 {
         _ = eb3(0xC5, 0xF8, 0x77)                                          // vzeroupper
     } else if sub == 14 {
@@ -1239,22 +1269,177 @@ fn emit_simd(vd: u32, va: u32, sh: u32, sub: u32) cap(io) -> u32 =
         if hi == 0 { _ = vex2(0x85 | vvvv_d, op_sh, mr_sh) }
         else { _ = vex3(0xC1 | b_a, 0x05 | vvvv_d, op_sh, mr_sh) }
         _ = eb(sh)
+    } else if sub == 37 or sub == 42 or sub == 43 {
+        let opb: u32 = if sub == 42 { 0x51 } else { 0x5B }
+        let ppu: u32 = if sub == 43 { 1 } else { 0 }
+        if hi == 0 { _ = vex2(0xFC | ppu, opb, 0xC0 | (vd3 << 3) | va3) }
+        else { _ = vex3(r_d | 0x41 | b_a, 0x7C | ppu, opb, 0xC0 | (vd3 << 3) | va3) }
+    } else if sub == 40 {
+        _ = vex3(r_d | 0x43 | b_b, 0x05 | vvvv, 0x38, 0xC0 | (vd3 << 3) | vb3); _ = eb(0x01)
+    } else if sub == 49 {
+        _ = vex3(r_d | 0x42 | b_a, 0x7D, 0x18, 0xC0 | (vd3 << 3) | va3)
+    } else if sub >= 50 and sub <= 53 {
+        let imm_cm: u32 = if sub == 50 { 0x00 } else if sub == 51 { 0x11 } else if sub == 52 { 0x10 } else { 0x01 }
+        _ = vex3(r_d | 0x43 | b_b, 0x01 | vvvv, 0x44, 0xC0 | (vd3 << 3) | vb3); _ = eb(imm_cm)
+    } else if sub == 54 or sub == 55 {
+        _ = vex3(r_d | 0x42 | b_b, 0x01 | vvvv, if sub == 54 { 0xDC } else { 0xDD }, 0xC0 | (vd3 << 3) | vb3)
+    } else if sub == 30 or sub == 31 {
+        let op_ex: u32 = if sub == 30 { 0x19 } else { 0x39 }
+        let pp_a: u32 = if sub == 30 { 0 } else { 1 }
+        let op_a: u32 = if sub == 30 { 0x58 } else { 0xFE }
+        if vd == 0 {
+            _ = vex3(0xE3, 0x7D, op_ex, 0xC1); _ = eb(0x01)
+            _ = vex2(0xF8 | pp_a, op_a, 0xC1)
+        } else if vd < 8 {
+            _ = vex3(0xE3, 0x7D, op_ex, 0xC0 | (vd3 << 3)); _ = eb(0x01)
+            _ = vex2(0xF8 | pp_a, op_a, 0xC0 | vd3)
+        } else {
+            _ = vex3(0x63, 0x7D, op_ex, 0xC0 | (vd3 << 3)); _ = eb(0x01)
+            _ = vex3(0xC1, 0x78 | pp_a, op_a, 0xC0 | vd3)
+        }
+        if sub == 30 {
+            _ = vex2(0xFB, 0x7C, 0xC0); _ = vex2(0xFB, 0x7C, 0xC0); _ = vex2(0xF9, 0x7E, 0xC0)
+        } else {
+            _ = vex3(0xE2, 0x79, 0x02, 0xC0); _ = vex3(0xE2, 0x79, 0x02, 0xC0)
+            _ = vex2(0xF9, 0x7E, 0xC0); _ = eb3(0x48, 0x63, 0xC0)
+        }
+    } else if sub == 48 {
+        if vd == 0 {
+            _ = vex3(0xE3, 0x7D, 0x19, 0xC1); _ = eb(0x01); _ = vex2(0xF8, 0x5F, 0xC1)
+        } else if vd < 8 {
+            _ = vex3(0xE3, 0x7D, 0x19, 0xC0 | (vd3 << 3)); _ = eb(0x01); _ = vex2(0xF8, 0x5F, 0xC0 | vd3)
+        } else {
+            _ = vex3(0x63, 0x7D, 0x19, 0xC0 | (vd3 << 3)); _ = eb(0x01); _ = vex3(0xC1, 0x78, 0x5F, 0xC0 | vd3)
+        }
+        _ = vex2(0xF8, 0x12, 0xC8); _ = vex2(0xF8, 0x5F, 0xC1)
+        _ = vex2(0xFA, 0x16, 0xC8); _ = vex2(0xFA, 0x5F, 0xC1); _ = vex2(0xF9, 0x7E, 0xC0)
     } else {
         g[14] = 3; g[15] = 179; g[10] = 1
     }
     0
 
-// AVX2_MEM_LOCAL: rdi = slot `sl`; vmovdqu/vpmovzxbq/vmovntdq/vpmovzxbw on [rdi + disp]
+// AVX2_MEM_LOCAL: rdi = slot `sl`; sub_m 0..13 (vmovdqu/vpmovzxbq/vmovntdq/vpmovzxbw/vcvtph2ps/vbroadcastss/vmovups/vmovaps/vmovdqa)
 fn emit_simd_mem(vd: u32, sub_m: u32, sl: u32, disp: u32) cap(io) -> u32 =
     _ = e_rbp_mem(0x8B, 7, slot_disp(sl))
     let dlen: u32 = if disp == 0 { 0 } else if disp <= 127 { 1 } else { 4 }
     let modb: u32 = if dlen == 0 { 0 } else if dlen == 1 { 0x40 } else { 0x80 }
     let r_d: u32 = ((vd >> 3) ^ 1) << 7
-    let maps: u32 = if sub_m == 2 or sub_m == 4 { 2 } else { 1 }
-    let pp: u32 = if sub_m == 0 or sub_m == 1 { 2 } else { 1 }
-    let opb: u32 = if sub_m == 0 { 0x6F } else if sub_m == 1 { 0x7F } else if sub_m == 2 { 0x32 } else if sub_m == 4 { 0x30 } else { 0xE7 }
-    _ = vex3(r_d | 0x40 | 0x20 | maps, 0x7C | pp, opb, modb | ((vd & 7) << 3) | 7)
+    let maps: u32 = if sub_m == 2 or sub_m == 4 or sub_m == 5 or sub_m == 6 { 2 } else { 1 }
+    let pp: u32 = if sub_m == 0 or sub_m == 1 or sub_m == 7 { 2 } else if sub_m >= 8 and sub_m <= 11 { 0 } else { 1 }
+    let lbit: u32 = if sub_m == 7 { 0x78 } else { 0x7C }
+    let opb: u32 =
+        if sub_m == 0 or sub_m == 7 or sub_m == 12 { 0x6F }
+        else if sub_m == 1 or sub_m == 13 { 0x7F }
+        else if sub_m == 2 { 0x32 }
+        else if sub_m == 4 { 0x30 }
+        else if sub_m == 5 { 0x13 }
+        else if sub_m == 6 { 0x18 }
+        else if sub_m == 8 { 0x10 }
+        else if sub_m == 9 { 0x11 }
+        else if sub_m == 10 { 0x28 }
+        else if sub_m == 11 { 0x29 }
+        else { 0xE7 }
+    _ = vex3(r_d | 0x40 | 0x20 | maps, lbit | pp, opb, modb | ((vd & 7) << 3) | 7)
     if dlen == 1 { _ = eb(disp & 255) } else if dlen == 4 { _ = e32(disp) }
+    0
+
+fn w64_select_cc(cc_id: u32) -> u32 =
+    if cc_id == 0 { 0x04 } else if cc_id == 1 { 0x05 }
+    else if cc_id == 2 { 0x0C } else if cc_id == 3 { 0x0D }
+    else if cc_id == 4 { 0x0E } else if cc_id == 5 { 0x0F }
+    else if cc_id == 6 { 0x02 } else if cc_id == 7 { 0x03 }
+    else if cc_id == 8 { 0x06 } else { 0x07 }
+
+// Wave 36: Canonical VIR4 opcodes 242..246 on Win64 x86-64
+fn w64_emit_canon(opc: u8, raw_dst: u32, raw_src: u32, imm8: u32, imm32: u32) cap(io) -> u32 =
+    if opc == 242 {
+        let rd: u32 = raw_dst & 15
+        let is_u32: u32 = (raw_dst >> 4) & 1
+        let sc: u32 = imm8 & 3
+        let mode: u32 = (imm8 >> 4) & 3
+        let idx0: u32 = raw_src & 15
+        let base0: u32 = (raw_src >> 4) & 15
+        let base: u32 = if mode == 2 { 12 } else if mode == 3 { 5 } else { base0 }
+        let idx: u32 = if mode == 1 { base0 } else { idx0 }
+        let b_r: u32 = if mode == 0 and sc == 0 and idx == 4 and base != 4 { idx } else { base }
+        let i_r: u32 = if mode == 0 and sc == 0 and idx == 4 and base != 4 { base } else { idx }
+        if i_r == 4 { g[14] = 3; g[15] = 242; g[10] = 1; return 0 }
+        let fits8: u32 = if imm32 <= 127 or imm32 >= 0xFFFFFF80 { 1 } else { 0 }
+        let dlen: u32 = if imm32 == 0 and (b_r & 7) != 5 { 0 } else if fits8 == 1 { 1 } else { 4 }
+        let modb: u32 = if dlen == 0 { 0 } else if dlen == 1 { 0x40 } else { 0x80 }
+        let rx: u32 = (((rd >> 3) & 1) << 2) | (((i_r >> 3) & 1) << 1) | ((b_r >> 3) & 1)
+        if is_u32 == 0 or rx != 0 { _ = eb(0x40 | (if is_u32 == 0 { 8 } else { 0 }) | rx) }
+        _ = eb3(0x8D, modb | ((rd & 7) << 3) | 4, (sc << 6) | ((i_r & 7) << 3) | (b_r & 7))
+        if dlen == 1 { _ = eb(imm32 & 255) } else if dlen == 4 { _ = e32(imm32) }
+    } else if opc == 243 {
+        let rd: u32 = raw_dst & 15
+        let cc_id: u32 = (raw_dst >> 4) & 15
+        let rt: u32 = raw_src & 15
+        let rf: u32 = (raw_src >> 4) & 15
+        let mode: u32 = imm8 & 1
+        let is_u32: u32 = (imm8 >> 6) & 1
+        if mode == 0 and cc_id > 9 { g[14] = 3; g[15] = 243; g[10] = 1; return 0 }
+        let cc_t: u32 = if mode == 1 { 0x05 } else { w64_select_cc(cc_id) }
+        if mode == 1 {
+            let rc: u32 = imm32 & 15
+            _ = eb3(0x48 | (((rc >> 3) & 1) << 2) | ((rc >> 3) & 1), 0x85, 0xC0 | ((rc & 7) << 3) | (rc & 7))
+        }
+        if rd == rt {
+            let rxb: u32 = (((rd >> 3) & 1) << 2) | ((rf >> 3) & 1)
+            if is_u32 == 0 or rxb != 0 { _ = eb(0x40 | (if is_u32 == 0 { 8 } else { 0 }) | rxb) }
+            _ = eb3(0x0F, 0x40 | (cc_t ^ 1), 0xC0 | ((rd & 7) << 3) | (rf & 7))
+        } else {
+            if rd != rf {
+                let rxm: u32 = (((rf >> 3) & 1) << 2) | ((rd >> 3) & 1)
+                if is_u32 == 0 or rxm != 0 { _ = eb(0x40 | (if is_u32 == 0 { 8 } else { 0 }) | rxm) }
+                _ = eb2(0x89, 0xC0 | ((rf & 7) << 3) | (rd & 7))
+            }
+            let rxc: u32 = (((rd >> 3) & 1) << 2) | ((rt >> 3) & 1)
+            if is_u32 == 0 or rxc != 0 { _ = eb(0x40 | (if is_u32 == 0 { 8 } else { 0 }) | rxc) }
+            _ = eb3(0x0F, 0x40 | cc_t, 0xC0 | ((rd & 7) << 3) | (rt & 7))
+        }
+    } else if opc == 244 or opc == 245 {
+        let vd: u32 = raw_dst & 15
+        let elem_k: u32 = (raw_src >> 3) & 7
+        let is_128: u32 = (raw_src >> 6) & 1
+        _ = e_rbp_mem(0x8B, 7, slot_disp(imm8))
+        let dlen: u32 = if imm32 == 0 { 0 } else if imm32 <= 127 { 1 } else { 4 }
+        let modb: u32 = if dlen == 0 { 0 } else if dlen == 1 { 0x40 } else { 0x80 }
+        let r_d: u32 = ((vd >> 3) ^ 1) << 7
+        let is_fp: u32 = if elem_k == 2 or elem_k == 3 { 1 } else { 0 }
+        let pp: u32 = if is_fp != 0 { 0 } else { 1 }
+        let lbit: u32 = if is_128 != 0 { 0x78 } else { 0x7C }
+        let opb: u32 =
+            if opc == 244 { (if is_fp != 0 { 0x28 } else { 0x6F }) }
+            else { (if is_fp != 0 { 0x29 } else { 0x7F }) }
+        _ = vex3(r_d | 0x40 | 0x20 | 1, lbit | pp, opb, modb | ((vd & 7) << 3) | 7)
+        if dlen == 1 { _ = eb(imm32 & 255) } else if dlen == 4 { _ = e32(imm32) }
+    } else if opc == 246 {
+        let rd: u32 = raw_dst & 15
+        let rs: u32 = raw_src & 15
+        let wb: u32 = imm8 & 0x7F
+        let sg: u32 = (imm8 >> 7) & 1
+        if wb == 32 {
+            if sg != 0 {
+                let rx: u32 = (((rd >> 3) & 1) << 2) | ((rs >> 3) & 1)
+                _ = eb3(0x48 | rx, 0x63, 0xC0 | ((rd & 7) << 3) | (rs & 7))
+            } else {
+                let rx: u32 = (((rs >> 3) & 1) << 2) | ((rd >> 3) & 1)
+                if rx != 0 { _ = eb(0x40 | rx) }
+                _ = eb2(0x89, 0xC0 | ((rs & 7) << 3) | (rd & 7))
+            }
+        } else if wb == 8 or wb == 16 {
+            let rx: u32 = (((rd >> 3) & 1) << 2) | ((rs >> 3) & 1)
+            if sg != 0 {
+                _ = eb4(0x48 | rx, 0x0F, if wb == 8 { 0xBE } else { 0xBF }, 0xC0 | ((rd & 7) << 3) | (rs & 7))
+            } else {
+                if rx != 0 or (wb == 8 and rs >= 4) { _ = eb(0x40 | rx) }
+                _ = eb3(0x0F, if wb == 8 { 0xB6 } else { 0xB7 }, 0xC0 | ((rd & 7) << 3) | (rs & 7))
+            }
+        } else {
+            g[14] = 3; g[15] = 246; g[10] = 1
+        }
+    }
     0
 
 fn w64_emit_all() cap(io) -> u32 =

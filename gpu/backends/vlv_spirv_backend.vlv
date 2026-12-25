@@ -1314,6 +1314,7 @@ fn spv_is_supported_op(opc: u8) -> u32 =
        or (opc >= 210 and opc <= 214) or opc == 217
        or (opc >= 220 and opc <= 226) or opc == 229 or opc == 230
        or opc == 232 or opc == 233 or opc == 234 or opc == 235 or opc == 236 or opc == 237 or opc == 205 or opc == 206
+       or opc == 242 or opc == 243 or opc == 246
     { 1 } else { 0 }
 
 fn sc_analyze_fn(fid: u32) cap(io) -> u32 =
@@ -1403,6 +1404,21 @@ fn sc_analyze_fn(fid: u32) cap(io) -> u32 =
             _ = sc_imm_add(if imm32 == 0 { 1 } else { imm32 })
         } else if opc == 9 or opc == 10 or opc == 74 {
             _ = sc_imm_add(u32(imm8) & 31)
+        } else if opc == 242 {
+            let m242: u32 = (u32(imm8) >> 4) & 3
+            if m242 >= 2 { sc_meta[8] = 3; sc_meta[13] = 242; return 0 }
+            let sc242: u32 = u32(imm8) & 3
+            _ = sc_imm_add(1 + (u32(1) << sc242))
+            if imm32 != 0 { _ = sc_imm_add(imm32) }
+            reg_p[u32(dst & 15)] = 255
+        } else if opc == 243 {
+            reg_p[u32(dst & 15)] = 255
+        } else if opc == 246 {
+            let wb246: u32 = u32(imm8) & 0x7F
+            if wb246 != 8 and wb246 != 16 and wb246 != 32 { sc_meta[8] = 3; sc_meta[13] = 246; return 0 }
+            if wb246 == 8 { _ = sc_imm_add(255); _ = sc_imm_add(8) }
+            else if wb246 == 16 { _ = sc_imm_add(65535); _ = sc_imm_add(16) }
+            reg_p[u32(dst & 15)] = 255
         } else if opc == 33 {
             sc_slot_used[u32(imm8)] = 1
             reg_p[u32(dst & 15)] = slot_p[u32(imm8)]
@@ -1930,6 +1946,60 @@ fn sc_compile_vir_fn(fid: u32) cap(io) -> u32 =
                 let v: u32 = sc_ld_reg(src)
                 _ = sc_st_reg(ar, v)
                 sc_reg_bind[u32(ar)] = sc_reg_bind[u32(src & 15)]
+            }
+        } else if opc == 242 {
+            // ADD_SCALED: OpIAdd / OpShiftLeftLogical / OpIMul
+            let rd: u8 = dst & 15
+            let idx: u8 = src & 15
+            let base: u8 = (src >> 4) & 15
+            let sc: u32 = u32(imm8) & 3
+            let mode: u32 = (u32(imm8) >> 4) & 3
+            let v: u32 = 0
+            if mode == 1 {
+                v = spv_binop(132, sc_id[4], sc_ld_reg(base), sc_imm_get(1 + (u32(1) << sc)))
+            } else {
+                let iv: u32 = if sc == 0 { sc_ld_reg(idx) } else { spv_binop(196, sc_id[4], sc_ld_reg(idx), sc_imm_get(sc)) }
+                v = spv_binop(128, sc_id[4], sc_ld_reg(base), iv)
+            }
+            if imm32 != 0 { v = spv_binop(128, sc_id[4], v, sc_imm_get(imm32)) }
+            _ = sc_st_reg(rd, v)
+        } else if opc == 243 {
+            // SELECT_CT: branchless spv_select
+            let rd: u8 = dst & 15
+            let cc_id: u32 = (u32(dst) >> 4) & 15
+            let rt: u8 = src & 15
+            let rf: u8 = (src >> 4) & 15
+            let mode: u32 = u32(imm8) & 1
+            let cond: u32 = 0
+            if mode == 1 {
+                cond = spv_binop(171, sc_id[3], sc_ld_reg(u8(imm32 & 15)), sc_id[31])
+            } else {
+                let va: u32 = spv_load(sc_id[4], sc_id[41])
+                let vb: u32 = spv_load(sc_id[4], sc_id[42])
+                let jopc: u8 =
+                    if cc_id == 0 { 26 } else if cc_id == 1 { 27 }
+                    else if cc_id == 2 { 28 } else if cc_id == 3 { 29 }
+                    else if cc_id == 4 { 45 } else if cc_id == 5 { 46 }
+                    else if cc_id == 6 { 76 } else if cc_id == 7 { 77 }
+                    else if cc_id == 8 { 78 } else { 79 }
+                cond = sc_cmp_cond(jopc, va, vb)
+            }
+            _ = sc_st_reg(rd, spv_select(sc_id[4], cond, sc_ld_reg(rt), sc_ld_reg(rf)))
+        } else if opc == 246 {
+            // EXT_WIDTH: OpBitwiseAnd / spv_sbfx
+            let rd: u8 = dst & 15
+            let rs: u8 = src & 15
+            let wb: u32 = u32(imm8) & 0x7F
+            let sg: u32 = (u32(imm8) >> 7) & 1
+            let v: u32 = sc_ld_reg(rs)
+            if wb == 32 {
+                _ = sc_st_reg(rd, v)
+            } else if sg == 0 {
+                _ = sc_st_reg(rd, spv_binop(199, sc_id[4], v, sc_imm_get(if wb == 8 { 255 } else { 65535 })))
+            } else {
+                let vi: u32 = spv_unop(124, sc_id[5], v)
+                let sx: u32 = spv_sbfx(sc_id[5], vi, sc_id[31], sc_imm_get(wb))
+                _ = sc_st_reg(rd, spv_unop(124, sc_id[4], sx))
             }
         } else if opc >= 151 and opc <= 155 {
             let fa: u32 = sc_u32_to_f32(sc_ld_reg(7))

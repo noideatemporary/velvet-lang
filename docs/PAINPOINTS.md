@@ -1321,6 +1321,38 @@ Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point
   - **Pure Wall-1 `f32_to_bits` / `bits_to_f32`:** Exact `OpKind.F32ToBits = 39` / `BitsToF32 = 40` with IEEE-754 bit-order interval transfers, `BitsToF32(BitAnd(F32ToBits(x), 0x7FFFFFFF)) === FAbs(x)` (`pure_fast_abs_f32`), roundtrips, and bit-exact `f64_same_bits_expr` soundness (`-0.0 != +0.0`).
 - **End-to-End Verification:** `prove-cli --self-test` `"ok"` (`"simplex":1`), `velvet-verify`, `browser_frontend.vlv --wasm`, `browser_prove_cli.vlv --wasm`, `test_painpoints_regression` **66/66** (normal & `--bounds-check`), `test_std_w31` **143/143**, `test_std_stage43`, `test_stage20_simd_llm`, `stage22`, `stage24`, `stage25` (live Intel RPL-S Vulkan 256/256), `fuzz_stage67` **260/260 (`failed=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 export, `w93_unified` (`rc=0`), and `w94_unified` (`rc=0`).
 
+---
+
+## Wave 36 Live Results (Target-Independent Calculus Mid-End `VCIR`, Canonical Multi-Target VIR4 Opcodes `242..246`, and Supercharged Algebraic `modifier`s)
+
+Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point match; VCIR shrank `prove-cli` by -43.7 KB, `velvet-interop` by -6.0 KB, `velvet-cert` by -4.6 KB, and `velvetc` by -1.3 KB):
+- `vlv_frontend`: `4ee92d0f12572d1c5a4a41292922e8e20a775b1152d9ff3d408cde393c24e33a` (`1,192,024 B`)
+- `velvet-be`: `e8c76445d55632d156cc3c013f5878bfef9c229e848509b1fa63844dc677fff7` (`624,824 B`)
+- `velvet-cert`: `9c56f6db7ecbbba3286942147c18d3d4d3d2cab99911308fc5d4feff989bf873` (`335,544 B`)
+- `velvet-interop`: `a6ff21a7a57dd45bc4d8e8319c94122669b3228f2c1041db8f9ff281270fdd7d` (`227,912 B`)
+- `prove-cli`: `a71aa15d2abc0e79a5fa5cb037e96f61d9d74ed2b1e763c2fea3cb3f041a50bc` (`845,232 B`)
+- `velvetc`: `cfd5290fa7be4192319602f6283a271cd6d0b2a11d329d31b0223b61fb70b0e7` (`126,280 B`)
+
+### Verified Shipped in Wave 36
+- **Pillar 1 — Target-Independent Calculus Mid-End `VCIR` (`velvetc/vlv_vcir{,_types,_lattice,_opts,_lower}.vlv`, 6,354 LOC, 0 syscalls, ~795 KiB `.bss`):**
+  - Function-scoped structured SSA-CFG mid-end inside `vlv_frontend` (`--vcir=0|1|2`, default `1`, auto-resets cleanly inside `browser_frontend.wasm`, compiles 170K-LOC `w94_unified` end-to-end in **1.74 s**):
+    1. **Pass 1 (Nelson-Oppen Reduced Product, `NP_MAX_ROUNDS=4`):** Bidirectional `Interval ↔ Tnum ↔ Alignment ↔ Howell` + bounded Dual Simplex (`24x24`, 128 pivots) with zero-trust `i128` Farkas verification + Provenance/McCarthy store log + RT5B-01 narrow-uint soundness + monotone `taint_secret`.
+    2. **Pass 2 (Howell mod $2^w$ Affine Collapse):** Sparse Howell (`<= 8` terms) cancels inverse pointer/offset terms, folds duplicate variables, preserves provenance & Checked overflow traps, and emits canonical `242 = ADD_SCALED`.
+    3. **Pass 3 (Discrete Calculus $\Delta^k P$ Loop Strength Reduction):** Degree 1–3 Newton forward differences with exact finite-difference divisibility verification turn `i*(i+1)/2` and `i*i` loops into pure additive recurrences (0 `imul`, 0 `div`), guarded on `cap(io)`/non-`--cert` loops and accumulator budget `<= 6`.
+    4. **Pass 4 (Global Redundancy Elimination + Dominator-Tree GVN):** Deletes proved `BoundsChk`, redundant `& mask`/`ZEXT`/`SEXT`, folds `AlignChk` and dead branches, runs scoped dominator-tree GVN + McCarthy Store→Load forwarding, and lowers pure/CT diamonds to `243 = SELECT_CT`.
+    5. **Pass 5 (Bounded E-Graph Cost Extraction):** Standalone 512-node / 256-class hash-consed e-graph with fact-conditioned bit/algebraic rewrites (`(b & m) + (b ^ m) -> b | m`, `((hi<<32)|lo)>>32 -> hi`) and CT-safe cost guard (`UDIV/SDIV/UREM/SREM/LOAD = INF` under `taint_secret`).
+- **Pillar 2 — Supercharged Algebraic `modifier`s (`velvetc/vlv_frontend_core.vlv`, `velvetc/velvetc.vlv`, `prover/prover_{json,types,solver}.vlv`):**
+  - Decoupled `fn_mod_bits[16384]` from `fn_flags & 64` (fixing the `.wrap` vs bounds-check collision).
+  - **Zero-Cost Inline Stacked Modifier Fusion (`try_fuse_rt_modifiers`):** Splices fusible user modifier stacks inline with alpha-renaming into a single function (0 `_int_*` wrappers, 0 `call` frames, Howell-collapsing `(x + 1) * 2 + 5` to a single `lea [rax+rcx*2+0x7]`).
+  - **`with Checked` / `with Checked(strict)` + Trusted `//#bc_safe` Feedback:** All 13 `is_bc_active_at(nd)` sites elide Wall-1-proved checks to 0 bytes (while neutralizing all user `//#*` pragmas to block spoofing and keeping exit-134 `VELVET_OOB_TRAP` on unproved accesses).
+  - **`with ConstantTime` (`ct_synth_fn`):** Automatically synthesizes branchless $\mathbb{Z}/2^{64}\mathbb{Z}$ bitmask arithmetic for secret comparisons and pure secret `if` expressions/statements (0 `jcc` verified in `objdump`), enforces speculative-arm safety, and still rejects secret indices/loops/div/shifts/leaks via Wall-2.
+  - **`with Vectorize` / `with Vectorize(strict|fma)` + `with NoAlias` + `with Pure`:** Generalizes AVX2 vectorization to `Ptr`/`MutPtr`/`slice`/`state`/`lbuf`/`const` for `f32`, `i32` (`vpaddd`/`vpsubd`/`vpmulld`), and `u8` (`vpaddb`/`vpsubb`) including pure functions; emits 4×-unrolled `vmovaps`/`vmovdqa` when 32B-aligned (`ptr_is_aligned(..., 32)` / `.align(32)`), `vfmadd231ps` only under `fma`, pairwise `requires ptr_disjoint(...)` injection for `NoAlias`, and purity enforcement for `Pure`.
+- **Pillar 3 — Canonical Multi-Target VIR4 Opcodes (`242..246`) & Wall-3 `--cert` Parity:**
+  - Lowered `242 = ADD_SCALED`, `243 = SELECT_CT`, `244/245 = SIMD_{LOAD,STORE}_ALIGNED`, `246 = EXT_WIDTH` + `opc 187` `sub_m=10..13` (`vmovaps`/`vmovdqa`) + `opc 179` `sub=56..63` across all 7 backends (`x86-64`, `Win64` + fixed `emit_simd_mem`, `ARM64`, `Mach-O ARM64`, `Wasm`, `SPIR-V`, `PTX`).
+  - Added `0F BE`/`0F BF` (`movsx`) decoding & symbolic lifting plus VEX store CSR bounds checks across `vlv_x86_len.vlv`, `vlv_x86_verify_core.vlv`, and `vlv_x86_tv_core.vlv`.
+- **End-to-End Verification:** `6/6 S2 == S3` bit-identical bootstrap, `prove-cli --self-test` `"ok"`, `velvet-verify`, `browser_frontend.wasm` & `browser_prove_cli.wasm`, `test_painpoints_regression` **72/72** (normal, `--bounds-check`, `--vcir=0`, `--vcir=2`), `test_std_w31` **143/143**, `test_std_stage43`, `stage20/22/24/25` (live Intel RPL-S Vulkan 256/256), `fuzz_stage67` **260/260 (`failed=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 export, `w93_unified` (`1.76 s`, self-test `"ok"`), and `w94_unified` (`1.74 s`, self-test `"ok"`).
+
+
 
 
 

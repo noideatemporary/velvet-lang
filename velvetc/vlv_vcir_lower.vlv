@@ -1,0 +1,1618 @@
+// ===========================================================================
+// Velvet Wave 36 (Track 1B): VCIR AST -> SSA-CFG Builder & VIR4 Emitter
+// (`velvetc/vlv_vcir_lower.vlv`) — 100% Pure Velvet, ZERO Syscalls!
+// ===========================================================================
+// Integrates cleanly with `velvetc/vlv_frontend_core.vlv` (`compile_one_vir3_fn`).
+// CRITICAL FALLBACK INVARIANT:
+//   1. AST -> VCIR building and Passes 1..5 run entirely in VCIR's own `.bss`
+//      arenas without writing a single byte to `fe_arena[3]` (`vir_insns`).
+//   2. Before emitting VIR4, `vcir_snap_save()` snapshots `g[11], g[12], g[14],
+//      g[25], g[28], g[37], g[42], g[43], sbuf_cur[0]`. Any bailout calls
+//      `vcir_snap_restore()` and returns `0` so `vir_emit_stmts_ex` compiles
+//      the function with ZERO corruption!
+// ===========================================================================
+
+const VC_ENV_MAX_DEPTH: u64 = 12
+const VC_LOOP_STK_MAX:  u64 = 16
+
+// ---- Lowering Scratch (`.bss`, ~24 KiB) ----
+state vc_low_bail:      [u64; 1]
+state vc_low_blk:       [u16; 1]      // current insertion block
+state vc_low_last_v:    [u32; 1]      // last expression statement value (for implicit return)
+state vc_low_fid:       [u32; 1]
+state vc_low_nloc_base: [u32; 1]      // parameter local count at function entry
+
+state vc_env_vid:       [u32; 192]    // local slot -> current SSA vid
+state vc_env_snap:      [u32; 2304]   // 12 * 192 saved env snapshots for if/loop
+state vc_env_snap_sp:   [u64; 1]
+state vc_loop_mod_bm:   [u64; 3]      // 192-bit bitmap of local slots modified in loop body
+state vc_loop_brk_blk:  [u16; 16]
+state vc_loop_cnt_blk:  [u16; 16]
+state vc_loop_stk_sp:   [u64; 1]
+
+state vc_st_prov_id:    [u32; 128]    // cached (state_id -> prov_root) for current fn
+state vc_st_prov_sid:   [u32; 128]
+state vc_st_prov_cnt:   [u64; 1]
+
+// Snapshot for rollback on bailout
+state vc_snap:          [u32; 16]
+// Parallel phi copy scratch (up to 64 phis per block)
+state vc_phi_dst_sl:    [u16; 64]
+state vc_phi_src_sl:    [u16; 64]
+state vc_phi_tmp_sl:    [u16; 64]
+
+// ===========================================================================
+// 1. VIR4 Rollback Snapshot & Canonical Wave 36 Opcode Helpers (242 / 243 / 246)
+// ===========================================================================
+
+fn vcir_snap_save() cap(io) -> u64 =
+    vc_snap[0] = g[11]
+    vc_snap[1] = g[12]
+    vc_snap[2] = g[14]
+    vc_snap[3] = g[25]
+    vc_snap[4] = g[28]
+    vc_snap[5] = g[37]
+    vc_snap[6] = g[42]
+    vc_snap[7] = g[43]
+    vc_snap[8] = sbuf_cur[0]
+    vc_snap[9] = g[19]
+    vc_snap[10] = g[62]
+    1
+
+fn vcir_snap_restore() cap(io) -> u64 =
+    g[11] = vc_snap[0]
+    g[12] = vc_snap[1]
+    _ = loc_pop_to(vc_snap[2])
+    g[25] = vc_snap[3]
+    g[28] = vc_snap[4]
+    g[37] = vc_snap[5]
+    g[42] = vc_snap[6]
+    g[43] = vc_snap[7]
+    sbuf_cur[0] = vc_snap[8]
+    g[19] = vc_snap[9]
+    g[62] = vc_snap[10]
+    1
+
+// Canonical VIR4 opcode 242 (`ADD_SCALED` — Track 1A exact encoding):
+//   dst = rd | (is_u32 << 4), src = (idx & 15) | ((base & 15) << 4),
+//   imm8 = (scale & 3) | ((mode & 3) << 4), imm32 = sext32(disp32).
+//   Computes: rd = base + (idx << scale) + sext32(disp32)  (mode=0).
+fn vcir_emit_add_scaled(rd: u8, base_r: u8, idx_r: u8, scale: u8, disp32: u32) cap(io) -> u64 =
+    if vcir_mode[1] != 0 {
+        let src_enc: u8 = (idx_r & 15) | ((base_r & 15) << 4)
+        emit_vir_insn(242, rd & 15, src_enc, scale & 3, disp32)
+        return 1
+    }
+    // Portable legacy VIR4 fallback (rd == 0, base_r == 0, idx_r == 1)
+    if base_r != rd { emit_vir_insn(2, rd, base_r, 0, 0) }
+    if idx_r != 1 { emit_vir_insn(2, 1, idx_r, 0, 0) }
+    if (scale & 3) != 0 { emit_vir_insn(9, 1, 0, scale & 3, 0) }
+    emit_vir_insn(3, rd, 1, 0, 0)
+    if disp32 != 0 {
+        emit_vir_insn(21, rd, 0, 0, disp32)
+    }
+    1
+
+// Canonical VIR4 opcode 243 (`SELECT_CT`, mode=1 — Track 1A exact encoding):
+//   dst = rd (0=rax), src = (rt & 15) | ((rf & 15) << 4) = 0x20 (rt=rax, rf=rdx),
+//   imm8 = 1 (mode=1, 64-bit), imm32 = rc (1=rcx).
+//   Computes: rax = (rcx != 0) ? rax : rdx, constant-time branchless `test+cmovz`!
+fn vcir_emit_select_ct(cond_sl: u8, true_sl: u8, false_sl: u8) cap(io) -> u64 =
+    emit_vir_insn(33, 1, 0, cond_sl, 0)
+    emit_vir_insn(33, 0, 0, true_sl, 0)
+    emit_vir_insn(33, 2, 0, false_sl, 0)
+    if vcir_mode[1] != 0 {
+        // rd=0 (rax), rt=0 (rax), rf=2 (rdx) => src = 0 | (2<<4) = 0x20; mode=1; rc=1 (rcx)
+        emit_vir_insn(243, 0, 0x20, 1, 1)
+        return 1
+    }
+    // Branchless CT fallback: mask = -(cond != 0); rax = (rax & mask) | (rdx & ~mask)
+    emit_vir_insn(73, 1, 0, 0, 0)
+    emit_vir_insn(7, 0, 1, 0, 0)
+    emit_vir_insn(1, 6, 0, 0, 0xFFFFFFFF)
+    emit_vir_insn(9, 6, 0, 32, 0)
+    emit_vir_insn(1, 7, 0, 0, 0xFFFFFFFF)
+    emit_vir_insn(8, 6, 7, 0, 0)
+    emit_vir_insn(6, 1, 6, 0, 0)
+    emit_vir_insn(7, 2, 1, 0, 0)
+    emit_vir_insn(8, 0, 2, 0, 0)
+    1
+
+// Canonical VIR4 opcode 246 (`EXT_WIDTH` — Track 1A exact encoding):
+//   dst = rd (0=rax), src = rs (0=rax), imm8 = (wb & 0x7F) | ((is_signed & 1) << 7)
+//   Supports exact hardware widths `wb in {8, 16, 32}`; other widths (`u1..u31`) and
+//   `--cert` (`vcir_mode[2] != 0`) lower cleanly via standard shifts/masks.
+fn vcir_emit_ext_width(is_signed: u64, bw: u64) cap(io) -> u64 =
+    if bw == 0 or bw >= 64 { return 0 }
+    if vcir_mode[1] != 0 and vcir_mode[2] == 0 and (bw == 8 or bw == 16 or bw == 32) {
+        let imm_e: u8 = u8(bw & 0x7F) | (if is_signed != 0 { 0x80 } else { 0 })
+        emit_vir_insn(246, 0, 0, imm_e, 0)
+        return 1
+    }
+    if is_signed != 0 {
+        let sh: u8 = u8(64 - bw)
+        emit_vir_insn(9, 0, 0, sh, 0)
+        emit_vir_insn(74, 0, 0, sh, 0)
+    } else if bw <= 32 {
+        let msk: u32 = if bw == 32 { 0xFFFFFFFF } else { (u32(1) << u32(bw)) - 1 }
+        emit_vir_insn(1, 1, 0, 0, msk)
+        emit_vir_insn(7, 0, 1, 0, 0)
+    } else {
+        let sh: u8 = u8(64 - bw)
+        emit_vir_insn(9, 0, 0, sh, 0)
+        emit_vir_insn(10, 0, 0, sh, 0)
+    }
+    1
+
+// ===========================================================================
+// 2. AST Support Filter, Environment Snapshot & Provenance Cache
+// ===========================================================================
+
+fn vcir_is_supported_scalar_ty(tc: u8) cap(io) -> u64 =
+    if tc == 4 { return 1 }          // bool
+    if is_int_ty(tc) == 1 { return 1 }
+    0
+
+fn vcir_is_supported_param_ty(tc: u8, meta: u8) cap(io) -> u64 =
+    if vcir_is_supported_scalar_ty(tc) == 1 { return 1 }
+    if is_view_ty(tc) == 1 and vcir_is_supported_scalar_ty(meta) == 1 { return 1 }
+    0
+
+fn vcir_state_prov_root(sid: u32) cap(io) -> u32 =
+    let n: u64 = vc_st_prov_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if vc_st_prov_sid[i] == sid { return vc_st_prov_id[i] }
+        i = i + 1
+    }
+    let r: u32 = vc_alloc_prov_root()
+    if n < 128 {
+        vc_st_prov_sid[n] = sid
+        vc_st_prov_id[n] = r
+        vc_st_prov_cnt[0] = n + 1
+    }
+    r
+
+fn vcir_env_push() cap(io) -> u64 =
+    let sp: u64 = vc_env_snap_sp[0]
+    if sp >= VC_ENV_MAX_DEPTH { vc_low_bail[0] = 1; return 0 }
+    let base: u64 = sp * 192
+    let i: u64 = 0
+    loop {
+        if i >= 192 { break }
+        vc_env_snap[base + i] = vc_env_vid[i]
+        i = i + 1
+    }
+    vc_env_snap_sp[0] = sp + 1
+    sp
+
+fn vcir_env_restore(sp: u64) cap(io) -> u64 =
+    let base: u64 = sp * 192
+    let i: u64 = 0
+    loop {
+        if i >= 192 { break }
+        vc_env_vid[i] = vc_env_snap[base + i]
+        i = i + 1
+    }
+    1
+
+fn vcir_env_pop() cap(io) -> u64 =
+    if vc_env_snap_sp[0] > 0 { vc_env_snap_sp[0] = vc_env_snap_sp[0] - 1 }
+    1
+
+// Scan statements in a loop body (depth <= 12) to collect modified local slots in `vc_loop_mod_bm`.
+fn vcir_scan_loop_mods(head: u32, depth: u64) cap(io) -> u64 =
+    if depth >= 12 { vc_low_bail[0] = 1; return 0 }
+    let cur: u32 = head
+    let guard: u64 = 0
+    loop {
+        if cur == 0 or cur >= 4194304 or guard >= 512 or vc_low_bail[0] != 0 { break }
+        guard = guard + 1
+        let nk: u8 = ast_kind[cur]
+        if nk == 11 {
+            let vt: u32 = if ast_a[cur] < 2097152 { ast_a[cur] } else { 0 }
+            let sl: u32 = lookup_local(vt)
+            if sl < 192 {
+                let w: u64 = u64(sl) >> 6
+                let bit: u64 = u64(sl) & 63
+                vc_loop_mod_bm[w] = vc_loop_mod_bm[w] | (u64(1) << bit)
+            }
+        } else if nk == 13 {
+            _ = vcir_scan_loop_mods(ast_b[cur], depth + 1)
+            _ = vcir_scan_loop_mods(ast_c[cur], depth + 1)
+        } else if nk == 14 {
+            _ = vcir_scan_loop_mods(ast_c[cur], depth + 1)
+        } else if nk == 15 {
+            _ = vcir_scan_loop_mods(ast_a[cur], depth + 1)
+        }
+        cur = ast_d[cur]
+    }
+    1
+
+fn vcir_loop_mod_has(sl: u64) cap(io) -> u64 =
+    let w: u64 = sl >> 6
+    let bit: u64 = sl & 63
+    (vc_loop_mod_bm[w] >> bit) & 1
+
+// ===========================================================================
+// 3. AST -> VCIR Expression & Statement Lowering
+// ===========================================================================
+
+fn vcir_bop_to_vc_op(bop: u8, is_sig: u64) -> u8 =
+    if bop == 1 { VC_OP_ADD }
+    else if bop == 2 { VC_OP_SUB }
+    else if bop == 3 { VC_OP_MUL }
+    else if bop == 4 { if is_sig != 0 { VC_OP_SDIV } else { VC_OP_UDIV } }
+    else if bop == 5 { if is_sig != 0 { VC_OP_SREM } else { VC_OP_UREM } }
+    else if bop == 6 { VC_OP_AND }
+    else if bop == 7 { VC_OP_OR }
+    else if bop == 8 { VC_OP_XOR }
+    else if bop == 9 { VC_OP_SHL }
+    else if bop == 10 { if is_sig != 0 { VC_OP_ASHR } else { VC_OP_LSHR } }
+    else if bop == 11 { VC_OP_EQ }
+    else if bop == 12 { VC_OP_NE }
+    else if bop == 13 { if is_sig != 0 { VC_OP_SLT } else { VC_OP_ULT } }
+    else if bop == 14 { if is_sig != 0 { VC_OP_SLE } else { VC_OP_ULE } }
+    else if bop == 15 { if is_sig != 0 { VC_OP_SGT } else { VC_OP_UGT } }
+    else if bop == 16 { if is_sig != 0 { VC_OP_SGE } else { VC_OP_UGE } }
+    else { VC_OP_NOP }
+
+fn vcir_lower_expr(nd: u32, depth: u64) cap(io) -> u32 =
+    if vc_low_bail[0] != 0 or depth >= 48 or nd == 0 or nd >= 4194304 {
+        vc_low_bail[0] = 1
+        return VC_NONE
+    }
+    let nk: u8 = ast_kind[nd]
+    let blk: u16 = vc_low_blk[0]
+
+    // Parenthesized expression
+    if nk == 32 {
+        return vcir_lower_expr(ast_a[nd], depth + 1)
+    }
+
+    // Integer / bool literal
+    if nk == 1 {
+        let ty: u8 = if ast_op[nd] == 1 { 4 } else { 0 }
+        return vc_emit_const(blk, ty, ast_val[nd])
+    }
+
+    // Variable reference
+    if nk == 2 {
+        let vt: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+        let sl: u32 = lookup_local(vt)
+        if sl < 192 {
+            let lty: u8 = loc_ty[sl]
+            if vcir_is_supported_scalar_ty(lty) == 0 {
+                vc_low_bail[0] = 1; return VC_NONE
+            }
+            if loc_wrap[sl] != 0 and is_narrow_int_ty(lty) == 1 {
+                vc_low_bail[0] = 1; return VC_NONE
+            }
+            let cur_v: u32 = vc_env_vid[u64(sl)]
+            if cur_v == VC_NONE { vc_low_bail[0] = 1; return VC_NONE }
+            return cur_v
+        }
+        // Check scalar const
+        let cid: u32 = lookup_const(vt)
+        if cid < 16384 and cn_scalar[cid] == 1 and cn_elem_ty[cid] != 7 and cn_elem_ty[cid] != 10 {
+            let cval: u64 = if cn_sneg[cid] != 0 {
+                let z: u64.wrap = 0
+                z - cn_sval[cid]
+            } else { cn_sval[cid] }
+            return vc_emit_const(blk, cn_elem_ty[cid], cval)
+        }
+        // Check scalar state
+        let sid: u32 = lookup_state(vt)
+        if sid < 16384 and st_is_scalar[sid] == 1 and vcir_is_supported_scalar_ty(st_elem_ty[sid]) == 1 {
+            let addr: u32 = vc_emit_val(blk, VC_OP_ARR_ADDR, 0, 0, 0, sid, VC_NONE, u64(st_bss_off[sid]))
+            if addr == VC_NONE { vc_low_bail[0] = 1; return VC_NONE }
+            vc_prov_root[u64(addr)] = vcir_state_prov_root(sid)
+            vc_prov_lo[u64(addr)] = 0; vc_prov_hi[u64(addr)] = 0
+            let esz: u32 = st_elem_sz[sid]
+            let sgn: u32 = u32(st_is_signed[sid])
+            let lflg: u8 = if st_is_secret[sid] != 0 { VC_FLG_SECRET } else { 0 }
+            let ld: u32 = vc_emit_val(blk, VC_OP_LOAD, st_elem_ty[sid], lflg, addr, VC_NONE, esz | (sgn << 4) | (4 << 8), u64(sid))
+            return ld
+        }
+        vc_low_bail[0] = 1
+        return VC_NONE
+    }
+
+    // Unary NEG
+    if nk == 4 {
+        let opnd: u32 = ast_a[nd]
+        if opnd != 0 and ast_kind[opnd] == 1 and ast_val[opnd] <= 2147483648 {
+            let nv: u64.wrap = 0 - ast_val[opnd]
+            return vc_emit_const(blk, 2, nv)
+        }
+        let v0: u32 = vcir_lower_expr(opnd, depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        return vc_emit_val(vc_low_blk[0], VC_OP_NEG, 2, VC_FLG_SIGNED, v0, VC_NONE, VC_NONE, 0)
+    }
+
+    // Unary bool NOT
+    if nk == 5 {
+        let v0: u32 = vcir_lower_expr(ast_a[nd], depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        return vc_emit_val(vc_low_blk[0], VC_OP_NOT, 4, 0, v0, 0, VC_NONE, 0)
+    }
+
+    // Cast `T(expr)` -> ZEXT / SEXT / TRUNC
+    if nk == 18 {
+        let tc: u8 = ast_op[nd]
+        let is_wr: u32 = ast_b[nd]
+        if vcir_is_supported_scalar_ty(tc) == 0 or is_wr != 0 {
+            vc_low_bail[0] = 1; return VC_NONE
+        }
+        let v0: u32 = vcir_lower_expr(ast_a[nd], depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        let cur_b: u16 = vc_low_blk[0]
+        let bw: u64 = u64(ty_bitwidth(tc))
+        if bw >= 64 {
+            return vc_emit_val(cur_b, VC_OP_COPY, tc, if type_is_signed(tc) != 0 { VC_FLG_SIGNED } else { 0 }, v0, VC_NONE, VC_NONE, 0)
+        }
+        if type_is_signed(tc) == 1 {
+            return vc_emit_val(cur_b, VC_OP_SEXT, tc, VC_FLG_SIGNED, v0, u32(bw), 64, 0)
+        }
+        return vc_emit_val(cur_b, VC_OP_ZEXT, tc, 0, v0, u32(bw), 64, 0)
+    }
+
+    // Binary op (including short-circuit `and`/`or`)
+    if nk == 3 {
+        let bop: u8 = ast_op[nd]
+        let lhs: u32 = ast_a[nd]
+        let rhs: u32 = ast_b[nd]
+        // Short-circuit `and` (17) / `or` (18)
+        if bop == 17 or bop == 18 {
+            let lv: u32 = vcir_lower_expr(lhs, depth + 1)
+            if vc_low_bail[0] != 0 { return VC_NONE }
+            let b_cur: u16 = vc_low_blk[0]
+            let b_rhs: u16 = vc_new_blk()
+            let b_mrg: u16 = vc_new_blk()
+            if b_rhs == VC_BLK_NONE or b_mrg == VC_BLK_NONE { vc_low_bail[0] = 1; return VC_NONE }
+            let sc_c: u32 = vc_emit_const(b_cur, 4, if bop == 17 { 0 } else { 1 })
+            if bop == 17 {
+                _ = vc_set_term_br(b_cur, lv, b_rhs, b_mrg)
+            } else {
+                _ = vc_set_term_br(b_cur, lv, b_mrg, b_rhs)
+            }
+            vc_low_blk[0] = b_rhs
+            let rv: u32 = vcir_lower_expr(rhs, depth + 1)
+            if vc_low_bail[0] != 0 { return VC_NONE }
+            let b_rhs_end: u16 = vc_low_blk[0]
+            _ = vc_set_term_jmp(b_rhs_end, b_mrg)
+            vc_low_blk[0] = b_mrg
+            let phi: u32 = vc_emit_phi(b_mrg, 4, 0)
+            _ = vc_phi_add_in(phi, b_cur, sc_c)
+            _ = vc_phi_add_in(phi, b_rhs_end, rv)
+            return phi
+        }
+        // Narrow shift or narrow .wrap -> bail conservatively to legacy
+        if (bop == 9 or bop == 10) and ast_c[nd] != 0 {
+            let cty9: u8 = u8(ast_c[nd] & 255)
+            if is_narrow_int_ty(cty9) == 1 { vc_low_bail[0] = 1; return VC_NONE }
+        }
+        let lv: u32 = vcir_lower_expr(lhs, depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        let rv: u32 = vcir_lower_expr(rhs, depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        let is_sig: u64 =
+            if bop == 10 { u64(expr_is_signed(lhs)) }
+            else if bop == 4 or bop == 5 or (bop >= 13 and bop <= 16) {
+                if expr_is_signed(lhs) == 1 or expr_is_signed(rhs) == 1 { 1 } else { 0 }
+            } else { 0 }
+        let vop: u8 = vcir_bop_to_vc_op(bop, is_sig)
+        if vop == VC_OP_NOP { vc_low_bail[0] = 1; return VC_NONE }
+        let rty: u8 =
+            if bop >= 11 and bop <= 16 { 4 }
+            else if is_sig != 0 { 2 }
+            else { 0 }
+        let flg: u8 = if is_sig != 0 { VC_FLG_SIGNED } else { 0 }
+        return vc_emit_val(vc_low_blk[0], vop, rty, flg, lv, rv, VC_NONE, 0)
+    }
+
+    // Conditional expression `if c { t } else { e }`
+    if nk == 6 {
+        let dbv: u32 = lookup_dead_br(nd)
+        if dbv == 1 { return vcir_lower_expr(ast_b[nd], depth + 1) }
+        if dbv == 0 { return vcir_lower_expr(ast_c[nd], depth + 1) }
+        let cv: u32 = vcir_lower_expr(ast_a[nd], depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        let b_hdr: u16 = vc_low_blk[0]
+        let b_t: u16 = vc_new_blk()
+        let b_f: u16 = vc_new_blk()
+        let b_m: u16 = vc_new_blk()
+        if b_t == VC_BLK_NONE or b_f == VC_BLK_NONE or b_m == VC_BLK_NONE { vc_low_bail[0] = 1; return VC_NONE }
+        _ = vc_set_term_br(b_hdr, cv, b_t, b_f)
+
+        let snap: u64 = vcir_env_push()
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        vc_low_blk[0] = b_t
+        let tv: u32 = vcir_lower_expr(ast_b[nd], depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        let b_te: u16 = vc_low_blk[0]
+        _ = vc_set_term_jmp(b_te, b_m)
+
+        _ = vcir_env_restore(snap)
+        vc_low_blk[0] = b_f
+        let fv: u32 = vcir_lower_expr(ast_c[nd], depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        let b_fe: u16 = vc_low_blk[0]
+        _ = vc_set_term_jmp(b_fe, b_m)
+
+        _ = vcir_env_restore(snap)
+        _ = vcir_env_pop()
+        vc_low_blk[0] = b_m
+        let rty: u8 = if tv != VC_NONE { vc_ty[u64(tv)] } else { 0 }
+        let phi: u32 = vc_emit_phi(b_m, rty, 0)
+        _ = vc_phi_add_in(phi, b_te, tv)
+        _ = vc_phi_add_in(phi, b_fe, fv)
+        return phi
+    }
+
+    // Array / slice length `a.len`
+    if nk == 27 {
+        let lt: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+        let sl: u32 = lookup_local(lt)
+        if sl < 192 and is_view_ty(loc_ty[sl]) == 1 {
+            let lsl: u32 = u32(loc_len_slot[sl])
+            if lsl < 192 and vc_env_vid[u64(lsl)] != VC_NONE {
+                return vc_env_vid[u64(lsl)]
+            }
+            vc_low_bail[0] = 1; return VC_NONE
+        }
+        let sid: u32 = lookup_state(lt)
+        if sid < 16384 {
+            return vc_emit_const(blk, 0, u64(st_arr_len[sid]))
+        }
+        let cid: u32 = lookup_const(lt)
+        if cid < 16384 {
+            return vc_emit_const(blk, 0, u64(cn_ro_len[cid]))
+        }
+        vc_low_bail[0] = 1
+        return VC_NONE
+    }
+
+    // Array / slice index load `a[ix]`
+    if nk == 8 {
+        let at: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+        let ix_nd: u32 = ast_b[nd]
+        let ix_v: u32 = vcir_lower_expr(ix_nd, depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        let cur_b: u16 = vc_low_blk[0]
+
+        // Slice param?
+        let sl: u32 = lookup_local(at)
+        if sl < 192 and is_view_ty(loc_ty[sl]) == 1 {
+            let ety: u8 = loc_elem_ty[sl]
+            if vcir_is_supported_scalar_ty(ety) == 0 { vc_low_bail[0] = 1; return VC_NONE }
+            let esz: u32 = type_elem_sz(ety)
+            let sgn: u32 = u32(type_is_signed(ety))
+            let ptr_v: u32 = vc_env_vid[u64(sl)]
+            let len_v: u32 = vc_env_vid[u64(loc_len_slot[sl])]
+            if ptr_v == VC_NONE or len_v == VC_NONE { vc_low_bail[0] = 1; return VC_NONE }
+            if is_bc_active_at(nd) == 1 {
+                _ = vc_emit_val(cur_b, VC_OP_BOUNDS_CHK, 0, 0, ix_v, len_v, VC_NONE, 0)
+            }
+            return vc_emit_val(cur_b, VC_OP_LOAD, ety, if sgn != 0 { VC_FLG_SIGNED } else { 0 }, ptr_v, ix_v, esz | (sgn << 4) | (3 << 8), u64(sl))
+        }
+        // Global state array?
+        let sid: u32 = lookup_state(at)
+        if sid < 16384 and st_is_scalar[sid] == 0 and vcir_is_supported_scalar_ty(st_elem_ty[sid]) == 1 {
+            let ety: u8 = st_elem_ty[sid]
+            let esz: u32 = st_elem_sz[sid]
+            let sgn: u32 = u32(st_is_signed[sid])
+            let addr: u32 = vc_emit_val(cur_b, VC_OP_ARR_ADDR, 0, 0, 0, sid, VC_NONE, u64(st_bss_off[sid]))
+            if addr == VC_NONE { vc_low_bail[0] = 1; return VC_NONE }
+            vc_prov_root[u64(addr)] = vcir_state_prov_root(sid)
+            vc_prov_lo[u64(addr)] = 0; vc_prov_hi[u64(addr)] = 0
+            if is_bc_active_at(nd) == 1 {
+                _ = vc_emit_val(cur_b, VC_OP_BOUNDS_CHK, 0, 0, ix_v, VC_NONE, VC_NONE, u64(st_arr_len[sid]))
+            }
+            let lflg: u8 = (if sgn != 0 { VC_FLG_SIGNED } else { 0 }) | (if st_is_secret[sid] != 0 { VC_FLG_SECRET } else { 0 })
+            return vc_emit_val(cur_b, VC_OP_LOAD, ety, lflg, addr, ix_v, esz | (sgn << 4) | (0 << 8), u64(sid))
+        }
+        // Global const array?
+        let cid: u32 = lookup_const(at)
+        if cid < 16384 and cn_scalar[cid] == 0 and vcir_is_supported_scalar_ty(cn_elem_ty[cid]) == 1 {
+            let ety: u8 = cn_elem_ty[cid]
+            let esz: u32 = type_elem_sz(ety)
+            let sgn: u32 = u32(type_is_signed(ety))
+            let addr: u32 = vc_emit_val(cur_b, VC_OP_ARR_ADDR, 0, 0, 1, cid, VC_NONE, u64(cn_ro_off[cid]))
+            if addr == VC_NONE { vc_low_bail[0] = 1; return VC_NONE }
+            return vc_emit_val(cur_b, VC_OP_LOAD, ety, if sgn != 0 { VC_FLG_SIGNED } else { 0 }, addr, ix_v, esz | (sgn << 4) | (1 << 8), u64(cid))
+        }
+        vc_low_bail[0] = 1
+        return VC_NONE
+    }
+
+    // Let expression `let x = init; body`
+    if nk == 26 {
+        let vt: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+        let lty: u8 = ast_op[nd]
+        let lwrap: u8 = u8(ast_val[nd] & 1)
+        if vcir_is_supported_scalar_ty(lty) == 0 or (lwrap != 0 and is_narrow_int_ty(lty) == 1) {
+            vc_low_bail[0] = 1; return VC_NONE
+        }
+        let iv: u32 = vcir_lower_expr(ast_b[nd], depth + 1)
+        if vc_low_bail[0] != 0 { return VC_NONE }
+        let saved_nl: u32 = g[14]
+        let sl: u32 = alloc_local(vt, lty)
+        if sl >= 192 { vc_low_bail[0] = 1; return VC_NONE }
+        let prev_v: u32 = vc_env_vid[u64(sl)]
+        vc_env_vid[u64(sl)] = iv
+        let bv: u32 = vcir_lower_expr(ast_c[nd], depth + 1)
+        vc_env_vid[u64(sl)] = prev_v
+        _ = loc_pop_to(saved_nl)
+        return bv
+    }
+
+    // Call (pure scalar builtins + direct non-inline scalar calls without callee requires)
+    if nk == 7 {
+        let ft: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+        let ah: u32 = if ast_b[nd] < 4194304 { ast_b[nd] } else { 0 }
+        let ac: u32 = ast_c[nd]
+        let bi: u32 = if ast_op[nd] == 1 { 0 } else { match_any_builtin(ft) }
+        if bi == BI_POPCNT_U64 or bi == BI_CTZ_U64 or bi == BI_CLZ_U64
+           or bi == BI_BSWAP_U32 or bi == BI_BSWAP_U64 or bi == u32(BI_DECLASSIFY_CT) {
+            if ac != 1 or ah == 0 { vc_low_bail[0] = 1; return VC_NONE }
+            let a0: u32 = vcir_lower_expr(ast_a[ah], depth + 1)
+            if vc_low_bail[0] != 0 { return VC_NONE }
+            let rty: u8 = if bi == BI_BSWAP_U32 { 1 } else { 0 }
+            return vc_emit_val(vc_low_blk[0], VC_OP_PURE_BI, rty, 0, bi, a0, VC_NONE, 0)
+        }
+        if bi == BI_CRC32C_U64 or bi == BI_MUL_HI_U64 or bi == BI_IMUL_HI_I64 {
+            if ac != 2 or ah == 0 or ast_d[ah] == 0 { vc_low_bail[0] = 1; return VC_NONE }
+            let a0: u32 = vcir_lower_expr(ast_a[ah], depth + 1)
+            let a1: u32 = vcir_lower_expr(ast_a[ast_d[ah]], depth + 1)
+            if vc_low_bail[0] != 0 { return VC_NONE }
+            let rty: u8 = if bi == BI_IMUL_HI_I64 { 2 } else { 0 }
+            return vc_emit_val(vc_low_blk[0], VC_OP_PURE_BI, rty, 0, bi, a0, a1, 0)
+        }
+        if bi != 0 { vc_low_bail[0] = 1; return VC_NONE }
+
+        let cfi: u32 = if ast_op[nd] == 1 { ast_a[nd] } else { lookup_func(ft) }
+        if cfi >= 16384 or fn_is_forbid[cfi] != 0 or fn_is_inline[cfi] != 0
+           or fn_req_head[cfi] != 0 or (fn_flags[cfi] & 16) != 0
+           or fn_ret_arity[cfi] >= 2 or vcir_is_supported_scalar_ty(fn_ret_ty[cfi]) == 0
+           or ac > 8 or ac != fn_nparams[cfi] {
+            vc_low_bail[0] = 1; return VC_NONE
+        }
+        let cps: u32 = fn_p_start[cfi]
+        let pk: u32 = 0
+        loop {
+            if pk >= ac { break }
+            if cps + pk >= 65536 or vcir_is_supported_scalar_ty(par_ty[cps + pk]) == 0 {
+                vc_low_bail[0] = 1; return VC_NONE
+            }
+            pk = pk + 1
+        }
+        let arg_base: u64 = vc_meta[7]
+        if arg_base + u64(ac) > VC_MAX_CALL_ARGS { vc_low_bail[0] = 1; return VC_NONE }
+        vc_meta[7] = arg_base + u64(ac)
+        let cur_a: u32 = ah
+        let k: u64 = 0
+        loop {
+            if k >= u64(ac) or cur_a == 0 { break }
+            let av: u32 = vcir_lower_expr(ast_a[cur_a], depth + 1)
+            if vc_low_bail[0] != 0 { return VC_NONE }
+            vc_call_args[arg_base + k] = av
+            cur_a = ast_d[cur_a]
+            k = k + 1
+        }
+        let rflg: u8 = if fn_ret_secret[cfi] != 0 { VC_FLG_SECRET } else { 0 }
+        return vc_emit_val(vc_low_blk[0], VC_OP_CALL, fn_ret_ty[cfi], rflg, cfi, u32(arg_base), ac, 0)
+    }
+
+    // Anything else (floats, structs, enums, tuples, strings, match expr, etc.) -> clean bailout!
+    vc_low_bail[0] = 1
+    VC_NONE
+
+fn vcir_lower_stmts(head: u32, depth: u64) cap(io) -> u64 =
+    if vc_low_bail[0] != 0 or depth >= 16 { vc_low_bail[0] = 1; return 0 }
+    let cur: u32 = head
+    let guard: u64 = 0
+    loop {
+        if cur == 0 or cur >= 4194304 or vc_low_bail[0] != 0 or guard >= 1024 { break }
+        guard = guard + 1
+        let blk: u16 = vc_low_blk[0]
+        if vc_blk_term[u64(blk)] != VC_TERM_NONE { break }
+        let nk: u8 = ast_kind[cur]
+
+        // `let x: T = ex` or `x = ex`
+        if nk == 10 or nk == 11 {
+            let vt: u32 = if ast_a[cur] < 2097152 { ast_a[cur] } else { 0 }
+            let ex: u32 = if ast_b[cur] < 4194304 { ast_b[cur] } else { 0 }
+            if nk == 10 {
+                let lty: u8 = ast_op[cur]
+                let lwrap: u8 = u8(ast_c[cur] & 1)
+                if lty == 9 or vcir_is_supported_scalar_ty(lty) == 0 or (lwrap != 0 and is_narrow_int_ty(lty) == 1) {
+                    vc_low_bail[0] = 1; return 0
+                }
+            }
+            let rv: u32 = vcir_lower_expr(ex, 0)
+            if vc_low_bail[0] != 0 { return 0 }
+            if tok_is_wild(vt) == 0 {
+                let sid_sc: u32 = if nk == 11 and lookup_local(vt) >= 192 { lookup_state(vt) } else { 16384 }
+                if sid_sc < 16384 and st_is_scalar[sid_sc] == 1 and vcir_is_supported_scalar_ty(st_elem_ty[sid_sc]) == 1 {
+                    let cur_b: u16 = vc_low_blk[0]
+                    let addr: u32 = vc_emit_val(cur_b, VC_OP_ARR_ADDR, 0, 0, 0, sid_sc, VC_NONE, u64(st_bss_off[sid_sc]))
+                    if addr == VC_NONE { vc_low_bail[0] = 1; return 0 }
+                    vc_prov_root[u64(addr)] = vcir_state_prov_root(sid_sc)
+                    let esz: u64 = u64(st_elem_sz[sid_sc])
+                    let sgn: u64 = u64(st_is_signed[sid_sc])
+                    _ = vc_emit_val(cur_b, VC_OP_STORE, 0, 0, addr, VC_NONE, rv, esz | (sgn << 4) | (4 << 8) | (u64(sid_sc) << 16))
+                } else {
+                    let sl: u32 = alloc_local(vt, if nk == 10 { ast_op[cur] } else { 255 })
+                    if sl >= 192 or vcir_is_supported_scalar_ty(loc_ty[sl]) == 0 {
+                        vc_low_bail[0] = 1; return 0
+                    }
+                    if nk == 11 and loc_wrap[sl] != 0 and is_narrow_int_ty(loc_ty[sl]) == 1 {
+                        vc_low_bail[0] = 1; return 0
+                    }
+                    vc_env_vid[u64(sl)] = rv
+                }
+            }
+        } else if nk == 12 {
+            // Array / slice store `a[ix] = vx`
+            let at: u32 = if ast_a[cur] < 2097152 { ast_a[cur] } else { 0 }
+            let ix_v: u32 = vcir_lower_expr(ast_b[cur], 0)
+            let vx_v: u32 = vcir_lower_expr(ast_c[cur], 0)
+            if vc_low_bail[0] != 0 { return 0 }
+            let cur_b: u16 = vc_low_blk[0]
+            let sl: u32 = lookup_local(at)
+            if sl < 192 and is_view_ty(loc_ty[sl]) == 1 {
+                let ety: u8 = loc_elem_ty[sl]
+                if vcir_is_supported_scalar_ty(ety) == 0 { vc_low_bail[0] = 1; return 0 }
+                let esz: u64 = u64(type_elem_sz(ety))
+                let sgn: u64 = u64(type_is_signed(ety))
+                let ptr_v: u32 = vc_env_vid[u64(sl)]
+                let len_v: u32 = vc_env_vid[u64(loc_len_slot[sl])]
+                if ptr_v == VC_NONE or len_v == VC_NONE { vc_low_bail[0] = 1; return 0 }
+                if is_bc_active_at(cur) == 1 {
+                    _ = vc_emit_val(cur_b, VC_OP_BOUNDS_CHK, 0, 0, ix_v, len_v, VC_NONE, 0)
+                }
+                _ = vc_emit_val(cur_b, VC_OP_STORE, 0, 0, ptr_v, ix_v, vx_v, esz | (sgn << 4) | (3 << 8) | (u64(sl) << 16))
+            } else {
+                let sid: u32 = lookup_state(at)
+                if sid >= 16384 or st_is_scalar[sid] != 0 or vcir_is_supported_scalar_ty(st_elem_ty[sid]) == 0 {
+                    vc_low_bail[0] = 1; return 0
+                }
+                let esz: u64 = u64(st_elem_sz[sid])
+                let sgn: u64 = u64(st_is_signed[sid])
+                let addr: u32 = vc_emit_val(cur_b, VC_OP_ARR_ADDR, 0, 0, 0, sid, VC_NONE, u64(st_bss_off[sid]))
+                if addr == VC_NONE { vc_low_bail[0] = 1; return 0 }
+                vc_prov_root[u64(addr)] = vcir_state_prov_root(sid)
+                if is_bc_active_at(cur) == 1 {
+                    _ = vc_emit_val(cur_b, VC_OP_BOUNDS_CHK, 0, 0, ix_v, VC_NONE, VC_NONE, u64(st_arr_len[sid]))
+                }
+                _ = vc_emit_val(cur_b, VC_OP_STORE, 0, 0, addr, ix_v, vx_v, esz | (sgn << 4) | (0 << 8) | (u64(sid) << 16))
+            }
+        } else if nk == 13 {
+            // `if ce { th } else { el }`
+            let dbr: u32 = lookup_dead_br(cur)
+            if dbr == 1 {
+                let sn: u32 = g[14]
+                _ = vcir_lower_stmts(ast_b[cur], depth + 1)
+                _ = loc_pop_to(sn)
+            } else if dbr == 0 {
+                let sn: u32 = g[14]
+                if ast_c[cur] != 0 { _ = vcir_lower_stmts(ast_c[cur], depth + 1) }
+                _ = loc_pop_to(sn)
+            } else {
+                let cv: u32 = vcir_lower_expr(ast_a[cur], 0)
+                if vc_low_bail[0] != 0 { return 0 }
+                let b_hdr: u16 = vc_low_blk[0]
+                let b_t: u16 = vc_new_blk()
+                let b_f: u16 = vc_new_blk()
+                let b_m: u16 = vc_new_blk()
+                if b_t == VC_BLK_NONE or b_f == VC_BLK_NONE or b_m == VC_BLK_NONE { vc_low_bail[0] = 1; return 0 }
+                vc_blk_dead_br[u64(b_hdr)] = u8(dbr)
+                _ = vc_set_term_br(b_hdr, cv, b_t, b_f)
+
+                let pre_nl: u32 = g[14]
+                let pre_last_v: u32 = vc_low_last_v[0]
+                let snap_pre: u64 = vcir_env_push()
+                if vc_low_bail[0] != 0 { return 0 }
+
+                vc_low_blk[0] = b_t
+                vc_low_last_v[0] = VC_NONE
+                _ = vcir_lower_stmts(ast_b[cur], depth + 1)
+                _ = loc_pop_to(pre_nl)
+                if vc_low_bail[0] != 0 { return 0 }
+                let b_te: u16 = vc_low_blk[0]
+                let t_last_v: u32 = vc_low_last_v[0]
+                let t_falls: u64 = if vc_blk_term[u64(b_te)] == VC_TERM_NONE { 1 } else { 0 }
+                if t_falls == 1 { _ = vc_set_term_jmp(b_te, b_m) }
+                let snap_t: u64 = vcir_env_push()
+                if vc_low_bail[0] != 0 { return 0 }
+
+                _ = vcir_env_restore(snap_pre)
+                vc_low_blk[0] = b_f
+                vc_low_last_v[0] = VC_NONE
+                if ast_c[cur] != 0 {
+                    _ = vcir_lower_stmts(ast_c[cur], depth + 1)
+                    _ = loc_pop_to(pre_nl)
+                }
+                if vc_low_bail[0] != 0 { return 0 }
+                let b_fe: u16 = vc_low_blk[0]
+                let f_last_v: u32 = vc_low_last_v[0]
+                let f_falls: u64 = if vc_blk_term[u64(b_fe)] == VC_TERM_NONE { 1 } else { 0 }
+                if f_falls == 1 { _ = vc_set_term_jmp(b_fe, b_m) }
+
+                // Merge SSA bindings AND implicit tail expression value (`vc_low_last_v`) at `b_m`
+                vc_low_blk[0] = b_m
+                let base_t: u64 = snap_t * 192
+                let sl_i: u64 = 0
+                loop {
+                    if sl_i >= u64(pre_nl) { break }
+                    let vt_v: u32 = vc_env_snap[base_t + sl_i]
+                    let vf_v: u32 = vc_env_vid[sl_i]
+                    if t_falls == 1 and f_falls == 1 {
+                        if vt_v != vf_v and vt_v != VC_NONE and vf_v != VC_NONE {
+                            let phi: u32 = vc_emit_phi(b_m, loc_ty[sl_i], 0)
+                            _ = vc_phi_add_in(phi, b_te, vt_v)
+                            _ = vc_phi_add_in(phi, b_fe, vf_v)
+                            vc_env_vid[sl_i] = phi
+                        } else if vt_v != VC_NONE {
+                            vc_env_vid[sl_i] = vt_v
+                        }
+                    } else if t_falls == 1 {
+                        vc_env_vid[sl_i] = vt_v
+                    } else if f_falls == 1 {
+                        vc_env_vid[sl_i] = vf_v
+                    }
+                    sl_i = sl_i + 1
+                }
+                if t_falls == 1 and f_falls == 1 {
+                    if t_last_v != VC_NONE and f_last_v != VC_NONE {
+                        if t_last_v == f_last_v {
+                            vc_low_last_v[0] = t_last_v
+                        } else {
+                            let phi_r: u32 = vc_emit_phi(b_m, vc_ty[u64(t_last_v)], 0)
+                            _ = vc_phi_add_in(phi_r, b_te, t_last_v)
+                            _ = vc_phi_add_in(phi_r, b_fe, f_last_v)
+                            vc_low_last_v[0] = phi_r
+                        }
+                    } else {
+                        vc_low_last_v[0] = pre_last_v
+                    }
+                } else if t_falls == 1 {
+                    vc_low_last_v[0] = if t_last_v != VC_NONE { t_last_v } else { pre_last_v }
+                } else if f_falls == 1 {
+                    vc_low_last_v[0] = if f_last_v != VC_NONE { f_last_v } else { pre_last_v }
+                } else {
+                    vc_low_last_v[0] = VC_NONE
+                }
+                _ = vcir_env_pop()
+                _ = vcir_env_pop()
+                if t_falls == 0 and f_falls == 0 {
+                    _ = vc_set_term_trap(b_m)
+                }
+            }
+        } else if nk == 14 {
+            // Natural `for i in lo..hi` loop
+            if ast_op[cur] != 0 { vc_low_bail[0] = 1; return 0 }
+            let foid: u32 = u32((ast_val[cur] >> 32) & 0xFFFFFFFF)
+            let max_e: u32 = if foid >= 1 and foid <= 256 { for_max_expr[foid - 1] } else { 0 }
+            if max_e != 0 { vc_low_bail[0] = 1; return 0 }
+
+            let vtok: u32 = u32(ast_val[cur] & 2097151)
+            let lo_v: u32 = vcir_lower_expr(ast_a[cur], 0)
+            let hi_v: u32 = vcir_lower_expr(ast_b[cur], 0)
+            if vc_low_bail[0] != 0 { return 0 }
+            let fsig: u64 = if expr_is_signed(ast_a[cur]) == 1 or expr_is_signed(ast_b[cur]) == 1 { 1 } else { 0 }
+
+            let pre_nl: u32 = g[14]
+            let sl_iv: u32 = if vtok < 2097152 and tok_kind[vtok] == 24 { alloc_anon_local() } else { alloc_local(vtok, if fsig != 0 { 2 } else { 0 }) }
+            if sl_iv >= 192 { vc_low_bail[0] = 1; return 0 }
+
+            // Scan modified outer locals
+            vc_loop_mod_bm[0] = 0; vc_loop_mod_bm[1] = 0; vc_loop_mod_bm[2] = 0
+            _ = vcir_scan_loop_mods(ast_c[cur], 0)
+            if vc_low_bail[0] != 0 { return 0 }
+
+            let b_pre: u16 = vc_low_blk[0]
+            let b_hdr: u16 = vc_new_blk()
+            let b_body: u16 = vc_new_blk()
+            let b_latch: u16 = vc_new_blk()
+            let b_exit: u16 = vc_new_blk()
+            if b_hdr == VC_BLK_NONE or b_body == VC_BLK_NONE or b_latch == VC_BLK_NONE or b_exit == VC_BLK_NONE {
+                vc_low_bail[0] = 1; return 0
+            }
+            _ = vc_set_term_jmp(b_pre, b_hdr)
+
+            // Emit loop-header phis for `iv` + all modified outer locals
+            let iv_phi: u32 = vc_emit_phi(b_hdr, if fsig != 0 { 2 } else { 0 }, if fsig != 0 { VC_FLG_SIGNED } else { 0 })
+            _ = vc_phi_add_in(iv_phi, b_pre, lo_v)
+            vc_env_vid[u64(sl_iv)] = iv_phi
+
+            let snap_hdr: u64 = vcir_env_push()
+            if vc_low_bail[0] != 0 { return 0 }
+            let n_lvars: u64 = 1
+            let sl_k: u64 = 0
+            loop {
+                if sl_k >= u64(pre_nl) { break }
+                if vcir_loop_mod_has(sl_k) == 1 and vc_env_vid[sl_k] != VC_NONE {
+                    let p_v: u32 = vc_emit_phi(b_hdr, loc_ty[sl_k], 0)
+                    _ = vc_phi_add_in(p_v, b_pre, vc_env_vid[sl_k])
+                    vc_env_vid[sl_k] = p_v
+                    vc_env_snap[snap_hdr * 192 + sl_k] = p_v
+                    n_lvars = n_lvars + 1
+                }
+                sl_k = sl_k + 1
+            }
+
+            let cmp_op: u8 = if fsig != 0 { VC_OP_SLT } else { VC_OP_ULT }
+            let cmp_v: u32 = vc_emit_val(b_hdr, cmp_op, 4, 0, iv_phi, hi_v, VC_NONE, 0)
+            _ = vc_set_term_br(b_hdr, cmp_v, b_body, b_exit)
+
+            // Push break/continue targets
+            let lsp: u64 = vc_loop_stk_sp[0]
+            if lsp >= VC_LOOP_STK_MAX { vc_low_bail[0] = 1; return 0 }
+            vc_loop_brk_blk[lsp] = b_exit
+            vc_loop_cnt_blk[lsp] = b_latch
+            vc_loop_stk_sp[0] = lsp + 1
+
+            vc_low_blk[0] = b_body
+            _ = vcir_lower_stmts(ast_c[cur], depth + 1)
+            vc_loop_stk_sp[0] = lsp
+            if vc_low_bail[0] != 0 { return 0 }
+            let b_be: u16 = vc_low_blk[0]
+            if vc_blk_term[u64(b_be)] == VC_TERM_NONE {
+                _ = vc_set_term_jmp(b_be, b_latch)
+            }
+
+            // Latch: iv_next = iv_phi + 1; patch backedges
+            let c1: u32 = vc_emit_const(b_latch, if fsig != 0 { 2 } else { 0 }, 1)
+            let iv_nxt: u32 = vc_emit_val(b_latch, VC_OP_ADD, if fsig != 0 { 2 } else { 0 }, if fsig != 0 { VC_FLG_SIGNED } else { 0 }, iv_phi, c1, VC_NONE, 0)
+            _ = vc_phi_add_in(iv_phi, b_latch, iv_nxt)
+            sl_k = 0
+            loop {
+                if sl_k >= u64(pre_nl) { break }
+                if vcir_loop_mod_has(sl_k) == 1 {
+                    let hp: u32 = vc_env_snap[snap_hdr * 192 + sl_k]
+                    if hp != VC_NONE and vc_op[u64(hp)] == VC_OP_PHI {
+                        _ = vc_phi_add_in(hp, b_latch, vc_env_vid[sl_k])
+                        vc_env_vid[sl_k] = hp
+                    }
+                }
+                sl_k = sl_k + 1
+            }
+            _ = vc_set_term_jmp(b_latch, b_hdr)
+            _ = vcir_env_pop()
+            _ = loc_pop_to(pre_nl)
+            vc_low_blk[0] = b_exit
+
+            // Record natural `for` loop descriptor for Pass 3 (Discrete Calculus LSR)!
+            let lid: u64 = vc_meta[6]
+            if lid < VC_MAX_LOOPS {
+                vc_loop_pre[lid] = b_pre
+                vc_loop_hdr[lid] = b_hdr
+                vc_loop_body[lid] = b_body
+                vc_loop_latch[lid] = b_latch
+                vc_loop_exit[lid] = b_exit
+                vc_loop_iv[lid] = iv_phi
+                vc_loop_lo[lid] = lo_v
+                vc_loop_hi[lid] = hi_v
+                vc_loop_sig[lid] = u8(fsig)
+                let av_cand: u32 = if ast_c[cur] != 0 and ast_d[ast_c[cur]] == 0 { av_match_store_stmt(ast_c[cur], vtok, vc_low_fid[0]) } else { 0 }
+                vc_loop_autovec[lid] = u8(av_cand)
+                vc_loop_nvars[lid] = u8(if n_lvars > 255 { 255 } else { n_lvars })
+                vc_meta[6] = lid + 1
+            }
+        } else if nk == 16 {
+            // `break` (unlabeled)
+            if ast_op[cur] != 0 or vc_loop_stk_sp[0] == 0 { vc_low_bail[0] = 1; return 0 }
+            let bb: u16 = vc_loop_brk_blk[vc_loop_stk_sp[0] - 1]
+            _ = vc_set_term_jmp(vc_low_blk[0], bb)
+        } else if nk == 38 {
+            // `continue` (unlabeled)
+            if ast_op[cur] != 0 or vc_loop_stk_sp[0] == 0 { vc_low_bail[0] = 1; return 0 }
+            let cb: u16 = vc_loop_cnt_blk[vc_loop_stk_sp[0] - 1]
+            _ = vc_set_term_jmp(vc_low_blk[0], cb)
+        } else if nk == 17 {
+            // Expression statement or explicit `return ex`
+            let ex: u32 = ast_a[cur]
+            let rty: u8 = fn_ret_ty[vc_low_fid[0]]
+            let rv: u32 = VC_NONE
+            if ex != 0 {
+                rv = vcir_lower_expr(ex, 0)
+                if vc_low_bail[0] != 0 { return 0 }
+                // Stage 17 T3-B1: narrow return width guard on return / tail expr
+                if (ast_op[cur] == 1 or ast_d[cur] == 0) and ((rty >= 17 and rty <= 47) or (rty >= 129 and rty <= 159)) {
+                    let rbw: u32 = ty_bitwidth(rty)
+                    if type_is_signed(rty) == 1 {
+                        rv = vc_emit_val(vc_low_blk[0], VC_OP_SEXT, rty, VC_FLG_SIGNED, rv, rbw, 64, 0)
+                    } else {
+                        rv = vc_emit_val(vc_low_blk[0], VC_OP_ZEXT, rty, 0, rv, rbw, 64, 0)
+                    }
+                }
+            } else if rty == 15 {
+                rv = vc_emit_const(vc_low_blk[0], 0, 0)
+            }
+            vc_low_last_v[0] = rv
+            if ast_op[cur] == 1 {
+                _ = vc_set_term_ret(vc_low_blk[0], rv)
+            }
+        } else {
+            // Unsupported statement (loop with complex break-phis, match, local buf, copy_from, fill, tuple let/ret, struct field)
+            vc_low_bail[0] = 1
+            return 0
+        }
+        cur = ast_d[cur]
+    }
+    1
+
+// Seed entry `requires` clauses into `vc_fact_*` at block 0 (for Pass 1 & Pass 4).
+fn vcir_seed_requires(fid: u32, b0: u16) cap(io) -> u64 =
+    let rc: u32 = fn_req_head[fid]
+    let guard: u64 = 0
+    loop {
+        if rc == 0 or rc >= 4194304 or guard >= 32 { break }
+        guard = guard + 1
+        let ex: u32 = ast_a[rc]
+        if ex != 0 and ex < 4194304 and ast_kind[ex] == 3 {
+            let bop: u8 = ast_op[ex]
+            if bop >= 11 and bop <= 16 {
+                let la: u32 = ast_a[ex]
+                let rb: u32 = ast_b[ex]
+                if la != 0 and rb != 0 and ast_kind[la] == 2 {
+                    let lsl: u32 = lookup_local(ast_a[la])
+                    if lsl < 192 and vc_env_vid[u64(lsl)] != VC_NONE {
+                        let lv: u32 = vc_env_vid[u64(lsl)]
+                        let is_sg: u64 = if expr_is_signed(la) == 1 or expr_is_signed(rb) == 1 { 1 } else { 0 }
+                        let vop: u8 = vcir_bop_to_vc_op(bop, is_sg)
+                        if ast_kind[rb] == 1 {
+                            _ = vc_add_fact(b0, vop, lv, VC_NONE, ast_val[rb])
+                        } else if ast_kind[rb] == 2 {
+                            let rsl: u32 = lookup_local(ast_a[rb])
+                            if rsl < 192 and vc_env_vid[u64(rsl)] != VC_NONE {
+                                _ = vc_add_fact(b0, vop, lv, vc_env_vid[u64(rsl)], 0)
+                            }
+                        } else if ast_kind[rb] == 27 {
+                            let sl_a: u32 = lookup_local(ast_a[rb])
+                            if sl_a < 192 and is_view_ty(loc_ty[sl_a]) == 1 {
+                                let lenv: u32 = vc_env_vid[u64(loc_len_slot[sl_a])]
+                                if lenv != VC_NONE { _ = vc_add_fact(b0, vop, lv, lenv, 0) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rc = ast_d[rc]
+    }
+    1
+
+// Entry: build VCIR SSA-CFG from AST for function `fid`. Returns 1 on success, 0 on clean bailout.
+fn vcir_build_from_ast(fid: u32) cap(io) -> u64 =
+    if fid >= 16384 or fn_gpu_kind[fid] != 0 or fn_ret_arity[fid] >= 2 { return 0 }
+    // Wave 36: Skip VCIR for explicit `with Vectorize` functions so AVX2 vectorizer runs cleanly!
+    if (fn_mod_bits[fid] & 4) != 0 { return 0 }
+    if fn_ret_ty[fid] != 15 and vcir_is_supported_scalar_ty(fn_ret_ty[fid]) == 0 { return 0 }
+    if fn_ret_wrap[fid] != 0 and is_narrow_int_ty(fn_ret_ty[fid]) == 1 { return 0 }
+    let bh: u32 = fn_body_head[fid]
+    if bh == 0 or bh >= 4194304 { return 0 }
+
+    _ = vc_reset_ir()
+    vc_meta[10] = u64(fn_has_cap[fid])
+    vc_meta[11] = u64(fn_ret_ty[fid])
+    vc_meta[13] = u64(is_bc_active())
+
+    vc_low_bail[0] = 0
+    vc_low_fid[0] = fid
+    vc_low_last_v[0] = VC_NONE
+    vc_low_nloc_base[0] = g[14]
+    vc_env_snap_sp[0] = 0
+    vc_loop_stk_sp[0] = 0
+    vc_st_prov_cnt[0] = 0
+    let i: u64 = 0
+    loop {
+        if i >= 192 { break }
+        vc_env_vid[i] = VC_NONE
+        i = i + 1
+    }
+
+    let b0: u16 = vc_new_blk()
+    if b0 == VC_BLK_NONE { return 0 }
+    vc_low_blk[0] = b0
+
+    // Bind already-allocated parameter local slots (from `compile_one_vir3_fn`) to `VC_OP_PARAM`
+    let ps: u32 = fn_p_start[fid]
+    let np: u32 = fn_nparams[fid]
+    if np > 32 { return 0 }
+    let k: u32 = 0
+    loop {
+        if k >= np { break }
+        if ps + k >= 65536 { return 0 }
+        let pty: u8 = par_ty[ps + k]
+        let pmeta: u8 = par_elem_ty[ps + k]
+        if vcir_is_supported_param_ty(pty, pmeta) == 0 { return 0 }
+        if par_is_wrap[ps + k] != 0 and is_narrow_int_ty(pty) == 1 { return 0 }
+        let pt: u32 = par_name_tok[ps + k]
+        let sl: u32 = lookup_local(pt)
+        if sl >= 192 { return 0 }
+        let pflg: u8 = (if type_is_signed(pty) != 0 { VC_FLG_SIGNED } else { 0 })
+                     | (if par_is_secret[ps + k] != 0 { VC_FLG_SECRET } else { 0 })
+        let pv: u32 = vc_emit_val(b0, VC_OP_PARAM, pty, pflg, k, sl, VC_NONE, 0)
+        if pv == VC_NONE { return 0 }
+        vc_env_vid[u64(sl)] = pv
+        if is_view_ty(pty) == 1 {
+            let lsl: u32 = u32(loc_len_slot[sl])
+            if lsl >= 192 { return 0 }
+            let lv: u32 = vc_emit_val(b0, VC_OP_PARAM, 0, 0, k + 64, lsl, VC_NONE, 0)
+            if lv == VC_NONE { return 0 }
+            vc_env_vid[u64(lsl)] = lv
+            vc_prov_root[u64(pv)] = vc_alloc_prov_root()
+            vc_prov_lo[u64(pv)] = 0; vc_prov_hi[u64(pv)] = 0
+            vc_prov_len[u64(pv)] = lv
+        } else if par_has_rng[ps + k] != 0 {
+            // Parameter range constraint (already runtime-enforced on cap(io) entry by PP-88!)
+            let prng: u8 = par_has_rng[ps + k]
+            let is_sg: u64 = u64(type_is_signed(pty))
+            _ = vc_add_fact(b0, if is_sg != 0 { VC_OP_SGE } else { VC_OP_UGE }, pv, VC_NONE, par_lo[ps + k])
+            if prng == 2 {
+                _ = vc_add_fact(b0, if is_sg != 0 { VC_OP_SLT } else { VC_OP_ULT }, pv, VC_NONE, par_hi[ps + k])
+            } else {
+                _ = vc_add_fact(b0, if is_sg != 0 { VC_OP_SLE } else { VC_OP_ULE }, pv, VC_NONE, par_hi[ps + k])
+            }
+        }
+        k = k + 1
+    }
+
+    _ = vcir_seed_requires(fid, b0)
+
+    // Lower body statements (restore local table `g[14]` to `vc_low_nloc_base[0]` after building!)
+    let saved_nl: u32 = g[14]
+    _ = vcir_lower_stmts(bh, 0)
+    _ = loc_pop_to(saved_nl)
+    if vc_low_bail[0] != 0 or vc_meta[9] != 0 { return 0 }
+
+    // Ensure final block terminates with RET
+    let end_b: u16 = vc_low_blk[0]
+    if vc_blk_term[u64(end_b)] == VC_TERM_NONE {
+        let rv: u32 = vc_low_last_v[0]
+        if rv == VC_NONE { rv = vc_emit_const(end_b, 0, 0) }
+        _ = vc_set_term_ret(end_b, rv)
+    }
+    1
+
+// ===========================================================================
+// 4. VCIR -> VIR4 Emitter (with Snapshot/Rollback & Canonical 242/243/246)
+// ===========================================================================
+
+fn vcir_emit_load_v(reg: u8, v0: u32) cap(io) -> u64 =
+    let v: u32 = vc_resolve(v0)
+    if v == VC_NONE or u64(v) >= vc_meta[0] { return 0 }
+    let vi: u64 = u64(v)
+    if vc_op[vi] == VC_OP_CONST {
+        let c: u64 = vc_imm[vi]
+        if (c >> 32) == 0 {
+            emit_vir_insn(1, reg, 0, 0, u32(c & 0xFFFFFFFF))
+            return 1
+        }
+        if reg == 0 {
+            _ = vir_emit_imm64(c)
+            return 1
+        }
+        let sl_c: u16 = vc_slot[vi]
+        if sl_c < 192 {
+            emit_vir_insn(33, reg, 0, u8(sl_c), 0)
+            return 1
+        }
+        return 0
+    }
+    let sl: u16 = vc_slot[vi]
+    if sl >= 192 { return 0 }
+    emit_vir_insn(33, reg, 0, u8(sl), 0)
+    1
+
+// Emit parallel phi copies on CFG edge `pred_blk -> succ_blk` safely via scratch slot `tmp_sl`.
+fn vcir_emit_edge_phis(pred_blk: u16, succ_blk: u16, tmp_sl: u8) cap(io) -> u64 =
+    let cnt: u64 = 0
+    let v: u32 = vc_blk_head[u64(succ_blk)]
+    loop {
+        if v == VC_NONE or cnt >= 64 { break }
+        let vi: u64 = u64(v)
+        if (vc_flags[vi] & VC_FLG_DEAD) == 0 and vc_op[vi] == VC_OP_PHI {
+            let pid: u64 = u64(vc_a[vi])
+            let pc: u64 = u64(vc_phi_cnt[pid])
+            let k: u64 = 0
+            loop {
+                if k >= pc { break }
+                if vc_phi_in_b[pid * VC_MAX_PREDS + k] == pred_blk {
+                    let iv: u32 = vc_resolve(vc_phi_in_v[pid * VC_MAX_PREDS + k])
+                    if iv != VC_NONE and vc_slot[vi] < 192 {
+                        let dst_s: u16 = vc_slot[vi]
+                        let src_s: u16 = if vc_op[u64(iv)] == VC_OP_CONST { 0xFFFE } else { vc_slot[u64(iv)] }
+                        if src_s != dst_s {
+                            vc_phi_dst_sl[cnt] = dst_s
+                            vc_phi_src_sl[cnt] = if src_s == 0xFFFE { u16(iv) } else { src_s }
+                            vc_phi_tmp_sl[cnt] = if src_s == 0xFFFE { 1 } else { 0 }
+                            cnt = cnt + 1
+                        }
+                    }
+                    break
+                }
+                k = k + 1
+            }
+        }
+        v = vc_next[vi]
+    }
+    if cnt == 0 { return 1 }
+    // Simple cycle-safe emission: stage all non-const copies to temp slots if > 1 phi
+    if cnt == 1 {
+        if vc_phi_tmp_sl[0] == 1 {
+            _ = vir_emit_imm64(vc_imm[u64(vc_phi_src_sl[0])])
+        } else {
+            emit_vir_insn(33, 0, 0, u8(vc_phi_src_sl[0]), 0)
+        }
+        emit_vir_insn(34, 0, 0, u8(vc_phi_dst_sl[0]), 0)
+        return 1
+    }
+    // Check if any dst overlaps a later src; if so use sequential temp staging (alloc up to 16 temps)
+    let base_t: u32 = u32(tmp_sl)
+    if base_t + u32(cnt) > 190 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        if vc_phi_tmp_sl[i] == 1 {
+            _ = vir_emit_imm64(vc_imm[u64(vc_phi_src_sl[i])])
+        } else {
+            emit_vir_insn(33, 0, 0, u8(vc_phi_src_sl[i]), 0)
+        }
+        emit_vir_insn(34, 0, 0, u8(base_t + u32(i)), 0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= cnt { break }
+        emit_vir_insn(33, 0, 0, u8(base_t + u32(i)), 0)
+        emit_vir_insn(34, 0, 0, u8(vc_phi_dst_sl[i]), 0)
+        i = i + 1
+    }
+    1
+
+fn vcir_emit_one_val(v: u32) cap(io) -> u64 =
+    let vi: u64 = u64(v)
+    if (vc_flags[vi] & VC_FLG_DEAD) != 0 { return 1 }
+    let op: u8 = vc_op[vi]
+    if op == VC_OP_NOP or op == VC_OP_PARAM or op == VC_OP_PHI or op == VC_OP_ARR_ADDR {
+        return 1
+    }
+    let dst_sl: u16 = vc_slot[vi]
+    if op == VC_OP_CONST {
+        if dst_sl < 192 and (vc_imm[vi] >> 32) != 0 {
+            _ = vir_emit_imm64(vc_imm[vi])
+            emit_vir_insn(34, 0, 0, u8(dst_sl), 0)
+        }
+        return 1
+    }
+
+    if op == VC_OP_COPY {
+        if vcir_emit_load_v(0, vc_a[vi]) == 0 { return 0 }
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    if op == VC_OP_ADD_SCALED {
+        // Canonical VIR4 `242 = ADD_SCALED`: dst = base + (idx << scale) + disp32
+        let base_v: u32 = vc_resolve(vc_a[vi])
+        let idx_v: u32 = vc_resolve(vc_b[vi])
+        let sc: u8 = u8(vc_c[vi] & 3)
+        let disp32: u32 = u32(vc_imm[vi] & 0xFFFFFFFF)
+        if base_v != VC_NONE {
+            if vcir_emit_load_v(0, base_v) == 0 { return 0 }
+        } else {
+            emit_vir_insn(1, 0, 0, 0, 0)
+        }
+        if vcir_emit_load_v(1, idx_v) == 0 { return 0 }
+        _ = vcir_emit_add_scaled(0, 0, 1, sc, disp32)
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    if op == VC_OP_SELECT {
+        // Canonical VIR4 `243 = SELECT_CT` (mode=1)
+        let cv: u32 = vc_resolve(vc_a[vi])
+        let tv: u32 = vc_resolve(vc_b[vi])
+        let fv: u32 = vc_resolve(vc_c[vi])
+        let cs: u16 = vc_slot[u64(cv)]
+        let ts: u16 = vc_slot[u64(tv)]
+        let fs: u16 = vc_slot[u64(fv)]
+        if cs >= 192 or ts >= 192 or fs >= 192 { return 0 }
+        _ = vcir_emit_select_ct(u8(cs), u8(ts), u8(fs))
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    if op == VC_OP_ZEXT or op == VC_OP_SEXT or op == VC_OP_TRUNC {
+        if vcir_emit_load_v(0, vc_a[vi]) == 0 { return 0 }
+        let is_sgn: u64 = if op == VC_OP_SEXT { 1 } else { 0 }
+        let bw: u64 = u64(vc_b[vi])
+        _ = vcir_emit_ext_width(is_sgn, bw)
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    if op == VC_OP_BOUNDS_CHK {
+        if vcir_emit_load_v(0, vc_a[vi]) == 0 { return 0 }
+        let len_v: u32 = vc_resolve(vc_b[vi])
+        if len_v == VC_NONE {
+            emit_vir_insn(203, 0, 0, 0, u32(vc_imm[vi] & 0xFFFFFFFF))
+        } else {
+            let lok: u32 = alloc_lbl()
+            if vcir_emit_load_v(1, len_v) == 0 { return 0 }
+            emit_vir_insn(12, 0, 1, 0, 0)
+            emit_vir_lbl_op(76, lok)
+            emit_vir_insn(203, 0, 0, 0, 0)
+            emit_vir_lbl_op(24, lok)
+        }
+        return 1
+    }
+
+    if op == VC_OP_ALIGN_CHK {
+        if vcir_emit_load_v(0, vc_a[vi]) == 0 { return 0 }
+        let aln: u64 = vc_imm[vi]
+        let msk: u32 = u32((aln - 1) & 0xFFFFFFFF)
+        emit_vir_insn(1, 1, 0, 0, msk)
+        emit_vir_insn(7, 0, 1, 0, 0)
+        let ld: u32 = alloc_lbl()
+        emit_vir_insn(1, 1, 0, 0, 0)
+        emit_vir_insn(12, 0, 1, 0, 0)
+        emit_vir_insn(1, 0, 0, 0, 1)
+        emit_vir_lbl_op(26, ld)
+        emit_vir_insn(1, 0, 0, 0, 0)
+        emit_vir_lbl_op(24, ld)
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    if op == VC_OP_NEG {
+        if vcir_emit_load_v(0, vc_a[vi]) == 0 { return 0 }
+        emit_vir_insn(73, 0, 0, 0, 0)
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    if op == VC_OP_NOT {
+        if vc_b[vi] == 1 {
+            _ = vir_emit_imm64(VC_U64_MAX)
+            emit_vir_insn(2, 1, 0, 0, 0)
+            if vcir_emit_load_v(0, vc_a[vi]) == 0 { return 0 }
+            emit_vir_insn(6, 0, 1, 0, 0)
+        } else {
+            if vcir_emit_load_v(0, vc_a[vi]) == 0 { return 0 }
+            let ld: u32 = alloc_lbl()
+            emit_vir_insn(1, 1, 0, 0, 0)
+            emit_vir_insn(12, 0, 1, 0, 0)
+            emit_vir_insn(1, 0, 0, 0, 1)
+            emit_vir_lbl_op(26, ld)
+            emit_vir_insn(1, 0, 0, 0, 0)
+            emit_vir_lbl_op(24, ld)
+        }
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    // Binary ALU & Comparisons
+    if (op >= VC_OP_ADD and op <= VC_OP_ASHR) or (op >= VC_OP_EQ and op <= VC_OP_SGE) {
+        let av: u32 = vc_resolve(vc_a[vi])
+        let bv: u32 = vc_resolve(vc_b[vi])
+        if vcir_emit_load_v(0, av) == 0 { return 0 }
+        // Fast immediate paths for shifts, add, udiv/urem const
+        if (op == VC_OP_SHL or op == VC_OP_LSHR or op == VC_OP_ASHR) and vc_op[u64(bv)] == VC_OP_CONST {
+            let s_opc: u8 = if op == VC_OP_SHL { 9 } else if op == VC_OP_ASHR { 74 } else { 10 }
+            emit_vir_insn(s_opc, 0, 0, u8(vc_imm[u64(bv)] & 63), 0)
+        } else if op == VC_OP_SHL or op == VC_OP_LSHR or op == VC_OP_ASHR {
+            if vcir_emit_load_v(1, bv) == 0 { return 0 }
+            emit_vir_insn(182, 0, 0, if op == VC_OP_SHL { 0 } else if op == VC_OP_ASHR { 2 } else { 1 }, 0)
+        } else if op == VC_OP_ADD and vc_op[u64(bv)] == VC_OP_CONST and vc_imm[u64(bv)] <= 0x7FFFFFFF {
+            emit_vir_insn(21, 0, 0, 0, u32(vc_imm[u64(bv)]))
+        } else if (op == VC_OP_UDIV or op == VC_OP_UREM) and vc_op[u64(bv)] == VC_OP_CONST
+                  and vc_imm[u64(bv)] >= 2 and (vc_imm[u64(bv)] >> 32) == 0 {
+            emit_vir_insn(if op == VC_OP_UDIV { 85 } else { 86 }, 0, 0, 0, u32(vc_imm[u64(bv)]))
+        } else {
+            if vcir_emit_load_v(1, bv) == 0 { return 0 }
+            if op == VC_OP_ADD { emit_vir_insn(3, 0, 1, 0, 0) }
+            else if op == VC_OP_SUB { emit_vir_insn(4, 0, 1, 0, 0) }
+            else if op == VC_OP_MUL { emit_vir_insn(5, 0, 1, 0, 0) }
+            else if op == VC_OP_UDIV { emit_vir_insn(22, 0, 1, 0, 0) }
+            else if op == VC_OP_UREM { emit_vir_insn(23, 0, 1, 0, 0) }
+            else if op == VC_OP_SDIV { emit_vir_insn(72, 0, 1, 0, 0) }
+            else if op == VC_OP_SREM { emit_vir_insn(72, 0, 1, 1, 0) }
+            else if op == VC_OP_AND { emit_vir_insn(7, 0, 1, 0, 0) }
+            else if op == VC_OP_OR { emit_vir_insn(8, 0, 1, 0, 0) }
+            else if op == VC_OP_XOR { emit_vir_insn(6, 0, 1, 0, 0) }
+            else {
+                // Comparison VC_OP_EQ..VC_OP_SGE
+                let jop: u8 =
+                    if op == VC_OP_EQ { 26 } else if op == VC_OP_NE { 27 }
+                    else if op == VC_OP_ULT { 76 } else if op == VC_OP_ULE { 78 }
+                    else if op == VC_OP_UGT { 79 } else if op == VC_OP_UGE { 77 }
+                    else if op == VC_OP_SLT { 28 } else if op == VC_OP_SLE { 45 }
+                    else if op == VC_OP_SGT { 46 } else { 29 }
+                let ld: u32 = alloc_lbl()
+                emit_vir_insn(12, 0, 1, 0, 0)
+                emit_vir_insn(1, 0, 0, 0, 1)
+                emit_vir_lbl_op(jop, ld)
+                emit_vir_insn(1, 0, 0, 0, 0)
+                emit_vir_lbl_op(24, ld)
+            }
+        }
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    // Memory LOAD (kind: 0=state array, 1=const array, 3=slice param, 4=scalar state)
+    if op == VC_OP_LOAD {
+        let esz: u32 = vc_c[vi] & 15
+        let is_sgn: u32 = (vc_c[vi] >> 4) & 1
+        let kind: u32 = (vc_c[vi] >> 8) & 15
+        let id_u: u32 = u32(vc_imm[vi] & 0xFFFFFFFF)
+        if kind == 4 and id_u < 16384 {
+            let boff: u32 = st_bss_off[id_u]
+            emit_vir_insn(2, 7, 12, 0, 0)
+            if boff != 0 { emit_vir_insn(21, 7, 0, 0, boff) }
+            let pr: u8 = if esz == 1 { 162 } else if esz == 2 { 180 } else if esz == 4 { 163 } else { 164 }
+            emit_vir_insn(pr, 0, 0, 0, 0)
+            if is_sgn == 1 { _ = vir_emit_sign_ext_ty(st_elem_ty[id_u]) }
+        } else if kind == 0 and id_u < 16384 {
+            if vcir_emit_load_v(0, vc_b[vi]) == 0 { return 0 }
+            _ = vir_emit_idx_load(esz, st_bss_off[id_u])
+            if is_sgn == 1 { _ = vir_emit_sign_ext_ty(st_elem_ty[id_u]) }
+        } else if kind == 1 and id_u < 16384 {
+            if vcir_emit_load_v(1, vc_b[vi]) == 0 { return 0 }
+            _ = vir_emit_const_load_rcx(id_u)
+        } else if kind == 3 and id_u < 192 {
+            if vcir_emit_load_v(0, vc_b[vi]) == 0 { return 0 }
+            if esz == 2 { emit_vir_insn(9, 0, 0, 1, 0) }
+            else if esz == 4 { emit_vir_insn(9, 0, 0, 2, 0) }
+            else if esz == 8 { emit_vir_insn(9, 0, 0, 3, 0) }
+            emit_vir_insn(33, 7, 0, u8(id_u), 0)
+            emit_vir_insn(3, 7, 0, 0, 0)
+            let pr: u8 = if esz == 1 { 162 } else if esz == 2 { 180 } else if esz == 4 { 163 } else { 164 }
+            emit_vir_insn(pr, 0, 0, 0, 0)
+            if is_sgn == 1 { _ = vir_emit_sign_ext_ty(loc_elem_ty[id_u]) }
+        } else {
+            return 0
+        }
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    // Memory STORE (kind: 0=state array, 3=slice param, 4=scalar state)
+    if op == VC_OP_STORE {
+        let pk: u64 = vc_imm[vi]
+        let esz: u32 = u32(pk & 15)
+        let kind: u32 = u32((pk >> 8) & 15)
+        let id_u: u32 = u32((pk >> 16) & 0xFFFFFFFF)
+        let pw: u8 = if esz == 1 { 165 } else if esz == 2 { 181 } else if esz == 4 { 166 } else { 167 }
+        if kind == 4 and id_u < 16384 {
+            if vcir_emit_load_v(6, vc_c[vi]) == 0 { return 0 }
+            let boff: u32 = st_bss_off[id_u]
+            emit_vir_insn(2, 7, 12, 0, 0)
+            if boff != 0 { emit_vir_insn(21, 7, 0, 0, boff) }
+            emit_vir_insn(pw, 0, 0, 0, 0)
+        } else if kind == 0 and id_u < 16384 {
+            if vcir_emit_load_v(0, vc_c[vi]) == 0 { return 0 }
+            if vcir_emit_load_v(1, vc_b[vi]) == 0 { return 0 }
+            _ = vir_emit_idx_store(esz, st_bss_off[id_u], 1)
+        } else if kind == 3 and id_u < 192 {
+            if vcir_emit_load_v(6, vc_c[vi]) == 0 { return 0 }
+            if vcir_emit_load_v(0, vc_b[vi]) == 0 { return 0 }
+            if esz == 2 { emit_vir_insn(9, 0, 0, 1, 0) }
+            else if esz == 4 { emit_vir_insn(9, 0, 0, 2, 0) }
+            else if esz == 8 { emit_vir_insn(9, 0, 0, 3, 0) }
+            emit_vir_insn(33, 7, 0, u8(id_u), 0)
+            emit_vir_insn(3, 7, 0, 0, 0)
+            emit_vir_insn(pw, 0, 0, 0, 0)
+        } else {
+            return 0
+        }
+        return 1
+    }
+
+    // Pure Builtins
+    if op == VC_OP_PURE_BI {
+        let bi: u32 = vc_a[vi]
+        if vcir_emit_load_v(0, vc_b[vi]) == 0 { return 0 }
+        if bi == BI_POPCNT_U64 { emit_vir_insn(11, 0, 0, 0, 0) }
+        else if bi == BI_CTZ_U64 { emit_vir_insn(50, 0, 0, 0, 0) }
+        else if bi == BI_CLZ_U64 { emit_vir_insn(2, 7, 0, 0, 0); emit_vir_insn(130, 0, 0, 0, 0) }
+        else if bi == BI_BSWAP_U32 { emit_vir_insn(106, 0, 0, 0, 0) }
+        else if bi == BI_BSWAP_U64 { emit_vir_insn(106, 0, 0, 1, 0) }
+        else if bi == u32(BI_DECLASSIFY_CT) { let _id: u64 = 0 }
+        else if bi == BI_CRC32C_U64 {
+            if vcir_emit_load_v(1, vc_c[vi]) == 0 { return 0 }
+            emit_vir_insn(53, 0, 1, 0, 0)
+        } else if bi == BI_MUL_HI_U64 or bi == BI_IMUL_HI_I64 {
+            if vcir_emit_load_v(1, vc_c[vi]) == 0 { return 0 }
+            emit_vir_insn(if bi == BI_MUL_HI_U64 { 103 } else { 131 }, 0, 0, 0, 0)
+        } else { return 0 }
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+
+    // Direct Scalar Function Call (<= 8 args)
+    if op == VC_OP_CALL {
+        let cfi: u32 = vc_a[vi]
+        let arg_s: u64 = u64(vc_b[vi])
+        let na: u64 = u64(vc_c[vi])
+        let vid: u32 = ensure_fn_vid(cfi)
+        let k: u64 = 0
+        loop {
+            if k >= na { break }
+            let av: u32 = vc_resolve(vc_call_args[arg_s + k])
+            if vc_op[u64(av)] == VC_OP_CONST and (vc_imm[u64(av)] >> 32) == 0 {
+                emit_vir_insn(1, 0, 0, 0, u32(vc_imm[u64(av)]))
+                emit_vir_insn(206, 1, 0, u8(k), 0)
+            } else {
+                let asl: u16 = vc_slot[u64(av)]
+                if asl >= 192 { return 0 }
+                emit_vir_insn(206, 0, 0, u8(k), u32(asl))
+            }
+            k = k + 1
+        }
+        emit_vir_insn(32, u8(vid & 255), u8((vid >> 8) & 127), 0, 0)
+        if dst_sl < 192 { emit_vir_insn(34, 0, 0, u8(dst_sl), 0) }
+        return 1
+    }
+    0
+
+fn vcir_emit_vir4(fid: u32) cap(io) -> u64 =
+    _ = vcir_snap_save()
+    _ = vc_canon_operands()
+    _ = vc_count_uses()
+
+    // 1. Allocate VIR4 labels for all reachable blocks
+    let nr: u64 = vc_meta[8]
+    if nr == 0 { _ = vcir_snap_restore(); return 0 }
+    let ri: u64 = 0
+    loop {
+        if ri >= nr { break }
+        let b: u64 = u64(vc_rpo_list[ri])
+        vc_blk_lbl[b] = alloc_lbl()
+        ri = ri + 1
+    }
+
+    // 2. Assign local slots to all live SSA values (keep headroom for phi-copy temps!)
+    let next_sl: u32 = g[14]
+    let nv: u64 = vc_meta[0]
+    let i: u64 = 0
+    loop {
+        if i >= nv { break }
+        vc_slot[i] = 0xFFFF
+        i = i + 1
+    }
+    ri = 0
+    loop {
+        if ri >= nr { break }
+        let b: u64 = u64(vc_rpo_list[ri])
+        let v: u32 = vc_blk_head[b]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 {
+                let op: u8 = vc_op[vi]
+                if op == VC_OP_PARAM {
+                    vc_slot[vi] = u16(vc_b[vi])
+                } else if op == VC_OP_CONST {
+                    // Only need a slot for 64-bit constants that don't fit in imm32 or are used in SELECT/CALL
+                    if (vc_imm[vi] >> 32) != 0 {
+                        if next_sl >= 176 { _ = vcir_snap_restore(); return 0 }
+                        vc_slot[vi] = u16(next_sl)
+                        next_sl = next_sl + 1
+                    }
+                } else if op != VC_OP_NOP and op != VC_OP_STORE and op != VC_OP_BOUNDS_CHK and op != VC_OP_ARR_ADDR {
+                    if next_sl >= 176 { _ = vcir_snap_restore(); return 0 }
+                    vc_slot[vi] = u16(next_sl)
+                    next_sl = next_sl + 1
+                }
+            }
+            v = vc_next[vi]
+        }
+        ri = ri + 1
+    }
+    // Also ensure any small const used by SELECT gets a materialized slot
+    ri = 0
+    loop {
+        if ri >= nr { break }
+        let b: u64 = u64(vc_rpo_list[ri])
+        let v: u32 = vc_blk_head[b]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 and vc_op[vi] == VC_OP_SELECT {
+                let ops3: [u32; 3]
+                ops3[0] = vc_resolve(vc_a[vi]); ops3[1] = vc_resolve(vc_b[vi]); ops3[2] = vc_resolve(vc_c[vi])
+                let k3: u64 = 0
+                loop {
+                    if k3 >= 3 { break }
+                    let ov: u32 = ops3[k3]
+                    if ov != VC_NONE and vc_slot[u64(ov)] >= 192 {
+                        if next_sl >= 176 { _ = vcir_snap_restore(); return 0 }
+                        vc_slot[u64(ov)] = u16(next_sl)
+                        next_sl = next_sl + 1
+                    }
+                    k3 = k3 + 1
+                }
+            }
+            v = vc_next[vi]
+        }
+        ri = ri + 1
+    }
+    let phi_tmp_base: u8 = u8(next_sl)
+    if next_sl > g[37] { g[37] = next_sl }
+    if next_sl > g[28] { g[28] = next_sl }
+
+    // 3. Emit blocks in RPO order
+    ri = 0
+    loop {
+        if ri >= nr { break }
+        let blk: u16 = vc_rpo_list[ri]
+        let bi: u64 = u64(blk)
+        if ri > 0 { emit_vir_lbl_op(24, vc_blk_lbl[bi]) }
+        let v: u32 = vc_blk_head[bi]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 and vc_op[vi] == VC_OP_CONST and vc_slot[vi] < 192 {
+                _ = vir_emit_imm64(vc_imm[vi])
+                emit_vir_insn(34, 0, 0, u8(vc_slot[vi]), 0)
+            } else if vcir_emit_one_val(v) == 0 {
+                _ = vcir_snap_restore()
+                return 0
+            }
+            v = vc_next[vi]
+        }
+        let t: u8 = vc_blk_term[bi]
+        if t == VC_TERM_JMP {
+            let dst: u16 = vc_blk_s0[bi]
+            if vcir_emit_edge_phis(blk, dst, phi_tmp_base) == 0 {
+                _ = vcir_snap_restore(); return 0
+            }
+            let next_rpo_b: u16 = if ri + 1 < nr { vc_rpo_list[ri + 1] } else { VC_BLK_NONE }
+            if dst != next_rpo_b {
+                emit_vir_lbl_op(25, vc_blk_lbl[u64(dst)])
+            }
+        } else if t == VC_TERM_BR {
+            let cond_v: u32 = vc_resolve(vc_blk_cond[bi])
+            let s0: u16 = vc_blk_s0[bi]
+            let s1: u16 = vc_blk_s1[bi]
+            if vcir_emit_load_v(0, cond_v) == 0 { _ = vcir_snap_restore(); return 0 }
+            emit_vir_insn(1, 1, 0, 0, 0)
+            emit_vir_insn(12, 0, 1, 0, 0)
+            let l_false: u32 = alloc_lbl()
+            emit_vir_lbl_op(26, l_false)
+            if vcir_emit_edge_phis(blk, s0, phi_tmp_base) == 0 { _ = vcir_snap_restore(); return 0 }
+            emit_vir_lbl_op(25, vc_blk_lbl[u64(s0)])
+            emit_vir_lbl_op(24, l_false)
+            if vcir_emit_edge_phis(blk, s1, phi_tmp_base) == 0 { _ = vcir_snap_restore(); return 0 }
+            let next_rpo_b: u16 = if ri + 1 < nr { vc_rpo_list[ri + 1] } else { VC_BLK_NONE }
+            if s1 != next_rpo_b {
+                emit_vir_lbl_op(25, vc_blk_lbl[u64(s1)])
+            }
+        } else if t == VC_TERM_RET {
+            let rv: u32 = vc_resolve(vc_blk_cond[bi])
+            if rv != VC_NONE {
+                if vcir_emit_load_v(0, rv) == 0 { _ = vcir_snap_restore(); return 0 }
+            } else {
+                emit_vir_insn(1, 0, 0, 0, 0)
+            }
+            if ri + 1 < nr {
+                emit_vir_insn(31, 0, 0, 1, 0)
+            }
+        } else if t == VC_TERM_TRAP {
+            _ = vir_emit_runtime_trap()
+        }
+        ri = ri + 1
+    }
+    if g[42] != 0 {
+        _ = vcir_snap_restore()
+        return 0
+    }
+    let _fid_u: u32 = fid
+    1

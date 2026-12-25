@@ -74,6 +74,10 @@ const ARG_DASH:  [u8] = "-\u0000"
 const ARG_EMPTY: [u8] = "\u0000"
 const ARG_BC:    [u8] = "--bounds-check\u0000"
 const ARG_WU:    [u8] = "--warn-unused\u0000"
+const ARG_BC_ST: [u8] = "--bc-strict\u0000"
+const ARG_VCIR0: [u8] = "--vcir=0\u0000"
+const ARG_VCIR1: [u8] = "--vcir=1\u0000"
+const ARG_VCIR2: [u8] = "--vcir=2\u0000"
 const ARG_CT:    [u8] = "--crash-trace\u0000"
 const ARG_SOPT:  [u8] = "--superopt\u0000"
 const ARG_RWLOG: [u8] = "--rw-log\u0000"
@@ -113,7 +117,8 @@ const HINT_UNKNOWN:  [u8] = "    hint: prover_incomplete (abstained, NOT a count
 const HINT_ERROR:    [u8] = "    hint: obligation_encoding_error: the prover could not parse this obligation (compiler bug: please report it with the source)\n"
 const HINT_SUMMARY:  [u8] = "    hint: summary_call_abstract: this function calls a `with Summary` function; x86_tv validates the inlined machine result against an unbound `__call_k` (Math IR records no callee/arguments for it), so only exact `ensures result == ...` summaries certify\n"
 const HINT_WITNESS:  [u8] = "    hint: counterexample: the obligation is false for the witness values above\n"
-const DEAD_PRAGMA:   [u8; 9]  = "\n//#dead "
+const DEAD_PRAGMA:    [u8; 9]  = "\n//#dead "
+const BC_SAFE_PRAGMA: [u8; 12] = "\n//#bc_safe "
 const PCACHE_DIR_P:  [u8; 16] = "/tmp/velvetc_pc_"
 const PCACHE_FNAME:  [u8; 11] = "/cache.bin\0"
 const FCACHE_FNAME:  [u8; 12] = "/fcache.bin\0"
@@ -326,8 +331,8 @@ state inc_pin_exp:   [u8; 32]     // PP-10: expected SHA-256 digest for `include
 state inc_seen_cnt:  [u32; 4]
 state cli_meta:      [u32; 16]   // [0]=action(0,2..6), [1]=has_in, [2]=in_plen, [3]=has_out, [4]=n_sdirs, [5]=cert, [6]=has_allow_sc, [7]=allow_sc_len, [8]=allow_cap, [9]=cli_special(1=help,2=ver,3=err), [10]=exe_dir_len (set by init_sibling_paths, preserved by parse_cli_args), [11]=no_cache, [12]=mode_flag_seen, [13]=target_id(0=linux-x64,1=wasm,2=win64,3=linux-arm64,4=macos-arm64), [14]=target_flag_seen
 state main_id:       [u64; 2]    // (st_dev, st_ino) of the main input file
-state drv_flags:     [u32; 8]    // [0]=entry_args_assumed, [1]=sibling_exec_failed, [2]=bounds, [3]=crash_trace, [4]=superopt, [5]=has_rwlog, [6]=verify_ct, [7]=warn_unused
-state fe_argv:       [u64; 6]
+state drv_flags:     [u32; 12]   // [0]=entry_args_assumed, [1]=sibling_exec_failed, [2]=bounds, [3]=crash_trace, [4]=superopt, [5]=has_rwlog, [6]=verify_ct, [7]=warn_unused, [8]=vcir_mode(0=def,1=0,2=1,3=2), [9]=bc_strict_pass2
+state fe_argv:       [u64; 8]
 state vcert_path:    [u8; 4104]
 state rwlog_path:    [u8; 4104]
 state vcert_argv:    [u64; 12]
@@ -1290,13 +1295,11 @@ fn expand_includes(raw_len: u32, has_in_file: u32, in_plen: u32) cap(io) -> u32 
     inc_meta[1] = total_inc
     ok
 
-// P2-C3 / Stage 16: Neutralize EVERY user-supplied `//#dead` pragma (-> `//_dead`) BEFORE sending to
-// vlv_frontend or appending prover-verified `//#dead` facts. Lexical model mirrors vlv_frontend exactly:
+// P2-C3 / Stage 16 / Wave 36: Neutralize EVERY user-supplied `//#*` pragma (-> `//_*`) BEFORE sending to
+// vlv_frontend or appending prover-verified `//#dead` / `//#bc_safe` / `//#gpu_blob` pragmas.
+// Preserves ONLY `//#file ` at column 0 (emitted by `expand_includes`). Lexical model mirrors vlv_frontend:
 //   st 0 = code, st 1 = inside "string" (`\` escapes next byte; `"` or LF ends it),
 //   st 2 = inside `//` line comment (ends at LF; `"` does NOT open a string here!).
-// Inside a line comment ANY `//#dead` (comment start OR mid-comment) is neutralized: vlv_frontend skips
-// `//` comments in 512-byte chunks and resumes lexing mid-comment, so a `//#dead` deep inside a long
-// comment would otherwise become a live pragma. Only bytes inside genuine string literals are untouched.
 fn strip_user_dead_pragmas(src_len: u32) cap(io) -> u32 =
     let lim: u32 = if src_len <= 16777216 { src_len } else { 16777216 }
     let i: u32 = 0
@@ -1312,14 +1315,17 @@ fn strip_user_dead_pragmas(src_len: u32) cap(io) -> u32 =
                 i = i + 1
             }
         } else {
-            if ch == 47 and i + 7 <= lim
-                and src_r(i + 1) == 47 and src_r(i + 2) == 35
-                and src_r(i + 3) == 100 and src_r(i + 4) == 101
-                and src_r(i + 5) == 97 and src_r(i + 6) == 100
-            {
-                _ = src_w(i + 2, 95)
+            if ch == 47 and i + 3 <= lim and src_r(i + 1) == 47 and src_r(i + 2) == 35 {
+                let is_file_p: u32 =
+                    if (i == 0 or src_r(i - 1) == 10) and i + 8 <= lim
+                        and src_r(i + 3) == 102 and src_r(i + 4) == 105
+                        and src_r(i + 5) == 108 and src_r(i + 6) == 101 and src_r(i + 7) == 32
+                    { 1 } else { 0 }
+                if is_file_p == 0 {
+                    _ = src_w(i + 2, 95)
+                }
                 st = 2
-                i = i + 7
+                i = i + 3
             } else if st == 2 {
                 if ch == 10 { st = 0 }
                 i = i + 1
@@ -1533,6 +1539,10 @@ fn exec_frontend(mode_ptr: u64) cap(io) -> i64 =
     fe_argv[1] = mode_ptr
     if drv_flags[2] != 0 { fe_argv[k] = ptr_of(ARG_BC); k = k + 1 }
     if drv_flags[7] != 0 { fe_argv[k] = ptr_of(ARG_WU); k = k + 1 }
+    if drv_flags[9] != 0 { fe_argv[k] = ptr_of(ARG_BC_ST); k = k + 1 }
+    if drv_flags[8] == 1 { fe_argv[k] = ptr_of(ARG_VCIR0); k = k + 1 }
+    else if drv_flags[8] == 2 { fe_argv[k] = ptr_of(ARG_VCIR1); k = k + 1 }
+    else if drv_flags[8] == 3 { fe_argv[k] = ptr_of(ARG_VCIR2); k = k + 1 }
     fe_argv[k] = 0
     vcert_envp[0] = 0
     sys_execve_env(ptr_of(path_frontend), ptr_of(fe_argv), ptr_of(vcert_envp))
@@ -2619,7 +2629,7 @@ fn json_line_sha256(jstart: u32, jlen: u32, line_idx: u32) cap(io) -> u32 =
     line_h32.copy_from(line_idx * 32, sha_out, 0, 32)
     1
 
-// Returns 1 if json_buf[jstart..jstart+jlen) contains a non-zero `"branch_id":<1..9>` (never cache dead-branch probes!)
+// Returns 1 if json_buf[jstart..jstart+jlen) contains a non-zero `"branch_id":<1..9>` or `"bc_ast_ids":[`
 fn json_line_has_live_bid(jstart: u32, jlen: u32) cap(io) -> u32 =
     let lim: u32 = if jstart + jlen <= 16777216 { jlen } else { 0 }
     if lim < 14 { return 0 }
@@ -2629,6 +2639,9 @@ fn json_line_has_live_bid(jstart: u32, jlen: u32) cap(io) -> u32 =
         if i > end_i { break }
         if json_r(jstart + i) == 98 and json_r(jstart + i + 1) == 114 and json_r(jstart + i + 6) == 95 and json_r(jstart + i + 7) == 105 and json_r(jstart + i + 8) == 100 and json_r(jstart + i + 10) == 58 {
             if json_r(jstart + i + 11) >= 49 and json_r(jstart + i + 11) <= 57 { return 1 }
+        }
+        if json_r(jstart + i) == 98 and json_r(jstart + i + 1) == 99 and json_r(jstart + i + 2) == 95 and json_r(jstart + i + 3) == 97 and json_r(jstart + i + 6) == 95 and json_r(jstart + i + 11) == 58 {
+            return 1
         }
         i = i + 1
     }
@@ -3012,19 +3025,19 @@ fn print_failed_obligations(jlen: u32, plen: u32) cap(io) -> u32 =
     }
     printed
 
-// Phase 2E: Extract proved dead_branches from `prove_out` and append `//#dead <id> <1|0>\n`
-// pragmas to the end of `src_buf` (zero line-number shift, zero AST-ID shift!).
+// Phase 2E + Wave 36: Extract proved dead_branches AND bc_safe AST IDs from `prove_out` and append
+// `//#dead <id> <1|0>\n` and `//#bc_safe <id>\n` pragmas to the end of `src_buf` (zero line/AST-ID shift!).
 fn append_dead_pragmas(src_len: u32, plen: u32) cap(io) -> u32 =
     let cur_len: u32 = src_len
     let plim: u32 = if plen <= 524288 { plen } else { 524288 }
     let p: u32 = 0
     let n_found: u32 = 0
     loop {
-        if p + 24 >= plim or cur_len >= 2097000 or n_found >= 256 { break }
-        if prove_out[p] == 34 and prove_out[p + 1] == 100 and prove_out[p + 2] == 101 and prove_out[p + 3] == 97 and prove_out[p + 4] == 100 and prove_out[p + 5] == 95 and prove_out[p + 6] == 98 and prove_out[p + 14] == 34 and prove_out[p + 15] == 58 and prove_out[p + 16] == 91 {
+        if p + 12 >= plim or cur_len >= 16770000 or n_found >= 1024 { break }
+        if p + 24 < plim and prove_out[p] == 34 and prove_out[p + 1] == 100 and prove_out[p + 2] == 101 and prove_out[p + 3] == 97 and prove_out[p + 4] == 100 and prove_out[p + 5] == 95 and prove_out[p + 6] == 98 and prove_out[p + 14] == 34 and prove_out[p + 15] == 58 and prove_out[p + 16] == 91 {
             p = p + 17
             loop {
-                if p + 8 >= plim or cur_len >= 2097000 or n_found >= 256 { break }
+                if p + 8 >= plim or cur_len >= 16770000 or n_found >= 1024 { break }
                 if prove_out[p] == 93 { p = p + 1; break }
                 if prove_out[p] == 123 and prove_out[p + 1] == 34 and prove_out[p + 2] == 105 and prove_out[p + 3] == 100 and prove_out[p + 4] == 34 and prove_out[p + 5] == 58 {
                     p = p + 6
@@ -3066,11 +3079,70 @@ fn append_dead_pragmas(src_len: u32, plen: u32) cap(io) -> u32 =
                     p = p + 1
                 }
             }
+        } else if prove_out[p] == 34 and prove_out[p + 1] == 98 and prove_out[p + 2] == 99 and prove_out[p + 3] == 95 and prove_out[p + 4] == 115 and prove_out[p + 5] == 97 and prove_out[p + 6] == 102 and prove_out[p + 7] == 101 and prove_out[p + 8] == 34 and prove_out[p + 9] == 58 and prove_out[p + 10] == 91 {
+            // `"bc_safe":[<id1>,<id2>,...]`
+            p = p + 11
+            loop {
+                if p >= plim or cur_len >= 16770000 or n_found >= 1024 { break }
+                if prove_out[p] == 93 { p = p + 1; break }
+                if prove_out[p] >= 48 and prove_out[p] <= 57 {
+                    let bs: u32 = p
+                    let be: u32 = p
+                    loop {
+                        if be >= plim or prove_out[be] < 48 or prove_out[be] > 57 { break }
+                        be = be + 1
+                    }
+                    p = be
+                    if be > bs and be - bs <= 10 and cur_len + 28 < 16777216 {
+                        _ = mem_copy(arena_p[0] + u64(cur_len), ptr_of(BC_SAFE_PRAGMA), 12)
+                        cur_len = cur_len + 12
+                        let bk: u32 = bs
+                        loop {
+                            if bk >= be { break }
+                            _ = src_w(cur_len, prove_out[bk])
+                            cur_len = cur_len + 1
+                            bk = bk + 1
+                        }
+                        _ = src_w(cur_len, 10)
+                        cur_len = cur_len + 1
+                        n_found = n_found + 1
+                    }
+                } else {
+                    p = p + 1
+                }
+            }
         } else {
             p = p + 1
         }
     }
     cur_len
+
+fn src_has_checked_strict(src_len: u32) cap(io) -> u32 =
+    let lim: u32 = if src_len <= 16777216 { src_len } else { 16777216 }
+    if lim < 15 { return 0 }
+    let end_i: u32 = lim - 15
+    let i: u32 = 0
+    loop {
+        if i > end_i { break }
+        if src_r(i) == 67 and src_r(i + 1) == 104 and src_r(i + 2) == 101 and src_r(i + 3) == 99
+            and src_r(i + 4) == 107 and src_r(i + 5) == 101 and src_r(i + 6) == 100
+            and src_r(i + 7) == 40 and src_r(i + 8) == 115 and src_r(i + 9) == 116
+            and src_r(i + 10) == 114 and src_r(i + 11) == 105 and src_r(i + 12) == 99
+            and src_r(i + 13) == 116 and src_r(i + 14) == 41
+        {
+            return 1
+        }
+        if i + 16 <= lim
+            and src_r(i) == 86 and src_r(i + 1) == 101 and src_r(i + 2) == 99 and src_r(i + 3) == 116
+            and src_r(i + 4) == 111 and src_r(i + 5) == 114 and src_r(i + 6) == 105 and src_r(i + 7) == 122
+            and src_r(i + 8) == 101 and src_r(i + 9) == 40 and src_r(i + 10) == 115 and src_r(i + 11) == 116
+            and src_r(i + 12) == 114 and src_r(i + 13) == 105 and src_r(i + 14) == 99 and src_r(i + 15) == 116
+        {
+            return 1
+        }
+        i = i + 1
+    }
+    0
 
 // Stage 10A: Resolve sibling compiler binaries relative to /proc/self/exe (CWD-independent!)
 fn init_sibling_paths() cap(io) -> u32 =
@@ -3404,6 +3476,11 @@ fn parse_cli_args() cap(io) -> u32 =
             drv_flags[6] = 1
         } else if cli_arg_eq_flag(alen, 14) == 1 {
             drv_flags[7] = 1
+        } else if alen == 8 and cli_arg[0] == 45 and cli_arg[1] == 45 and cli_arg[2] == 118
+            and cli_arg[3] == 99 and cli_arg[4] == 105 and cli_arg[5] == 114 and cli_arg[6] == 61
+            and (cli_arg[7] == 48 or cli_arg[7] == 49 or cli_arg[7] == 50)
+        {
+            drv_flags[8] = u32(cli_arg[7] - 48) + 1
         } else if alen == 9 and cli_arg[0] == 45 and cli_arg[1] == 45 and cli_arg[2] == 101 and cli_arg[3] == 109
             and cli_arg[4] == 105 and cli_arg[5] == 116 and cli_arg[6] == 45 and cli_arg[7] == 115 and cli_arg[8] == 111
         {
@@ -5054,7 +5131,7 @@ fn bcache_prepare_key(src_len: u32, allow_cap: u32, target_id: u32) cap(io) -> u
     bcache_salt.copy_from(64, sha_out, 0, 32)
 
     let lim: u32 = if src_len <= 16777216 { src_len } else { 16777216 }
-    let flags_w: u64 = u64(allow_cap & 1) | (u64(drv_flags[2] & 1) << 1) | (u64(drv_flags[3] & 1) << 2) | (u64(drv_flags[4] & 1) << 3) | (u64(target_id & 7) << 8)
+    let flags_w: u64 = u64(allow_cap & 1) | (u64(drv_flags[2] & 1) << 1) | (u64(drv_flags[3] & 1) << 2) | (u64(drv_flags[4] & 1) << 3) | (u64(target_id & 7) << 8) | (u64(drv_flags[8] & 3) << 12)
     let sz: u64 = u64(lim)
     let k: u32 = 0
     loop { if k >= 8 { break }; pcache_raw[k] = u8((flags_w >> (k * 8)) & 255); k = k + 1 }
@@ -5266,6 +5343,8 @@ fn main(mode_arg: u32) cap(io) -> i64 =
     drv_flags[1] = 0
     drv_flags[5] = 0
     drv_flags[6] = 0
+    drv_flags[8] = 0
+    drv_flags[9] = 0
     _ = init_sibling_paths()
     let m: u32 = clamp_mode(parse_cli_args())
     if cli_meta[9] == 1 {
@@ -5388,11 +5467,12 @@ fn main(mode_arg: u32) cap(io) -> i64 =
             let _ws: i64 = sys_write_buf(2, WARN_SOPT_WASM, 0, WARN_SOPT_WASM.len)
         }
         if m == 0 or m == 3 {
-            let bc_prep: u32 = bcache_prepare_key(src_len, allow_cap, target_id)
+            let has_bc_strict: u32 = src_has_checked_strict(src_len)
+            let bc_prep: u32 = if has_bc_strict == 0 { bcache_prepare_key(src_len, allow_cap, target_id) } else { 0 }
             if bc_prep == 1 and bcache_try_restore(target_id) == 1 {
                 return 0
             }
-            let fc_hit: u32 = fcache_init_and_check(src_len, allow_cap)
+            let fc_hit: u32 = if has_bc_strict == 0 { fcache_init_and_check(src_len, allow_cap) } else { 0 }
             if fc_hit == 1 {
                 // Stage 19: Whole-file proof cache HIT! Skip Math-IR emission AND prove-cli completely;
                 // spawn ONLY vlv_frontend (strict mode 0 or --allow-cap mode 1) -> target backend!
@@ -5449,10 +5529,12 @@ fn main(mode_arg: u32) cap(io) -> i64 =
                         exit_code = 3
                     } else {
                         let src_opt: u32 = append_dead_pragmas(src_len, plen)
-                        if src_opt > src_len {
+                        if src_opt > src_len or has_bc_strict == 1 {
+                            drv_flags[9] = has_bc_strict
                             let vlen_i: i64 = run_pipe_stage(src_opt, 3)
+                            drv_flags[9] = 0
                             vlen = if vlen_i > 0 { (if vlen_i > 20971520 { 20971520 } else { u32(vlen_i) }) } else { 0 }
-                            if vir4_magic_ok_or_err(vlen) == 0 {
+                            if last_child_status[0] != 0 or vir4_magic_ok_or_err(vlen) == 0 {
                                 exit_code = 2
                             } else {
                                 exit_code = run_target_backend(vlen, target_id, jlen, 1, has_out_file)
@@ -5471,14 +5553,16 @@ fn main(mode_arg: u32) cap(io) -> i64 =
                         exit_code = 3
                     } else {
                         let src_opt: u32 = append_dead_pragmas(src_len, plen)
-                        if have_vir == 0 or src_opt > src_len {
+                        if have_vir == 0 or src_opt > src_len or has_bc_strict == 1 {
+                            drv_flags[9] = has_bc_strict
                             let vlen_i: i64 = run_pipe_stage(src_opt, 3)
+                            drv_flags[9] = 0
                             vlen = if vlen_i > 0 { (if vlen_i > 20971520 { 20971520 } else { u32(vlen_i) }) } else { 0 }
                         }
-                        if vir4_magic_ok_or_err(vlen) == 0 {
+                        if last_child_status[0] != 0 or vir4_magic_ok_or_err(vlen) == 0 {
                             exit_code = 2
                         } else {
-                            if src_opt == src_len {
+                            if src_opt == src_len and has_bc_strict == 0 {
                                 let _fcw: u32 = fcache_record_and_save()
                             }
                             exit_code = run_target_backend(vlen, target_id, jlen, 1, has_out_file)
@@ -5537,19 +5621,37 @@ fn main(mode_arg: u32) cap(io) -> i64 =
                         exit_code = 3
                     } else {
                         let src_opt1: u32 = if plen > 0 { append_dead_pragmas(src_len, plen) } else { src_len }
-                        if src_opt1 > src_len {
+                        if src_opt1 > src_len or has_bc_strict == 1 {
+                            drv_flags[9] = has_bc_strict
                             let v2_i: i64 = run_pipe_stage(src_opt1, 4)
+                            drv_flags[9] = 0
                             let v2: u32 = if v2_i > 0 { (if v2_i > 20971520 { 20971520 } else { u32(v2_i) }) } else { 0 }
-                            if vir4_magic_ok(v2) == 1 { vlen = v2 }
-                            exit_code = run_target_backend(vlen, target_id, jlen, 0, has_out_file)
+                            if last_child_status[0] != 0 or vir4_magic_ok_or_err(v2) == 0 {
+                                exit_code = 2
+                            } else {
+                                vlen = v2
+                                exit_code = run_target_backend(vlen, target_id, jlen, 0, has_out_file)
+                            }
                         } else {
                             let _fcw2: u32 = fcache_record_and_save()
                             exit_code = finish_precompiled_backend(conc_res[3], conc_res[4], conc_res[5], vlen, target_id, jlen, 0, has_out_file)
                         }
                     }
                 } else {
-                    let _fcw3: u32 = fcache_record_and_save()
-                    exit_code = run_target_backend(vlen, target_id, jlen, 0, has_out_file)
+                    if has_bc_strict == 1 {
+                        drv_flags[9] = 1
+                        let v2s_i: i64 = run_pipe_stage(src_len, 4)
+                        drv_flags[9] = 0
+                        let v2s: u32 = if v2s_i > 0 { (if v2s_i > 20971520 { 20971520 } else { u32(v2s_i) }) } else { 0 }
+                        if last_child_status[0] != 0 or vir4_magic_ok_or_err(v2s) == 0 {
+                            exit_code = 2
+                        } else {
+                            exit_code = run_target_backend(v2s, target_id, jlen, 0, has_out_file)
+                        }
+                    } else {
+                        let _fcw3: u32 = fcache_record_and_save()
+                        exit_code = run_target_backend(vlen, target_id, jlen, 0, has_out_file)
+                    }
                 }
             }
         } else if m == 2 {

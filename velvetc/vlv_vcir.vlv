@@ -1,0 +1,92 @@
+// ===========================================================================
+// Velvet Wave 36 (Track 1B): Target-Independent Calculus Mid-End (`VCIR`)
+// Top-Level Pipeline Driver (`velvetc/vlv_vcir.vlv`)
+// 100% Pure Velvet, ZERO Syscalls — Native & Browser-Wasm Ready!
+// ===========================================================================
+// Phase 2 integration (3-line hook):
+//   1. In `velvetc/vlv_frontend_core.vlv` (after `compile_one_vir3_fn` helpers
+//      or at end of file): `include "velvetc/vlv_vcir.vlv"`
+//   2. In `compile_one_vir3_fn` (`else` branch around L22382):
+//        if vcir_compile_fn(u64(i)) == 0 {
+//            vir_emit_stmts_ex(bh_ok, 0)
+//        }
+//   3. Zero changes needed in `velvetc/vlv_frontend.vlv` or
+//      `velvetc/browser/browser_frontend.vlv` (all VCIR `state` tables reside
+//      in contiguous `.bss` inside `[ptr_of(fe_arena), ptr_of(bf_src))` and
+//      auto-reset on every browser invocation with ZERO syscalls!).
+// ===========================================================================
+
+include "velvetc/vlv_vcir_types.vlv"
+include "velvetc/vlv_vcir_lattice.vlv"
+include "velvetc/vlv_vcir_opts.vlv"
+include "velvetc/vlv_vcir_lower.vlv"
+
+fn vcir_init() cap(io) -> u64 =
+    vcir_mode[0] = 1   // safe default
+    vcir_mode[1] = 1   // canonical Wave 36 opcodes (242 / 243 / 246)
+    vcir_mode[2] = 0   // cert_mode updated per-fn in vcir_compile_fn
+    vcir_mode[3] = 1   // initialized flag
+    1
+
+fn vcir_set_mode(m: u64) cap(io) -> u64 =
+    vcir_mode[0] = m
+    vcir_mode[3] = 1
+    m
+
+fn vcir_reset_stats() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        vcir_stats[i] = 0
+        i = i + 1
+    }
+    1
+
+// Compile function `fid` through the 5-pass VCIR calculus pipeline and emit VIR4.
+// Returns `1` if VCIR compiled & emitted VIR4 cleanly, or `0` to fall back
+// cleanly (with ZERO VIR4/local-table corruption) to `vir_emit_stmts_ex`.
+fn vcir_compile_fn(fid: u64) cap(io) -> u64 =
+    if vcir_mode[3] == 0 { _ = vcir_init() }
+    if vcir_mode[0] == 0 { return 0 }
+    if fid >= 16384 {
+        vcir_stats[1] = vcir_stats[1] + 1
+        return 0
+    }
+    let fid32: u32 = u32(fid)
+    // Preserve `--cert` / strict-pure mode invariants (e.g. `vlv_x86_tv` lockstep loops)
+    let is_cert: u64 =
+        if fe_mode_cur[0] == 0 or fe_mode_cur[0] == 7 or fn_has_cap[fid32] == 0 { 1 } else { 0 }
+    vcir_mode[2] = is_cert
+
+    // Stage 0: Build VCIR SSA-CFG from AST (zero VIR4 touched on bailout!)
+    if vcir_build_from_ast(fid32) == 0 {
+        vcir_stats[1] = vcir_stats[1] + 1
+        return 0
+    }
+    _ = vc_compute_rpo_and_dom()
+
+    // Pass 1: Nelson-Oppen Reduced Product + Bounded Dual Simplex + Provenance/McCarthy
+    _ = vc_pass_lattice()
+
+    // Pass 2: Howell mod 2^w Affine Collapse (materializes canonical 242 = ADD_SCALED)
+    _ = vc_pass_howell()
+
+    // Pass 3: Discrete Calculus Loop Strength Reduction (natural non-cert, non-autovec loops)
+    _ = vc_pass_lsr()
+
+    // Pass 4: Global Redundancy Elimination + Scoped Dominator-Tree GVN + CT Select (243)
+    _ = vc_pass_gre_gvn()
+
+    // Pass 5: Bounded E-Graph Cost Extraction (fact-conditioned + CT-safety cost guard)
+    _ = vc_pass_egraph()
+
+    // Final Pass 1 + DCE cleanup before emission
+    _ = vc_dce()
+
+    // Stage 6: Emit VIR4 (with full snapshot/rollback on any overflow or bailout!)
+    if vcir_emit_vir4(fid32) == 0 {
+        vcir_stats[1] = vcir_stats[1] + 1
+        return 0
+    }
+    vcir_stats[0] = vcir_stats[0] + 1
+    1
