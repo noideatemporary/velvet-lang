@@ -1295,6 +1295,33 @@ Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point
   - **Pure Verified McCarthy Read-Over-Write Frame Rule (`pm_*`):** Symbolic heap executor over 4-exabyte canonical address bounds (`0x3FFFFFFFFFFFFFFF`) proves non-aliasing preservation across `mut_ptr_split`, distinct `.align(N)` local buffers, and `requires ptr_disjoint(p1, p2)` with `0 cap(io)`, `0 raw_ptr_sites`, and `ZERO_UNVERIFIED_AXIOMS`; `Ptr[u64]` `p + k` / `q - p` / `q.len` certified end-to-end under `--cert` (`wall1=PROVED x86_verify=OK x86_tv=PROVED`).
   - **End-to-End Verification:** `prove-cli --self-test` `"ok"`, `velvet-verify`, `browser_frontend.vlv --wasm`, `browser_prove_cli.vlv --wasm`, `test_painpoints_regression` **60/60** (normal & `--bounds-check`), `test_std_w31` **143/143**, `test_std_stage43`, `test_stage20_simd_llm`, `stage22`, `stage24`, `stage25` (live Intel RPL-S Vulkan 256/256), `fuzz_stage67` **260/260 (`failed=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 export, `w93_unified` (`rc=0`), and `w94_unified` (`rc=0`).
 
+---
+
+## Wave 35 Live Results (Dual Simplex + `i128` Farkas, Discrete Calculus over $\mathbb{Z}/2^w\mathbb{Z}$, Pure `MutPtr[T]` Loops + McCarthy Frame Rule, Fat-Tuple Returns, Scalar `state` & Pure `f32_to_bits`)
+
+Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point match):
+- `vlv_frontend`: `c0e0a194b67732ae6d469f84d2975e15a0a47338ad29332892b4d6c8e422aa5f` (`1,065,480 B`)
+- `velvet-be`: `9ce95bf424bb07f8f0ef4323fd52900fe54574e6e0de5da7bb8dddd0b6954bd1` (`614,144 B`)
+- `velvet-cert`: `67f5a6a33f6b4dec9fb3053dbdc30853021e273c9d583391f143fa13f23dece4` (`340,120 B`)
+- `velvet-interop`: `541d98a7bc5e49e85f8d91896d475f2cd90a47d2e6535d4924e382db9ba91bcf` (`233,928 B`)
+- `prove-cli`: `2800b27e1cf9c2f361a5313b8833d4270ab379d11f7d361e2670d11bd9c74902` (`888,936 B`)
+- `velvetc`: `6940161e25cc961a262cf8e0770725887b4d0faf852f8a70fe7f9e7f26a86e4a` (`127,536 B`)
+
+### Verified Fixed in Wave 35
+- **Wave 35A — Exact Bounded-Variable Dual Simplex + Zero-Trust `i128` Farkas Verifier (`prover/prover_simplex.vlv`, `prover/prover_solver.vlv`, `prover/prover_s26_cli.vlv`):**
+  - Zero-syscall `.bss` bounded-variable Dual Simplex (`SPX_MAX_R=32`, `SPX_MAX_V=32`, `SPX_MAX_C=64`, `SPX_MAX_PIVOTS=256`) with exact `i64/i64` reduced rationals, `SPX_I64_MIN` guards, largest-violation $\to$ Bland anti-cycling, and zero-trust `tcb_verify_farkas_i128` verifying `mu >= 0`, `lo <= hi`, and exact `i128` LHS min > RHS before ever returning UNSAT.
+  - Wired into `lin_check_le_raw`, `hr_congruence_lift_frame` (fallback beyond Fourier-Motzkin limits), `check_frame_complete`, and `prove-cli --self-test` (`"simplex":1`), proving 4–14 variable weighted linear cycles cleanly while staying fail-closed on Q-SAT/overflow/wrapping assumptions.
+- **Wave 35B — Discrete Calculus Engine over $\mathbb{Z}/2^w\mathbb{Z}$ (`prover/prover_disc_calc.vlv`, `prover/prover_solver.vlv`):**
+  - Zero-syscall `.bss` exact AST-degree multivariate finite-difference grid verifier (`<= 3` vars, deg `<= 3`, grid `<= 64`) in both `MOD_2W` and `Z_EXACT` (with exact `s128` grid + `(D_old * d) | \Delta^k N(0)` divisibility check), `dc_odd_div_mod2w` (reusing `hr_odd_inv64`) + parity guard for `k*S == P(x)` substitution (proving triangular `/2` step, cubic `6*s` step, and 2D stride `(y*W + x) + W == (y+1)*W + x`), plus shifted Newton DMVT monotonicity (`i*(i+1) <= n*(n+1)`) and tight quadratic range / checked-`Sub` non-underflow (`i*(10-i) <= 25`, `i*i - i >= 2`).
+- **Wave 35C — Pure `for` Loops Mutating `MutPtr[T]` with McCarthy Frame Rule (`velvetc/vlv_frontend_core.vlv`):**
+  - Pure (`0 cap(io)`, `ZERO_UNVERIFIED_AXIOMS`) `for i in lo..hi max N [with (...) invariant ...]` loops mutating `MutPtr[T]` (`dst[i] = ...`, `ptr_write(dst, i, ...)`) verified directly inside `pm_exec_stmts` with loop-carried pre-havoc, tight sub-range framing (`for i in 2..6 { dst[i] = ... }` preserves `dst[0]` and `dst[7]`), `ptr_disjoint` / `mut_ptr_split` / local-buffer frame preservation, empty-loop preservation, and fixed `hsp != 0` empty-span havoc + `pm_hv_gen` post-havoc self-equality.
+- **Wave 35D — Fat-Tuple Returns, Scalar `state`, and Pure `f32_to_bits`/`bits_to_f32` (`velvetc/vlv_frontend_core.vlv`, `prover/prover_{types,json,refute,solver}.vlv`):**
+  - **General Fat-Tuple Returns (up to 4 ABI slots):** `-> (slice[T], u64)`, `-> (Ptr[T], Ptr[T])`, `-> (MutPtr[T], u64)`, wildcard slot skipping `let (_, n) = ...`, `f().0`/`f().1`, reassign `(a, b) = ...`, plus compile-time `ERR_DANGLING_RET` and `compile:const_slice_mutation` enforcement across tuple elements.
+  - **Scalar `state x: T [= const_init]`:** Supports integer/`bool`/`f32`/`f64` scalar `state` (with optional `.secret`/`.align` and one-time `.bss`-guarded constant init prologue safe under recursive `main`), Wall-2 pure-fn write rejection, and CT checks.
+  - **Pure Wall-1 `f32_to_bits` / `bits_to_f32`:** Exact `OpKind.F32ToBits = 39` / `BitsToF32 = 40` with IEEE-754 bit-order interval transfers, `BitsToF32(BitAnd(F32ToBits(x), 0x7FFFFFFF)) === FAbs(x)` (`pure_fast_abs_f32`), roundtrips, and bit-exact `f64_same_bits_expr` soundness (`-0.0 != +0.0`).
+- **End-to-End Verification:** `prove-cli --self-test` `"ok"` (`"simplex":1`), `velvet-verify`, `browser_frontend.vlv --wasm`, `browser_prove_cli.vlv --wasm`, `test_painpoints_regression` **66/66** (normal & `--bounds-check`), `test_std_w31` **143/143**, `test_std_stage43`, `test_stage20_simd_llm`, `stage22`, `stage24`, `stage25` (live Intel RPL-S Vulkan 256/256), `fuzz_stage67` **260/260 (`failed=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 export, `w93_unified` (`rc=0`), and `w94_unified` (`rc=0`).
+
+
 
 
 

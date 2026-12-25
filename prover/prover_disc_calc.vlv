@@ -1,0 +1,1736 @@
+// ===========================================================================
+// Velvet Prover (Wave 35B): Discrete Calculus Engine over Z/2^w Z & Z
+// (`prover/prover_disc_calc.vlv`) — 100% Pure Velvet, Zero Syscalls!
+// ===========================================================================
+// Static `.bss` arrays only; compiles cleanly to `prove-cli`,
+// `velvet-verify`, and Wasm `prove_cli.wasm`.
+// Reuses:
+//   - `hr_odd_inv64` from `prover_u128_howell.vlv`
+//   - `pfk_u128_*`, `pfk_s128_add`, `pfk_abs_i64` from `prover_farkas.vlv`
+//   - `ty_sign_ext` from `prover_types.vlv`
+//
+// Core capabilities:
+//   1. Exact AST-degree multivariate finite-difference grid verification
+//      (<= 3 vars, per-var degree <= 3, <= 64 grid points) over:
+//        - `MOD_2W` (`Z / 2^w Z`, modular wrap polynomial identities)
+//        - `Z_EXACT` (`Z`, exact signed 128-bit grid + exact constant `Div`
+//          divisibility `(D_old * d) | Δ^k N(0)` for all k <= d).
+//   2. Exact `dc_odd_div_mod2w(b, k, w)` via `hr_odd_inv64` + parity guard
+//      for 1-equality hypothesis substitution `k * S == P(x)`.
+//   3. Exact univariate shifted Newton Discrete Mean Value Theorem (DMVT):
+//        - `deg <= 2`: checks endpoints `ΔP(lo)` and `ΔP(hi - 1)` (plus exact
+//          discrete quadratic vertex for tight `[min, max]` range).
+//        - `deg == 3`: checks all shifted `(m1, m2, m3)` share sign.
+// ===========================================================================
+
+const DC_MODE_MOD2W: u64 = 0
+const DC_MODE_Z:     u64 = 1
+const DC_MAX_VARS:   u64 = 3
+const DC_MAX_DEG:    u64 = 3
+const DC_MAX_GRID:   u64 = 64
+const DC_MAX_NODES:  u64 = 64
+
+state dc_busy:      [u64; 1]
+state dc_vars:      [u64; 3]
+state dc_deg:       [u64; 3]
+state dc_nv:        [u64; 1]
+state dc_pt:        [u64; 3]
+state dc_subst_var: [u64; 1] // 999 = none, else var slot excluded from dc_vars
+state dc_subst_expr:[u64; 1] // 0 = none, else replacement expr for k == 1 exact subst
+
+// Flat post-order buffers (zero recursion, zero buffer clobbering!)
+state dc_po_nd:     [u64; 64]
+state dc_po_d0:     [u8; 64]
+state dc_po_d1:     [u8; 64]
+state dc_po_d2:     [u8; 64]
+state dc_po_ds:     [u8; 64]
+state dc_po_l:      [i8; 64]
+state dc_po_r:      [i8; 64]
+state dc_po_kind:   [u8; 64] // 0=const, 1=var, 2=subst_var, 3=neg, 4=add, 5=sub, 6=mul, 7=shl, 8=div
+state dc_po_val:    [u64; 64]
+state dc_po_ty:     [u64; 64]
+state dc_po_md:     [u64; 64]
+
+// Evaluation stacks for grid point evaluation
+state dc_m_val:     [u64; 64]
+state dc_z_neg:     [u8; 64]
+state dc_z_hi:      [u64; 64]
+state dc_z_lo:      [u64; 64]
+state dc_z_den:     [u64; 64] // exact positive divisor denominator (usually 1)
+
+// Grid buffers (<= 64 points)
+state dc_g_lhs_m:   [u64; 64]
+state dc_g_rhs_m:   [u64; 64]
+state dc_g_c_m:     [u64; 64]
+state dc_g_r_m:     [u64; 64]
+state dc_g_p_m:     [u64; 64]
+
+state dc_g_lhs_n:   [u8; 64]
+state dc_g_lhs_h:   [u64; 64]
+state dc_g_lhs_l:   [u64; 64]
+state dc_g_rhs_n:   [u8; 64]
+state dc_g_rhs_h:   [u64; 64]
+state dc_g_rhs_l:   [u64; 64]
+
+state dc_fd_n:      [u8; 64]
+state dc_fd_h:      [u64; 64]
+state dc_fd_l:      [u64; 64]
+
+state dc_div_g_n:   [u8; 64]
+state dc_div_g_h:   [u64; 64]
+state dc_div_g_l:   [u64; 64]
+
+// AST collection DFS scratch
+state dc_dfs_nd:    [u64; 64]
+state dc_dfs_st:    [u8; 64]
+state dc_dfs_dp:    [u8; 64]
+state dc_dfs_idx:   [i8; 64]
+
+// Track wrap/checked presence during collection
+state dc_flags:     [u64; 4] // [0]=seen_wrap, [1]=seen_chk, [2]=allow_chk_as_mod, [3]=unwrap_lets
+state dc_chk_ok:    [u64; 1]
+state dc_div_rem:   [u64; 1]
+state dc_po_cnt:    [u64; 1]
+state dc_po_aux_cnt:[u64; 1]
+
+// Separate post-order array for RHS / P(x) / C(x) comparisons without overwriting LHS
+state dc_rhs_nd:    [u64; 64]
+state dc_rhs_d0:    [u8; 64]
+state dc_rhs_d1:    [u8; 64]
+state dc_rhs_d2:    [u8; 64]
+state dc_rhs_ds:    [u8; 64]
+state dc_rhs_l:     [i8; 64]
+state dc_rhs_r:     [i8; 64]
+state dc_rhs_kind:  [u8; 64]
+state dc_rhs_val:   [u64; 64]
+state dc_rhs_ty:    [u64; 64]
+state dc_rhs_md:    [u64; 64]
+state dc_rhs_cnt:   [u64; 1]
+
+// Shifted Newton scratch (4 coeffs in exact s128)
+state dc_nw_n:      [u8; 4]
+state dc_nw_h:      [u64; 4]
+state dc_nw_l:      [u64; 4]
+state dc_sh_n:      [u8; 4]
+state dc_sh_h:      [u64; 4]
+state dc_sh_l:      [u64; 4]
+
+// Saved univariate range coefficients for P(x) op P(y)
+state dc_px_n:      [u8; 4]
+state dc_px_h:      [u64; 4]
+state dc_px_l:      [u64; 4]
+state dc_py_n:      [u8; 4]
+state dc_py_h:      [u64; 4]
+state dc_py_l:      [u64; 4]
+
+// ---------------------------------------------------------------------------
+// 1. Exact Signed 128-bit Arithmetic (reusing `pfk_u128_*` & `pfk_s128_add`)
+//    Sign-magnitude: (neg: u64, hi: u64, lo: u64), canonical zero = (0,0,0).
+// ---------------------------------------------------------------------------
+
+fn dc_s128_from_i64(x: i64) cap(io) -> (u64, u64, u64) =
+    if x == 0 { return (0, 0, 0) }
+    if x > 0 { return (0, 0, u64(x)) }
+    return (1, 0, pfk_abs_i64(x))
+
+fn dc_s128_from_u64(x: u64) cap(io) -> (u64, u64, u64) =
+    (0, 0, x)
+
+fn dc_s128_neg(n: u64, h: u64, l: u64) cap(io) -> (u64, u64, u64) =
+    if h == 0 and l == 0 { (0, 0, 0) } else { (1 - n, h, l) }
+
+fn dc_s128_sub(an: u64, ah: u64, al: u64, bn: u64, bh: u64, bl: u64) cap(io) -> (u64, u64, u64, u64) =
+    let (nb: u64, nh: u64, nl: u64) = dc_s128_neg(bn, bh, bl)
+    pfk_s128_add(an, ah, al, nb, nh, nl)
+
+fn dc_s128_cmp(an: u64, ah: u64, al: u64, bn: u64, bh: u64, bl: u64) cap(io) -> i64 =
+    let az: u64 = if ah == 0 and al == 0 { 1 } else { 0 }
+    let bz: u64 = if bh == 0 and bl == 0 { 1 } else { 0 }
+    if az == 1 and bz == 1 { return 0 }
+    let eff_an: u64 = if az == 1 { 0 } else { an }
+    let eff_bn: u64 = if bz == 1 { 0 } else { bn }
+    if eff_an != eff_bn {
+        return if eff_an == 1 { -1 } else { 1 }
+    }
+    let c: i64 = pfk_u128_cmp(ah, al, bh, bl)
+    if eff_an == 1 { 0 - c } else { c }
+
+fn dc_s128_mul(an: u64, ah: u64, al: u64, bn: u64, bh: u64, bl: u64) cap(io) -> (u64, u64, u64, u64) =
+    if (ah == 0 and al == 0) or (bh == 0 and bl == 0) { return (1, 0, 0, 0) }
+    if ah != 0 and bh != 0 { return (0, 0, 0, 0) }
+    let rneg: u64 = an ^ bn
+    let (h0: u64, l0: u64) = pfk_u128_mul64(al, bl)
+    let rhi: u64 = h0
+    if ah != 0 {
+        let (ch: u64, cl: u64) = pfk_u128_mul64(ah, bl)
+        if ch != 0 { return (0, 0, 0, 0) }
+        let s: u64.wrap = rhi + cl
+        if s < rhi { return (0, 0, 0, 0) }
+        rhi = s
+    } else if bh != 0 {
+        let (ch: u64, cl: u64) = pfk_u128_mul64(al, bh)
+        if ch != 0 { return (0, 0, 0, 0) }
+        let s: u64.wrap = rhi + cl
+        if s < rhi { return (0, 0, 0, 0) }
+        rhi = s
+    }
+    (1, rneg, rhi, l0)
+
+fn dc_s128_mul_u64(an: u64, ah: u64, al: u64, k: u64) cap(io) -> (u64, u64, u64, u64) =
+    dc_s128_mul(an, ah, al, 0, 0, k)
+
+// Exact 128-bit magnitude division by u64 `d > 0` (binary long division: zero overflow!).
+// Returns `(ok, qneg, qhi, qlo)` and writes exact remainder to `dc_div_rem[0]`.
+fn dc_s128_div_mod_u64(an: u64, ah: u64, al: u64, d: u64) cap(io) -> (u64, u64, u64, u64) =
+    if d == 0 { dc_div_rem[0] = 0; return (0, 0, 0, 0) }
+    if ah == 0 and al == 0 { dc_div_rem[0] = 0; return (1, 0, 0, 0) }
+    if ah == 0 {
+        let q: u64 = al / d
+        let r: u64 = al % d
+        let qn: u64 = if q == 0 { 0 } else { an }
+        dc_div_rem[0] = r
+        return (1, qn, 0, q)
+    }
+    if d == 1 { dc_div_rem[0] = 0; return (1, an, ah, al) }
+    let qh: u64 = 0
+    let ql: u64 = 0
+    let rem_h: u64 = 0
+    let rem_l: u64 = 0
+    let bit: u64 = 128
+    loop {
+        if bit == 0 { break }
+        bit = bit - 1
+        let cur: u64 = if bit >= 64 { (ah >> (bit - 64)) & 1 } else { (al >> bit) & 1 }
+        rem_h = (rem_h << 1) | (rem_l >> 63)
+        rem_l = (rem_l << 1) | cur
+        if pfk_u128_cmp(rem_h, rem_l, 0, d) >= 0 {
+            let (nrh: u64, nrl: u64) = pfk_u128_sub(rem_h, rem_l, 0, d)
+            rem_h = nrh; rem_l = nrl
+            if bit >= 64 { qh = qh | (u64(1) << (bit - 64)) }
+            else { ql = ql | (u64(1) << bit) }
+        }
+    }
+    let qn: u64 = if qh == 0 and ql == 0 { 0 } else { an }
+    dc_div_rem[0] = rem_l
+    (1, qn, qh, ql)
+
+fn dc_s128_to_i64(n: u64, h: u64, l: u64) cap(io) -> (u64, i64) =
+    if h != 0 { return (0, 0) }
+    if n == 0 {
+        if l > 9223372036854775807 { return (0, 0) }
+        return (1, i64(l))
+    }
+    if l > 9223372036854775808 { return (0, 0) }
+    if l == 9223372036854775808 { return (1, -9223372036854775808) }
+    (1, 0 - i64(l))
+
+fn dc_s128_to_u64(n: u64, h: u64, l: u64) cap(io) -> (u64, u64) =
+    if h != 0 { return (0, 0) }
+    if n != 0 and l != 0 { return (0, 0) }
+    (1, l)
+
+// ---------------------------------------------------------------------------
+// 2. Exact Modular Odd/2^tz Inverse via `hr_odd_inv64`
+// ---------------------------------------------------------------------------
+// Solves `k * x == b (mod 2^w)` uniquely mod `2^(w - ctz(k))`.
+// Returns `(1, x)` iff `k != 0`, `tz < w`, `1 <= w <= 64`, and `2^tz | b`.
+// Callers needing validity mod `2^w` when `tz > 0` MUST enforce `2^tz | coeff`!
+fn dc_odd_div_mod2w(b: u64, k: u64, w: u64) cap(io) -> (u64, u64) =
+    if k == 0 or w == 0 or w > 64 { return (0, 0) }
+    let tz: u64 = ctz_u64(k)
+    if tz >= w { return (0, 0) }
+    let pmask: u64 = if tz == 0 { 0 } else { (u64(1) << tz) - 1 }
+    if (b & pmask) != 0 { return (0, 0) }
+    let k_odd: u64 = k >> tz
+    let inv: u64 = hr_odd_inv64(k_odd)
+    if inv == 0 { return (0, 0) }
+    let wmask: u64 = if w >= 64 { 18446744073709551615 } else { (u64(1) << w) - 1 }
+    let prod: u64.wrap = (b >> tz) * inv
+    (1, prod & wmask)
+
+// ---------------------------------------------------------------------------
+// 3. Multivariate AST-Degree Collection (<= 3 vars, deg <= 3, grid <= 64)
+// ---------------------------------------------------------------------------
+
+fn dc_reset_vars(subst_v: u64) cap(io) -> u64 =
+    dc_nv[0] = 0
+    dc_deg[0] = 0; dc_deg[1] = 0; dc_deg[2] = 0
+    dc_vars[0] = 999; dc_vars[1] = 999; dc_vars[2] = 999
+    dc_subst_var[0] = subst_v
+    dc_flags[0] = 0; dc_flags[1] = 0
+    1
+
+fn dc_find_or_add_var(v: u64) cap(io) -> u64 =
+    let n: u64 = dc_nv[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if dc_vars[i] == v { return i }
+        i = i + 1
+    }
+    if n >= DC_MAX_VARS { return 999 }
+    dc_vars[n] = v
+    dc_nv[0] = n + 1
+    n
+
+fn dc_grid_size() cap(io) -> u64 =
+    let s0: u64 = if dc_nv[0] >= 1 { dc_deg[0] + 1 } else { 1 }
+    let s1: u64 = if dc_nv[0] >= 2 { dc_deg[1] + 1 } else { 1 }
+    let s2: u64 = if dc_nv[0] >= 3 { dc_deg[2] + 1 } else { 1 }
+    s0 * s1 * s2
+
+// Iterative post-order AST compiler into `dc_po_*` (when `dst == 0`) or `dc_rhs_*` (when `dst == 1`).
+// Updates `dc_nv`, `dc_vars`, `dc_deg`, `dc_flags[0..1]`.
+// Returns 1 on success, 0 on unsupported op / overflow / too many vars / degree > 3 / grid > 64.
+fn dc_compile_ast(root: u64, ty: u64, mode_kind: u64, dst: u64) cap(io) -> u64 =
+    if root == 0 or ft_flt(ty) != 0 { return 0 }
+    let w: u64 = ft_bits(ty)
+    if w == 0 or w > 64 { return 0 }
+    let allow_chk: u64 = dc_flags[2]
+    let do_unwrap: u64 = dc_flags[3]
+    let subst_v: u64 = dc_subst_var[0]
+    let tmask: u64 = ft_mask(ty)
+    let cnt: u64 = 0
+
+    dc_dfs_nd[0] = root
+    dc_dfs_st[0] = 0
+    dc_dfs_dp[0] = 0
+    dc_dfs_idx[0] = -1
+    let sp: u64 = 1
+
+    loop {
+        if sp == 0 { break }
+        let top: u64 = sp - 1
+        let nd: u64 = dc_dfs_nd[top]
+        let st: u8 = dc_dfs_st[top]
+        let dp: u8 = dc_dfs_dp[top]
+        if nd == 0 or dp > 24 { return 0 }
+        let opk: u64 = ExprNode.get(expr_arena, nd, op)
+        let nty: u64 = ExprNode.get(expr_arena, nd, ty)
+        let nmd: u64 = ExprNode.get(expr_arena, nd, mode)
+
+        if opk == OpKind.Var and st == 0 {
+            let vid: u64 = ExprNode.get(expr_arena, nd, a)
+            if vid >= 32 { return 0 }
+            if var_flt_c[vid] != 0 { return 0 }
+            if vid == subst_v and dc_subst_expr[0] != 0 {
+                let sex: u64 = dc_subst_expr[0]
+                let sty: u64 = node_val_ty(sex)
+                if sty == nty or ty_edge_preserving(sty, nty) == 1 {
+                    dc_dfs_nd[top] = sex
+                    dc_dfs_dp[top] = dp + 1
+                    continue
+                }
+            }
+            if do_unwrap == 1 and vid != subst_v and let_expr_r[vid] != 0 {
+                let lex: u64 = let_expr_r[vid]
+                let lty: u64 = node_val_ty(lex)
+                if lty == nty or ty_edge_preserving(lty, nty) == 1 {
+                    dc_dfs_nd[top] = lex
+                    dc_dfs_dp[top] = dp + 1
+                    continue
+                }
+            }
+            if cnt >= DC_MAX_NODES { return 0 }
+            let d0: u8 = 0; let d1: u8 = 0; let d2: u8 = 0; let ds: u8 = 0
+            let pk: u8 = 1
+            let pv: u64 = vid
+            if vid == subst_v {
+                pk = 2
+                ds = 1
+                pv = vid
+            } else {
+                if ft_sig(VarSlot.get(var_arena, vid, ty)) != ft_sig(ty) and mode_kind == DC_MODE_Z { return 0 }
+                if mode_kind == DC_MODE_MOD2W and ft_bits(VarSlot.get(var_arena, vid, ty)) < w {
+                    if ft_sig(VarSlot.get(var_arena, vid, ty)) != ft_sig(ty) { return 0 }
+                }
+                if mode_kind == DC_MODE_Z and ty_edge_preserving(VarSlot.get(var_arena, vid, ty), ty) == 0 { return 0 }
+                let slot: u64 = dc_find_or_add_var(vid)
+                if slot >= DC_MAX_VARS { return 0 }
+                if slot == 0 { d0 = 1 }
+                else if slot == 1 { d1 = 1 }
+                else { d2 = 1 }
+                pv = slot
+            }
+            if dst == 0 {
+                dc_po_nd[cnt] = nd; dc_po_kind[cnt] = pk; dc_po_val[cnt] = pv
+                dc_po_d0[cnt] = d0; dc_po_d1[cnt] = d1; dc_po_d2[cnt] = d2; dc_po_ds[cnt] = ds
+                dc_po_l[cnt] = -1; dc_po_r[cnt] = -1; dc_po_ty[cnt] = nty; dc_po_md[cnt] = nmd
+            } else {
+                dc_rhs_nd[cnt] = nd; dc_rhs_kind[cnt] = pk; dc_rhs_val[cnt] = pv
+                dc_rhs_d0[cnt] = d0; dc_rhs_d1[cnt] = d1; dc_rhs_d2[cnt] = d2; dc_rhs_ds[cnt] = ds
+                dc_rhs_l[cnt] = -1; dc_rhs_r[cnt] = -1; dc_rhs_ty[cnt] = nty; dc_rhs_md[cnt] = nmd
+            }
+            sp = sp - 1
+            if sp > 0 {
+                if dc_dfs_st[sp - 1] == 1 { dc_dfs_idx[sp - 1] = i8(cnt) }
+            }
+            cnt = cnt + 1
+        } else if opk == OpKind.ConstInt and st == 0 {
+            if ft_flt(nty) != 0 or cnt >= DC_MAX_NODES { return 0 }
+            let raw: u64 = ExprNode.get(expr_arena, nd, val) & ft_mask(nty)
+            let cv: u64 = raw
+            if mode_kind == DC_MODE_Z and ft_sig(nty) == 1 {
+                cv = u64(ty_sign_ext(raw, nty))
+            } else if mode_kind == DC_MODE_MOD2W {
+                cv = if ft_sig(nty) == 1 { u64(ty_sign_ext(raw, nty)) & tmask } else { raw & tmask }
+            }
+            if dst == 0 {
+                dc_po_nd[cnt] = nd; dc_po_kind[cnt] = 0; dc_po_val[cnt] = cv
+                dc_po_d0[cnt] = 0; dc_po_d1[cnt] = 0; dc_po_d2[cnt] = 0; dc_po_ds[cnt] = 0
+                dc_po_l[cnt] = -1; dc_po_r[cnt] = -1; dc_po_ty[cnt] = nty; dc_po_md[cnt] = nmd
+            } else {
+                dc_rhs_nd[cnt] = nd; dc_rhs_kind[cnt] = 0; dc_rhs_val[cnt] = cv
+                dc_rhs_d0[cnt] = 0; dc_rhs_d1[cnt] = 0; dc_rhs_d2[cnt] = 0; dc_rhs_ds[cnt] = 0
+                dc_rhs_l[cnt] = -1; dc_rhs_r[cnt] = -1; dc_rhs_ty[cnt] = nty; dc_rhs_md[cnt] = nmd
+            }
+            sp = sp - 1
+            if sp > 0 {
+                if dc_dfs_st[sp - 1] == 1 { dc_dfs_idx[sp - 1] = i8(cnt) }
+            }
+            cnt = cnt + 1
+        } else if opk == OpKind.Neg {
+            if ft_flt(nty) != 0 or nmd == ArithMode.Sat { return 0 }
+            if mode_kind == DC_MODE_Z and ty_edge_preserving(nty, ty) == 0 { return 0 }
+            if mode_kind == DC_MODE_MOD2W {
+                if ft_bits(nty) != w { return 0 }
+                if nmd == ArithMode.Checked {
+                    if allow_chk == 0 { return 0 }
+                    dc_flags[1] = 1
+                } else { dc_flags[0] = 1 }
+            } else {
+                if nmd == ArithMode.Checked { dc_flags[1] = 1 } else { dc_flags[0] = 1 }
+            }
+            if st == 0 {
+                if sp >= DC_MAX_NODES - 1 { return 0 }
+                dc_dfs_st[top] = 2
+                dc_dfs_nd[sp] = ExprNode.get(expr_arena, nd, a)
+                dc_dfs_st[sp] = 0; dc_dfs_dp[sp] = dp + 1; dc_dfs_idx[sp] = -1
+                sp = sp + 1
+            } else {
+                if cnt == 0 or cnt >= DC_MAX_NODES { return 0 }
+                let li: u64 = cnt - 1
+                let ld0: u8 = if dst == 0 { dc_po_d0[li] } else { dc_rhs_d0[li] }
+                let ld1: u8 = if dst == 0 { dc_po_d1[li] } else { dc_rhs_d1[li] }
+                let ld2: u8 = if dst == 0 { dc_po_d2[li] } else { dc_rhs_d2[li] }
+                let lds: u8 = if dst == 0 { dc_po_ds[li] } else { dc_rhs_ds[li] }
+                if dst == 0 {
+                    dc_po_nd[cnt] = nd; dc_po_kind[cnt] = 3; dc_po_val[cnt] = 0
+                    dc_po_d0[cnt] = ld0; dc_po_d1[cnt] = ld1; dc_po_d2[cnt] = ld2; dc_po_ds[cnt] = lds
+                    dc_po_l[cnt] = i8(li); dc_po_r[cnt] = -1; dc_po_ty[cnt] = nty; dc_po_md[cnt] = nmd
+                } else {
+                    dc_rhs_nd[cnt] = nd; dc_rhs_kind[cnt] = 3; dc_rhs_val[cnt] = 0
+                    dc_rhs_d0[cnt] = ld0; dc_rhs_d1[cnt] = ld1; dc_rhs_d2[cnt] = ld2; dc_rhs_ds[cnt] = lds
+                    dc_rhs_l[cnt] = i8(li); dc_rhs_r[cnt] = -1; dc_rhs_ty[cnt] = nty; dc_rhs_md[cnt] = nmd
+                }
+                sp = sp - 1
+                if sp > 0 and dc_dfs_st[sp - 1] == 1 { dc_dfs_idx[sp - 1] = i8(cnt) }
+                cnt = cnt + 1
+            }
+        } else if opk == OpKind.Add or opk == OpKind.Sub or opk == OpKind.Mul {
+            if ft_flt(nty) != 0 or nmd == ArithMode.Sat { return 0 }
+            if mode_kind == DC_MODE_Z and ty_edge_preserving(nty, ty) == 0 { return 0 }
+            if mode_kind == DC_MODE_MOD2W {
+                if ft_bits(nty) != w { return 0 }
+                if nmd == ArithMode.Checked {
+                    if allow_chk == 0 { return 0 }
+                    dc_flags[1] = 1
+                } else { dc_flags[0] = 1 }
+            } else {
+                if nmd == ArithMode.Checked { dc_flags[1] = 1 } else { dc_flags[0] = 1 }
+            }
+            if st == 0 {
+                if sp >= DC_MAX_NODES - 1 { return 0 }
+                dc_dfs_st[top] = 1
+                dc_dfs_nd[sp] = ExprNode.get(expr_arena, nd, a)
+                dc_dfs_st[sp] = 0; dc_dfs_dp[sp] = dp + 1; dc_dfs_idx[sp] = -1
+                sp = sp + 1
+            } else if st == 1 {
+                if sp >= DC_MAX_NODES - 1 { return 0 }
+                dc_dfs_st[top] = 2
+                dc_dfs_nd[sp] = ExprNode.get(expr_arena, nd, b)
+                dc_dfs_st[sp] = 0; dc_dfs_dp[sp] = dp + 1; dc_dfs_idx[sp] = -1
+                sp = sp + 1
+            } else {
+                let li_s: i8 = dc_dfs_idx[top]
+                if li_s < 0 or cnt == 0 or cnt >= DC_MAX_NODES { return 0 }
+                let li: u64 = u64(li_s)
+                let ri: u64 = cnt - 1
+                let a0: u8 = if dst == 0 { dc_po_d0[li] } else { dc_rhs_d0[li] }
+                let a1: u8 = if dst == 0 { dc_po_d1[li] } else { dc_rhs_d1[li] }
+                let a2: u8 = if dst == 0 { dc_po_d2[li] } else { dc_rhs_d2[li] }
+                let as_: u8 = if dst == 0 { dc_po_ds[li] } else { dc_rhs_ds[li] }
+                let b0: u8 = if dst == 0 { dc_po_d0[ri] } else { dc_rhs_d0[ri] }
+                let b1: u8 = if dst == 0 { dc_po_d1[ri] } else { dc_rhs_d1[ri] }
+                let b2: u8 = if dst == 0 { dc_po_d2[ri] } else { dc_rhs_d2[ri] }
+                let bs: u8 = if dst == 0 { dc_po_ds[ri] } else { dc_rhs_ds[ri] }
+                let r0: u8 = 0; let r1: u8 = 0; let r2: u8 = 0; let rs: u8 = 0
+                let pk: u8 = if opk == OpKind.Add { 4 } else if opk == OpKind.Sub { 5 } else { 6 }
+                if opk == OpKind.Mul {
+                    if u64(a0) + u64(b0) > DC_MAX_DEG or u64(a1) + u64(b1) > DC_MAX_DEG or u64(a2) + u64(b2) > DC_MAX_DEG { return 0 }
+                    if u64(as_) + u64(bs) > 1 { return 0 }
+                    r0 = a0 + b0; r1 = a1 + b1; r2 = a2 + b2; rs = as_ + bs
+                } else {
+                    r0 = if a0 >= b0 { a0 } else { b0 }
+                    r1 = if a1 >= b1 { a1 } else { b1 }
+                    r2 = if a2 >= b2 { a2 } else { b2 }
+                    rs = if as_ >= bs { as_ } else { bs }
+                }
+                if dst == 0 {
+                    dc_po_nd[cnt] = nd; dc_po_kind[cnt] = pk; dc_po_val[cnt] = 0
+                    dc_po_d0[cnt] = r0; dc_po_d1[cnt] = r1; dc_po_d2[cnt] = r2; dc_po_ds[cnt] = rs
+                    dc_po_l[cnt] = i8(li); dc_po_r[cnt] = i8(ri); dc_po_ty[cnt] = nty; dc_po_md[cnt] = nmd
+                } else {
+                    dc_rhs_nd[cnt] = nd; dc_rhs_kind[cnt] = pk; dc_rhs_val[cnt] = 0
+                    dc_rhs_d0[cnt] = r0; dc_rhs_d1[cnt] = r1; dc_rhs_d2[cnt] = r2; dc_rhs_ds[cnt] = rs
+                    dc_rhs_l[cnt] = i8(li); dc_rhs_r[cnt] = i8(ri); dc_rhs_ty[cnt] = nty; dc_rhs_md[cnt] = nmd
+                }
+                sp = sp - 1
+                if sp > 0 and dc_dfs_st[sp - 1] == 1 { dc_dfs_idx[sp - 1] = i8(cnt) }
+                cnt = cnt + 1
+            }
+        } else if opk == OpKind.Shl {
+            if ft_flt(nty) != 0 or nmd == ArithMode.Sat { return 0 }
+            if mode_kind == DC_MODE_Z and ty_edge_preserving(nty, ty) == 0 { return 0 }
+            let sh_nd: u64 = ExprNode.get(expr_arena, nd, b)
+            if sh_nd == 0 or ExprNode.get(expr_arena, sh_nd, op) != OpKind.ConstInt { return 0 }
+            let sh_c: u64 = ExprNode.get(expr_arena, sh_nd, val)
+            if sh_c >= w or sh_c >= 63 { return 0 }
+            if mode_kind == DC_MODE_MOD2W and ft_bits(nty) != w { return 0 }
+            if nmd == ArithMode.Checked {
+                if mode_kind == DC_MODE_MOD2W and allow_chk == 0 { return 0 }
+                dc_flags[1] = 1
+            } else { dc_flags[0] = 1 }
+            if st == 0 {
+                if sp >= DC_MAX_NODES - 1 { return 0 }
+                dc_dfs_st[top] = 2
+                dc_dfs_nd[sp] = ExprNode.get(expr_arena, nd, a)
+                dc_dfs_st[sp] = 0; dc_dfs_dp[sp] = dp + 1; dc_dfs_idx[sp] = -1
+                sp = sp + 1
+            } else {
+                if cnt == 0 or cnt >= DC_MAX_NODES { return 0 }
+                let li: u64 = cnt - 1
+                let ld0: u8 = if dst == 0 { dc_po_d0[li] } else { dc_rhs_d0[li] }
+                let ld1: u8 = if dst == 0 { dc_po_d1[li] } else { dc_rhs_d1[li] }
+                let ld2: u8 = if dst == 0 { dc_po_d2[li] } else { dc_rhs_d2[li] }
+                let lds: u8 = if dst == 0 { dc_po_ds[li] } else { dc_rhs_ds[li] }
+                let mult_k: u64 = u64(1) << sh_c
+                if dst == 0 {
+                    dc_po_nd[cnt] = nd; dc_po_kind[cnt] = 7; dc_po_val[cnt] = mult_k
+                    dc_po_d0[cnt] = ld0; dc_po_d1[cnt] = ld1; dc_po_d2[cnt] = ld2; dc_po_ds[cnt] = lds
+                    dc_po_l[cnt] = i8(li); dc_po_r[cnt] = -1; dc_po_ty[cnt] = nty; dc_po_md[cnt] = nmd
+                } else {
+                    dc_rhs_nd[cnt] = nd; dc_rhs_kind[cnt] = 7; dc_rhs_val[cnt] = mult_k
+                    dc_rhs_d0[cnt] = ld0; dc_rhs_d1[cnt] = ld1; dc_rhs_d2[cnt] = ld2; dc_rhs_ds[cnt] = lds
+                    dc_rhs_l[cnt] = i8(li); dc_rhs_r[cnt] = -1; dc_rhs_ty[cnt] = nty; dc_rhs_md[cnt] = nmd
+                }
+                sp = sp - 1
+                if sp > 0 and dc_dfs_st[sp - 1] == 1 { dc_dfs_idx[sp - 1] = i8(cnt) }
+                cnt = cnt + 1
+            }
+        } else if opk == OpKind.Div and mode_kind == DC_MODE_Z {
+            if ft_flt(nty) != 0 or ty_edge_preserving(nty, ty) == 0 { return 0 }
+            let d_nd: u64 = ExprNode.get(expr_arena, nd, b)
+            if d_nd == 0 or ExprNode.get(expr_arena, d_nd, op) != OpKind.ConstInt { return 0 }
+            let d_raw: u64 = ExprNode.get(expr_arena, d_nd, val) & ft_mask(ExprNode.get(expr_arena, d_nd, ty))
+            if ft_sig(ExprNode.get(expr_arena, d_nd, ty)) == 1 and ty_sign_ext(d_raw, ExprNode.get(expr_arena, d_nd, ty)) <= 0 { return 0 }
+            if d_raw == 0 { return 0 }
+            if st == 0 {
+                if sp >= DC_MAX_NODES - 1 { return 0 }
+                dc_dfs_st[top] = 2
+                dc_dfs_nd[sp] = ExprNode.get(expr_arena, nd, a)
+                dc_dfs_st[sp] = 0; dc_dfs_dp[sp] = dp + 1; dc_dfs_idx[sp] = -1
+                sp = sp + 1
+            } else {
+                if cnt == 0 or cnt >= DC_MAX_NODES { return 0 }
+                let li: u64 = cnt - 1
+                let ld0: u8 = if dst == 0 { dc_po_d0[li] } else { dc_rhs_d0[li] }
+                let ld1: u8 = if dst == 0 { dc_po_d1[li] } else { dc_rhs_d1[li] }
+                let ld2: u8 = if dst == 0 { dc_po_d2[li] } else { dc_rhs_d2[li] }
+                let lds: u8 = if dst == 0 { dc_po_ds[li] } else { dc_rhs_ds[li] }
+                if dst == 0 {
+                    dc_po_nd[cnt] = nd; dc_po_kind[cnt] = 8; dc_po_val[cnt] = d_raw
+                    dc_po_d0[cnt] = ld0; dc_po_d1[cnt] = ld1; dc_po_d2[cnt] = ld2; dc_po_ds[cnt] = lds
+                    dc_po_l[cnt] = i8(li); dc_po_r[cnt] = -1; dc_po_ty[cnt] = nty; dc_po_md[cnt] = nmd
+                } else {
+                    dc_rhs_nd[cnt] = nd; dc_rhs_kind[cnt] = 8; dc_rhs_val[cnt] = d_raw
+                    dc_rhs_d0[cnt] = ld0; dc_rhs_d1[cnt] = ld1; dc_rhs_d2[cnt] = ld2; dc_rhs_ds[cnt] = lds
+                    dc_rhs_l[cnt] = i8(li); dc_rhs_r[cnt] = -1; dc_rhs_ty[cnt] = nty; dc_rhs_md[cnt] = nmd
+                }
+                sp = sp - 1
+                if sp > 0 and dc_dfs_st[sp - 1] == 1 { dc_dfs_idx[sp - 1] = i8(cnt) }
+                cnt = cnt + 1
+            }
+        } else {
+            return 0
+        }
+    }
+    if cnt == 0 { return 0 }
+    let root_i: u64 = cnt - 1
+    let rd0: u64 = if dst == 0 { u64(dc_po_d0[root_i]) } else { u64(dc_rhs_d0[root_i]) }
+    let rd1: u64 = if dst == 0 { u64(dc_po_d1[root_i]) } else { u64(dc_rhs_d1[root_i]) }
+    let rd2: u64 = if dst == 0 { u64(dc_po_d2[root_i]) } else { u64(dc_rhs_d2[root_i]) }
+    if rd0 > dc_deg[0] { dc_deg[0] = rd0 }
+    if rd1 > dc_deg[1] { dc_deg[1] = rd1 }
+    if rd2 > dc_deg[2] { dc_deg[2] = rd2 }
+    if dc_grid_size() > DC_MAX_GRID { return 0 }
+    if dst == 0 { dc_po_cnt[0] = cnt } else { dc_rhs_cnt[0] = cnt }
+    1
+
+// ---------------------------------------------------------------------------
+// 4. Modular & Exact `s128` Grid Evaluators + Exact Divisibility Check
+// ---------------------------------------------------------------------------
+
+fn dc_eval_mod2w_at(src: u64, cnt: u64, wmask: u64, x0: u64, x1: u64, x2: u64, xs: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let pk: u8 = if src == 0 { dc_po_kind[i] } else { dc_rhs_kind[i] }
+        let pv: u64 = if src == 0 { dc_po_val[i] } else { dc_rhs_val[i] }
+        let li: i8 = if src == 0 { dc_po_l[i] } else { dc_rhs_l[i] }
+        let ri: i8 = if src == 0 { dc_po_r[i] } else { dc_rhs_r[i] }
+        let res: u64.wrap = 0
+        if pk == 0 {
+            res = pv & wmask
+        } else if pk == 1 {
+            res = (if pv == 0 { x0 } else if pv == 1 { x1 } else { x2 }) & wmask
+        } else if pk == 2 {
+            res = xs & wmask
+        } else if pk == 3 {
+            let av: u64.wrap = dc_m_val[u64(li)]
+            let zw: u64.wrap = 0
+            res = (zw - av) & wmask
+        } else if pk == 4 {
+            let av: u64.wrap = dc_m_val[u64(li)]
+            let bv: u64.wrap = dc_m_val[u64(ri)]
+            res = (av + bv) & wmask
+        } else if pk == 5 {
+            let av: u64.wrap = dc_m_val[u64(li)]
+            let bv: u64.wrap = dc_m_val[u64(ri)]
+            res = (av - bv) & wmask
+        } else if pk == 6 {
+            let av: u64.wrap = dc_m_val[u64(li)]
+            let bv: u64.wrap = dc_m_val[u64(ri)]
+            res = (av * bv) & wmask
+        } else {
+            let av: u64.wrap = dc_m_val[u64(li)]
+            let kv: u64.wrap = pv
+            res = (av * kv) & wmask
+        }
+        dc_m_val[i] = res
+        i = i + 1
+    }
+    dc_m_val[cnt - 1]
+
+fn dc_eval_z_at(src: u64, cnt: u64, x0: i64, x1: i64, x2: i64) cap(io) -> (u64, u64, u64, u64) =
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let pk: u8 = if src == 0 { dc_po_kind[i] } else { dc_rhs_kind[i] }
+        let pv: u64 = if src == 0 { dc_po_val[i] } else { dc_rhs_val[i] }
+        let pty: u64 = if src == 0 { dc_po_ty[i] } else { dc_rhs_ty[i] }
+        let li: i8 = if src == 0 { dc_po_l[i] } else { dc_rhs_l[i] }
+        let ri: i8 = if src == 0 { dc_po_r[i] } else { dc_rhs_r[i] }
+        if pk == 0 {
+            if ft_sig(pty) == 1 {
+                let (n: u64, h: u64, l: u64) = dc_s128_from_i64(i64(pv))
+                dc_z_neg[i] = u8(n); dc_z_hi[i] = h; dc_z_lo[i] = l; dc_z_den[i] = 1
+            } else {
+                dc_z_neg[i] = 0; dc_z_hi[i] = 0; dc_z_lo[i] = pv; dc_z_den[i] = 1
+            }
+        } else if pk == 1 {
+            let xv: i64 = if pv == 0 { x0 } else if pv == 1 { x1 } else { x2 }
+            let (n: u64, h: u64, l: u64) = dc_s128_from_i64(xv)
+            dc_z_neg[i] = u8(n); dc_z_hi[i] = h; dc_z_lo[i] = l; dc_z_den[i] = 1
+        } else if pk == 3 {
+            let lu: u64 = u64(li)
+            let (n: u64, h: u64, l: u64) = dc_s128_neg(u64(dc_z_neg[lu]), dc_z_hi[lu], dc_z_lo[lu])
+            dc_z_neg[i] = u8(n); dc_z_hi[i] = h; dc_z_lo[i] = l; dc_z_den[i] = dc_z_den[lu]
+        } else if pk == 4 or pk == 5 {
+            let lu: u64 = u64(li); let ru: u64 = u64(ri)
+            let dl: u64 = dc_z_den[lu]; let dr: u64 = dc_z_den[ru]
+            let g: u64 = pfk_gcd_u64(dl, dr)
+            let f1: u64 = dr / g
+            let f2: u64 = dl / g
+            let (dh_p: u64, dl_p: u64) = pfk_u128_mul64(dl, f1)
+            if dh_p != 0 { return (0, 0, 0, 0) }
+            let (ok1: u64, n1: u64, h1: u64, l1: u64) = dc_s128_mul_u64(u64(dc_z_neg[lu]), dc_z_hi[lu], dc_z_lo[lu], f1)
+            let (ok2: u64, n2: u64, h2: u64, l2: u64) = dc_s128_mul_u64(u64(dc_z_neg[ru]), dc_z_hi[ru], dc_z_lo[ru], f2)
+            if ok1 == 0 or ok2 == 0 { return (0, 0, 0, 0) }
+            let (ok3: u64, rn: u64, rh: u64, rl: u64) =
+                if pk == 4 { pfk_s128_add(n1, h1, l1, n2, h2, l2) }
+                else { dc_s128_sub(n1, h1, l1, n2, h2, l2) }
+            if ok3 == 0 { return (0, 0, 0, 0) }
+            dc_z_neg[i] = u8(rn); dc_z_hi[i] = rh; dc_z_lo[i] = rl; dc_z_den[i] = dl_p
+        } else if pk == 6 {
+            let lu: u64 = u64(li); let ru: u64 = u64(ri)
+            let (dh_p: u64, dl_p: u64) = pfk_u128_mul64(dc_z_den[lu], dc_z_den[ru])
+            if dh_p != 0 { return (0, 0, 0, 0) }
+            let (ok: u64, rn: u64, rh: u64, rl: u64) = dc_s128_mul(
+                u64(dc_z_neg[lu]), dc_z_hi[lu], dc_z_lo[lu],
+                u64(dc_z_neg[ru]), dc_z_hi[ru], dc_z_lo[ru]
+            )
+            if ok == 0 { return (0, 0, 0, 0) }
+            dc_z_neg[i] = u8(rn); dc_z_hi[i] = rh; dc_z_lo[i] = rl; dc_z_den[i] = dl_p
+        } else if pk == 7 {
+            let lu: u64 = u64(li)
+            let (ok: u64, rn: u64, rh: u64, rl: u64) = dc_s128_mul_u64(u64(dc_z_neg[lu]), dc_z_hi[lu], dc_z_lo[lu], pv)
+            if ok == 0 { return (0, 0, 0, 0) }
+            dc_z_neg[i] = u8(rn); dc_z_hi[i] = rh; dc_z_lo[i] = rl; dc_z_den[i] = dc_z_den[lu]
+        } else if pk == 8 {
+            let lu: u64 = u64(li)
+            let (dh_p: u64, dl_p: u64) = pfk_u128_mul64(dc_z_den[lu], pv)
+            if dh_p != 0 or dl_p == 0 { return (0, 0, 0, 0) }
+            dc_z_neg[i] = dc_z_neg[lu]; dc_z_hi[i] = dc_z_hi[lu]; dc_z_lo[i] = dc_z_lo[lu]; dc_z_den[i] = dl_p
+        } else {
+            return (0, 0, 0, 0)
+        }
+        i = i + 1
+    }
+    let last: u64 = cnt - 1
+    (1, u64(dc_z_neg[last]), dc_z_hi[last], dc_z_lo[last])
+
+// Verify `div_m | Δ_0^{k0} Δ_1^{k1} Δ_2^{k2} dc_fd(0,0,0)` for all k_j <= d_j!
+// Computes exact multivariate forward differences in-place on `dc_fd_*[0..s0*s1*s2)`.
+fn dc_check_fd_divisible(s0: u64, s1: u64, s2: u64, div_m: u64) cap(io) -> u64 =
+    if div_m <= 1 { return 1 }
+    // Forward differences along axis 2
+    let i0: u64 = 0
+    loop {
+        if i0 >= s0 { break }
+        let i1: u64 = 0
+        loop {
+            if i1 >= s1 { break }
+            let k: u64 = 1
+            loop {
+                if k >= s2 { break }
+                let j: u64 = s2
+                loop {
+                    if j <= k { break }
+                    j = j - 1
+                    let idx1: u64 = (i0 * s1 + i1) * s2 + j
+                    let idx0: u64 = idx1 - 1
+                    let (ok: u64, rn: u64, rh: u64, rl: u64) = dc_s128_sub(
+                        u64(dc_fd_n[idx1]), dc_fd_h[idx1], dc_fd_l[idx1],
+                        u64(dc_fd_n[idx0]), dc_fd_h[idx0], dc_fd_l[idx0]
+                    )
+                    if ok == 0 { return 0 }
+                    dc_fd_n[idx1] = u8(rn); dc_fd_h[idx1] = rh; dc_fd_l[idx1] = rl
+                }
+                k = k + 1
+            }
+            i1 = i1 + 1
+        }
+        i0 = i0 + 1
+    }
+    // Forward differences along axis 1
+    i0 = 0
+    loop {
+        if i0 >= s0 { break }
+        let i2: u64 = 0
+        loop {
+            if i2 >= s2 { break }
+            let k: u64 = 1
+            loop {
+                if k >= s1 { break }
+                let j: u64 = s1
+                loop {
+                    if j <= k { break }
+                    j = j - 1
+                    let idx1: u64 = (i0 * s1 + j) * s2 + i2
+                    let idx0: u64 = idx1 - s2
+                    let (ok: u64, rn: u64, rh: u64, rl: u64) = dc_s128_sub(
+                        u64(dc_fd_n[idx1]), dc_fd_h[idx1], dc_fd_l[idx1],
+                        u64(dc_fd_n[idx0]), dc_fd_h[idx0], dc_fd_l[idx0]
+                    )
+                    if ok == 0 { return 0 }
+                    dc_fd_n[idx1] = u8(rn); dc_fd_h[idx1] = rh; dc_fd_l[idx1] = rl
+                }
+                k = k + 1
+            }
+            i2 = i2 + 1
+        }
+        i0 = i0 + 1
+    }
+    // Forward differences along axis 0
+    let i1: u64 = 0
+    loop {
+        if i1 >= s1 { break }
+        let i2: u64 = 0
+        loop {
+            if i2 >= s2 { break }
+            let k: u64 = 1
+            loop {
+                if k >= s0 { break }
+                let j: u64 = s0
+                loop {
+                    if j <= k { break }
+                    j = j - 1
+                    let idx1: u64 = (j * s1 + i1) * s2 + i2
+                    let idx0: u64 = idx1 - (s1 * s2)
+                    let (ok: u64, rn: u64, rh: u64, rl: u64) = dc_s128_sub(
+                        u64(dc_fd_n[idx1]), dc_fd_h[idx1], dc_fd_l[idx1],
+                        u64(dc_fd_n[idx0]), dc_fd_h[idx0], dc_fd_l[idx0]
+                    )
+                    if ok == 0 { return 0 }
+                    dc_fd_n[idx1] = u8(rn); dc_fd_h[idx1] = rh; dc_fd_l[idx1] = rl
+                }
+                k = k + 1
+            }
+            i2 = i2 + 1
+        }
+        i1 = i1 + 1
+    }
+    let tot: u64 = s0 * s1 * s2
+    let p: u64 = 0
+    loop {
+        if p >= tot { break }
+        let (okd: u64, _qn: u64, _qh: u64, _ql: u64) = dc_s128_div_mod_u64(
+            u64(dc_fd_n[p]), dc_fd_h[p], dc_fd_l[p], div_m
+        )
+        if okd == 0 or dc_div_rem[0] != 0 { return 0 }
+        p = p + 1
+    }
+    1
+
+// Verify all `Div` nodes in `src` (`0=po`, `1=rhs`) are EXACT integer divisions
+// across ALL `x in Z^nv`, i.e., `(D_old * d) | Δ^k N(0)` for all k <= d!
+fn dc_verify_all_divs_exact(src: u64, cnt: u64, s0: u64, s1: u64, s2: u64) cap(io) -> u64 =
+    let ni: u64 = 0
+    loop {
+        if ni >= cnt { break }
+        let pk: u8 = if src == 0 { dc_po_kind[ni] } else { dc_rhs_kind[ni] }
+        if pk == 8 {
+            let li: i8 = if src == 0 { dc_po_l[ni] } else { dc_rhs_l[ni] }
+            let d_val: u64 = if src == 0 { dc_po_val[ni] } else { dc_rhs_val[ni] }
+            let p: u64 = 0
+            let i0: u64 = 0
+            let d_old: u64 = 0
+            loop {
+                if i0 >= s0 { break }
+                let i1: u64 = 0
+                loop {
+                    if i1 >= s1 { break }
+                    let i2: u64 = 0
+                    loop {
+                        if i2 >= s2 { break }
+                        let (ok: u64, _rn: u64, _rh: u64, _rl: u64) = dc_eval_z_at(src, u64(li) + 1, i64(i0), i64(i1), i64(i2))
+                        if ok == 0 { return 0 }
+                        let lu: u64 = u64(li)
+                        if p == 0 { d_old = dc_z_den[lu] }
+                        dc_fd_n[p] = dc_z_neg[lu]
+                        dc_fd_h[p] = dc_z_hi[lu]
+                        dc_fd_l[p] = dc_z_lo[lu]
+                        p = p + 1
+                        i2 = i2 + 1
+                    }
+                    i1 = i1 + 1
+                }
+                i0 = i0 + 1
+            }
+            let (mh: u64, ml: u64) = pfk_u128_mul64(d_old, d_val)
+            if mh != 0 or ml == 0 { return 0 }
+            if dc_check_fd_divisible(s0, s1, s2, ml) == 0 { return 0 }
+        }
+        ni = ni + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 5. Exact Univariate Shifted Newton DMVT
+// ---------------------------------------------------------------------------
+
+// Evaluate `P(t) = n0 + n1*t + n2*t*(t-1)/2 + n3*t*(t-1)*(t-2)/6` in exact s128.
+// Uses `dc_nw_*` (Newton diffs at 0). Returns `(ok, neg, hi, lo)`.
+fn dc_eval_newton_s128(t: i64) cap(io) -> (u64, u64, u64, u64) =
+    let (tn: u64, th: u64, tl: u64) = dc_s128_from_i64(t)
+    let rn: u64 = u64(dc_nw_n[0]); let rh: u64 = dc_nw_h[0]; let rl: u64 = dc_nw_l[0]
+    // Term 1: n1 * t
+    let (ok1: u64, p1n: u64, p1h: u64, p1l: u64) = dc_s128_mul(u64(dc_nw_n[1]), dc_nw_h[1], dc_nw_l[1], tn, th, tl)
+    if ok1 == 0 { return (0, 0, 0, 0) }
+    let (oa1: u64, sn1: u64, sh1: u64, sl1: u64) = pfk_s128_add(rn, rh, rl, p1n, p1h, p1l)
+    if oa1 == 0 { return (0, 0, 0, 0) }
+    rn = sn1; rh = sh1; rl = sl1
+    // Term 2: n2 * t*(t-1)/2
+    if dc_nw_h[2] != 0 or dc_nw_l[2] != 0 {
+        let (os1: u64, tm1n: u64, tm1h: u64, tm1l: u64) = dc_s128_sub(tn, th, tl, 0, 0, 1)
+        if os1 == 0 { return (0, 0, 0, 0) }
+        let (om2: u64, b2n: u64, b2h: u64, b2l: u64) = dc_s128_mul(tn, th, tl, tm1n, tm1h, tm1l)
+        if om2 == 0 { return (0, 0, 0, 0) }
+        let (od2: u64, c2n: u64, c2h: u64, c2l: u64) = dc_s128_div_mod_u64(b2n, b2h, b2l, 2)
+        if od2 == 0 or dc_div_rem[0] != 0 { return (0, 0, 0, 0) }
+        let (op2: u64, p2n: u64, p2h: u64, p2l: u64) = dc_s128_mul(u64(dc_nw_n[2]), dc_nw_h[2], dc_nw_l[2], c2n, c2h, c2l)
+        if op2 == 0 { return (0, 0, 0, 0) }
+        let (oa2: u64, sn2: u64, sh2: u64, sl2: u64) = pfk_s128_add(rn, rh, rl, p2n, p2h, p2l)
+        if oa2 == 0 { return (0, 0, 0, 0) }
+        rn = sn2; rh = sh2; rl = sl2
+        // Term 3: n3 * t*(t-1)*(t-2)/6
+        if dc_nw_h[3] != 0 or dc_nw_l[3] != 0 {
+            let (os2: u64, tm2n: u64, tm2h: u64, tm2l: u64) = dc_s128_sub(tm1n, tm1h, tm1l, 0, 0, 1)
+            if os2 == 0 { return (0, 0, 0, 0) }
+            let (om3: u64, b3n: u64, b3h: u64, b3l: u64) = dc_s128_mul(c2n, c2h, c2l, tm2n, tm2h, tm2l)
+            if om3 == 0 { return (0, 0, 0, 0) }
+            let (od3: u64, c3n: u64, c3h: u64, c3l: u64) = dc_s128_div_mod_u64(b3n, b3h, b3l, 3)
+            if od3 == 0 or dc_div_rem[0] != 0 { return (0, 0, 0, 0) }
+            let (op3: u64, p3n: u64, p3h: u64, p3l: u64) = dc_s128_mul(u64(dc_nw_n[3]), dc_nw_h[3], dc_nw_l[3], c3n, c3h, c3l)
+            if op3 == 0 { return (0, 0, 0, 0) }
+            let (oa3: u64, sn3: u64, sh3: u64, sl3: u64) = pfk_s128_add(rn, rh, rl, p3n, p3h, p3l)
+            if oa3 == 0 { return (0, 0, 0, 0) }
+            rn = sn3; rh = sh3; rl = sl3
+        }
+    }
+    (1, rn, rh, rl)
+
+// Compute exact Newton coeffs at `lo` into `dc_sh_*[0..3]` from `dc_nw_*[0..3]` in O(1)!
+fn dc_newton_shift_s128(lo: i64) cap(io) -> u64 =
+    if lo > 9223372036854775804 { return 0 }
+    let (o0: u64, n0: u64, h0: u64, l0: u64) = dc_eval_newton_s128(lo)
+    let (o1: u64, n1: u64, h1: u64, l1: u64) = dc_eval_newton_s128(lo + 1)
+    let (o2: u64, n2: u64, h2: u64, l2: u64) = dc_eval_newton_s128(lo + 2)
+    let (o3: u64, n3: u64, h3: u64, l3: u64) = dc_eval_newton_s128(lo + 3)
+    if o0 == 0 or o1 == 0 or o2 == 0 or o3 == 0 { return 0 }
+    // Forward differences level 1
+    let (a0: u64, d10n: u64, d10h: u64, d10l: u64) = dc_s128_sub(n1, h1, l1, n0, h0, l0)
+    let (a1: u64, d11n: u64, d11h: u64, d11l: u64) = dc_s128_sub(n2, h2, l2, n1, h1, l1)
+    let (a2: u64, d12n: u64, d12h: u64, d12l: u64) = dc_s128_sub(n3, h3, l3, n2, h2, l2)
+    if a0 == 0 or a1 == 0 or a2 == 0 { return 0 }
+    // Level 2
+    let (b0: u64, d20n: u64, d20h: u64, d20l: u64) = dc_s128_sub(d11n, d11h, d11l, d10n, d10h, d10l)
+    let (b1: u64, d21n: u64, d21h: u64, d21l: u64) = dc_s128_sub(d12n, d12h, d12l, d11n, d11h, d11l)
+    if b0 == 0 or b1 == 0 { return 0 }
+    // Level 3
+    let (c0: u64, d30n: u64, d30h: u64, d30l: u64) = dc_s128_sub(d21n, d21h, d21l, d20n, d20h, d20l)
+    if c0 == 0 { return 0 }
+    dc_sh_n[0] = u8(n0);   dc_sh_h[0] = h0;   dc_sh_l[0] = l0
+    dc_sh_n[1] = u8(d10n); dc_sh_h[1] = d10h; dc_sh_l[1] = d10l
+    dc_sh_n[2] = u8(d20n); dc_sh_h[2] = d20h; dc_sh_l[2] = d20l
+    dc_sh_n[3] = u8(d30n); dc_sh_h[3] = d30h; dc_sh_l[3] = d30l
+    1
+
+// Returns monotonicity code on integer interval `[lo, hi]` (`lo < hi`):
+//   0 = unknown / mixed sign
+//   1 = non-decreasing (`ΔP >= 0`)
+//   2 = strictly increasing (`ΔP > 0`)
+//   3 = non-increasing (`ΔP <= 0`)
+//   4 = strictly decreasing (`ΔP < 0`)
+fn dc_dmvt_sign_on_interval(lo: i64, hi: i64) cap(io) -> u64 =
+    if lo > hi { return 0 }
+    if lo == hi { return 1 }
+    if dc_newton_shift_s128(lo) == 0 { return 0 }
+    let is_deg3: u64 = if dc_sh_h[3] != 0 or dc_sh_l[3] != 0 { 1 } else { 0 }
+    if hi == lo + 1 {
+        let c: i64 = dc_s128_cmp(u64(dc_sh_n[1]), dc_sh_h[1], dc_sh_l[1], 0, 0, 0)
+        if c > 0 { return 2 }
+        if c == 0 { return 1 }
+        return 4
+    }
+    if is_deg3 == 0 {
+        // Degree <= 2: ΔP(t) = ΔP(lo) + (t - lo) * n2 is affine, so check endpoints lo & hi-1!
+        let (ok_e: u64, en_n: u64, en_h: u64, en_l: u64) = dc_eval_newton_s128(hi)
+        let (ok_p: u64, ep_n: u64, ep_h: u64, ep_l: u64) = dc_eval_newton_s128(hi - 1)
+        if ok_e == 0 or ok_p == 0 { return 0 }
+        let (ok_d: u64, d_en: u64, d_eh: u64, d_el: u64) = dc_s128_sub(en_n, en_h, en_l, ep_n, ep_h, ep_l)
+        if ok_d == 0 { return 0 }
+        let s0: i64 = dc_s128_cmp(u64(dc_sh_n[1]), dc_sh_h[1], dc_sh_l[1], 0, 0, 0)
+        let s1: i64 = dc_s128_cmp(d_en, d_eh, d_el, 0, 0, 0)
+        if s0 > 0 and s1 > 0 { return 2 }
+        if s0 >= 0 and s1 >= 0 { return 1 }
+        if s0 < 0 and s1 < 0 { return 4 }
+        if s0 <= 0 and s1 <= 0 { return 3 }
+        return 0
+    }
+    // Degree == 3: ΔP(lo + t) = m1 + m2*C(t,1) + m3*C(t,2); since C(t,k) >= 0 for t >= 0,
+    // all sharing sign certifies monotonicity (strict iff m1 > 0 or m1 < 0).
+    let c1: i64 = dc_s128_cmp(u64(dc_sh_n[1]), dc_sh_h[1], dc_sh_l[1], 0, 0, 0)
+    let c2: i64 = dc_s128_cmp(u64(dc_sh_n[2]), dc_sh_h[2], dc_sh_l[2], 0, 0, 0)
+    let c3: i64 = dc_s128_cmp(u64(dc_sh_n[3]), dc_sh_h[3], dc_sh_l[3], 0, 0, 0)
+    if c1 > 0 and c2 >= 0 and c3 >= 0 { return 2 }
+    if c1 >= 0 and c2 >= 0 and c3 >= 0 { return 1 }
+    if c1 < 0 and c2 <= 0 and c3 <= 0 { return 4 }
+    if c1 <= 0 and c2 <= 0 and c3 <= 0 { return 3 }
+    0
+
+// Extract exact Newton diffs `(dc_nw_*[0..3])` of compiled univariate polynomial `src` (`cnt` nodes).
+// Checks exact divisibility of every `Div` node in `src`. Returns 1 on success.
+fn dc_build_univar_newton(src: u64, cnt: u64) cap(io) -> u64 =
+    if dc_nv[0] > 1 { return 0 }
+    if dc_verify_all_divs_exact(src, cnt, 4, 1, 1) == 0 { return 0 }
+    let t: u64 = 0
+    loop {
+        if t >= 4 { break }
+        let (ok: u64, rn: u64, rh: u64, rl: u64) = dc_eval_z_at(src, cnt, i64(t), 0, 0)
+        if ok == 0 or dc_z_den[cnt - 1] != 1 { return 0 }
+        dc_nw_n[t] = u8(rn); dc_nw_h[t] = rh; dc_nw_l[t] = rl
+        t = t + 1
+    }
+    // 3 in-place forward differences -> Newton coeffs at 0!
+    let k: u64 = 1
+    loop {
+        if k >= 4 { break }
+        let j: u64 = 4
+        loop {
+            if j <= k { break }
+            j = j - 1
+            let (ok: u64, dn: u64, dh: u64, dl: u64) = dc_s128_sub(
+                u64(dc_nw_n[j]), dc_nw_h[j], dc_nw_l[j],
+                u64(dc_nw_n[j - 1]), dc_nw_h[j - 1], dc_nw_l[j - 1]
+            )
+            if ok == 0 { return 0 }
+            dc_nw_n[j] = u8(dn); dc_nw_h[j] = dh; dc_nw_l[j] = dl
+        }
+        k = k + 1
+    }
+    1
+
+// Compute exact tight `[min, max]` of `dc_nw_*` on integer interval `[lo, hi]` in `i64` (via s128).
+// Handles monotone curves (deg <= 3) AND arbitrary quadratics (checks discrete vertex `t0, t0+1`!).
+// Returns `(ok, min_v, max_v)` as `(u64, i64, i64)`.
+fn dc_dmvt_eval_z_range(lo: i64, hi: i64) cap(io) -> (u64, i64, i64) =
+    if lo > hi { return (0, 0, 0) }
+    let (ol: u64, ln: u64, lh: u64, ll: u64) = dc_eval_newton_s128(lo)
+    if ol == 0 { return (0, 0, 0) }
+    if lo == hi {
+        let (ok0: u64, v0: i64) = dc_s128_to_i64(ln, lh, ll)
+        if ok0 == 0 { return (0, 0, 0) }
+        return (1, v0, v0)
+    }
+    let (oh: u64, hn: u64, hh: u64, hl: u64) = dc_eval_newton_s128(hi)
+    if oh == 0 { return (0, 0, 0) }
+    let mn_n: u64 = ln; let mn_h: u64 = lh; let mn_l: u64 = ll
+    let mx_n: u64 = ln; let mx_h: u64 = lh; let mx_l: u64 = ll
+    let mono: u64 = dc_dmvt_sign_on_interval(lo, hi)
+    if mono == 1 or mono == 2 {
+        mx_n = hn; mx_h = hh; mx_l = hl
+    } else if mono == 3 or mono == 4 {
+        mn_n = hn; mn_h = hh; mn_l = hl
+    } else {
+        // Non-monotone quadratic: ΔP(lo + t) = m1 + t * m2 crosses 0 near t0 = floor(-m1 / m2)!
+        if dc_nw_h[3] != 0 or dc_nw_l[3] != 0 { return (0, 0, 0) }
+        if dc_s128_cmp(hn, hh, hl, mn_n, mn_h, mn_l) < 0 { mn_n = hn; mn_h = hh; mn_l = hl }
+        if dc_s128_cmp(hn, hh, hl, mx_n, mx_h, mx_l) > 0 { mx_n = hn; mx_h = hh; mx_l = hl }
+        let (om2: u64, m2_i: i64) = dc_s128_to_i64(u64(dc_sh_n[2]), dc_sh_h[2], dc_sh_l[2])
+        if om2 == 0 or m2_i == 0 { return (0, 0, 0) }
+        let (neg_m1_n: u64, neg_m1_h: u64, neg_m1_l: u64) = dc_s128_neg(u64(dc_sh_n[1]), dc_sh_h[1], dc_sh_l[1])
+        let d_abs: u64 = pfk_abs_i64(m2_i)
+        let (odq: u64, qn: u64, qh: u64, ql: u64) = dc_s128_div_mod_u64(neg_m1_n, neg_m1_h, neg_m1_l, d_abs)
+        if odq == 0 { return (0, 0, 0) }
+        let qn_adj: u64 = if m2_i < 0 { (if qh == 0 and ql == 0 { 0 } else { 1 - qn }) } else { qn }
+        let (okt: u64, t0: i64) = dc_s128_to_i64(qn_adj, qh, ql)
+        if okt == 0 { return (0, 0, 0) }
+        let c_idx: i64 = -1
+        loop {
+            if c_idx > 2 { break }
+            let (cand: i64, ok_c: u64) = i64_add_exact(lo, t0)
+            if ok_c == 1 {
+                let (cand2: i64, ok_c2: u64) = i64_add_exact(cand, c_idx)
+                if ok_c2 == 1 and cand2 >= lo and cand2 <= hi {
+                    let (oc: u64, cn: u64, ch: u64, cl: u64) = dc_eval_newton_s128(cand2)
+                    if oc == 0 { return (0, 0, 0) }
+                    if dc_s128_cmp(cn, ch, cl, mn_n, mn_h, mn_l) < 0 { mn_n = cn; mn_h = ch; mn_l = cl }
+                    if dc_s128_cmp(cn, ch, cl, mx_n, mx_h, mx_l) > 0 { mx_n = cn; mx_h = ch; mx_l = cl }
+                }
+            }
+            c_idx = c_idx + 1
+        }
+    }
+    let (ok_mn: u64, mn_i: i64) = dc_s128_to_i64(mn_n, mn_h, mn_l)
+    let (ok_mx: u64, mx_i: i64) = dc_s128_to_i64(mx_n, mx_h, mx_l)
+    if ok_mn == 0 or ok_mx == 0 or mn_i > mx_i { return (0, 0, 0) }
+    (1, mn_i, mx_i)
+
+// Check that every `Wrap` node inside `root` (given frame `f` and type `ty`)
+// provably stays inside `[0, tmax]` (unsigned) or `[smin, smax]` (signed) in Z!
+// Uses pure `dc_dmvt_eval_z_range` on univariate subtrees (zero recursion into `abs_eval_expr`)
+// and falls back to `wrap_op_no_ovf(f, sub)` for multivariate subtrees.
+fn dc_get_var_i64_bounds(f: u64, v: u64) cap(io) -> (u64, i64, i64) =
+    if f >= 64 or v >= 32 or var_flt_c[v] != 0 { return (0, 0, 0) }
+    let idx: u64 = f * 32 + v
+    if var_sig_c[v] == 1 {
+        let lo: i64 = i64(env_lo[idx])
+        let hi: i64 = i64(env_hi[idx])
+        if lo > hi { return (0, 0, 0) }
+        return (1, lo, hi)
+    }
+    let ulo: u64 = env_lo[idx]
+    let uhi: u64 = env_hi[idx]
+    if ulo > uhi or uhi > 9223372036854775807 { return (0, 0, 0) }
+    (1, i64(ulo), i64(uhi))
+
+fn dc_subtree_wrap_safe_z(f: u64, src: u64, cnt: u64) cap(io) -> u64 =
+    let is_uni: u64 = if dc_nv[0] <= 1 { 1 } else { 0 }
+    let lo_v: i64 = 0; let hi_v: i64 = 0
+    if dc_nv[0] == 1 {
+        let (okb: u64, lv: i64, hv: i64) = dc_get_var_i64_bounds(f, dc_vars[0])
+        if okb == 0 { return 0 }
+        lo_v = lv; hi_v = hv
+    }
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let pk: u8 = if src == 0 { dc_po_kind[i] } else { dc_rhs_kind[i] }
+        let md: u64 = if src == 0 { dc_po_md[i] } else { dc_rhs_md[i] }
+        let nd: u64 = if src == 0 { dc_po_nd[i] } else { dc_rhs_nd[i] }
+        let nty: u64 = if src == 0 { dc_po_ty[i] } else { dc_rhs_ty[i] }
+        if (pk >= 3 and pk <= 7) and md == ArithMode.Wrap {
+            let safe: u64 = 0
+            if is_uni == 1 and dc_build_univar_newton(src, i + 1) == 1 {
+                let (okr: u64, rlo: i64, rhi: i64) = dc_dmvt_eval_z_range(lo_v, hi_v)
+                if okr == 1 {
+                    if ft_sig(nty) == 1 {
+                        if rlo >= ft_smin(nty) and rhi <= ft_smax(nty) { safe = 1 }
+                    } else {
+                        if rlo >= 0 and u64(rhi) <= ft_max(nty) { safe = 1 }
+                    }
+                }
+            }
+            if safe == 0 and f < 64 and sp_out[1] == 0 and sp_out[8] < 512 and sp_out[9] < 512 {
+                if wrap_op_no_ovf(f, nd) == 1 { safe = 1 }
+            }
+            if safe == 0 { return 0 }
+        }
+        i = i + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 6. Polynomial Equality Checkers (`MOD_2W`, `Z_EXACT`, and 1-eq Hyp Subst)
+// ---------------------------------------------------------------------------
+
+// Returns 1 iff `lhs == rhs` identically over `Z / 2^w Z` or `Z`.
+// Returns 2 iff `lhs - rhs` is a guaranteed nonzero constant over `Z / 2^w Z`.
+// Returns 0 otherwise.
+fn dc_poly_eq_check_inner(f: u64, lhs: u64, rhs: u64, ty: u64, allow_chk_as_mod: u64, do_unwrap: u64) cap(io) -> u64 =
+    if lhs == 0 or rhs == 0 or ft_flt(ty) != 0 { return 0 }
+    let w: u64 = ft_bits(ty)
+    if w == 0 or w > 64 { return 0 }
+    let wmask: u64 = ft_mask(ty)
+    dc_flags[2] = allow_chk_as_mod
+    dc_flags[3] = do_unwrap
+
+    // Attempt 1: MOD_2W exact grid equality
+    _ = dc_reset_vars(999)
+    if dc_compile_ast(lhs, ty, DC_MODE_MOD2W, 0) == 1 and dc_compile_ast(rhs, ty, DC_MODE_MOD2W, 1) == 1 {
+        let s0: u64 = if dc_nv[0] >= 1 { dc_deg[0] + 1 } else { 1 }
+        let s1: u64 = if dc_nv[0] >= 2 { dc_deg[1] + 1 } else { 1 }
+        let s2: u64 = if dc_nv[0] >= 3 { dc_deg[2] + 1 } else { 1 }
+        let tot: u64 = s0 * s1 * s2
+        if tot <= DC_MAX_GRID {
+            let p_cnt: u64 = dc_po_cnt[0]
+            let r_cnt: u64 = dc_rhs_cnt[0]
+            let all_eq: u64 = 1
+            let all_nz_const: u64 = 1
+            let first_d: u64 = 0
+            let first_set: u64 = 0
+            let i0: u64 = 0
+            loop {
+                if i0 >= s0 or (all_eq == 0 and all_nz_const == 0) { break }
+                let i1: u64 = 0
+                loop {
+                    if i1 >= s1 or (all_eq == 0 and all_nz_const == 0) { break }
+                    let i2: u64 = 0
+                    loop {
+                        if i2 >= s2 or (all_eq == 0 and all_nz_const == 0) { break }
+                        let lv: u64.wrap = dc_eval_mod2w_at(0, p_cnt, wmask, i0, i1, i2, 0)
+                        let rv: u64.wrap = dc_eval_mod2w_at(1, r_cnt, wmask, i0, i1, i2, 0)
+                        let diff: u64.wrap = (lv - rv) & wmask
+                        if diff != 0 { all_eq = 0 }
+                        if first_set == 0 {
+                            first_d = diff; first_set = 1
+                            if diff == 0 { all_nz_const = 0 }
+                        } else if diff != first_d { all_nz_const = 0 }
+                        i2 = i2 + 1
+                    }
+                    i1 = i1 + 1
+                }
+                i0 = i0 + 1
+            }
+            if all_eq == 1 { return 1 }
+            if all_nz_const == 1 and first_d != 0 { return 2 }
+        }
+    }
+
+    // Attempt 2: Z_EXACT grid equality with exact constant `Div` divisibility!
+    _ = dc_reset_vars(999)
+    if dc_compile_ast(lhs, ty, DC_MODE_Z, 0) == 1 and dc_compile_ast(rhs, ty, DC_MODE_Z, 1) == 1 {
+        // Soundness: never equate trapping Checked to Wrap when `allow_chk_as_mod == 0`!
+        if allow_chk_as_mod == 0 and dc_flags[0] != 0 and dc_flags[1] != 0 { return 0 }
+        let p_cnt: u64 = dc_po_cnt[0]
+        let r_cnt: u64 = dc_rhs_cnt[0]
+        if dc_flags[0] != 0 {
+            if dc_subtree_wrap_safe_z(f, 0, p_cnt) == 0 { return 0 }
+            if dc_subtree_wrap_safe_z(f, 1, r_cnt) == 0 { return 0 }
+        }
+        let s0: u64 = if dc_nv[0] >= 1 { dc_deg[0] + 1 } else { 1 }
+        let s1: u64 = if dc_nv[0] >= 2 { dc_deg[1] + 1 } else { 1 }
+        let s2: u64 = if dc_nv[0] >= 3 { dc_deg[2] + 1 } else { 1 }
+        if s0 * s1 * s2 <= DC_MAX_GRID
+           and dc_verify_all_divs_exact(0, p_cnt, s0, s1, s2) == 1
+           and dc_verify_all_divs_exact(1, r_cnt, s0, s1, s2) == 1 {
+            let all_eq: u64 = 1
+            let i0: u64 = 0
+            loop {
+                if i0 >= s0 or all_eq == 0 { break }
+                let i1: u64 = 0
+                loop {
+                    if i1 >= s1 or all_eq == 0 { break }
+                    let i2: u64 = 0
+                    loop {
+                        if i2 >= s2 or all_eq == 0 { break }
+                        let (ol: u64, ln: u64, lh: u64, ll: u64) = dc_eval_z_at(0, p_cnt, i64(i0), i64(i1), i64(i2))
+                        let ld: u64 = dc_z_den[p_cnt - 1]
+                        let (or_: u64, rn: u64, rh: u64, rl: u64) = dc_eval_z_at(1, r_cnt, i64(i0), i64(i1), i64(i2))
+                        let rd: u64 = dc_z_den[r_cnt - 1]
+                        if ol == 0 or or_ == 0 { return 0 }
+                        let (ok1: u64, lcn: u64, lch: u64, lcl: u64) = dc_s128_mul_u64(ln, lh, ll, rd)
+                        let (ok2: u64, rcn: u64, rch: u64, rcl: u64) = dc_s128_mul_u64(rn, rh, rl, ld)
+                        if ok1 == 0 or ok2 == 0 { return 0 }
+                        if dc_s128_cmp(lcn, lch, lcl, rcn, rch, rcl) != 0 { all_eq = 0 }
+                        i2 = i2 + 1
+                    }
+                    i1 = i1 + 1
+                }
+                i0 = i0 + 1
+            }
+            if all_eq == 1 { return 1 }
+        }
+    }
+    0
+
+fn dc_poly_eq_check_inner_keep_subst(f: u64, lhs: u64, rhs: u64, ty: u64, allow_chk_as_mod: u64, do_unwrap: u64, sv: u64, sex: u64) cap(io) -> u64 =
+    if lhs == 0 or rhs == 0 or ft_flt(ty) != 0 { return 0 }
+    dc_flags[2] = allow_chk_as_mod
+    dc_flags[3] = do_unwrap
+    _ = dc_reset_vars(sv)
+    dc_subst_expr[0] = sex
+    let ok_c: u64 = if dc_compile_ast(lhs, ty, DC_MODE_Z, 0) == 1 and dc_compile_ast(rhs, ty, DC_MODE_Z, 1) == 1 { 1 } else { 0 }
+    dc_subst_expr[0] = 0
+    if ok_c == 0 { return 0 }
+    if allow_chk_as_mod == 0 and dc_flags[0] != 0 and dc_flags[1] != 0 { return 0 }
+    let p_cnt: u64 = dc_po_cnt[0]
+    let r_cnt: u64 = dc_rhs_cnt[0]
+    if dc_po_ds[p_cnt - 1] != 0 or dc_rhs_ds[r_cnt - 1] != 0 { return 0 }
+    if dc_flags[0] != 0 {
+        if dc_subtree_wrap_safe_z(f, 0, p_cnt) == 0 { return 0 }
+        if dc_subtree_wrap_safe_z(f, 1, r_cnt) == 0 { return 0 }
+    }
+    let s0: u64 = if dc_nv[0] >= 1 { dc_deg[0] + 1 } else { 1 }
+    let s1: u64 = if dc_nv[0] >= 2 { dc_deg[1] + 1 } else { 1 }
+    let s2: u64 = if dc_nv[0] >= 3 { dc_deg[2] + 1 } else { 1 }
+    if s0 * s1 * s2 > DC_MAX_GRID { return 0 }
+    if dc_verify_all_divs_exact(0, p_cnt, s0, s1, s2) == 0 or dc_verify_all_divs_exact(1, r_cnt, s0, s1, s2) == 0 { return 0 }
+    let i0: u64 = 0
+    loop {
+        if i0 >= s0 { break }
+        let i1: u64 = 0
+        loop {
+            if i1 >= s1 { break }
+            let i2: u64 = 0
+            loop {
+                if i2 >= s2 { break }
+                let (ol: u64, ln: u64, lh: u64, ll: u64) = dc_eval_z_at(0, p_cnt, i64(i0), i64(i1), i64(i2))
+                let ld: u64 = dc_z_den[p_cnt - 1]
+                let (or_: u64, rn: u64, rh: u64, rl: u64) = dc_eval_z_at(1, r_cnt, i64(i0), i64(i1), i64(i2))
+                let rd: u64 = dc_z_den[r_cnt - 1]
+                if ol == 0 or or_ == 0 { return 0 }
+                let (ok1: u64, lcn: u64, lch: u64, lcl: u64) = dc_s128_mul_u64(ln, lh, ll, rd)
+                let (ok2: u64, rcn: u64, rch: u64, rcl: u64) = dc_s128_mul_u64(rn, rh, rl, ld)
+                if ok1 == 0 or ok2 == 0 { return 0 }
+                if dc_s128_cmp(lcn, lch, lcl, rcn, rch, rcl) != 0 { return 0 }
+                i2 = i2 + 1
+            }
+            i1 = i1 + 1
+        }
+        i0 = i0 + 1
+    }
+    1
+
+fn dc_poly_eq_check(f: u64, lhs: u64, rhs: u64, ty: u64, allow_chk_as_mod: u64) cap(io) -> u64 =
+    if dc_busy[0] != 0 or lhs == 0 or rhs == 0 or ft_flt(ty) != 0 { return 0 }
+    dc_busy[0] = 1
+    let r: u64 = dc_poly_eq_check_inner(f, lhs, rhs, ty, allow_chk_as_mod, 1)
+    dc_busy[0] = 0
+    if r == 1 { 1 } else { 0 }
+
+// Try extracting `(1, k_val, s_var, p_expr)` from `k * S` (or `S * k`, `S << c`, `S`) vs `P`.
+fn dc_match_scaled_var(lhs: u64, rhs: u64, ty: u64) cap(io) -> (u64, u64, u64, u64) =
+    if lhs == 0 or rhs == 0 { return (0, 0, 0, 0) }
+    let w: u64 = ft_bits(ty)
+    let lop: u64 = ExprNode.get(expr_arena, lhs, op)
+    let lty: u64 = ExprNode.get(expr_arena, lhs, ty)
+    if lty != ty or ExprNode.get(expr_arena, lhs, mode) == ArithMode.Sat { return (0, 0, 0, 0) }
+    if lop == OpKind.Var {
+        let vid: u64 = ExprNode.get(expr_arena, lhs, a)
+        if vid < 32 and var_flt_c[vid] == 0 { return (1, 1, vid, rhs) }
+    } else if lop == OpKind.Mul {
+        let a: u64 = ExprNode.get(expr_arena, lhs, a)
+        let b: u64 = ExprNode.get(expr_arena, lhs, b)
+        if a != 0 and b != 0 {
+            if ExprNode.get(expr_arena, a, op) == OpKind.ConstInt and ExprNode.get(expr_arena, b, op) == OpKind.Var {
+                let k: u64 = ExprNode.get(expr_arena, a, val) & ft_mask(ty)
+                let vid: u64 = ExprNode.get(expr_arena, b, a)
+                if k >= 1 and vid < 32 and var_flt_c[vid] == 0 { return (1, k, vid, rhs) }
+            }
+            if ExprNode.get(expr_arena, b, op) == OpKind.ConstInt and ExprNode.get(expr_arena, a, op) == OpKind.Var {
+                let k: u64 = ExprNode.get(expr_arena, b, val) & ft_mask(ty)
+                let vid: u64 = ExprNode.get(expr_arena, a, a)
+                if k >= 1 and vid < 32 and var_flt_c[vid] == 0 { return (1, k, vid, rhs) }
+            }
+        }
+    } else if lop == OpKind.Shl {
+        let a: u64 = ExprNode.get(expr_arena, lhs, a)
+        let b: u64 = ExprNode.get(expr_arena, lhs, b)
+        if a != 0 and b != 0 and ExprNode.get(expr_arena, a, op) == OpKind.Var and ExprNode.get(expr_arena, b, op) == OpKind.ConstInt {
+            let sh: u64 = ExprNode.get(expr_arena, b, val)
+            let vid: u64 = ExprNode.get(expr_arena, a, a)
+            if sh < w and sh < 63 and vid < 32 and var_flt_c[vid] == 0 { return (1, u64(1) << sh, vid, rhs) }
+        }
+    }
+    (0, 0, 0, 0)
+
+// Substitute 1-equality hypothesis `k * S == P(x) (mod 2^w)` into goal `lhs == rhs`.
+// Enforces exact parity guard `2^ctz(k) | C(x)` on ALL grid points so even-factor
+// cancellation like `2*s == i*(i+1) => s == ...` is SOUNDLY REJECTED!
+fn dc_try_subst_hyp(f: u64, lhs: u64, rhs: u64, ty: u64, k: u64, s_var: u64, p_expr: u64) cap(io) -> u64 =
+    let w: u64 = ft_bits(ty)
+    if k == 0 or w == 0 or w > 64 { return 0 }
+    let tz: u64 = ctz_u64(k)
+    if tz >= w { return 0 }
+    let k_odd: u64 = k >> tz
+    let inv: u64 = hr_odd_inv64(k_odd)
+    if inv == 0 { return 0 }
+    let wmask: u64 = ft_mask(ty)
+    let pmask: u64 = if tz == 0 { 0 } else { (u64(1) << tz) - 1 }
+
+    // Compile goal `G = lhs - rhs` as affine in `s_var` (dc_po_*), then `P(x)` (dc_rhs_*).
+    // Wait: we compile lhs into po, rhs into rhs, then verify P(x) using a separate sub-check!
+    // Simpler: compile `G = sub_node` isn't allocated, so keep `lhs` in po, `rhs` in rhs,
+    // verify `s_var` degree <= 1 in both, and check `(C_l(x)-C_r(x))` and `(R_l(x)-R_r(x))`!
+    // First check `P(x)` doesn't mention `s_var` and shares the <= 3 vars with `lhs` and `rhs`.
+    dc_flags[2] = 1
+    dc_flags[3] = 1
+    dc_subst_expr[0] = 0
+    _ = dc_reset_vars(s_var)
+    if dc_compile_ast(lhs, ty, DC_MODE_MOD2W, 0) == 0 { return 0 }
+    if dc_compile_ast(rhs, ty, DC_MODE_MOD2W, 1) == 0 { return 0 }
+    let l_cnt: u64 = dc_po_cnt[0]
+    let r_cnt: u64 = dc_rhs_cnt[0]
+    let l_ds: u8 = dc_po_ds[l_cnt - 1]
+    let r_ds: u8 = dc_rhs_ds[r_cnt - 1]
+    if l_ds > 1 or r_ds > 1 { return 0 }
+    if l_ds == 0 and r_ds == 0 { return 0 }
+
+    let s0: u64 = if dc_nv[0] >= 1 { dc_deg[0] + 1 } else { 1 }
+    let s1: u64 = if dc_nv[0] >= 2 { dc_deg[1] + 1 } else { 1 }
+    let s2: u64 = if dc_nv[0] >= 3 { dc_deg[2] + 1 } else { 1 }
+    if s0 * s1 * s2 > DC_MAX_GRID { return 0 }
+
+    // Evaluate C(x) = G(x, 1) - G(x, 0) and R(x) = G(x, 0) on the LHS/RHS grid FIRST!
+    let p_idx: u64 = 0
+    let i0: u64 = 0
+    loop {
+        if i0 >= s0 { break }
+        let i1: u64 = 0
+        loop {
+            if i1 >= s1 { break }
+            let i2: u64 = 0
+            loop {
+                if i2 >= s2 { break }
+                let l0: u64.wrap = dc_eval_mod2w_at(0, l_cnt, wmask, i0, i1, i2, 0)
+                let r0: u64.wrap = dc_eval_mod2w_at(1, r_cnt, wmask, i0, i1, i2, 0)
+                let l1: u64.wrap = dc_eval_mod2w_at(0, l_cnt, wmask, i0, i1, i2, 1)
+                let r1: u64.wrap = dc_eval_mod2w_at(1, r_cnt, wmask, i0, i1, i2, 1)
+                let g0: u64.wrap = (l0 - r0) & wmask
+                let g1: u64.wrap = (l1 - r1) & wmask
+                let cx: u64.wrap = (g1 - g0) & wmask
+                // CRITICAL PARITY GUARD: for k = 2^tz * k_odd, substituting k*S = P(x)
+                // into C(x)*S requires 2^tz | C(x) at ALL points x!
+                if tz > 0 and (cx & pmask) != 0 { return 0 }
+                dc_g_c_m[p_idx] = cx
+                dc_g_r_m[p_idx] = g0
+                p_idx = p_idx + 1
+                i2 = i2 + 1
+            }
+            i1 = i1 + 1
+        }
+        i0 = i0 + 1
+    }
+
+    // Now compile P(x) into dc_po_* (preserving dc_vars & dc_deg!) and verify it doesn't use s_var!
+    if dc_compile_ast(p_expr, ty, DC_MODE_MOD2W, 0) == 0 { return 0 }
+    let p_cnt: u64 = dc_po_cnt[0]
+    if dc_po_ds[p_cnt - 1] != 0 { return 0 }
+    // Recompute grid size in case P(x) increased degree or added a variable (up to 3 total)
+    let ns0: u64 = if dc_nv[0] >= 1 { dc_deg[0] + 1 } else { 1 }
+    let ns1: u64 = if dc_nv[0] >= 2 { dc_deg[1] + 1 } else { 1 }
+    let ns2: u64 = if dc_nv[0] >= 3 { dc_deg[2] + 1 } else { 1 }
+    if ns0 * ns1 * ns2 > DC_MAX_GRID { return 0 }
+    if ns0 != s0 or ns1 != s1 or ns2 != s2 {
+        // Recompile lhs/rhs and recompute C(x), R(x) at full grid size `(ns0, ns1, ns2)`!
+        // Save P's AST in dc_po_* by checking P FIRST in a second pass:
+        let _re: u64 = 0
+        if dc_compile_ast(lhs, ty, DC_MODE_MOD2W, 0) == 0 { return 0 }
+        let l_c2: u64 = dc_po_cnt[0]
+        p_idx = 0
+        i0 = 0
+        loop {
+            if i0 >= ns0 { break }
+            let i1: u64 = 0
+            loop {
+                if i1 >= ns1 { break }
+                let i2: u64 = 0
+                loop {
+                    if i2 >= ns2 { break }
+                    let l0: u64.wrap = dc_eval_mod2w_at(0, l_c2, wmask, i0, i1, i2, 0)
+                    let r0: u64.wrap = dc_eval_mod2w_at(1, r_cnt, wmask, i0, i1, i2, 0)
+                    let l1: u64.wrap = dc_eval_mod2w_at(0, l_c2, wmask, i0, i1, i2, 1)
+                    let r1: u64.wrap = dc_eval_mod2w_at(1, r_cnt, wmask, i0, i1, i2, 1)
+                    let g0: u64.wrap = (l0 - r0) & wmask
+                    let g1: u64.wrap = (l1 - r1) & wmask
+                    let cx: u64.wrap = (g1 - g0) & wmask
+                    if tz > 0 and (cx & pmask) != 0 { return 0 }
+                    dc_g_c_m[p_idx] = cx
+                    dc_g_r_m[p_idx] = g0
+                    p_idx = p_idx + 1
+                    i2 = i2 + 1
+                }
+                i1 = i1 + 1
+            }
+            i0 = i0 + 1
+        }
+        if dc_compile_ast(p_expr, ty, DC_MODE_MOD2W, 0) == 0 { return 0 }
+        p_cnt = dc_po_cnt[0]
+    }
+
+    // Verify `((C(x) >> tz) * inv * P(x) + R(x)) & wmask == 0` at every grid point!
+    p_idx = 0
+    i0 = 0
+    loop {
+        if i0 >= ns0 { break }
+        let i1: u64 = 0
+        loop {
+            if i1 >= ns1 { break }
+            let i2: u64 = 0
+            loop {
+                if i2 >= ns2 { break }
+                let px: u64.wrap = dc_eval_mod2w_at(0, p_cnt, wmask, i0, i1, i2, 0)
+                let cx_div: u64.wrap = dc_g_c_m[p_idx] >> tz
+                let term: u64.wrap = (cx_div * inv) * px
+                let val: u64.wrap = (term + dc_g_r_m[p_idx]) & wmask
+                if val != 0 { return 0 }
+                p_idx = p_idx + 1
+                i2 = i2 + 1
+            }
+            i1 = i1 + 1
+        }
+        i0 = i0 + 1
+    }
+    1
+
+// Hook A in `abs_check_pred_nosplit_impl`: decides `Eq`/`Ne` via direct polynomial
+// identity check OR 1-equality hypothesis substitution `k * S == P(x)`.
+fn dc_poly_eq_pred(f: u64, opk: u64, ty: u64, pa: u64, pb: u64) cap(io) -> u64 =
+    if dc_busy[0] != 0 or (opk != OpKind.Eq and opk != OpKind.Ne) or ft_flt(ty) != 0 or pa == 0 or pb == 0 { return 0 }
+    dc_busy[0] = 1
+    let r: u64 = dc_poly_eq_check_inner(f, pa, pb, ty, 1, 1)
+    if r == 1 { dc_busy[0] = 0; return if opk == OpKind.Eq { 1 } else { 2 } }
+    if r == 2 { dc_busy[0] = 0; return if opk == OpKind.Eq { 2 } else { 1 } }
+
+    // Try 1-equality hypothesis substitution from `asm_atom_nd` and `env_dec_nd`!
+    let na: u64 = if qm[20] <= 64 { qm[20] } else { 64 }
+    let dc: u64 = if f < 64 { (if env_dec_cnt[f] <= 32 { env_dec_cnt[f] } else { 32 }) } else { 0 }
+    let i: u64 = 0
+    loop {
+        if i >= na + dc { break }
+        let hnd: u64 = 0
+        let hv: u8 = 0
+        if i < na {
+            hnd = asm_atom_nd[i]; hv = asm_atom_val[i]
+        } else {
+            let di: u64 = i - na
+            hnd = env_dec_nd[f * 32 + di]; hv = env_dec_val[f * 32 + di]
+        }
+        if hnd != 0 {
+            let hop: u64 = ExprNode.get(expr_arena, hnd, op)
+            let hty: u64 = ExprNode.get(expr_arena, hnd, ty)
+            if ((hop == OpKind.Eq and hv == 1) or (hop == OpKind.Ne and hv == 0)) and hty == ty {
+                let ha: u64 = ExprNode.get(expr_arena, hnd, a)
+                let hb: u64 = ExprNode.get(expr_arena, hnd, b)
+                let (m1: u64, k1: u64, s1: u64, p1: u64) = dc_match_scaled_var(ha, hb, ty)
+                if m1 == 1 {
+                    if dc_try_subst_hyp(f, pa, pb, ty, k1, s1, p1) == 1 {
+                        dc_busy[0] = 0
+                        return if opk == OpKind.Eq { 1 } else { 2 }
+                    }
+                    if k1 == 1 and p1 != 0 {
+                        dc_subst_expr[0] = p1
+                        dc_subst_var[0] = s1
+                        let r1z: u64 = dc_poly_eq_check_inner_keep_subst(f, pa, pb, ty, 1, 1, s1, p1)
+                        dc_subst_expr[0] = 0
+                        if r1z == 1 { dc_busy[0] = 0; return if opk == OpKind.Eq { 1 } else { 2 } }
+                    }
+                }
+                let (m2: u64, k2: u64, s2: u64, p2: u64) = dc_match_scaled_var(hb, ha, ty)
+                if m2 == 1 {
+                    if dc_try_subst_hyp(f, pa, pb, ty, k2, s2, p2) == 1 {
+                        dc_busy[0] = 0
+                        return if opk == OpKind.Eq { 1 } else { 2 }
+                    }
+                    if k2 == 1 and p2 != 0 {
+                        dc_subst_expr[0] = p2
+                        dc_subst_var[0] = s2
+                        let r2z: u64 = dc_poly_eq_check_inner_keep_subst(f, pa, pb, ty, 1, 1, s2, p2)
+                        dc_subst_expr[0] = 0
+                        if r2z == 1 { dc_busy[0] = 0; return if opk == OpKind.Eq { 1 } else { 2 } }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    dc_busy[0] = 0
+    0
+
+// ---------------------------------------------------------------------------
+// 7. DMVT Comparison & Range Hooks (Hooks B, C, and C2)
+// ---------------------------------------------------------------------------
+
+// Query DBM/box relation between two variables `(vx, vy)` on frame `f`:
+//   returns 1 if vx < vy, 2 if vx <= vy, 3 if vx > vy, 4 if vx >= vy, 0 if unknown.
+fn dc_var_rel(f: u64, vx: u64, vy: u64) cap(io) -> u64 =
+    if f >= 64 or vx >= 32 or vy >= 32 { return 0 }
+    if vx == vy { return 2 }
+    let (okx: u64, xlo: i64, xhi: i64) = dc_get_var_i64_bounds(f, vx)
+    let (oky: u64, ylo: i64, yhi: i64) = dc_get_var_i64_bounds(f, vy)
+    if okx == 1 and oky == 1 {
+        if xhi < ylo { return 1 }
+        if yhi < xlo { return 3 }
+    }
+    if var_sig_c[vx] == var_sig_c[vy] {
+        let dxy: u64 = f * 1024 + vx * 32 + vy
+        if dbm_has[dxy] == 1 {
+            if dbm_c[dxy] < 0 { return 1 }
+            if dbm_c[dxy] == 0 { return 2 }
+        }
+        let dyx: u64 = f * 1024 + vy * 32 + vx
+        if dbm_has[dyx] == 1 {
+            if dbm_c[dyx] < 0 { return 3 }
+            if dbm_c[dyx] == 0 { return 4 }
+        }
+    }
+    if okx == 1 and oky == 1 {
+        if xhi <= ylo { return 2 }
+        if yhi <= xlo { return 4 }
+    }
+    0
+
+// Check whether univariate `P(x)` op `P(y)` holds via exact shifted Newton DMVT,
+// OR `Q(x) - P(x)` op `0` holds via exact DMVT range `[mn, mx]`!
+fn dc_dmvt_cmp(f: u64, opk: u64, ty: u64, pa: u64, pb: u64) cap(io) -> u64 =
+    if dc_busy[0] != 0 or f >= 64 or ft_flt(ty) != 0 or pa == 0 or pb == 0 { return 0 }
+    if opk < OpKind.Eq or opk > OpKind.Ge { return 0 }
+    dc_busy[0] = 1
+    let ans: u64 = 0
+    dc_flags[2] = 1
+    dc_flags[3] = 1
+
+    // Case 1: Both `pa` and `pb` are univariate over the SAME variable `vx` -> evaluate `R(x) = pa(x) - pb(x)`!
+    _ = dc_reset_vars(999)
+    let ok_a: u64 = dc_compile_ast(pa, ty, DC_MODE_Z, 0)
+    let nv_a: u64 = dc_nv[0]
+    if ok_a == 1 and nv_a <= 1 {
+        let p_cnt: u64 = dc_po_cnt[0]
+        let ok_b: u64 = dc_compile_ast(pb, ty, DC_MODE_Z, 1)
+        if ok_b == 1 and dc_nv[0] <= 1 {
+            let r_cnt: u64 = dc_rhs_cnt[0]
+            if dc_subtree_wrap_safe_z(f, 0, p_cnt) == 1 and dc_subtree_wrap_safe_z(f, 1, r_cnt) == 1
+               and dc_verify_all_divs_exact(0, p_cnt, 4, 1, 1) == 1
+               and dc_verify_all_divs_exact(1, r_cnt, 4, 1, 1) == 1 {
+                let ok_b_grid: u64 = 1
+                let t: u64 = 0
+                loop {
+                    if t >= 4 { break }
+                    let (o1: u64, n1: u64, h1: u64, l1: u64) = dc_eval_z_at(0, p_cnt, i64(t), 0, 0)
+                    let d1: u64 = dc_z_den[p_cnt - 1]
+                    let (o2: u64, n2: u64, h2: u64, l2: u64) = dc_eval_z_at(1, r_cnt, i64(t), 0, 0)
+                    let d2: u64 = dc_z_den[r_cnt - 1]
+                    if o1 == 0 or o2 == 0 or d1 != 1 or d2 != 1 { ok_b_grid = 0; break }
+                    let (os: u64, dn: u64, dh: u64, dl: u64) = dc_s128_sub(n1, h1, l1, n2, h2, l2)
+                    if os == 0 { ok_b_grid = 0; break }
+                    dc_nw_n[t] = u8(dn); dc_nw_h[t] = dh; dc_nw_l[t] = dl
+                    t = t + 1
+                }
+                if ok_b_grid == 1 {
+                    let k: u64 = 1
+                    let ok_fd: u64 = 1
+                    loop {
+                        if k >= 4 or ok_fd == 0 { break }
+                        let j: u64 = 4
+                        loop {
+                            if j <= k { break }
+                            j = j - 1
+                            let (od: u64, dn: u64, dh: u64, dl: u64) = dc_s128_sub(
+                                u64(dc_nw_n[j]), dc_nw_h[j], dc_nw_l[j],
+                                u64(dc_nw_n[j - 1]), dc_nw_h[j - 1], dc_nw_l[j - 1]
+                            )
+                            if od == 0 { ok_fd = 0; break }
+                            dc_nw_n[j] = u8(dn); dc_nw_h[j] = dh; dc_nw_l[j] = dl
+                        }
+                        k = k + 1
+                    }
+                    if ok_fd == 1 {
+                        let lo_v: i64 = 0; let hi_v: i64 = 0; let ok_bv: u64 = 1
+                        if dc_nv[0] == 1 {
+                            let (obv: u64, lv: i64, hv: i64) = dc_get_var_i64_bounds(f, dc_vars[0])
+                            ok_bv = obv; lo_v = lv; hi_v = hv
+                        }
+                        if ok_bv == 1 {
+                            let (okr: u64, mn: i64, mx: i64) = dc_dmvt_eval_z_range(lo_v, hi_v)
+                            if okr == 1 {
+                                if opk == OpKind.Le { if mx <= 0 { ans = 1 } else if mn > 0 { ans = 2 } }
+                                else if opk == OpKind.Lt { if mx < 0 { ans = 1 } else if mn >= 0 { ans = 2 } }
+                                else if opk == OpKind.Ge { if mn >= 0 { ans = 1 } else if mx < 0 { ans = 2 } }
+                                else if opk == OpKind.Gt { if mn > 0 { ans = 1 } else if mx <= 0 { ans = 2 } }
+                                else if opk == OpKind.Eq { if mn == 0 and mx == 0 { ans = 1 } else if mn > 0 or mx < 0 { ans = 2 } }
+                                else if opk == OpKind.Ne { if mn > 0 or mx < 0 { ans = 1 } else if mn == 0 and mx == 0 { ans = 2 } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 2: `P(vx) op P(vy)` with two distinct variables `(vx, vy)` sharing the same polynomial `P`!
+    if ans == 0 and ok_a == 1 and nv_a == 1 {
+        let vx: u64 = dc_vars[0]
+        let p_cnt: u64 = dc_po_cnt[0]
+        if dc_subtree_wrap_safe_z(f, 0, p_cnt) == 1 and dc_build_univar_newton(0, p_cnt) == 1 {
+            let si: u64 = 0
+            loop { if si >= 4 { break }; dc_px_n[si] = dc_nw_n[si]; dc_px_h[si] = dc_nw_h[si]; dc_px_l[si] = dc_nw_l[si]; si = si + 1 }
+            _ = dc_reset_vars(999)
+            if dc_compile_ast(pb, ty, DC_MODE_Z, 1) == 1 and dc_nv[0] == 1 {
+                let vy: u64 = dc_vars[0]
+                let r_cnt: u64 = dc_rhs_cnt[0]
+                if vx != vy and dc_subtree_wrap_safe_z(f, 1, r_cnt) == 1 and dc_build_univar_newton(1, r_cnt) == 1 {
+                    let same_p: u64 = 1
+                    si = 0
+                    loop {
+                        if si >= 4 { break }
+                        if dc_s128_cmp(u64(dc_px_n[si]), dc_px_h[si], dc_px_l[si], u64(dc_nw_n[si]), dc_nw_h[si], dc_nw_l[si]) != 0 {
+                            same_p = 0; break
+                        }
+                        si = si + 1
+                    }
+                    if same_p == 1 {
+                        let (okx: u64, xlo: i64, xhi: i64) = dc_get_var_i64_bounds(f, vx)
+                        let (oky: u64, ylo: i64, yhi: i64) = dc_get_var_i64_bounds(f, vy)
+                        let rel: u64 = dc_var_rel(f, vx, vy)
+                        if okx == 1 and oky == 1 and rel != 0 {
+                            let ulo: i64 = if xlo <= ylo { xlo } else { ylo }
+                            let uhi: i64 = if xhi >= yhi { xhi } else { yhi }
+                            let mono: u64 = dc_dmvt_sign_on_interval(ulo, uhi)
+                            if mono == 1 or mono == 2 {
+                                if rel == 1 {
+                                    if opk == OpKind.Le { ans = 1 }
+                                    else if opk == OpKind.Gt { ans = 2 }
+                                    else if mono == 2 {
+                                        if opk == OpKind.Lt or opk == OpKind.Ne { ans = 1 }
+                                        else if opk == OpKind.Ge or opk == OpKind.Eq { ans = 2 }
+                                    }
+                                } else if rel == 2 {
+                                    if opk == OpKind.Le { ans = 1 }
+                                    else if opk == OpKind.Gt { ans = 2 }
+                                } else if rel == 3 {
+                                    if opk == OpKind.Ge { ans = 1 }
+                                    else if opk == OpKind.Lt { ans = 2 }
+                                    else if mono == 2 {
+                                        if opk == OpKind.Gt or opk == OpKind.Ne { ans = 1 }
+                                        else if opk == OpKind.Le or opk == OpKind.Eq { ans = 2 }
+                                    }
+                                } else if rel == 4 {
+                                    if opk == OpKind.Ge { ans = 1 }
+                                    else if opk == OpKind.Lt { ans = 2 }
+                                }
+                            } else if mono == 3 or mono == 4 {
+                                if rel == 1 {
+                                    if opk == OpKind.Ge { ans = 1 }
+                                    else if opk == OpKind.Lt { ans = 2 }
+                                    else if mono == 4 {
+                                        if opk == OpKind.Gt or opk == OpKind.Ne { ans = 1 }
+                                        else if opk == OpKind.Le or opk == OpKind.Eq { ans = 2 }
+                                    }
+                                } else if rel == 2 {
+                                    if opk == OpKind.Ge { ans = 1 }
+                                    else if opk == OpKind.Lt { ans = 2 }
+                                } else if rel == 3 {
+                                    if opk == OpKind.Le { ans = 1 }
+                                    else if opk == OpKind.Gt { ans = 2 }
+                                    else if mono == 4 {
+                                        if opk == OpKind.Lt or opk == OpKind.Ne { ans = 1 }
+                                        else if opk == OpKind.Ge or opk == OpKind.Eq { ans = 2 }
+                                    }
+                                } else if rel == 4 {
+                                    if opk == OpKind.Le { ans = 1 }
+                                    else if opk == OpKind.Gt { ans = 2 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dc_busy[0] = 0
+    ans
+
+// Hook C in `abs_eval_expr_impl`: tighten univariate polynomial `[lo, hi]` right before KB meet.
+// Returns `(ok, lo, hi)` in the target type's representation (`u64`).
+fn dc_eval_poly_range(f: u64, nd: u64, ty: u64) cap(io) -> (u64, u64, u64) =
+    if dc_busy[0] != 0 or f >= 64 or nd == 0 or ft_flt(ty) != 0 { return (0, 0, 0) }
+    dc_busy[0] = 1
+    let saved_l1: u64 = sp_out[1]
+    let saved_s8: u64 = sp_out[8]
+    let saved_s9: u64 = sp_out[9]
+    sp_out[1] = 1
+    dc_flags[2] = 1
+    dc_flags[3] = 1
+    let ok_res: u64 = 0
+    let out_lo: u64 = 0
+    let out_hi: u64 = 0
+    _ = dc_reset_vars(999)
+    if dc_compile_ast(nd, ty, DC_MODE_Z, 0) == 1 and dc_nv[0] == 1 {
+        let p_cnt: u64 = dc_po_cnt[0]
+        let (okb: u64, lo_v: i64, hi_v: i64) = dc_get_var_i64_bounds(f, dc_vars[0])
+        if okb == 1 and dc_subtree_wrap_safe_z(f, 0, p_cnt) == 1 and dc_build_univar_newton(0, p_cnt) == 1 {
+            let (okr: u64, mn: i64, mx: i64) = dc_dmvt_eval_z_range(lo_v, hi_v)
+            if okr == 1 {
+                if ft_sig(ty) == 1 {
+                    if mn >= ft_smin(ty) and mx <= ft_smax(ty) {
+                        ok_res = 1; out_lo = u64(mn); out_hi = u64(mx)
+                    }
+                } else {
+                    if mn >= 0 and u64(mx) <= ft_max(ty) {
+                        ok_res = 1; out_lo = u64(mn); out_hi = u64(mx)
+                    }
+                }
+            }
+        }
+    }
+    sp_out[8] = saved_s8
+    sp_out[9] = saved_s9
+    sp_out[1] = saved_l1
+    dc_busy[0] = 0
+    (ok_res, out_lo, out_hi)
+
+// Hook C2 in `abs_eval_expr_impl`: prove unsigned `Checked` `Sub(ae, be)` cannot underflow (`ae - be >= 0`).
+fn dc_eval_poly_nonneg_sub(f: u64, ae: u64, be: u64, ty: u64) cap(io) -> u64 =
+    if dc_busy[0] != 0 or f >= 64 or ft_flt(ty) != 0 or ft_sig(ty) != 0 or ae == 0 or be == 0 { return 0 }
+    let saved_l1: u64 = sp_out[1]
+    let saved_s8: u64 = sp_out[8]
+    let saved_s9: u64 = sp_out[9]
+    sp_out[1] = 1
+    let r: u64 = dc_dmvt_cmp(f, OpKind.Ge, ty, ae, be)
+    sp_out[8] = saved_s8
+    sp_out[9] = saved_s9
+    sp_out[1] = saved_l1
+    if r == 1 { 1 } else { 0 }

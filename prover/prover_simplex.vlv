@@ -1,0 +1,660 @@
+// ===========================================================================
+// Velvet Prover (Wave 35A): Exact Bounded-Variable Dual Simplex +
+// Zero-Trust Signed 128-bit Farkas Certificate Verifier
+// (`prover/prover_simplex.vlv`) — 100% Pure Velvet, Zero Syscalls!
+// ===========================================================================
+// Static `.bss` arrays only (~52 KiB total); compiles cleanly to native
+// `prove-cli`, `velvet-verify`, and Wasm `prove_cli.wasm`.
+// Reuses:
+//   - `i64_add_exact`, `i64_sub_exact` from `prover_types.vlv`
+//   - `hw_i64_mul_exact` from `prover_u128_howell.vlv`
+//   - `dom_gcd_u64` from `prover_domain.vlv`
+//   - builtin `imul_hi_i64`
+// ===========================================================================
+
+const SPX_MAX_R: u64 = 32
+const SPX_MAX_V: u64 = 32
+const SPX_MAX_C: u64 = 64
+const SPX_STRIDE: u64 = 64
+const SPX_MAX_PIVOTS: u64 = 256
+const SPX_BOUND_LIM: u64 = 1000000000000000
+const SPX_I64_MIN: i64 = -9223372036854775808
+
+// Raw integer input problem: sum_j spx_a[i*32 + j] * x_j <= spx_b[i]
+state spx_a:        [i64; 1024]  // 32 * 32
+state spx_b:        [i64; 32]
+state spx_lo:       [i64; 32]
+state spx_hi:       [i64; 32]
+state spx_has_ub:   [u8; 32]
+
+// Tableau state (32 rows x 64 cols = 2048 rationals in .bss)
+state spx_tn:       [i64; 2048]
+state spx_td:       [i64; 2048]
+state spx_rhsn:     [i64; 32]
+state spx_rhsd:     [i64; 32]
+state spx_basis:    [u8; 32]
+state spx_at_ub:    [u8; 64]
+state spx_col_ub:   [u8; 64]
+state spx_u:        [i64; 64]
+
+// Scratch & Farkas certificate buffers
+state spx_rat_ovf:  [u64; 1]
+state spx_lam_n:    [i64; 32]
+state spx_lam_d:    [i64; 32]
+state spx_mu:       [i64; 32]
+state spx_xb_n:     [i64; 32]
+state spx_xb_d:     [i64; 32]
+state spx_piv_n:    [i64; 64]
+state spx_piv_d:    [i64; 64]
+state spx_stats:    [u64; 2]     // [0]=farkas_proved, [1]=farkas_rejected
+state spx_goal:     [i64; 33]    // clean Howell-reduced goal snapshot for lin_check_le_raw
+state spx_act_map:  [u8; 32]     // 0=inactive, else compacted index + 1
+state spx_act_var:  [u8; 32]     // compacted index -> original var slot
+state spx_raw_rows: [i64; 1056]  // 32 * 33: row i coefs [0..31], rhs b_i at [32]
+state spx_busy:     [u64; 1]
+
+// ---------------------------------------------------------------------------
+// 1. Exact Signed 128-bit Arithmetic (lo: u64, hi: i64)
+// ---------------------------------------------------------------------------
+
+fn spx_i128_add_exact(alo: u64, ahi: i64, blo: u64, bhi: i64) cap(io) -> (u64, i64, u64) =
+    let slo: u64.wrap = alo + blo
+    let carry: i64 = if slo < alo { 1 } else { 0 }
+    let (h1: i64, o1: u64) = i64_add_exact(ahi, bhi)
+    if o1 == 0 { return (0, 0, 0) }
+    let (h2: i64, o2: u64) = i64_add_exact(h1, carry)
+    if o2 == 0 { return (0, 0, 0) }
+    return (slo, h2, 1)
+
+fn spx_i128_mul_i64(a: i64, b: i64) cap(io) -> (u64, i64) =
+    let lo: u64.wrap = u64(a) * u64(b)
+    let hi: i64 = imul_hi_i64(a, b)
+    return (lo, hi)
+
+fn spx_i128_gt(alo: u64, ahi: i64, blo: u64, bhi: i64) cap(io) -> u64 =
+    if ahi > bhi { 1 }
+    else if ahi < bhi { 0 }
+    else if alo > blo { 1 }
+    else { 0 }
+
+// ---------------------------------------------------------------------------
+// 2. Exact Reduced Rational Arithmetic (i64/i64, den > 0, fail-closed!)
+// ---------------------------------------------------------------------------
+
+fn spx_i64_abs_u64(x: i64) cap(io) -> u64 =
+    if x >= 0 { u64(x) }
+    else {
+        let z: u64.wrap = 0
+        z - u64(x)
+    }
+
+fn spx_i64_neg_exact(x: i64) cap(io) -> (i64, u64) =
+    if x == SPX_I64_MIN { return (0, 0) }
+    return (0 - x, 1)
+
+fn spx_rat_norm(n0: i64, d0: i64) cap(io) -> (i64, i64) =
+    if d0 == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+    if n0 == 0 { return (0, 1) }
+    let n: i64 = n0
+    let d: i64 = d0
+    if d < 0 {
+        let (nn: i64, on: u64) = spx_i64_neg_exact(n)
+        let (nd: i64, od: u64) = spx_i64_neg_exact(d)
+        if on == 0 or od == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+        n = nn; d = nd
+    }
+    if d == 1 { return (n, 1) }
+    let g: u64 = dom_gcd_u64(spx_i64_abs_u64(n), u64(d))
+    if g <= 1 { return (n, d) }
+    let gi: i64 = i64(g)
+    return (n / gi, d / gi)
+
+fn spx_rat_add(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64) =
+    if d1 <= 0 or d2 <= 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+    if n1 == 0 { return (n2, d2) }
+    if n2 == 0 { return (n1, d1) }
+    if d1 == d2 {
+        let (sn: i64, os: u64) = i64_add_exact(n1, n2)
+        if os == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+        return spx_rat_norm(sn, d1)
+    }
+    let g: u64 = dom_gcd_u64(u64(d1), u64(d2))
+    let gi: i64 = i64(g)
+    let f1: i64 = d2 / gi
+    let f2: i64 = d1 / gi
+    let (p1: i64, o1: u64) = hw_i64_mul_exact(n1, f1)
+    let (p2: i64, o2: u64) = hw_i64_mul_exact(n2, f2)
+    if o1 == 0 or o2 == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+    let (sn: i64, o3: u64) = i64_add_exact(p1, p2)
+    let (nd: i64, o4: u64) = hw_i64_mul_exact(d1, f1)
+    if o3 == 0 or o4 == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+    spx_rat_norm(sn, nd)
+
+fn spx_rat_sub(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64) =
+    let (nn2: i64, on: u64) = spx_i64_neg_exact(n2)
+    if on == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+    spx_rat_add(n1, d1, nn2, d2)
+
+fn spx_rat_mul(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64) =
+    if d1 <= 0 or d2 <= 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+    if n1 == 0 or n2 == 0 { return (0, 1) }
+    let g1: u64 = dom_gcd_u64(spx_i64_abs_u64(n1), u64(d2))
+    let g2: u64 = dom_gcd_u64(spx_i64_abs_u64(n2), u64(d1))
+    let a: i64 = if g1 > 1 { n1 / i64(g1) } else { n1 }
+    let b: i64 = if g1 > 1 { d2 / i64(g1) } else { d2 }
+    let c: i64 = if g2 > 1 { n2 / i64(g2) } else { n2 }
+    let d: i64 = if g2 > 1 { d1 / i64(g2) } else { d1 }
+    let (rn: i64, on: u64) = hw_i64_mul_exact(a, c)
+    let (rd: i64, od: u64) = hw_i64_mul_exact(d, b)
+    if on == 0 or od == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+    return (rn, rd)
+
+fn spx_rat_div(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64) =
+    if d1 <= 0 or d2 <= 0 or n2 == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+    if n1 == 0 { return (0, 1) }
+    if n2 < 0 {
+        let (nn: i64, o1: u64) = spx_i64_neg_exact(n2)
+        if o1 == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+        let (rn: i64, rd: i64) = spx_rat_mul(n1, d1, d2, nn)
+        let (nrn: i64, on: u64) = spx_i64_neg_exact(rn)
+        if on == 0 { spx_rat_ovf[0] = 1; return (0, 1) }
+        return (nrn, rd)
+    }
+    spx_rat_mul(n1, d1, d2, n2)
+
+// Requires d1 > 0 and d2 > 0 (maintained by spx_rat_norm).
+fn spx_rat_gt(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> u64 =
+    let (l_lo: u64, l_hi: i64) = spx_i128_mul_i64(n1, d2)
+    let (r_lo: u64, r_hi: i64) = spx_i128_mul_i64(n2, d1)
+    spx_i128_gt(l_lo, l_hi, r_lo, r_hi)
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trust 128-bit Farkas Certificate Verifier (TCB!)
+//    Independently verifies:
+//      - nr in 1..=32, nv <= 32
+//      - forall i < nr: mu[i] >= 0, exists i: mu[i] > 0
+//      - forall j < nv: if has_ub[j] == 1 then lo[j] <= hi[j]
+//      - min_{x in box} sum_j (sum_i mu[i] * a[i,j]) * x_j > sum_i mu[i] * b[i]
+//        in exact signed 128-bit arithmetic (fail closed on any overflow).
+// ---------------------------------------------------------------------------
+
+fn tcb_verify_farkas_i128(nv: u64, nr: u64) cap(io) -> u64 =
+    if nr == 0 or nr > SPX_MAX_R or nv > SPX_MAX_V { return 0 }
+    let any_pos: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= nr { break }
+        if spx_mu[i] < 0 { spx_stats[1] = spx_stats[1] + 1; return 0 }
+        if spx_mu[i] > 0 { any_pos = 1 }
+        i = i + 1
+    }
+    if any_pos == 0 { spx_stats[1] = spx_stats[1] + 1; return 0 }
+
+    let j: u64 = 0
+    loop {
+        if j >= nv { break }
+        if spx_has_ub[j] == 1 and spx_lo[j] > spx_hi[j] {
+            spx_stats[1] = spx_stats[1] + 1
+            return 0
+        }
+        j = j + 1
+    }
+
+    let rhs_lo: u64 = 0
+    let rhs_hi: i64 = 0
+    i = 0
+    loop {
+        if i >= nr { break }
+        if spx_mu[i] > 0 {
+            let (plo: u64, phi: i64) = spx_i128_mul_i64(spx_mu[i], spx_b[i])
+            let (nlo: u64, nhi: i64, ok: u64) = spx_i128_add_exact(rhs_lo, rhs_hi, plo, phi)
+            if ok == 0 { spx_stats[1] = spx_stats[1] + 1; return 0 }
+            rhs_lo = nlo; rhs_hi = nhi
+        }
+        i = i + 1
+    }
+
+    let lhs_lo: u64 = 0
+    let lhs_hi: i64 = 0
+    j = 0
+    loop {
+        if j >= nv { break }
+        let cj: i64 = 0
+        i = 0
+        loop {
+            if i >= nr { break }
+            let m: i64 = spx_mu[i]
+            if m > 0 {
+                let aij: i64 = spx_a[i * 32 + j]
+                if aij != 0 {
+                    let (pr: i64, op: u64) = hw_i64_mul_exact(m, aij)
+                    if op == 0 { spx_stats[1] = spx_stats[1] + 1; return 0 }
+                    let (sm: i64, os: u64) = i64_add_exact(cj, pr)
+                    if os == 0 { spx_stats[1] = spx_stats[1] + 1; return 0 }
+                    cj = sm
+                }
+            }
+            i = i + 1
+        }
+        if cj > 0 {
+            let (plo: u64, phi: i64) = spx_i128_mul_i64(cj, spx_lo[j])
+            let (nlo: u64, nhi: i64, ok: u64) = spx_i128_add_exact(lhs_lo, lhs_hi, plo, phi)
+            if ok == 0 { spx_stats[1] = spx_stats[1] + 1; return 0 }
+            lhs_lo = nlo; lhs_hi = nhi
+        } else if cj < 0 {
+            if spx_has_ub[j] == 0 {
+                spx_stats[1] = spx_stats[1] + 1
+                return 0
+            }
+            let (plo: u64, phi: i64) = spx_i128_mul_i64(cj, spx_hi[j])
+            let (nlo: u64, nhi: i64, ok: u64) = spx_i128_add_exact(lhs_lo, lhs_hi, plo, phi)
+            if ok == 0 { spx_stats[1] = spx_stats[1] + 1; return 0 }
+            lhs_lo = nlo; lhs_hi = nhi
+        }
+        j = j + 1
+    }
+
+    if spx_i128_gt(lhs_lo, lhs_hi, rhs_lo, rhs_hi) == 1 {
+        spx_stats[0] = spx_stats[0] + 1
+        return 1
+    }
+    spx_stats[1] = spx_stats[1] + 1
+    0
+
+fn spx_extract_and_verify_farkas(nv: u64, nr: u64, row: u64, dir: i64) cap(io) -> u64 =
+    let lcm_d: i64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= nr { break }
+        let idx: u64 = row * SPX_STRIDE + (nv + i)
+        let ln: i64 = spx_tn[idx]
+        let ld: i64 = spx_td[idx]
+        if ld <= 0 { return 0 }
+        if dir < 0 {
+            let (nn: i64, on: u64) = spx_i64_neg_exact(ln)
+            if on == 0 { return 0 }
+            ln = nn
+        }
+        if ln < 0 { return 0 }
+        spx_lam_n[i] = ln
+        spx_lam_d[i] = ld
+        if ln > 0 {
+            let g: u64 = dom_gcd_u64(u64(lcm_d), u64(ld))
+            let f: i64 = ld / i64(g)
+            let (nl: i64, ol: u64) = hw_i64_mul_exact(lcm_d, f)
+            if ol == 0 { return 0 }
+            lcm_d = nl
+        }
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= nr { break }
+        let ln: i64 = spx_lam_n[i]
+        if ln == 0 {
+            spx_mu[i] = 0
+        } else {
+            let mult: i64 = lcm_d / spx_lam_d[i]
+            let (mi: i64, om: u64) = hw_i64_mul_exact(ln, mult)
+            if om == 0 { return 0 }
+            spx_mu[i] = mi
+        }
+        i = i + 1
+    }
+    tcb_verify_farkas_i128(nv, nr)
+
+// ---------------------------------------------------------------------------
+// 4. Dual Bounded-Variable Tableau Simplex Core (No Artificial Column!)
+// ---------------------------------------------------------------------------
+
+fn spx_pivot(nr: u64, nc: u64, pr: u64, pc: u64) cap(io) -> u64 =
+    let pbase: u64 = pr * SPX_STRIDE
+    let pn: i64 = spx_tn[pbase + pc]
+    let pd: i64 = spx_td[pbase + pc]
+    if pn == 0 or pd <= 0 { spx_rat_ovf[0] = 1; return 0 }
+
+    let j: u64 = 0
+    loop {
+        if j >= nc { break }
+        let (nn: i64, nd: i64) = spx_rat_div(spx_tn[pbase + j], spx_td[pbase + j], pn, pd)
+        if spx_rat_ovf[0] != 0 { return 0 }
+        spx_tn[pbase + j] = nn
+        spx_td[pbase + j] = nd
+        spx_piv_n[j] = nn
+        spx_piv_d[j] = nd
+        j = j + 1
+    }
+    let (prn: i64, prd: i64) = spx_rat_div(spx_rhsn[pr], spx_rhsd[pr], pn, pd)
+    if spx_rat_ovf[0] != 0 { return 0 }
+    spx_rhsn[pr] = prn
+    spx_rhsd[pr] = prd
+
+    let r: u64 = 0
+    loop {
+        if r >= nr { break }
+        if r != pr {
+            let rbase: u64 = r * SPX_STRIDE
+            let fn0: i64 = spx_tn[rbase + pc]
+            let fd0: i64 = spx_td[rbase + pc]
+            if fn0 != 0 {
+                j = 0
+                loop {
+                    if j >= nc { break }
+                    if j == pc {
+                        spx_tn[rbase + j] = 0
+                        spx_td[rbase + j] = 1
+                    } else if spx_piv_n[j] != 0 {
+                        let (mn: i64, md: i64) = spx_rat_mul(fn0, fd0, spx_piv_n[j], spx_piv_d[j])
+                        let (rn: i64, rd: i64) = spx_rat_sub(spx_tn[rbase + j], spx_td[rbase + j], mn, md)
+                        if spx_rat_ovf[0] != 0 { return 0 }
+                        spx_tn[rbase + j] = rn
+                        spx_td[rbase + j] = rd
+                    }
+                    j = j + 1
+                }
+                let (rmn: i64, rmd: i64) = spx_rat_mul(fn0, fd0, prn, prd)
+                let (rrn: i64, rrd: i64) = spx_rat_sub(spx_rhsn[r], spx_rhsd[r], rmn, rmd)
+                if spx_rat_ovf[0] != 0 { return 0 }
+                spx_rhsn[r] = rrn
+                spx_rhsd[r] = rrd
+            }
+        }
+        r = r + 1
+    }
+
+    spx_at_ub[pc] = 0
+    spx_basis[pr] = u8(pc)
+    1
+
+// Returns 1 iff certified UNSAT (solely via `tcb_verify_farkas_i128` == 1), else 0.
+fn spx_solve_unsat(nv: u64, nr: u64) cap(io) -> u64 =
+    if nr == 0 or nr > SPX_MAX_R or nv > SPX_MAX_V { return 0 }
+    let nc: u64 = nv + nr
+    if nc > SPX_MAX_C { return 0 }
+    spx_rat_ovf[0] = 0
+
+    let j: u64 = 0
+    loop {
+        if j >= nv { break }
+        spx_at_ub[j] = 0
+        spx_col_ub[j] = spx_has_ub[j]
+        if spx_has_ub[j] == 1 {
+            let (ub: i64, o_ub: u64) = i64_sub_exact(spx_hi[j], spx_lo[j])
+            if o_ub == 0 or ub < 0 { return 0 }
+            spx_u[j] = ub
+        } else {
+            spx_u[j] = 0
+        }
+        j = j + 1
+    }
+    loop {
+        if j >= nc { break }
+        spx_at_ub[j] = 0
+        spx_col_ub[j] = 0
+        spx_u[j] = 0
+        j = j + 1
+    }
+
+    let r: u64 = 0
+    loop {
+        if r >= nr { break }
+        let rbase: u64 = r * SPX_STRIDE
+        let rhs: i64 = spx_b[r]
+        j = 0
+        loop {
+            if j >= nv { break }
+            let aij: i64 = spx_a[r * 32 + j]
+            spx_tn[rbase + j] = aij
+            spx_td[rbase + j] = 1
+            if aij != 0 {
+                let (pr: i64, op: u64) = hw_i64_mul_exact(aij, spx_lo[j])
+                if op == 0 { return 0 }
+                let (nrhs: i64, os: u64) = i64_sub_exact(rhs, pr)
+                if os == 0 { return 0 }
+                rhs = nrhs
+            }
+            j = j + 1
+        }
+        loop {
+            if j >= nc { break }
+            spx_tn[rbase + j] = if j == nv + r { 1 } else { 0 }
+            spx_td[rbase + j] = 1
+            j = j + 1
+        }
+        spx_rhsn[r] = rhs
+        spx_rhsd[r] = 1
+        spx_basis[r] = u8(nv + r)
+        r = r + 1
+    }
+
+    let iter: u64 = 0
+    loop {
+        if iter >= SPX_MAX_PIVOTS { return 0 }
+        let pick_r: u64 = 999
+        let pick_dir: i64 = 0
+        let gap_n: i64 = 0
+        let gap_d: i64 = 1
+        let use_bland: u64 = if iter >= 64 { 1 } else { 0 }
+
+        r = 0
+        loop {
+            if r >= nr { break }
+            let rbase: u64 = r * SPX_STRIDE
+            let xn: i64 = spx_rhsn[r]
+            let xd: i64 = spx_rhsd[r]
+            let bc: u64 = u64(spx_basis[r])
+            j = 0
+            loop {
+                if j >= nc { break }
+                if j != bc and spx_at_ub[j] == 1 {
+                    let (mn: i64, md: i64) = spx_rat_mul(spx_tn[rbase + j], spx_td[rbase + j], spx_u[j], 1)
+                    let (nxn: i64, nxd: i64) = spx_rat_sub(xn, xd, mn, md)
+                    if spx_rat_ovf[0] != 0 { return 0 }
+                    xn = nxn; xd = nxd
+                }
+                j = j + 1
+            }
+            spx_xb_n[r] = xn
+            spx_xb_d[r] = xd
+            if xn < 0 {
+                let (gn: i64, og: u64) = spx_i64_neg_exact(xn)
+                if og == 0 { return 0 }
+                if pick_r == 999 or (use_bland == 0 and spx_rat_gt(gn, xd, gap_n, gap_d) == 1) {
+                    pick_r = r
+                    pick_dir = 1
+                    gap_n = gn
+                    gap_d = xd
+                }
+            } else if spx_col_ub[bc] == 1 and spx_rat_gt(xn, xd, spx_u[bc], 1) == 1 {
+                let (gn: i64, gd: i64) = spx_rat_sub(xn, xd, spx_u[bc], 1)
+                if spx_rat_ovf[0] != 0 { return 0 }
+                if pick_r == 999 or (use_bland == 0 and spx_rat_gt(gn, gd, gap_n, gap_d) == 1) {
+                    pick_r = r
+                    pick_dir = -1
+                    gap_n = gn
+                    gap_d = gd
+                }
+            }
+            if use_bland == 1 and pick_r != 999 { break }
+            r = r + 1
+        }
+        if pick_r == 999 { return 0 }
+
+        let rbase: u64 = pick_r * SPX_STRIDE
+        let bc_pr: u64 = u64(spx_basis[pick_r])
+        let enter_c: u64 = 999
+        let flipped: u64 = 0
+        let c: u64 = 0
+        loop {
+            if c >= nc { break }
+            if c != bc_pr {
+                let tn_c: i64 = spx_tn[rbase + c]
+                let td_c: i64 = spx_td[rbase + c]
+                let elig: u64 = 0
+                if spx_at_ub[c] == 0 {
+                    if (pick_dir > 0 and tn_c < 0) or (pick_dir < 0 and tn_c > 0) { elig = 1 }
+                } else {
+                    if (pick_dir > 0 and tn_c > 0) or (pick_dir < 0 and tn_c < 0) { elig = 1 }
+                }
+                if elig == 1 {
+                    if spx_col_ub[c] == 1 {
+                        let abs_tn: i64 = tn_c
+                        if tn_c < 0 {
+                            let (atn: i64, oa: u64) = spx_i64_neg_exact(tn_c)
+                            if oa == 0 { return 0 }
+                            abs_tn = atn
+                        }
+                        let (step_n: i64, step_d: i64) = spx_rat_div(gap_n, gap_d, abs_tn, td_c)
+                        if spx_rat_ovf[0] == 0 and spx_rat_gt(step_n, step_d, spx_u[c], 1) == 1 {
+                            spx_at_ub[c] = if spx_at_ub[c] == 0 { 1 } else { 0 }
+                            let (dn: i64, dd: i64) = spx_rat_mul(abs_tn, td_c, spx_u[c], 1)
+                            let (ngn: i64, ngd: i64) = spx_rat_sub(gap_n, gap_d, dn, dd)
+                            if spx_rat_ovf[0] == 0 and ngn > 0 {
+                                gap_n = ngn; gap_d = ngd
+                                flipped = 1
+                            } else {
+                                spx_at_ub[c] = if spx_at_ub[c] == 0 { 1 } else { 0 }
+                                spx_rat_ovf[0] = 0
+                                if enter_c == 999 { enter_c = c }
+                            }
+                        } else {
+                            spx_rat_ovf[0] = 0
+                            if enter_c == 999 { enter_c = c }
+                        }
+                    } else {
+                        if enter_c == 999 { enter_c = c }
+                    }
+                }
+            }
+            c = c + 1
+        }
+        if enter_c == 999 {
+            if flipped == 1 {
+                iter = iter + 1
+            } else {
+                return spx_extract_and_verify_farkas(nv, nr, pick_r, pick_dir)
+            }
+        } else {
+            if spx_pivot(nr, nc, pick_r, enter_c) == 0 { return 0 }
+            iter = iter + 1
+        }
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 5. Built-In Self-Test (0 = full pass, covering P1..P5 and N1..N3)
+// ---------------------------------------------------------------------------
+
+fn spx_test_zero_rows(nr: u64) cap(io) -> u64 =
+    let z: u64 = 0
+    loop {
+        if z >= nr * 32 { break }
+        spx_a[z] = 0
+        z = z + 1
+    }
+    0
+
+fn spx_self_test() cap(io) -> u64 =
+    let saved_p: u64 = spx_stats[0]
+    let saved_r: u64 = spx_stats[1]
+    let e: u64 = 0
+    loop {
+        // P1: 4-var cycle UNSAT
+        _ = spx_test_zero_rows(5)
+        spx_a[0 * 32 + 0] = 1; spx_a[0 * 32 + 1] = 1; spx_b[0] = 10
+        spx_a[1 * 32 + 1] = 1; spx_a[1 * 32 + 2] = 1; spx_b[1] = 10
+        spx_a[2 * 32 + 2] = 1; spx_a[2 * 32 + 3] = 1; spx_b[2] = 10
+        spx_a[3 * 32 + 3] = 1; spx_a[3 * 32 + 0] = 1; spx_b[3] = 10
+        spx_a[4 * 32 + 0] = -1; spx_a[4 * 32 + 1] = -1; spx_a[4 * 32 + 2] = -1; spx_a[4 * 32 + 3] = -1; spx_b[4] = -21
+        let v: u64 = 0
+        loop { if v >= 4 { break }; spx_lo[v] = 0; spx_hi[v] = 100; spx_has_ub[v] = 1; v = v + 1 }
+        if spx_solve_unsat(4, 5) != 1 { e = 1; break }
+
+        // N1: feasible twin of P1 (sum == 20 with x_i = 5)
+        spx_b[4] = -20
+        if spx_solve_unsat(4, 5) != 0 { e = 2; break }
+
+        // N2: adversarial Farkas verifier checks
+        spx_mu[0] = 1; spx_mu[1] = 1; spx_mu[2] = 1; spx_mu[3] = 1; spx_mu[4] = 2; spx_b[4] = -20
+        if tcb_verify_farkas_i128(4, 5) != 0 { e = 3; break }
+        spx_b[4] = -21; spx_mu[0] = -1
+        if tcb_verify_farkas_i128(4, 5) != 0 { e = 4; break }
+        spx_mu[0] = 1; spx_mu[1] = 1; spx_mu[2] = 1; spx_mu[3] = 1; spx_mu[4] = 3; spx_has_ub[0] = 0
+        if tcb_verify_farkas_i128(4, 5) != 0 { e = 5; break }
+        spx_has_ub[0] = 1; spx_lo[0] = 50; spx_hi[0] = 10
+        if tcb_verify_farkas_i128(4, 5) != 0 { e = 6; break }
+        spx_lo[0] = 0; spx_hi[0] = 100; spx_mu[0] = 0; spx_mu[1] = 0; spx_mu[2] = 0; spx_mu[3] = 0; spx_mu[4] = 0
+        if tcb_verify_farkas_i128(4, 5) != 0 { e = 7; break }
+
+        // P2: 6-var weighted ring (2*x_i + 3*x_{i+1} <= 10 => 5*sum <= 60 => sum <= 12; sum >= 13 UNSAT)
+        _ = spx_test_zero_rows(7)
+        v = 0
+        loop {
+            if v >= 6 { break }
+            spx_a[v * 32 + v] = 2
+            spx_a[v * 32 + ((v + 1) % 6)] = 3
+            spx_b[v] = 10
+            spx_a[6 * 32 + v] = -1
+            spx_lo[v] = 0; spx_hi[v] = 100; spx_has_ub[v] = 1
+            v = v + 1
+        }
+        spx_b[6] = -13
+        if spx_solve_unsat(6, 7) != 1 { e = 8; break }
+
+        // P3: 5-var asymmetric lo/hi (negative lower bounds + tight cycle)
+        _ = spx_test_zero_rows(6)
+        spx_a[0 * 32 + 0] = 1; spx_a[0 * 32 + 1] = 1; spx_b[0] = 5
+        spx_a[1 * 32 + 1] = 1; spx_a[1 * 32 + 2] = 1; spx_b[1] = 4
+        spx_a[2 * 32 + 2] = 1; spx_a[2 * 32 + 3] = 1; spx_b[2] = 3
+        spx_a[3 * 32 + 3] = 1; spx_a[3 * 32 + 4] = 1; spx_b[3] = 2
+        spx_a[4 * 32 + 4] = 1; spx_a[4 * 32 + 0] = 1; spx_b[4] = 5
+        spx_a[5 * 32 + 0] = -1; spx_a[5 * 32 + 1] = -1; spx_a[5 * 32 + 2] = -1; spx_a[5 * 32 + 3] = -1; spx_a[5 * 32 + 4] = -1; spx_b[5] = -10
+        spx_lo[0] = 2; spx_hi[0] = 10; spx_has_ub[0] = 1
+        spx_lo[1] = -3; spx_hi[1] = 10; spx_has_ub[1] = 1
+        spx_lo[2] = 1; spx_hi[2] = 10; spx_has_ub[2] = 1
+        spx_lo[3] = -2; spx_hi[3] = 10; spx_has_ub[3] = 1
+        spx_lo[4] = 0; spx_hi[4] = 10; spx_has_ub[4] = 1
+        if spx_solve_unsat(5, 6) != 1 { e = 9; break }
+
+        // P4: 8-var dense 3-clique cycle (3*sum <= 80 => sum <= 26; sum >= 27 UNSAT)
+        _ = spx_test_zero_rows(9)
+        v = 0
+        loop {
+            if v >= 8 { break }
+            spx_a[v * 32 + v] = 1
+            spx_a[v * 32 + ((v + 1) % 8)] = 1
+            spx_a[v * 32 + ((v + 2) % 8)] = 1
+            spx_b[v] = 10
+            spx_a[8 * 32 + v] = -1
+            spx_lo[v] = 0; spx_hi[v] = 100; spx_has_ub[v] = 1
+            v = v + 1
+        }
+        spx_b[8] = -27
+        if spx_solve_unsat(8, 9) != 1 { e = 10; break }
+
+        // P5: 14-var cycle (2*sum <= 140 => sum <= 70; sum >= 71 UNSAT)
+        _ = spx_test_zero_rows(15)
+        v = 0
+        loop {
+            if v >= 14 { break }
+            spx_a[v * 32 + v] = 1
+            spx_a[v * 32 + ((v + 1) % 14)] = 1
+            spx_b[v] = 10
+            spx_a[14 * 32 + v] = -1
+            spx_lo[v] = 0; spx_hi[v] = 100; spx_has_ub[v] = 1
+            v = v + 1
+        }
+        spx_b[14] = -71
+        if spx_solve_unsat(14, 15) != 1 { e = 11; break }
+
+        // N3: Q-SAT Z-UNSAT (2*x0 == 1) must NOT be refuted over Q!
+        _ = spx_test_zero_rows(2)
+        spx_a[0 * 32 + 0] = 2; spx_b[0] = 1
+        spx_a[1 * 32 + 0] = -2; spx_b[1] = -1
+        spx_lo[0] = 0; spx_hi[0] = 10; spx_has_ub[0] = 1
+        if spx_solve_unsat(1, 2) != 0 { e = 12; break }
+        break
+    }
+    spx_stats[0] = saved_p
+    spx_stats[1] = saved_r
+    e
