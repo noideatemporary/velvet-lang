@@ -1,0 +1,998 @@
+// ===========================================================================
+// Velvet TechEmpower / HTTP Arena 100%-Compliant Linux 6.8 `io_uring` v2 Turbo
+// HTTP/1.1 Server (`velvet_httpd_uring_v2.vlv`)
+// ===========================================================================
+// Zero Python, zero C, zero libc, zero LLVM, zero dynamic linker.
+//
+// Silicon-Turbo v2 Upgrades over v1:
+//   1. `inline op` Fused Hot Pipeline Loop:
+//      ALL hot per-request helpers (`find_crlfcrlf_win32`, `parse_route_at`,
+//      `emit_plaintext_resp`, `serialize_json_message`, `emit_json_hdr`,
+//      `emit_json_cl`, `emit_json_body_tx`) are formally proved standalone
+//      (W1=pass) AND force-inlined directly into `process_rx_pipeline`:
+//        - Zero per-request `call` prologues / epilogues
+//        - Hoisted `vzeroupper` (1 per 64-req pipeline batch instead of 6-8/req!)
+//   2. Cache-Line Alignment (`.align(64)`) on ALL hot `.bss` state arrays
+//      (`date_hdr`, `json_body`, `stats`, `pipe_meta`, `ring_meta`, `cqe_buf`,
+//      `conn_fd`, `conn_active`, `conn_pend_len`, `conn_recv_armed`,
+//      `rx_pool`, `tx_pool`).
+//   3. (Removed in the Stage 17 port) The former overlapped `SEND` with
+//      `IOSQE_CQE_SKIP_SUCCESS` + immediate next `RECV` was unsound: a short send
+//      is a "successful" completion, so SKIP_SUCCESS silently dropped the unsent
+//      tail, and the next batch overwrote the slot's tx slab while the previous
+//      send could still be in flight. Each connection now has exactly one op in
+//      flight (RECV -> SEND until flushed -> RECV / CLOSE).
+//
+// 100% TechEmpower / HTTP Arena Rule Compliance (ZERO shortcuts):
+//   - Live RFC 7231 `Date:` header (`Date: DDD, DD MMM YYYY HH:MM:SS GMT\r\n`)
+//     from `sys_clock_gettime_real_sec()` + formally proved Howard Hinnant UTC calendar.
+//   - Dynamic runtime JSON serialization on EVERY `GET /json` request.
+//   - `/plaintext`, `/json`, `/status`, `/inc`, and `404 Connection: close`.
+//   - Wall 2 DENIES `cap(net, io)` by default; builds only with `--allow-cap net,io`.
+
+// ---------------------------------------------------------------------------
+// 0. Read-Only `.rodata` Constants & Cache-Line-Aligned Zero-File-Size `.bss`
+// ---------------------------------------------------------------------------
+
+include "std/linux.vlv"
+include "vlv_uring.vlv"
+
+const DOW_STR:        [u8; 21] = "SunMonTueWedThuFriSat"
+const MON_STR:        [u8; 36] = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+// HDR_PT_PACK: [0..83] = prefix, [83..118] = suffix; + date_hdr (37 B) = 155 B total
+const HDR_PT_PACK:    [u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nServer: velvet\r\nConnection: keep-alive\r\nContent-Length: 13\r\n\r\nHello, World!"
+
+// HDR_JSON_PACK:
+//   [0..89]   = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: velvet\r\nConnection: keep-alive\r\n"
+//   [89..105] = "Content-Length: "
+const HDR_JSON_PACK:  [u8] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: velvet\r\nConnection: keep-alive\r\nContent-Length: "
+
+// Dynamic JSON key/value fragments (assembled at runtime on every GET /json)
+const JSON_KEY_MSG:   [u8; 7]  = "message"
+const JSON_VAL_HELLO: [u8; 13] = "Hello, World!"
+
+// HDR_404_PFX (91 B) + date_hdr (37 B) + HDR_404_SFX (54 B) = 182 B total
+const HDR_404_PFX:    [u8] = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nServer: velvet\r\nConnection: close\r\n"
+const HDR_404_SFX:    [u8] = "Content-Length: 32\r\n\r\n{\"ok\":false,\"error\":\"not_found\"}"
+
+// 4 x 32-byte packed route signature table for 1-instruction AVX2 simd_eq_mask_u8x32:
+//   off  0: "GET /plaintext " (15 B, mask 0x7FFF)
+//   off 32: "GET /json "      (10 B, mask 0x03FF)
+//   off 64: "GET /status "    (12 B, mask 0x0FFF)
+//   off 96: "POST /inc "      (10 B, mask 0x03FF)
+const ROUTE_PATS:     [u8; 128] = "GET /plaintext                  GET /json                       GET /status                     POST /inc                       "
+
+const PFX_STATUS:     [u8] = "{\"ok\":true,\"engine\":\"velvet-httpd-uring-v2\",\"requests\":"
+const PFX_INC:        [u8] = "{\"ok\":true,\"action\":\"inc\",\"requests\":"
+const SEP_SLOTS:      [u8] = ",\"slots\":"
+const SEP_SUM:        [u8] = ",\"sum\":"
+const CRLFCRLF:       [u8; 4] = [13, 10, 13, 10]
+
+// 400 Bad Request (Connection: close) for rejected message framing (Transfer-Encoding,
+// malformed / conflicting / oversized Content-Length): 120 B.
+const RESP_400:       [u8] = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nServer: velvet\r\nConnection: close\r\nContent-Length: 11\r\n\r\nBad Request"
+
+// Lowercase framing header names matched case-insensitively at header-line starts.
+const HDR_FRAMING:    [u8; 33] = "content-length:transfer-encoding:"
+
+// Live RFC 7231 Date header: "Date: Thu, 17 Dec 2026 12:34:56 GMT\r\n" (37 B exact)
+state date_hdr:       [u8; 37].align(64)
+
+// Runtime dynamic JSON payload & helper scratch buffers
+state json_body:      [u8; 64].align(64)
+state body_buf:       [u8; 256]
+state rev_digits:     [u8; 20]
+state pend_tmp:       [u8; 8192]
+
+// O(1) cached per-worker stats
+state stats:          [u64; 4].align(64)
+
+// Pipeline batch metadata:
+// pipe_meta[0] = req_cnt processed in last batch
+// pipe_meta[1] = 1 if connection should close after flush (404 Connection: close)
+// pipe_meta[2] = consumed byte offset in slot RX slab (for partial carry-over)
+state pipe_meta:      [u32; 3].align(64)
+
+// Per-connection zero-copy async slabs (128 slots/worker x 8 workers = 1,024 concurrent conns)
+// rx_pool: 128 * 8256 B (8192 B payload + 64 B AVX2 guard padding; 8256 % 64 == 0, avoids 4K L1d aliasing)
+// tx_pool: 128 * 16448 B (16384 B payload + 64 B anti-aliasing pad; 16448 % 64 == 0, eliminates 4K L1d set conflicts!)
+state rx_pool:        [u8; 1056768].align(64)
+state tx_pool:        [u8; 2105344].align(64)
+
+// Linux 6.8 io_uring ring metadata & batched CQE output (128 CQEs x 3 u64s)
+state ring_meta:      [u64; 16].align(64)
+state cqe_buf:        [u64; 384].align(64)
+
+// Per-connection state table (128 slots per worker, cache-line aligned)
+state conn_fd:          [i64; 128].align(64)
+state conn_active:      [u8; 128].align(64)
+state conn_pend_len:    [u32; 128].align(64)
+state conn_recv_armed:  [u8; 128].align(64)
+state conn_tx_off:      [u32; 128]
+state conn_tx_len:      [u32; 128]
+state conn_close_after: [u8; 128]
+
+// ---------------------------------------------------------------------------
+// 1. Formally Proved RFC 7231 UTC Date Formatter (Howard Hinnant Civil-From-Days)
+// ---------------------------------------------------------------------------
+
+
+// Pure, Wall-1 bounds-proved replacements for the removed `simd_find_byte32` /
+// `simd_eq_mask_u8x32` builtins on `rx_pool` (std/simd.vlv versions take raw
+// pointers and are cap(io), which would strip the parser proofs). Bit k of the
+// result is set iff rx_pool[abs + k] matches (same mask semantics as AVX2).
+fn rx_find_byte32(abs: u32 in 0..=1056736, needle: u8) -> u32 =
+    let m: u32 = 0
+    for k in 0..32 {
+        if rx_pool[abs + k] == needle { m = m | (u32(1) << k) }
+    }
+    m
+
+fn rx_eq_route32(abs: u32 in 0..=1056736, poff: u32 in 0..=96) -> u32 =
+    let m: u32 = 0
+    for k in 0..32 {
+        if rx_pool[abs + k] == ROUTE_PATS[poff + k] { m = m | (u32(1) << k) }
+    }
+    m
+
+// Case-insensitive match of rx_pool[abs .. abs+len) against HDR_FRAMING[poff .. poff+len).
+fn rx_ci_eq(abs: u32 in 0..=1056736, poff: u32 in 0..=15, len: u32 in 1..=18) -> u32
+    ensures result <= 1
+=
+    let ok: u32 = 1
+    for k in 0..18 {
+        if k < len and poff + k < 33 {
+            let b: u8 = rx_pool[abs + k]
+            let lb: u8 = if b >= 65 and b <= 90 { b + 32 } else { b }
+            if lb != HDR_FRAMING[poff + k] { ok = 0 }
+        }
+    }
+    ok
+
+// Body length declared by the header block rx_pool[rx_base + pos .. rx_base + ep)
+// (ep = just past "\r\n\r\n"), or 0xFFFFFFFF when the framing must be rejected:
+// any Transfer-Encoding, an empty / non-numeric / conflicting Content-Length, or a
+// body larger than 8192 B. Without this the body of e.g. `POST /inc` was parsed as
+// the next pipelined request (request smuggling / desync).
+fn req_body_len(rx_base: u32 in 0..=1048512, pos: u32 in 0..=8192, ep: u32 in 0..=8192) -> u32
+    ensures result <= 8192 or result == 0xFFFFFFFF
+=
+    let cl: u32 = 0
+    let seen: u32 = 0
+    let bad: u32 = 0
+    let at_ls: u32 = 0
+    let skip: u32 = 0
+    let inval: u32 = 0
+    let vdig: u32 = 0
+    let vtail: u32 = 0
+    let cur: u32 = 0
+    for i in 0..8192 {
+        if i >= pos and i < ep and bad == 0 {
+            let b: u8 = rx_pool[rx_base + i]
+            if skip > 0 {
+                skip = skip - 1
+            } else if inval == 1 {
+                if b == 13 or b == 10 {
+                    if vdig == 0 { bad = 1 }
+                    else if seen == 1 and cur != cl { bad = 1 }
+                    else { cl = cur; seen = 1 }
+                    inval = 0
+                } else if b == 32 or b == 9 {
+                    if vdig == 1 { vtail = 1 }
+                } else if b >= 48 and b <= 57 and vtail == 0 {
+                    if cur > 8192 { bad = 1 } else { cur = cur * 10 + u32(b - 48) }
+                    vdig = 1
+                } else {
+                    bad = 1
+                }
+            } else if at_ls == 1 {
+                if i + 15 <= ep and rx_ci_eq(rx_base + i, 0, 15) == 1 {
+                    inval = 1
+                    skip = 14
+                    vdig = 0
+                    vtail = 0
+                    cur = 0
+                } else if i + 18 <= ep and rx_ci_eq(rx_base + i, 15, 18) == 1 {
+                    bad = 1
+                }
+            }
+            at_ls = if b == 10 { 1 } else { 0 }
+        }
+    }
+    if bad == 1 or cl > 8192 { 0xFFFFFFFF } else { cl }
+
+fn hinnant_civil_pack(days: u32 in 0..=47481) -> u32
+    ensures result <= 0x270F0C1F
+=
+    let z: u32 = days + 719468
+    let era: u32 = z / 146097
+    let doe: u32 = z % 146097
+    let yoe_num: u32.wrap = doe - (doe / 1460) + (doe / 36524) - (doe / 146096)
+    let yoe_r: u32 = yoe_num / 365
+    let yoe: u32 = if yoe_r <= 399 { yoe_r } else { 399 }
+    let y_base: u32.wrap = yoe + era * 400
+    let y_days: u32.wrap = 365 * yoe + (yoe >> 2) - (yoe / 100)
+    let doy_r: u32.wrap = doe - y_days
+    let doy: u32 = if doy_r <= 365 { doy_r } else { 0 }
+    let mp_num: u32.wrap = 5 * doy + 2
+    let mp_r: u32 = mp_num / 153
+    let mp: u32 = if mp_r <= 11 { mp_r } else { 11 }
+    let mp_num2: u32.wrap = 153 * mp + 2
+    let mp_days: u32 = mp_num2 / 5
+    let day_r: u32.wrap = doy - mp_days + 1
+    let day: u32 = if day_r >= 1 and day_r <= 31 { day_r } else { 1 }
+    let mon_w: u32.wrap = if mp < 10 { mp + 3 } else { mp - 9 }
+    let mon: u32 = if mon_w >= 1 and mon_w <= 12 { mon_w } else { 1 }
+    let year_r: u32.wrap = if mon <= 2 { y_base + 1 } else { y_base }
+    let year: u32 = if year_r <= 9999 { year_r } else { 9999 }
+    (year << 16) | (mon << 8) | day
+
+fn write_date_ymd(dow: u32 in 0..=6, day: u32 in 1..=31, mon: u32 in 1..=12, year: u32 in 1970..=2100) -> u32
+    ensures result == 17
+=
+    let dow_off: u32 = dow * 3
+    date_hdr[6] = DOW_STR[dow_off]
+    date_hdr[7] = DOW_STR[dow_off + 1]
+    date_hdr[8] = DOW_STR[dow_off + 2]
+    date_hdr[9] = 44
+    date_hdr[10] = 32
+    date_hdr[11] = u8((day / 10) + 48)
+    date_hdr[12] = u8((day % 10) + 48)
+    date_hdr[13] = 32
+    let mon_off: u32 = (mon - 1) * 3
+    date_hdr[14] = MON_STR[mon_off]
+    date_hdr[15] = MON_STR[mon_off + 1]
+    date_hdr[16] = MON_STR[mon_off + 2]
+    date_hdr[17] = 32
+    date_hdr[18] = u8((year / 1000) + 48)
+    date_hdr[19] = u8(((year / 100) % 10) + 48)
+    date_hdr[20] = u8(((year / 10) % 10) + 48)
+    date_hdr[21] = u8((year % 10) + 48)
+    date_hdr[22] = 32
+    17
+
+fn write_date_hms(rem_s: u32 in 0..=86399) -> u32
+    ensures result == 37
+=
+    let hour: u32 = rem_s / 3600
+    let rem_m: u32 = rem_s % 3600
+    let min: u32 = rem_m / 60
+    let sec: u32 = rem_m % 60
+    date_hdr[0] = 68
+    date_hdr[1] = 97
+    date_hdr[2] = 116
+    date_hdr[3] = 101
+    date_hdr[4] = 58
+    date_hdr[5] = 32
+    date_hdr[23] = u8((hour / 10) + 48)
+    date_hdr[24] = u8((hour % 10) + 48)
+    date_hdr[25] = 58
+    date_hdr[26] = u8((min / 10) + 48)
+    date_hdr[27] = u8((min % 10) + 48)
+    date_hdr[28] = 58
+    date_hdr[29] = u8((sec / 10) + 48)
+    date_hdr[30] = u8((sec % 10) + 48)
+    date_hdr[31] = 32
+    date_hdr[32] = 71
+    date_hdr[33] = 77
+    date_hdr[34] = 84
+    date_hdr[35] = 13
+    date_hdr[36] = 10
+    37
+
+// ---------------------------------------------------------------------------
+// 2. Pure Proved Connection Pool Helpers (128 Async Slots per Worker)
+// ---------------------------------------------------------------------------
+
+fn conn_alloc_slot() -> u32
+    ensures result <= 128
+=
+    for i in 0..128 max 128
+        with (found: u32 = 128)
+        invariant found <= 128
+    {
+        if found == 128 and conn_active[i] == 0 {
+            found = i
+        }
+    }
+    if found < 128 {
+        conn_active[found] = 1
+        conn_pend_len[found] = 0
+        conn_recv_armed[found] = 0
+        conn_tx_off[found] = 0
+        conn_tx_len[found] = 0
+        conn_close_after[found] = 0
+    }
+    found
+
+fn conn_free_slot(slot: u32 in 0..=127) -> u32
+    ensures result == 0
+=
+    conn_active[slot] = 0
+    conn_fd[slot] = -1
+    conn_pend_len[slot] = 0
+    conn_recv_armed[slot] = 0
+    conn_tx_off[slot] = 0
+    conn_tx_len[slot] = 0
+    conn_close_after[slot] = 0
+    0
+
+// ---------------------------------------------------------------------------
+// 3. `inline op` 256-Bit AVX2 SIMD Scanner, Route Matcher & Zero-Copy Emitters
+//    (Proved standalone by Z3 W1=pass AND force-inlined into hot pipeline!)
+// ---------------------------------------------------------------------------
+
+// Branchless 32-byte AVX2 window detector for "\r\n\r\n" directly inside rx_pool[rx_base..].
+fn find_crlfcrlf_win32(rx_base: u32 in 0..=1048512, cur: u32 in 0..=8192, rlen: u32 in 0..=8192) with Inline -> u32
+    ensures result <= 8192
+=
+    let found: u32 = 0
+    let c: u32.wrap = cur
+    if c + 4 <= rlen {
+        let abs_c: u32 = rx_base + c
+        let m_cr: u32 = rx_find_byte32(abs_c, 13)
+        let m_cr2: u32 = m_cr & (m_cr >> 2)
+        if m_cr2 != 0 {
+            let m_lf: u32 = rx_find_byte32(abs_c, 10)
+            let m_e: u32 = m_cr2 & (m_lf >> 1) & (m_lf >> 3)
+            if m_e != 0 {
+                let b: u32 = u32(ctz_u64(u64(m_e)) & 31)
+                let ep: u32.wrap = c + b + 4
+                if ep <= rlen {
+                    if ep <= 8192 {
+                        found = ep
+                    }
+                }
+            }
+        }
+    }
+    found
+
+// 256-bit AVX2 single-instruction route parser directly on rx_pool[rx_base + pos..]:
+//   0 = 404 Not Found
+//   1 = GET /plaintext
+//   2 = GET /json
+//   3 = GET /status
+//   4 = POST /inc
+fn parse_route_at(rx_base: u32 in 0..=1048512, pos: u32 in 0..=8192, rlen: u32 in 0..=8192) with Inline -> u32
+    ensures result <= 4
+=
+    let route: u32 = 0
+    let p: u32.wrap = pos
+    if p + 10 <= rlen {
+        let abs_p: u32 = rx_base + p
+        let b5 = rx_pool[abs_p + 5]
+        if b5 == 112 {
+            if p + 15 <= rlen {
+                let eqm: u32 = rx_eq_route32(abs_p, 0)
+                if (eqm & 0x7FFF) == 0x7FFF {
+                    route = 1
+                }
+            }
+        } else if b5 == 106 {
+            let eqm: u32 = rx_eq_route32(abs_p, 32)
+            if (eqm & 0x03FF) == 0x03FF {
+                route = 2
+            }
+        } else if b5 == 115 {
+            if p + 12 <= rlen {
+                let eqm: u32 = rx_eq_route32(abs_p, 64)
+                if (eqm & 0x0FFF) == 0x0FFF {
+                    route = 3
+                }
+            }
+        } else if b5 == 47 {
+            let eqm: u32 = rx_eq_route32(abs_p, 96)
+            if (eqm & 0x03FF) == 0x03FF {
+                route = 4
+            }
+        }
+    }
+    route
+
+// Checks whether a partial fragment begins with 'G' (GET) or 'P' (POST).
+fn rx_is_http_prefix(rx_base: u32 in 0..=1048512, pos: u32 in 0..=8191) -> u32
+    ensures result <= 1
+=
+    let b0: u8 = rx_pool[rx_base + pos]
+    if b0 == 71 or b0 == 80 { 1 } else { 0 }
+
+// Real dynamic runtime JSON serializer for GET /json:
+// Assembles {"message":"Hello, World!"} into json_body[0..blen] from key & value
+// on EVERY request and returns the dynamically computed byte length `blen`.
+fn serialize_json_message() with Inline -> u32
+    ensures result >= 1 and result <= 64
+=
+    json_body[0] = 123
+    json_body[1] = 34
+    json_body.copy_from(2, JSON_KEY_MSG, 0, 7)
+    let p1: u32 = 2 + 7
+    json_body[p1] = 34
+    json_body[p1 + 1] = 58
+    json_body[p1 + 2] = 34
+    let p2: u32 = p1 + 3
+    json_body.copy_from(p2, JSON_VAL_HELLO, 0, 13)
+    let p3: u32 = p2 + 13
+    json_body[p3] = 34
+    json_body[p3 + 1] = 125
+    p3 + 2
+
+// Proved GET /plaintext emitter directly into tx_pool[abs_tx..] (155 B total).
+fn emit_plaintext_resp(abs_tx: u32 in 0..=2104796) with Inline -> u32
+    ensures result == abs_tx + 155
+=
+    tx_pool.copy_from(abs_tx, HDR_PT_PACK, 0, 83)
+    tx_pool.copy_from(abs_tx + 83, date_hdr, 0, 37)
+    tx_pool.copy_from(abs_tx + 120, HDR_PT_PACK, 83, 35)
+    abs_tx + 155
+
+// Proved 404 Not Found emitter directly into tx_pool[abs_tx..] (182 B total).
+fn emit_404_resp(abs_tx: u32 in 0..=2104796) -> u32
+    ensures result == abs_tx + 182
+=
+    tx_pool.copy_from(abs_tx, HDR_404_PFX, 0, 91)
+    tx_pool.copy_from(abs_tx + 91, date_hdr, 0, 37)
+    tx_pool.copy_from(abs_tx + 128, HDR_404_SFX, 0, 54)
+    abs_tx + 182
+
+// 400 Bad Request emitter directly into tx_pool[abs_tx..] (120 B total).
+fn emit_400_resp(abs_tx: u32 in 0..=2104796) -> u32
+    ensures result == abs_tx + 120
+=
+    tx_pool.copy_from(abs_tx, RESP_400, 0, 120)
+    abs_tx + 120
+
+// Proved JSON header emitter: HDR_JSON_PFX (89) + live date_hdr (37) + "Content-Length: " (16) = 142 B.
+fn emit_json_hdr(abs_tx: u32 in 0..=2104796) with Inline -> u32
+    ensures result == abs_tx + 142
+=
+    tx_pool.copy_from(abs_tx, HDR_JSON_PACK, 0, 89)
+    tx_pool.copy_from(abs_tx + 89, date_hdr, 0, 37)
+    tx_pool.copy_from(abs_tx + 126, HDR_JSON_PACK, 89, 16)
+    abs_tx + 142
+
+// Proved dynamic Content-Length decimal digit formatter (1..2 digits for blen in 1..64).
+fn emit_json_cl(hp: u32 in 142..=2104938, blen: u32 in 1..=64) with Inline -> u32
+    ensures result >= hp + 1 and result <= hp + 2
+=
+    let dlen: u32 = if blen >= 10 { 2 } else { 1 }
+    let c1: u32 = (blen / 10) + 48
+    let c0: u32 = (blen % 10) + 48
+    if blen >= 10 {
+        tx_pool[hp] = u8(c1)
+        tx_pool[hp + 1] = u8(c0)
+    } else {
+        tx_pool[hp] = u8(c0)
+    }
+    hp + dlen
+
+// Proved "\r\n\r\n" + dynamic json_body[0..blen] appender into tx_pool.
+fn emit_json_body_tx(crlf_off: u32 in 143..=2104940, blen: u32 in 1..=64) with Inline -> u32
+    ensures result <= 2105344
+=
+    tx_pool.copy_from(crlf_off, CRLFCRLF, 0, 4)
+    let body_off: u32 = crlf_off + 4
+    tx_pool.copy_from(body_off, json_body, 0, blen)
+    body_off + blen
+
+// ---------------------------------------------------------------------------
+// 4. Pure Proved O(1) Dynamic JSON Helpers (`GET /status` & `POST /inc`) & Carry-Over
+// ---------------------------------------------------------------------------
+
+fn fmt_u64_extract(val: u64) -> u32
+    ensures result >= 1 and result <= 20
+=
+    for k in 0..20 max 20
+        with (cur: u64 = val, n: u32 = 0)
+        invariant n <= k and n <= 20
+    {
+        if k == 0 or cur > 0 {
+            let q: u64 = cur / 10
+            let rem: u64 = cur % 10
+            let dig: u64.wrap = rem + 48
+            rev_digits[n] = u8(dig)
+            cur = q
+            n = n + 1
+        }
+    }
+    if n == 0 { 1 } else { n }
+
+fn fmt_u64_to_body(bpos: u32 in 0..=220, nsafe: u32 in 1..=20) -> u32
+    ensures result == bpos + nsafe
+=
+    for j in 0..20 max 20 {
+        if j < nsafe {
+            let src_idx: u32 = (nsafe - 1) - j
+            body_buf[bpos + j] = rev_digits[src_idx]
+        }
+    }
+    bpos + nsafe
+
+fn dyn_write_prefix(is_inc: u32 in 0..=1) -> u32
+    ensures result >= 37 and result <= 55
+=
+    if is_inc == 1 {
+        body_buf.copy_from(0, PFX_INC, 0, 37)
+    } else {
+        body_buf.copy_from(0, PFX_STATUS, 0, 55)
+    }
+    if is_inc == 1 { 37 } else { 55 }
+
+fn dyn_write_sep_slots(pos: u32 in 0..=200) -> u32
+    ensures result == pos + 9
+=
+    body_buf.copy_from(pos, SEP_SLOTS, 0, 9)
+    pos + 9
+
+fn dyn_write_sep_sum(pos: u32 in 0..=200) -> u32
+    ensures result == pos + 7
+=
+    body_buf.copy_from(pos, SEP_SUM, 0, 7)
+    pos + 7
+
+fn dyn_write_close_brace(pos: u32 in 0..=240) -> u32
+    ensures result == pos + 1
+=
+    body_buf[pos] = 125
+    pos + 1
+
+fn dyn_write_content_len(hp: u32 in 142..=2104938, body_len: u32 in 0..=240) -> u32
+    ensures result >= hp + 1 and result <= hp + 3
+=
+    let dlen: u32 = if body_len >= 100 { 3 } else if body_len >= 10 { 2 } else { 1 }
+    let c2: u32 = (body_len / 100) + 48
+    let r2: u32 = body_len % 100
+    let c1: u32 = (r2 / 10) + 48
+    let c0: u32 = (r2 % 10) + 48
+    if body_len >= 100 {
+        tx_pool[hp] = u8(c2)
+        tx_pool[hp + 1] = u8(c1)
+        tx_pool[hp + 2] = u8(c0)
+    } else if body_len >= 10 {
+        tx_pool[hp] = u8(c1)
+        tx_pool[hp + 1] = u8(c0)
+    } else {
+        tx_pool[hp] = u8(c0)
+    }
+    hp + dlen
+
+fn dyn_append_tx(crlf_off: u32 in 143..=2104941, body_len: u32 in 0..=240) -> u32
+    ensures result <= 2105344
+=
+    tx_pool.copy_from(crlf_off, CRLFCRLF, 0, 4)
+    let body_off: u32 = crlf_off + 4
+    tx_pool.copy_from(body_off, body_buf, 0, body_len)
+    body_off + body_len
+
+// Overlap-safe partial-request carry-over shift within slot's RX slab (any remainder
+// < 8192 B: oversized partial requests and the unprocessed tail of a pipelined burst
+// were previously dropped when >= 128 B, desynchronising / hanging the connection).
+fn pend_shift(slot: u32 in 0..=127, start_pos: u32 in 1..=8191, rem_len: u32 in 1..=8191) -> u32
+    ensures result == rem_len
+=
+    let rx_base: u32 = slot * 8256
+    if start_pos + rem_len <= 8192 {
+        pend_tmp.copy_from(0, rx_pool, rx_base + start_pos, rem_len)
+        rx_pool.copy_from(rx_base, pend_tmp, 0, rem_len)
+        conn_pend_len[slot] = rem_len
+    }
+    rem_len
+
+// ---------------------------------------------------------------------------
+// 5. Wall 1 & Wall 2 Formal Proofs Over All Hostile Inputs
+// ---------------------------------------------------------------------------
+
+law plaintext_resp_overflow(abs_tx: u32 in 0..=2104796):
+    not (emit_plaintext_resp(abs_tx) > 2105344)
+
+law resp_404_overflow(abs_tx: u32 in 0..=2104796):
+    not (emit_404_resp(abs_tx) > 2105344)
+
+law json_body_tx_overflow(crlf_off: u32 in 143..=2104940, blen: u32 in 1..=64):
+    not (emit_json_body_tx(crlf_off, blen) > 2105344)
+
+law route_oob(rx_base: u32 in 0..=1048512, pos: u32 in 0..=8192, rlen: u32 in 0..=8192):
+    not (parse_route_at(rx_base, pos, rlen) > 4)
+
+law win32_oob(rx_base: u32 in 0..=1048512, cur: u32 in 0..=8192, rlen: u32 in 0..=8192):
+    not (find_crlfcrlf_win32(rx_base, cur, rlen) > 8192)
+
+law date_hms_bad_len(rem_s: u32 in 0..=86399):
+    not (write_date_hms(rem_s) != 37)
+
+law json_body_overflow():
+    not (serialize_json_message() > 64)
+
+law dyn_tx_overflow(crlf_off: u32 in 143..=2104941, body_len: u32 in 0..=240):
+    not (dyn_append_tx(crlf_off, body_len) > 2105344)
+
+law slot_alloc_oob():
+    not (conn_alloc_slot() > 128)
+
+// ---------------------------------------------------------------------------
+// 6. Zero-Waste Multi-Core `SO_REUSEPORT` + Linux 6.8 `io_uring` v2 Event Loop
+// ---------------------------------------------------------------------------
+
+fn fmt_http_date(unix_sec: u64) cap(io) -> u32 =
+    let ts: u64 = if unix_sec <= 4102444799 { unix_sec } else { 4102444799 }
+    let days64: u64 = ts / 86400
+    let rem64: u64 = ts % 86400
+    let days: u32 = if days64 <= 47481 { u32(days64) } else { 47481 }
+    let rem_s: u32 = if rem64 <= 86399 { u32(rem64) } else { 86399 }
+    let dow: u32 = (days + 4) % 7
+    let packed: u32 = hinnant_civil_pack(days)
+    let year_raw: u32 = (packed >> 16) & 0xFFFF
+    let mon_raw: u32 = (packed >> 8) & 0xFF
+    let day_raw: u32 = packed & 0xFF
+    let year: u32 = if year_raw >= 1970 and year_raw <= 2100 { year_raw } else { 1970 }
+    let mon: u32 = if mon_raw >= 1 and mon_raw <= 12 { mon_raw } else { 1 }
+    let day: u32 = if day_raw >= 1 and day_raw <= 31 { day_raw } else { 1 }
+    let _ymd: u32 = write_date_ymd(dow, day, mon, year)
+    write_date_hms(rem_s)
+
+fn format_dynamic_into_tx(abs_tx: u32, is_inc: u32) cap(io) -> u32 =
+    let safe_off: u32 = if abs_tx <= 2104796 { abs_tx } else { 2104796 }
+    let safe_inc: u32 = if is_inc == 1 { 1 } else { 0 }
+    let bp: u32 = dyn_write_prefix(safe_inc)
+    let d1: u32 = fmt_u64_extract(stats[0])
+    bp = fmt_u64_to_body(bp, d1)
+    bp = dyn_write_sep_slots(bp)
+    let d2: u32 = fmt_u64_extract(stats[1])
+    bp = fmt_u64_to_body(bp, d2)
+    bp = dyn_write_sep_sum(bp)
+    let d3: u32 = fmt_u64_extract(stats[2])
+    bp = fmt_u64_to_body(bp, d3)
+    bp = dyn_write_close_brace(bp)
+    let safe_bp: u32 = if bp <= 240 { bp } else { 240 }
+    let hp: u32 = emit_json_hdr(safe_off)
+    let crlf_off: u32 = dyn_write_content_len(hp, safe_bp)
+    dyn_append_tx(crlf_off, safe_bp)
+
+// Zero-copy fused pipelined batch processor operating directly on slot's rx_pool -> tx_pool!
+// All hot per-request helpers are `inline op`: ZERO inner calls on /plaintext & /json,
+// and ONLY 1 hoisted `vzeroupper` for the entire 64-request batch!
+fn process_rx_pipeline(slot: u32, rlen: u32) cap(io) -> u32 =
+    let safe_slot: u32 = if slot <= 127 { slot } else { 0 }
+    let rx_base: u32 = safe_slot * 8256
+    let tx_base: u32 = safe_slot * 16448
+    let safe_rlen: u32 = if rlen <= 8192 { rlen } else { 8192 }
+    let pos: u32 = 0
+    let tx_off: u32 = 0
+    let req_cnt: u32 = 0
+    let dyn_cnt: u32 = 0
+    let want_close: u32 = 0
+    loop {
+        if pos >= safe_rlen {
+            break
+        }
+        if tx_off > 15900 {
+            break
+        }
+        if req_cnt >= 64 {
+            break
+        }
+        // Fast 3-window AVX2 scan covers standard HTTP/1.1 requests up to 90 B with ZERO inner loop!
+        // `m_cr & (m_cr >> 2)` pre-filter skips the `\n` AVX2 scan on all non-terminating windows!
+        let ep: u32 = find_crlfcrlf_win32(rx_base, pos, safe_rlen)
+        if ep == 0 {
+            if pos + 29 < safe_rlen {
+                ep = find_crlfcrlf_win32(rx_base, pos + 29, safe_rlen)
+            }
+            if ep == 0 {
+                if pos + 58 < safe_rlen {
+                    ep = find_crlfcrlf_win32(rx_base, pos + 58, safe_rlen)
+                }
+                if ep == 0 {
+                    if pos + 87 < safe_rlen {
+                        let sc: u32 = pos + 87
+                        loop {
+                            if sc >= safe_rlen {
+                                break
+                            }
+                            if sc > 8192 {
+                                break
+                            }
+                            ep = find_crlfcrlf_win32(rx_base, sc, safe_rlen)
+                            if ep > 0 {
+                                break
+                            }
+                            sc = sc + 29
+                        }
+                    }
+                }
+            }
+        }
+        if ep == 0 {
+            let rem_frag: u32 = safe_rlen - pos
+            // Carry over an incomplete GET/POST head while the slot still has room;
+            // reject garbage or a head that fills the whole 8 KB slab.
+            let valid_pfx: u32 = if rem_frag < 8192 and pos < 8192 { rx_is_http_prefix(rx_base, pos) } else { 0 }
+            if valid_pfx == 1 {
+                break
+            }
+            let abs_e: u32 = emit_404_resp(tx_base + tx_off)
+            tx_off = abs_e - tx_base
+            want_close = 1
+            req_cnt = req_cnt + 1
+            pos = safe_rlen
+            break
+        }
+        // Message framing: honour Content-Length (skip the body), reject Transfer-Encoding
+        // and malformed / conflicting lengths instead of parsing a body as a request.
+        let body_len: u32 = req_body_len(rx_base, pos, ep)
+        if body_len == 0xFFFFFFFF or (ep - pos) + body_len > 8192 {
+            let abs_b: u32 = emit_400_resp(tx_base + tx_off)
+            tx_off = abs_b - tx_base
+            want_close = 1
+            req_cnt = req_cnt + 1
+            pos = safe_rlen
+            break
+        }
+        let req_end: u32 = ep + body_len
+        if req_end > safe_rlen {
+            // Body not fully received yet: carry the whole request over.
+            break
+        }
+        let route: u32 = if ep >= pos + 14 { parse_route_at(rx_base, pos, safe_rlen) } else { 0 }
+        let abs_cur: u32 = tx_base + tx_off
+        if route == 1 {
+            let abs_next: u32 = emit_plaintext_resp(abs_cur)
+            tx_off = abs_next - tx_base
+        } else if route == 2 {
+            // 100% TechEmpower dynamic runtime JSON serialization + live UTC Date + dynamic Content-Length
+            let blen: u32 = serialize_json_message()
+            let hp: u32 = emit_json_hdr(abs_cur)
+            let crlf_off: u32 = emit_json_cl(hp, blen)
+            let abs_next: u32 = emit_json_body_tx(crlf_off, blen)
+            tx_off = abs_next - tx_base
+        } else if route == 3 {
+            let cur_r: u64.wrap = stats[0]
+            stats[0] = cur_r + u64(req_cnt - dyn_cnt) + 1
+            dyn_cnt = req_cnt + 1
+            let abs_next: u32 = format_dynamic_into_tx(abs_cur, 0)
+            tx_off = abs_next - tx_base
+        } else if route == 4 {
+            let cur_r: u64.wrap = stats[0]
+            stats[0] = cur_r + u64(req_cnt - dyn_cnt) + 1
+            dyn_cnt = req_cnt + 1
+            let cs: u64.wrap = stats[1]
+            if cs < 1024 {
+                stats[1] = cs + 1
+            }
+            let sm: u64.wrap = stats[2]
+            stats[2] = sm + 1
+            let abs_next: u32 = format_dynamic_into_tx(abs_cur, 1)
+            tx_off = abs_next - tx_base
+        } else {
+            let abs_next: u32 = emit_404_resp(abs_cur)
+            tx_off = abs_next - tx_base
+            want_close = 1
+        }
+        req_cnt = req_cnt + 1
+        pos = if req_end > pos { req_end } else { safe_rlen }
+        if want_close == 1 {
+            break
+        }
+    }
+    if req_cnt > dyn_cnt {
+        let cur_r: u64.wrap = stats[0]
+        stats[0] = cur_r + u64(req_cnt - dyn_cnt)
+    }
+    pipe_meta[0] = req_cnt
+    pipe_meta[1] = want_close
+    pipe_meta[2] = pos
+    tx_off
+
+// ---------------------------------------------------------------------------
+// 7. Per-Connection State Machine: exactly ONE io_uring op in flight per slot
+//    (RECV -> SEND until fully flushed -> carried bytes / RECV, or CLOSE).
+//    Bytes carried over after a pipelined burst are processed as soon as the
+//    previous response is flushed instead of waiting for new client data (which
+//    hung clients pipelining more than one batch).
+// ---------------------------------------------------------------------------
+
+fn conn_arm_recv(slot: u32) cap(io) -> i64 =
+    let s: u32 = if slot <= 127 { slot } else { 0 }
+    let np_raw: u32 = conn_pend_len[s]
+    let np: u32 = if np_raw <= 8191 { np_raw } else { 0 }
+    conn_recv_armed[s] = 1
+    sys_uring_prep_recv(ring_meta, conn_fd[s], rx_pool, s * 8256 + np, 8192 - np, (u64(2) << 32) | u64(s))
+
+fn conn_arm_close(slot: u32) cap(io) -> i64 =
+    let s: u32 = if slot <= 127 { slot } else { 0 }
+    conn_active[s] = 2
+    sys_uring_prep_close(ring_meta, conn_fd[s], (u64(4) << 32) | u64(s))
+
+// Process rx_pool[slot][0..rlen), carry the unconsumed tail, then arm the next op.
+fn conn_handle_rx(slot: u32, rlen: u32) cap(io) -> i64 =
+    let s: u32 = if slot <= 127 { slot } else { 0 }
+    let rl: u32 = if rlen <= 8192 { rlen } else { 8192 }
+    conn_pend_len[s] = 0
+    let tx_len: u32 = process_rx_pipeline(s, rl)
+    let consumed: u32 = pipe_meta[2]
+    let want_close: u32 = pipe_meta[1]
+    let stuck: u32 = 0
+    if want_close == 0 and consumed < rl {
+        let rem_u: u32 = rl - consumed
+        if consumed == 0 {
+            if rem_u >= 8192 { stuck = 1 } else { conn_pend_len[s] = rem_u }
+        } else {
+            let _ps: u32 = pend_shift(s, consumed, rem_u)
+        }
+    }
+    let close_after: u32 = if want_close == 1 or stuck == 1 { 1 } else { 0 }
+    let rc: i64 = 0
+    if tx_len > 0 and tx_len <= 16448 {
+        conn_tx_off[s] = 0
+        conn_tx_len[s] = tx_len
+        conn_close_after[s] = u8(close_after)
+        rc = sys_uring_prep_send(ring_meta, conn_fd[s], tx_pool, s * 16448, tx_len, (u64(3) << 32) | u64(s))
+    } else if close_after == 1 {
+        rc = conn_arm_close(s)
+    } else {
+        rc = conn_arm_recv(s)
+    }
+    rc
+
+fn main(port: u32) cap(net, io) -> i64 =
+    let listen_port: u32 = if port == 0 { 8943 } else { port }
+
+    // Initialize live RFC 7231 UTC Date header BEFORE forking / accepting any connection
+    let init_sec: i64 = sys_clock_gettime_real_sec()
+    let init_u64: u64 = if init_sec > 0 { u64(init_sec) } else { 0 }
+    let _d0: u32 = fmt_http_date(init_u64)
+
+    // Spawn 8 workers via 3-level binary fork (1 -> 2 -> 4 -> 8 SO_REUSEPORT workers)
+    let _f1: i64 = sys_fork()
+    let _f2: i64 = sys_fork()
+    let _f3: i64 = sys_fork()
+
+    // Each worker binds its own SO_REUSEPORT listening socket
+    let sfd: i64 = sys_socket(2, 1, 0)
+    if sfd < 0 {
+        let _e1 = sys_exit(1)
+    }
+    let _ra = sys_setsockopt_reuseaddr(sfd)
+    let _rp = sys_setsockopt_reuseport(sfd)
+    // 0x7F000001 = 127.0.0.1
+    let brc: i64 = sys_bind_ipv4(sfd, 0x7F000001, u16(listen_port))
+    if brc < 0 {
+        let _c1 = sys_close(sfd)
+        let _e2 = sys_exit(2)
+    }
+    let lrc: i64 = sys_listen(sfd, 1024)
+    if lrc < 0 {
+        let _c2 = sys_close(sfd)
+        let _e3 = sys_exit(3)
+    }
+
+    // Initialize per-worker Linux 6.8 io_uring AFTER fork (SINGLE_ISSUER + DEFER_TASKRUN + COOP_TASKRUN)
+    let ring_fd: i64 = sys_uring_init(ring_meta, 512)
+    if ring_fd < 0 {
+        let _c3 = sys_close(sfd)
+        let _e4 = sys_exit(4)
+    }
+
+    // Arm multishot accept (tag = 1)
+    let tag_acc: u64 = u64(1) << 32
+    let tag_recv_hi: u64 = u64(2) << 32
+    let tag_send_hi: u64 = u64(3) << 32
+    let tag_close_hi: u64 = u64(4) << 32
+    let tag_drop_hi: u64 = u64(5) << 32
+
+    let _pa0: i64 = sys_uring_prep_accept(ring_meta, sfd, tag_acc)
+
+    let last_sec: i64 = init_sec
+    let tick_count: u64.wrap = 0
+
+    loop {
+        let ncqe: i64 = sys_uring_submit_and_wait(ring_meta, cqe_buf, 128, 1)
+        tick_count = tick_count + 1
+
+        // 0 ns hot-path cost: refresh live RFC 7231 UTC Date every 1024 batches
+        if (tick_count & 1023) == 0 {
+            let cur_sec: i64 = sys_clock_gettime_real_sec()
+            if cur_sec != last_sec and cur_sec > 0 {
+                last_sec = cur_sec
+                let _df: u32 = fmt_http_date(u64(cur_sec))
+            }
+        }
+
+        if ncqe > 0 {
+            let n_cqe: u32 = if ncqe > 128 { 128 } else { u32(ncqe) }
+            let ci: u32 = 0
+            loop {
+                if ci >= n_cqe {
+                    break
+                }
+                let base_i: u32 = ci * 3
+                let ud: u64 = cqe_buf[base_i]
+                let res: i64 = i64(cqe_buf[base_i + 1])
+                let tag: u32 = u32(ud >> 32)
+                let slot: u32 = u32(ud & 0xFFFFFFFF)
+
+                if tag == 2 {
+                    // Async RECV completed on slot
+                    if slot < 128 and conn_active[slot] == 1 {
+                        conn_recv_armed[slot] = 0
+                        let plen_raw: u32 = conn_pend_len[slot]
+                        let plen: u32 = if plen_raw <= 8191 { plen_raw } else { 0 }
+                        if res <= 0 {
+                            if res == -11 or res == -4 {
+                                let _prr: i64 = conn_arm_recv(slot)
+                            } else {
+                                let _pc1: i64 = conn_arm_close(slot)
+                            }
+                        } else {
+                            let max_rd: u32 = 8192 - plen
+                            let nr_u32: u32 = if res > i64(max_rd) { max_rd } else { u32(res) }
+                            let _h: i64 = conn_handle_rx(slot, plen + nr_u32)
+                        }
+                    }
+                } else if tag == 1 {
+                    // Multishot ACCEPT completed
+                    let cflags: u64 = cqe_buf[base_i + 2]
+                    if res >= 0 {
+                        let cfd: i64 = res
+                        let _nd = sys_setsockopt_nodelay(cfd)
+                        // Refresh live UTC Date on new connection (zero per-request cost!)
+                        let acc_sec: i64 = sys_clock_gettime_real_sec()
+                        if acc_sec != last_sec and acc_sec > 0 {
+                            last_sec = acc_sec
+                            let _dfa: u32 = fmt_http_date(u64(acc_sec))
+                        }
+                        let new_s: u32 = conn_alloc_slot()
+                        if new_s >= 128 {
+                            let _pd: i64 = sys_uring_prep_close(ring_meta, cfd, tag_drop_hi)
+                        } else {
+                            conn_fd[new_s] = cfd
+                            conn_recv_armed[new_s] = 1
+                            let _pr: i64 = sys_uring_prep_recv(ring_meta, cfd, rx_pool, new_s * 8256, 8192, tag_recv_hi | u64(new_s))
+                        }
+                    }
+                    // If IORING_CQE_F_MORE (bit 1 == 2) is NOT set, re-arm multishot accept!
+                    if (cflags & 2) == 0 {
+                        let _par: i64 = sys_uring_prep_accept(ring_meta, sfd, tag_acc)
+                    }
+                } else if tag == 3 {
+                    // Async SEND completed on slot (partial sends are resumed, never dropped)
+                    if slot < 128 and conn_active[slot] == 1 {
+                        let cur_off: u32 = conn_tx_off[slot]
+                        let tot_len: u32 = conn_tx_len[slot]
+                        if res <= 0 {
+                            if (res == -11 or res == -4) and cur_off < tot_len {
+                                let _psr: i64 = sys_uring_prep_send(ring_meta, conn_fd[slot], tx_pool, slot * 16448 + cur_off, tot_len - cur_off, tag_send_hi | u64(slot))
+                            } else {
+                                let _pc3: i64 = conn_arm_close(slot)
+                            }
+                        } else {
+                            let rem_s: u32 = if tot_len > cur_off { tot_len - cur_off } else { 0 }
+                            let sent_u: u32 = if res > i64(rem_s) { rem_s } else { u32(res) }
+                            let new_off: u32 = cur_off + sent_u
+                            if new_off < tot_len {
+                                conn_tx_off[slot] = new_off
+                                let _ps2: i64 = sys_uring_prep_send(ring_meta, conn_fd[slot], tx_pool, slot * 16448 + new_off, tot_len - new_off, tag_send_hi | u64(slot))
+                            } else if conn_close_after[slot] == 1 {
+                                let _pc4: i64 = conn_arm_close(slot)
+                            } else {
+                                let np: u32 = conn_pend_len[slot]
+                                if np > 0 {
+                                    let _hp: i64 = conn_handle_rx(slot, np)
+                                } else {
+                                    let _pr3: i64 = conn_arm_recv(slot)
+                                }
+                            }
+                        }
+                    }
+                } else if tag == 4 {
+                    // Async CLOSE completed -> release slot
+                    if slot < 128 {
+                        let _fr: u32 = conn_free_slot(slot)
+                    }
+                }
+                ci = ci + 1
+            }
+        }
+    }
+    0

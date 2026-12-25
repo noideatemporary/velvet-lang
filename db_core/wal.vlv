@@ -1,0 +1,356 @@
+// ===========================================================================
+// VelvetDB Phase 1 — VWA5/VWA4 64-Byte Binary WAL Frame Codec & Atomic Batch Replay
+// ===========================================================================
+// Pure Velvet (.vlv) binary codec and crash-safe batch-group replay engine:
+//   Wall 1: 100% bounds-safe LE encoding/decoding over arbitrary 64-byte frames
+//           and 4,096-byte batches; proved result bounds on staging & replay.
+//   Wall 2: Hardware SSE4.2 CRC32C checksums for VWA5 (0x35415756, default write
+//           format) with read compatibility for legacy VWA4 FNV-1a frames.
+//   Wall 3: Strictly O(1) bounded per-frame encode/verify/step operations.
+//
+// Exact 64-byte VWA5/VWA4 little-endian frame layout:
+//   [ 0.. 4): magic: u32       = 0x35415756 ("VWA5" LE, CRC32C) or 0x34415756 ("VWA4" LE, legacy)
+//   [ 4.. 6): op_kind: u16     (1=UPSERT, 2=DELETE, 3=DELTA_ADD, 4=CHECKPOINT)
+//   [ 6.. 8): batch_flags: u16 (bit 15 = 0x8000 WAL_GROUP_FLAG,
+//                               bits 8..14 = group_len 1..64,
+//                               bits 0..7  = frame_idx 0..63)
+//   [ 8..12): slot: u32        (0..4095)
+//   [12..16): packed_meta: u32 (bit-packed 32-bit RowMeta word)
+//   [16..32): row_id: 128-bit  (lo limb at [16..24), hi limb at [24..32))
+//   [32..40): val: u64
+//   [40..48): hlc: u64
+//   [48..56): group_id: u64
+//   [56..64): checksum: u64    (VWA5: CRC32C over 7 u64 words [0..56); VWA4: FNV-1a tag-4)
+
+state frame_buf:        [u8; 64]
+state batch_buf:        [u8; 4096]
+state batch_valid:      [u8; 64]
+state batch_meta_flags: [u16; 64]
+state batch_meta_gid:   [u64; 64]
+state group_fsm:        [u64; 4]
+// group_fsm layout:
+//   [0] = committed frame count (0..64)
+//   [1] = stopped (bit 0) | in_group (bit 1) | (exp_glen << 8) | (exp_idx << 16)
+//   [2] = expected group_id (u64)
+//   [3] = last step accepted (0 or 1)
+
+// ---------------------------------------------------------------------------
+// Stage 17 port notes
+// ---------------------------------------------------------------------------
+// * `u128` no longer exists: row ids travel as (rid_hi, rid_lo) u64 limbs;
+//   the wire layout is unchanged (lo limb at [16..24), hi limb at [24..32)).
+// * `mut` array parameters are gone; the LE helpers read/write `frame_buf`
+//   directly. State writes require `cap(io)`, and the Wall-1 lowering rejects
+//   u8/u32 -> u64 widening in pure code, so the byte codec, checksum loops and
+//   group FSM are `cap(io)` shells. cap(io) bodies get NO compiler bounds
+//   checks, so every state index below is masked to its array size.
+// * `hash_window(buf, off, len, 64, tag)` (old engine builtin) is implemented
+//   here as FNV-1a over bytes seeded with
+//   0xCBF29CE484222325 ^ (tag * 0x9E3779B97F4A7C15), then the SplitMix64
+//   finalizer (tag 4 => seed 0xB32F7A01790BD371, matching the frame codec).
+// * The old `law wal_stage_preserves_checksum(src, mut dst)` (hash congruence
+//   of a 64-byte copy) cannot be stated without array-valued law parameters;
+//   it is exercised at runtime by the smoke test instead.
+
+// ---------------------------------------------------------------------------
+// Pure Hash Kernels (Wall-1 proved trap-free)
+// ---------------------------------------------------------------------------
+
+// 8-byte FNV-1a word step (bytes of w in little-endian order).
+fn fnv_word8(h_in: u64, w: u64) -> u64 =
+    let h0: u64.wrap = (h_in ^ (w & 255)) * 0x100000001B3
+    let h1: u64.wrap = (h0 ^ ((w >> 8) & 255)) * 0x100000001B3
+    let h2: u64.wrap = (h1 ^ ((w >> 16) & 255)) * 0x100000001B3
+    let h3: u64.wrap = (h2 ^ ((w >> 24) & 255)) * 0x100000001B3
+    let h4: u64.wrap = (h3 ^ ((w >> 32) & 255)) * 0x100000001B3
+    let h5: u64.wrap = (h4 ^ ((w >> 40) & 255)) * 0x100000001B3
+    let h6: u64.wrap = (h5 ^ ((w >> 48) & 255)) * 0x100000001B3
+    let h7: u64.wrap = (h6 ^ ((w >> 56) & 255)) * 0x100000001B3
+    h7
+
+// FNV-1a single-byte step.
+fn fnv_byte(h_in: u64, b: u64) -> u64 =
+    let h: u64.wrap = (h_in ^ (b & 255)) * 0x100000001B3
+    h
+
+// SplitMix64 finalizer.
+fn fmix64(h: u64) -> u64 =
+    let s1: u64.wrap = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
+    let s2: u64.wrap = (s1 ^ (s1 >> 27)) * 0x94D049BB133111EB
+    s2 ^ (s2 >> 31)
+
+// Domain-tag seed: FNV offset basis ^ (tag * golden ratio).
+fn hash_seed(tag: u64 in 0..=15) -> u64 =
+    let g: u64.wrap = tag * 0x9E3779B97F4A7C15
+    0xCBF29CE484222325 ^ g
+
+// Header field validators over raw little-endian words (1 = valid).
+//   w0 = magic | op_kind << 32 | batch_flags << 48 ; w1 = slot | meta << 32
+fn wal_header_ok(w0: u64, w1: u64) -> u64
+    ensures result <= 1
+=
+    let magic: u64 = w0 & 0xFFFFFFFF
+    let op_k: u64 = (w0 >> 32) & 0xFFFF
+    let slot: u64 = w1 & 0xFFFFFFFF
+    if (magic == 0x34415756 or magic == 0x35415756) and op_k >= 1 and op_k <= 4 and slot < 4096 { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// hash_window over the frame / batch buffers (cap(io): u8 -> u64 widening)
+// ---------------------------------------------------------------------------
+
+// hash_window(batch_buf, base, len, 64, tag); base/len masked into range.
+fn hash_batch_bytes(base: u32, len: u32, tag: u64) cap(io) -> u64 =
+    let b0: u32 = base & 4095
+    let n: u32 = if len > 4096 - b0 { 4096 - b0 } else { len }
+    let h: u64 = hash_seed(tag & 15)
+    for j in 0..n {
+        h = fnv_byte(h, u64(batch_buf[b0 + j]))
+    }
+    fmix64(h)
+
+fn hash_frame_bytes(len: u32, tag: u64) cap(io) -> u64 =
+    let n: u32 = if len > 64 { 64 } else { len }
+    let h: u64 = hash_seed(tag & 15)
+    for j in 0..n {
+        h = fnv_byte(h, u64(frame_buf[j]))
+    }
+    fmix64(h)
+
+// Little-endian readers over frame_buf (off masked so off + width <= 64).
+fn get_u16(off: u32) cap(io) -> u64 =
+    let o: u32 = if off > 62 { 62 } else { off }
+    u64(frame_buf[o]) | (u64(frame_buf[o + 1]) << 8)
+
+fn get_u32(off: u32) cap(io) -> u64 =
+    let o: u32 = if off > 60 { 60 } else { off }
+    u64(frame_buf[o]) | (u64(frame_buf[o + 1]) << 8)
+        | (u64(frame_buf[o + 2]) << 16) | (u64(frame_buf[o + 3]) << 24)
+
+fn get_u64(off: u32) cap(io) -> u64 =
+    let o: u32 = if off > 56 { 56 } else { off }
+    let acc: u64 = 0
+    for k in 0..8 {
+        acc = acc | (u64(frame_buf[o + k]) << u64(k << 3))
+    }
+    acc
+
+fn get_batch_u64(base: u32, off: u32) cap(io) -> u64 =
+    let o: u32 = (base & 4032) + (off & 56)
+    let acc: u64 = 0
+    for k in 0..8 {
+        acc = acc | (u64(batch_buf[o + k]) << u64(k << 3))
+    }
+    acc
+
+// ---------------------------------------------------------------------------
+// Core Codec & Batch Verification Ops
+// ---------------------------------------------------------------------------
+
+// PP-08: Hardware SSE4.2 CRC32C checksum over 7 u64 words [0..56) for VWA5 frames.
+fn wal_crc32c_7words(w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64, w6: u64) cap(io) -> u64 =
+    let c0: u64 = crc32c_u64(0xFFFFFFFF, w0)
+    let c1: u64 = crc32c_u64(c0, w1)
+    let c2: u64 = crc32c_u64(c1, w2)
+    let c3: u64 = crc32c_u64(c2, w3)
+    let c4: u64 = crc32c_u64(c3, w4)
+    let c5: u64 = crc32c_u64(c4, w5)
+    let c6: u64 = crc32c_u64(c5, w6)
+    (c6 ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+// Stage 1 of atomic batch replay: verify frame slot `idx` in batch_buf and
+// cache its validity, batch_flags, and group_id for O(1) group-FSM stepping.
+// Supports both VWA5 (CRC32C) and legacy VWA4 (FNV-1a tag-4). Returns 1 if valid.
+fn wal_verify_batch_slot(idx_in: u32) cap(io) -> u32 =
+    let idx: u32 = idx_in & 63
+    let base: u32 = idx << 6
+    let w0: u64 = get_batch_u64(base, 0)
+    let w1: u64 = get_batch_u64(base, 8)
+    let w6: u64 = get_batch_u64(base, 48)
+    let w7: u64 = get_batch_u64(base, 56)
+    let calc: u64 =
+        if (w0 & 0xFFFFFFFF) == 0x35415756 {
+            wal_crc32c_7words(w0, w1, get_batch_u64(base, 16), get_batch_u64(base, 24), get_batch_u64(base, 32), get_batch_u64(base, 40), w6)
+        } else {
+            hash_batch_bytes(base, 56, 4)
+        }
+    let ok: u32 = if wal_header_ok(w0, w1) == 1 and w7 == calc { 1 } else { 0 }
+    batch_valid[idx] = u8(ok)
+    batch_meta_flags[idx] = u16(w0 >> 48)
+    batch_meta_gid[idx] = w6
+    ok
+
+// Encodes a 64-byte VWA5 frame into frame_buf[0..64) and returns its CRC32C checksum.
+// Returns 0 without touching frame_buf if op_kind / slot are out of range.
+fn wal_encode_frame(
+    op_kind: u32,
+    batch_flags: u32,
+    slot: u32,
+    packed_meta: u32,
+    rid_hi: u64,
+    rid_lo: u64,
+    val: u64,
+    hlc: u64,
+    group_id: u64
+) cap(io) -> u64 =
+    if op_kind < 1 or op_kind > 4 or slot > 4095 or batch_flags > 65535 { return 0 }
+    let w0: u64 = 0x35415756 | (u64(op_kind) << 32) | (u64(batch_flags) << 48)
+    let w1: u64 = u64(slot) | (u64(packed_meta) << 32)
+    let csum: u64 = wal_crc32c_7words(w0, w1, rid_lo, rid_hi, val, hlc, group_id)
+    let words: [u64; 8]
+    words[0] = w0
+    words[1] = w1
+    words[2] = rid_lo
+    words[3] = rid_hi
+    words[4] = val
+    words[5] = hlc
+    words[6] = group_id
+    words[7] = csum
+    for j in 0..64 {
+        frame_buf[j] = u8((words[j >> 3] >> u64((j & 7) << 3)) & 255)
+    }
+    csum
+
+// Verifies any arbitrary 64 bytes in frame_buf: magic (VWA5 or legacy VWA4),
+// op_kind in 1..4, slot < 4096, and matching checksum over bytes [0..56).
+fn wal_verify_frame() cap(io) -> u32 =
+    let w0: u64 = get_u64(0)
+    let w1: u64 = get_u64(8)
+    let c: u64 =
+        if (w0 & 0xFFFFFFFF) == 0x35415756 {
+            wal_crc32c_7words(w0, w1, get_u64(16), get_u64(24), get_u64(32), get_u64(40), get_u64(48))
+        } else {
+            hash_frame_bytes(56, 4)
+        }
+    if wal_header_ok(w0, w1) == 1 and get_u64(56) == c { 1 } else { 0 }
+
+// Loads frame `batch_idx` from batch_buf into frame_buf and verifies it.
+fn wal_load_frame(batch_idx: u32) cap(io) -> u32 =
+    frame_buf.copy_from(0, batch_buf, (batch_idx & 63) << 6, 64)
+    wal_verify_frame()
+
+// Stage 2 of atomic batch replay: branchless WAL_GROUP_FLAG (0x8000) FSM.
+// Must be stepped with idx = 0, 1, 2, ... in order; returns the committed
+// prefix length (0..64).
+fn wal_step_group(idx_in: u32) cap(io) -> u32 =
+    let idx: u32 = idx_in & 63
+    let cur_c: u32 = u32(group_fsm[0] & 127)
+    let st: u32 = u32(group_fsm[1] & 0xFFFFFFFF)
+    let exp_gid: u64 = group_fsm[2]
+    let stopped: u32 = st & 1
+    let in_grp: u32 = (st >> 1) & 1
+    let exp_glen: u32 = (st >> 8) & 127
+    let exp_idx: u32 = (st >> 16) & 127
+
+    let ok: u32 = if stopped == 0 and batch_valid[idx] == 1 { 1 } else { 0 }
+    let bflags: u32 = u32(batch_meta_flags[idx])
+    let gid: u64 = batch_meta_gid[idx]
+    let is_grp: u32 = (bflags >> 15) & 1
+    let glen: u32 = (bflags >> 8) & 127
+    let fidx: u32 = bflags & 255
+    let fidx1: u32 = fidx + 1
+
+    let g_match: u32 =
+        if is_grp == 1 and in_grp == 0 and fidx == 0 and glen >= 1 and glen <= 64 { 1 }
+        else if is_grp == 1 and in_grp == 1 and gid == exp_gid and glen == exp_glen and fidx == exp_idx { 1 }
+        else { 0 }
+    let do_commit: u32 =
+        if ok == 1 and ((is_grp == 0 and in_grp == 0) or (g_match == 1 and fidx1 == glen)) { 1 } else { 0 }
+    let do_keep: u32 = if ok == 1 and g_match == 1 and fidx1 < glen { 1 } else { 0 }
+    let step_ok: u32 = do_commit | do_keep
+
+    let next_c: u32 = if do_commit == 1 { idx + 1 } else { cur_c }
+    let next_st: u32 =
+        if step_ok == 0 { 1 }
+        else if do_keep == 1 { 2 | (glen << 8) | ((fidx1 & 127) << 16) }
+        else { 0 }
+    let next_gid: u64 = if do_keep == 1 { gid } else { exp_gid }
+
+    group_fsm[0] = u64(next_c)
+    group_fsm[1] = u64(next_st)
+    group_fsm[2] = next_gid
+    group_fsm[3] = u64(step_ok)
+    if next_c <= 64 { next_c } else { 64 }
+
+// ---------------------------------------------------------------------------
+// Direct hash_window Primitives, Decoders & Staging Ops
+// ---------------------------------------------------------------------------
+
+fn wal_frame_hash() cap(io) -> u64 =
+    hash_frame_bytes(56, 4)
+
+fn wal_batch_slot_hash(idx: u32) cap(io) -> u64 =
+    hash_batch_bytes((idx & 63) << 6, 56, 4)
+
+fn wal_decode_op() cap(io) -> u64 =
+    get_u16(4)
+
+fn wal_decode_batch_flags() cap(io) -> u64 =
+    get_u16(6)
+
+fn wal_decode_slot() cap(io) -> u64 =
+    get_u32(8)
+
+fn wal_decode_meta() cap(io) -> u64 =
+    get_u32(12)
+
+fn wal_decode_rowid_lo() cap(io) -> u64 =
+    get_u64(16)
+
+fn wal_decode_rowid_hi() cap(io) -> u64 =
+    get_u64(24)
+
+fn wal_decode_val() cap(io) -> u64 =
+    get_u64(32)
+
+fn wal_decode_hlc() cap(io) -> u64 =
+    get_u64(40)
+
+fn wal_decode_group_id() cap(io) -> u64 =
+    get_u64(48)
+
+fn wal_stage_frame(batch_idx: u32) cap(io) -> u32 =
+    let bi: u32 = batch_idx & 63
+    batch_buf.copy_from(bi << 6, frame_buf, 0, 64)
+    bi + 1
+
+fn wal_reset_group_fsm() cap(io) -> u32 =
+    group_fsm[0] = 0
+    group_fsm[1] = 0
+    group_fsm[2] = 0
+    group_fsm[3] = 0
+    0
+
+// Finalizes committed batch prefix bounded by frame_count (proved <= frame_count).
+fn wal_commit_prefix(committed: u32, frame_count: u32 in 0..=64) -> u32
+    ensures result <= frame_count
+=
+    if committed < frame_count { committed } else { frame_count }
+
+fn wal_commit_batch_prefix(frame_count: u32) cap(io) -> u32 =
+    let fc: u32 = if frame_count > 64 { 64 } else { frame_count }
+    wal_commit_prefix(u32(group_fsm[0] & 127), fc)
+
+// ---------------------------------------------------------------------------
+// Proved Header-Validation Laws
+// ---------------------------------------------------------------------------
+
+law header_rejects_bad_magic(w0: u64, w1: u64):
+    not ((w0 & 0xFFFFFFFF) != 0x34415756 and (w0 & 0xFFFFFFFF) != 0x35415756 and wal_header_ok(w0, w1) == 1)
+
+law header_accepts_vwa5_upsert_slot0():
+    wal_header_ok(0x35415756 | (1 << 32), 0) == 1
+
+law header_rejects_slot_oob(w0: u64, w1: u64):
+    not ((w1 & 0xFFFFFFFF) >= 4096 and wal_header_ok(w0, w1) == 1)
+
+law header_rejects_op_zero(w1: u64):
+    wal_header_ok(0x34415756, w1) == 0
+
+law header_rejects_op_five(w1: u64):
+    wal_header_ok(0x34415756 | (5 << 32), w1) == 0
+
+law header_accepts_upsert_slot0():
+    wal_header_ok(0x34415756 | (1 << 32), 0) == 1
+
+law tag4_seed_matches_frame_codec():
+    hash_seed(4) == 0xB32F7A01790BD371

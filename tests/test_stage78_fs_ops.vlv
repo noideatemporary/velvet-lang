@@ -1,0 +1,315 @@
+// ===========================================================================
+// Stage 7.8 Filesystem Delete & Directory Listing Kernel Primitives E2E Test
+// (`test_stage78_fs_ops.vlv`) — 100% Velvet! Zero Python! Zero C!
+// ===========================================================================
+// Verifies all 3 Stage 7.8 VIR4.3 opcodes (116..118):
+//   116 = sys_unlink(path_buf) -> i64                 (cap(io))
+//   117 = sys_rmdir(path_buf) -> i64                  (cap(io))
+//   118 = sys_getdents64(fd, buf, count) -> i64       (cap(io))
+// Across .rodata const, .bss state, and local buf storage classes, plus
+// Wall 1 formally proved linux_dirent64 parsing helpers!
+
+include "std/linux.vlv"
+
+const RO_PASS:      [u8; 20] = "STAGE78_FS_OPS_PASS\n"
+const DIR_ROOT:     [u8; 18] = "/tmp/s78_test_dir\u0000"
+const FILE_ALPHA:   [u8; 28] = "/tmp/s78_test_dir/alpha.txt\u0000"
+const FILE_BETA:    [u8; 27] = "/tmp/s78_test_dir/beta.txt\u0000"
+const FILE_GAMMA:   [u8; 28] = "/tmp/s78_test_dir/gamma.txt\u0000"
+const DIR_SUB_BSS:  [u8; 26] = "/tmp/s78_test_dir/sub_bss\u0000"
+const DIR_SUB_LOC:  [u8; 26] = "/tmp/s78_test_dir/sub_loc\u0000"
+const NAME_ALPHA:   [u8; 9]  = "alpha.txt"
+const NAME_BETA:    [u8; 8]  = "beta.txt"
+const DATA_ALPHA:   [u8; 10] = "ALPHA_DATA"
+const DATA_BETA:    [u8; 9]  = "BETA_DATA"
+
+state dent_buf:     [u8; 4096].align(64)
+state bss_path:     [u8; 64]
+
+// ---------------------------------------------------------------------------
+// 1. Wall 1 Formally Proved Pure Helpers (`prove-cli math -`)
+// ---------------------------------------------------------------------------
+
+fn dent_reclen_valid(pos: u32 in 0..=4076, reclen: u32 in 0..=65535, nread: u32 in 0..=4096) -> u32
+    ensures result <= 1
+=
+    if reclen >= 20 and pos + reclen <= nread { 1 } else { 0 }
+
+fn dent_name_off(pos: u32 in 0..=4076) -> u32
+    ensures result <= 4095
+=
+    pos + 19
+
+fn fs_is_neg_err(ret: i64) -> u32
+    ensures result <= 1
+=
+    if ret < 0 { 1 } else { 0 }
+
+fn dent_match_alpha(name_off: u32 in 0..=4086) -> u32
+    ensures result <= 1
+=
+    for i in 0..10 max 10
+        with (ok: u32 = 1)
+        invariant ok <= 1
+    {
+        let ch: u8 = if i < 9 { NAME_ALPHA[i] } else { 0 }
+        if dent_buf[name_off + i] != ch { ok = 0 }
+    }
+    ok
+
+fn dent_match_beta(name_off: u32 in 0..=4087) -> u32
+    ensures result <= 1
+=
+    for i in 0..9 max 9
+        with (ok: u32 = 1)
+        invariant ok <= 1
+    {
+        let ch: u8 = if i < 8 { NAME_BETA[i] } else { 0 }
+        if dent_buf[name_off + i] != ch { ok = 0 }
+    }
+    ok
+
+law dent_reclen_flag_oob(pos: u32 in 0..=4076, reclen: u32 in 0..=65535, nread: u32 in 0..=4096):
+    not (dent_reclen_valid(pos, reclen, nread) > 1)
+
+law dent_name_off_oob(pos: u32 in 0..=4076):
+    not (dent_name_off(pos) > 4095)
+
+law fs_is_neg_err_oob(ret: i64):
+    not (fs_is_neg_err(ret) > 1)
+
+law dent_match_alpha_oob(name_off: u32 in 0..=4086):
+    not (dent_match_alpha(name_off) > 1)
+
+law dent_match_beta_oob(name_off: u32 in 0..=4087):
+    not (dent_match_beta(name_off) > 1)
+
+// ---------------------------------------------------------------------------
+// 2. Local `buf` Storage-Class Tests for unlink, rmdir & getdents64
+// ---------------------------------------------------------------------------
+
+fn test_local_buf_ops() cap(io) -> i64 =
+    let rc: i64 = 0
+    let loc_path: [u8; 64]
+    let loc_dent: [u8; 512]
+
+    // Create & unlink gamma.txt via local buf
+    loc_path.copy_from(0, FILE_GAMMA, 0, 28)
+    let fd_g: i64 = sys_open_file(loc_path, 578, 420)
+    if fd_g < 0 {
+        rc = 40
+    } else {
+        let _cg: i64 = sys_close(fd_g)
+        let ur: i64 = sys_unlink(loc_path)
+        if ur != 0 {
+            rc = 41
+        } else {
+            let reopen_g: i64 = sys_open_file(loc_path, 0, 0)
+            if fs_is_neg_err(reopen_g) != 1 {
+                if reopen_g >= 0 { let _c: i64 = sys_close(reopen_g) }
+                rc = 42
+            }
+        }
+    }
+
+    // Create subdir via local buf, list it via local buf getdents64, then rmdir via local buf
+    if rc == 0 {
+        loc_path.copy_from(0, DIR_SUB_LOC, 0, 26)
+        let mk: i64 = sys_mkdir(loc_path, 493)
+        if mk != 0 {
+            rc = 43
+        } else {
+            let dfd: i64 = sys_open_file(loc_path, 65536, 0)
+            if dfd < 0 {
+                rc = 44
+            } else {
+                let n1: i64 = sys_getdents64(dfd, loc_dent, 512)
+                let _cd: i64 = sys_close(dfd)
+                if n1 <= 0 { rc = 45 }
+            }
+            if rc == 0 {
+                let rd: i64 = sys_rmdir(loc_path)
+                if rd != 0 {
+                    rc = 46
+                } else {
+                    let reopen_d: i64 = sys_open_file(loc_path, 65536, 0)
+                    if fs_is_neg_err(reopen_d) != 1 {
+                        if reopen_d >= 0 { let _c: i64 = sys_close(reopen_d) }
+                        rc = 47
+                    }
+                }
+            }
+        }
+    }
+    rc
+
+// ---------------------------------------------------------------------------
+// 3. Main Stage 7.8 E2E Test
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    let rc: i64 = 0
+
+    // Pre-clean any stale artifacts from an interrupted prior run (ignore errors)
+    let _p1: i64 = sys_unlink(FILE_ALPHA)
+    let _p2: i64 = sys_unlink(FILE_BETA)
+    let _p3: i64 = sys_unlink(FILE_GAMMA)
+    let _p4: i64 = sys_rmdir(DIR_SUB_BSS)
+    let _p5: i64 = sys_rmdir(DIR_SUB_LOC)
+    let _p6: i64 = sys_rmdir(DIR_ROOT)
+
+    // 1. Create /tmp/s78_test_dir via sys_mkdir (mode 0755 = 493)
+    let mk_root: i64 = sys_mkdir(DIR_ROOT, 493)
+    if mk_root != 0 { rc = 1 }
+
+    // 2. Write /tmp/s78_test_dir/alpha.txt and /tmp/s78_test_dir/beta.txt
+    if rc == 0 {
+        // O_RDWR | O_CREAT | O_TRUNC = 578, mode 0644 = 420
+        let fd_a: i64 = sys_open_file(FILE_ALPHA, 578, 420)
+        if fd_a < 0 {
+            rc = 2
+        } else {
+            let nw_a: i64 = sys_write_buf(fd_a, DATA_ALPHA, 0, 10)
+            let _ca: i64 = sys_close(fd_a)
+            if nw_a != 10 { rc = 3 }
+        }
+    }
+    if rc == 0 {
+        let fd_b: i64 = sys_open_file(FILE_BETA, 578, 420)
+        if fd_b < 0 {
+            rc = 4
+        } else {
+            let nw_b: i64 = sys_write_buf(fd_b, DATA_BETA, 0, 9)
+            let _cb: i64 = sys_close(fd_b)
+            if nw_b != 9 { rc = 5 }
+        }
+    }
+
+    // 3. Open /tmp/s78_test_dir with O_RDONLY | O_DIRECTORY (65536 = 0x10000)
+    //    and list via op 118: sys_getdents64(dfd, dent_buf, 4096)
+    if rc == 0 {
+        let dfd: i64 = sys_open_file(DIR_ROOT, 65536, 0)
+        if dfd < 0 {
+            rc = 6
+        } else {
+            let found_alpha: u32 = 0
+            let found_beta: u32 = 0
+            let got_eof: u32 = 0
+            let rounds: u32 = 0
+            loop {
+                if rounds >= 16 or rc != 0 or got_eof == 1 { break }
+                rounds = rounds + 1
+                dent_buf.fill(0, 4096, 0)
+                let nread: i64 = sys_getdents64(dfd, dent_buf, 4096)
+                if nread < 0 {
+                    rc = 7
+                } else if nread == 0 {
+                    got_eof = 1
+                } else if nread > 4096 {
+                    rc = 8
+                } else {
+                    let n_u32: u32 = u32(nread)
+                    let pos: u32 = 0
+                    let steps: u32 = 0
+                    loop {
+                        if pos >= n_u32 or steps >= 256 or rc != 0 { break }
+                        steps = steps + 1
+                        if pos > 4076 {
+                            rc = 9
+                        } else {
+                            let reclen: u32 = u32(dent_buf[pos + 16]) | (u32(dent_buf[pos + 17]) << 8)
+                            if dent_reclen_valid(pos, reclen, n_u32) != 1 {
+                                rc = 10
+                            } else {
+                                let noff: u32 = dent_name_off(pos)
+                                if noff <= 4086 {
+                                    if dent_match_alpha(noff) == 1 { found_alpha = 1 }
+                                }
+                                if noff <= 4087 {
+                                    if dent_match_beta(noff) == 1 { found_beta = 1 }
+                                }
+                                pos = pos + reclen
+                            }
+                        }
+                    }
+                }
+            }
+            let _cd: i64 = sys_close(dfd)
+            if rc == 0 and (got_eof != 1 or found_alpha != 1 or found_beta != 1) {
+                rc = 11
+            }
+        }
+    }
+
+    // 4. Delete alpha.txt via op 116: sys_unlink (.rodata const) & verify re-open fails (< 0)
+    if rc == 0 {
+        let u_a: i64 = sys_unlink(FILE_ALPHA)
+        if u_a != 0 {
+            rc = 12
+        } else {
+            let re_a: i64 = sys_open_file(FILE_ALPHA, 0, 0)
+            if fs_is_neg_err(re_a) != 1 {
+                if re_a >= 0 { let _c: i64 = sys_close(re_a) }
+                rc = 13
+            }
+        }
+    }
+
+    // 5. Delete beta.txt via op 116: sys_unlink (.bss state) & verify re-open fails (< 0)
+    if rc == 0 {
+        bss_path.copy_from(0, FILE_BETA, 0, 27)
+        let u_b: i64 = sys_unlink(bss_path)
+        if u_b != 0 {
+            rc = 14
+        } else {
+            let re_b: i64 = sys_open_file(FILE_BETA, 0, 0)
+            if fs_is_neg_err(re_b) != 1 {
+                if re_b >= 0 { let _c: i64 = sys_close(re_b) }
+                rc = 15
+            }
+        }
+    }
+
+    // 6. Test .bss state path with op 117: sys_rmdir on /tmp/s78_test_dir/sub_bss
+    if rc == 0 {
+        bss_path.copy_from(0, DIR_SUB_BSS, 0, 26)
+        let mk_sub: i64 = sys_mkdir(bss_path, 493)
+        if mk_sub != 0 {
+            rc = 16
+        } else {
+            let rm_sub: i64 = sys_rmdir(bss_path)
+            if rm_sub != 0 {
+                rc = 17
+            } else {
+                let re_sub: i64 = sys_open_file(bss_path, 65536, 0)
+                if fs_is_neg_err(re_sub) != 1 {
+                    if re_sub >= 0 { let _c: i64 = sys_close(re_sub) }
+                    rc = 18
+                }
+            }
+        }
+    }
+
+    // 7. Test local `buf` storage class for sys_unlink, sys_rmdir, and sys_getdents64
+    if rc == 0 {
+        rc = test_local_buf_ops()
+    }
+
+    // 8. Delete /tmp/s78_test_dir via op 117: sys_rmdir (.rodata const) & verify re-open fails (< 0)
+    if rc == 0 {
+        let rm_root: i64 = sys_rmdir(DIR_ROOT)
+        if rm_root != 0 {
+            rc = 19
+        } else {
+            let re_root: i64 = sys_open_file(DIR_ROOT, 65536, 0)
+            if fs_is_neg_err(re_root) != 1 {
+                if re_root >= 0 { let _c: i64 = sys_close(re_root) }
+                rc = 20
+            }
+        }
+    }
+
+    if rc == 0 {
+        let _w: i64 = sys_write_buf(1, RO_PASS, 0, 20)
+    }
+    rc

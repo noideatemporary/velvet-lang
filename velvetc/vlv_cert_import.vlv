@@ -1,0 +1,1308 @@
+// ===========================================================================
+// Velvet Certified Foreign x86-64 Import Gatekeeper (`vlv_cert_import.vlv`)
+// ---------------------------------------------------------------------------
+// Usage: vlv_cert_import <foreign_elf> <spec_vlv> <out_prefix>
+//
+// Sibling binaries (`vlv_x86_verify`, `vlv_frontend`, `vlv_x86_tv`,
+// `prove-cli`, `velvetc`) are resolved relative to `/proc/self/exe` so this
+// tool works identically from any working directory.
+//
+// Enforces all 5 fail-closed certification gates before emitting any artifact:
+//   1. `vlv_x86_verify 1 <foreign_elf>`   (Wall-2 zero syscalls, W^X, align16)
+//   2. `vlv_frontend 2 < <spec_vlv>`       (strict Wall-2 spec -> Math IR JSON)
+//   3. `vlv_x86_tv <math> <foreign_elf> 1` (raw ELF64 x86-64 -> SMT lift)
+//   4. `prove-cli math -`                  (every TV obligation formally proved)
+//   5. `velvetc --export-lean <spec_vlv>`  (Lean 4 theorem export)
+//
+// On ALL 5 passing, emits:
+//   - <out_prefix>.lean
+//   - <out_prefix>.vimp
+//   - <out_prefix>_import.vlv
+//
+// On ANY failure, unlinks stale/temp files, writes rejection reason to stderr,
+// and exits non-zero (fail closed).
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/bytes.vlv"
+include "std/json.vlv"
+include "std/sha256.vlv"
+
+const ARG_1:        [u8] = "1\u0000"
+const ARG_2:        [u8] = "2\u0000"
+const ARG_MATH:     [u8] = "math\u0000"
+const ARG_DASH:     [u8] = "-\u0000"
+const ARG_EXP_LEAN: [u8] = "--export-lean\u0000"
+
+const NEEDLE_PROVED: [u8] = "\"status\":\"proved\""
+const NEEDLE_STATUS: [u8] = "\"status\":\""
+
+// --- Global `.bss` state buffers ---
+state ci_exe_dir:      [u8; 4096]
+state bin_verify:   [u8; 4096]
+state bin_frontend: [u8; 4096]
+state bin_tv:       [u8; 4096]
+state bin_prove:    [u8; 4096]
+state bin_velvetc:  [u8; 4096]
+
+state p_elf:       [u8; 4096]
+state p_spec:      [u8; 4096]
+state p_prefix:    [u8; 4096]
+state p_vimp:      [u8; 4200]
+state p_stub:      [u8; 4200]
+state p_lean:      [u8; 4200]
+state p_math_tmp:  [u8; 4200]
+state p_tv_tmp:    [u8; 4200]
+state p_norm_tmp:  [u8; 4200]
+state p_active:    [u8; 4200]
+
+state fn_name:     [u8; 256]
+state fn_name_up:  [u8; 256]
+state fn_name_len: [u32; 1]
+
+state elf_buf:     [u8; 4194304]
+state norm_elf:    [u8; 135168]
+state spec_buf:    [u8; 1048576]
+state out_buf:     [u8; 1048576]
+state norm_math:   [u8; 1048576]
+state err_buf:     [u8; 65536]
+state tv_buf:      [u8; 1048576]
+
+state child_argv:  [u64; 8]
+state child_envp:  [u64; 2]
+state out_pipe:    [u64; 2]
+state err_pipe:    [u64; 2]
+state wstat_buf:   [u32; 2]
+
+state sha_out:     [u8; 32]
+state ci_sha_hex:     [u8; 68]
+
+state ci_json_h:      [u64; 4]
+state stub_h:      [u64; 4]
+state ci_log_h:       [u64; 4]
+
+// [0]=elf_p [1]=spec_p [2]=pfx_p [3]=vimp_p [4]=stub_p [5]=lean_p
+// [6]=out_len [7]=err_len [8]=elf_len [9]=spec_len [10]=tv_len
+// [11]=did_norm [12]=norm_elf_len [13]=norm_fn_off [14]=norm_fn_sz [15]=norm_reason
+state ci_lens:        [u32; 16]
+state norm_meta:   [u64; 8]
+
+// --- Byte/String Helpers ---
+fn ci_write_all(fd: i64, p: u64, n: u32) cap(io) -> i64 =
+    let off: u32 = 0
+    loop {
+        if off >= n { break }
+        let nw: i64 = sys_write_buf(fd, p, u64(off), u64(n - off))
+        if nw <= 0 { return -1 }
+        let nu: u32 = if nw > i64(n - off) { n - off } else { u32(nw) }
+        off = off + nu
+    }
+    i64(n)
+
+fn ci_write_str(fd: i64, s: slice[u8]) cap(io) -> i64 =
+    if s.len == 0 { return 0 }
+    ci_write_all(fd, ptr_of(s), u32(s.len))
+
+fn ci_copy_slice(dst: u64, s: slice[u8]) cap(io) -> u32 =
+    let n: u32 = u32(s.len)
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + u64(i), u64(s[i]))
+        i = i + 1
+    }
+    n
+
+fn make_path_suffix(dst: u64, dst_cap: u32, pfx: u64, pfx_len: u32, suf: slice[u8]) cap(io) -> u32 =
+    let slen: u32 = u32(suf.len)
+    if pfx_len + slen + 1 > dst_cap { return 0 }
+    _ = bytes_copy(dst, pfx, u64(pfx_len))
+    _ = ci_copy_slice(dst + u64(pfx_len), suf)
+    _ = ptr_write_u8(dst + u64(pfx_len + slen), 0)
+    pfx_len + slen
+
+fn make_pid_tmp_path(dst: u64, dst_cap: u32, pfx: u64, pfx_len: u32, pid: u64, suf: slice[u8]) cap(io) -> u32 =
+    let digs: [u8; 24]
+    let dlen: u32 = 0
+    let v: u64 = pid
+    if v == 0 {
+        digs[0] = 48
+        dlen = 1
+    } else {
+        loop {
+            if v == 0 or dlen >= 20 { break }
+            digs[dlen] = u8(48 + (v % 10))
+            v = v / 10
+            dlen = dlen + 1
+        }
+    }
+    let slen: u32 = u32(suf.len)
+    if pfx_len + 1 + dlen + slen + 1 > dst_cap { return 0 }
+    _ = bytes_copy(dst, pfx, u64(pfx_len))
+    _ = ptr_write_u8(dst + u64(pfx_len), 46)
+    let off: u32 = pfx_len + 1
+    let i: u32 = 0
+    loop {
+        if i >= dlen { break }
+        _ = ptr_write_u8(dst + u64(off + i), u64(digs[dlen - 1 - i]))
+        i = i + 1
+    }
+    off = off + dlen
+    _ = ci_copy_slice(dst + u64(off), suf)
+    _ = ptr_write_u8(dst + u64(off + slen), 0)
+    off + slen
+
+fn ci_init_sibling_paths() cap(io) -> u32 =
+    let rl: i64 = sys_readlink("/proc/self/exe", ci_exe_dir, 4000)
+    let dlen: u32 = 0
+    if rl > 0 {
+        let rlen: u32 = if rl > 4000 { 4000 } else { u32(rl) }
+        let i: u32 = 0
+        loop {
+            if i >= rlen { break }
+            if ci_exe_dir[i] == 47 { dlen = i + 1 }
+            i = i + 1
+        }
+    }
+    if dlen == 0 {
+        ci_exe_dir[0] = 46
+        ci_exe_dir[1] = 47
+        dlen = 2
+    }
+    if make_path_suffix(ptr_of(bin_verify), 4096, ptr_of(ci_exe_dir), dlen, "velvet-cert") == 0 { return 0 }
+    if make_path_suffix(ptr_of(bin_frontend), 4096, ptr_of(ci_exe_dir), dlen, "vlv_frontend") == 0 { return 0 }
+    if make_path_suffix(ptr_of(bin_tv), 4096, ptr_of(ci_exe_dir), dlen, "velvet-cert") == 0 { return 0 }
+    if make_path_suffix(ptr_of(bin_prove), 4096, ptr_of(ci_exe_dir), dlen, "prove-cli") == 0 { return 0 }
+    if make_path_suffix(ptr_of(bin_velvetc), 4096, ptr_of(ci_exe_dir), dlen, "velvetc") == 0 { return 0 }
+    1
+
+fn ci_span_starts_with(p: u64, n: u32, pfx: slice[u8]) cap(io) -> u32 =
+    let m: u32 = u32(pfx.len)
+    if n < m { return 0 }
+    let i: u32 = 0
+    loop {
+        if i >= m { break }
+        if ptr_read_u8(p + u64(i)) != pfx[i] { return 0 }
+        i = i + 1
+    }
+    1
+
+fn bytes_contains(p: u64, n: u32, needle: slice[u8]) cap(io) -> u32 =
+    let m: u32 = u32(needle.len)
+    if m == 0 { return 1 }
+    if n < m { return 0 }
+    let lim: u32 = n - m
+    let i: u32 = 0
+    loop {
+        if i > lim { break }
+        let ok: u32 = 1
+        let j: u32 = 0
+        loop {
+            if j >= m { break }
+            if ptr_read_u8(p + u64(i + j)) != needle[j] {
+                ok = 0
+                break
+            }
+            j = j + 1
+        }
+        if ok == 1 { return 1 }
+        i = i + 1
+    }
+    0
+
+fn ci_is_ident_char(c: u8) with Inline -> u32 =
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 { 1 } else { 0 }
+
+fn ci_is_ws(c: u8) with Inline -> u32 =
+    if c == 32 or c == 9 or c == 13 or c == 10 { 1 } else { 0 }
+
+fn to_upper_ascii(c: u8) with Inline -> u8 =
+    if c >= 97 and c <= 122 { c - 32 } else { c }
+
+// Auto-extract the first non-main pure `fn` name from spec_buf (fallback: "main" or "foreign")
+fn extract_spec_fn_name() cap(io) -> u32 =
+    let slen: u32 = ci_lens[9]
+    let pos: u32 = 0
+    let have_fallback: u32 = 0
+    let fb_s: u32 = 0
+    let fb_l: u32 = 0
+    let chosen_s: u32 = 0
+    let chosen_l: u32 = 0
+    loop {
+        if pos >= slen { break }
+        let ls: u32 = pos
+        loop {
+            if pos >= slen { break }
+            let ch: u8 = spec_buf[pos]
+            pos = pos + 1
+            if ch == 10 { break }
+        }
+        let le: u32 = pos
+        let k: u32 = ls
+        loop {
+            if k >= le or (spec_buf[k] != 32 and spec_buf[k] != 9) { break }
+            k = k + 1
+        }
+        // Skip optional `pub ` visibility prefix before `fn `
+        if k + 4 <= le and spec_buf[k] == 112 and spec_buf[k + 1] == 117 and spec_buf[k + 2] == 98
+            and (spec_buf[k + 3] == 32 or spec_buf[k + 3] == 9)
+        {
+            k = k + 4
+            loop {
+                if k >= le or (spec_buf[k] != 32 and spec_buf[k] != 9) { break }
+                k = k + 1
+            }
+        }
+        if k + 3 <= le and spec_buf[k] == 102 and spec_buf[k + 1] == 110 and (spec_buf[k + 2] == 32 or spec_buf[k + 2] == 9) {
+            k = k + 3
+            loop {
+                if k >= le or ci_is_ws(spec_buf[k]) == 0 { break }
+                k = k + 1
+            }
+            let ns: u32 = k
+            loop {
+                if k >= le or ci_is_ident_char(spec_buf[k]) == 0 { break }
+                k = k + 1
+            }
+            let nl: u32 = k - ns
+            if nl > 0 and nl < 250 {
+                let is_main: u32 = if nl == 4 and spec_buf[ns] == 109 and spec_buf[ns + 1] == 97 and spec_buf[ns + 2] == 105 and spec_buf[ns + 3] == 110 { 1 } else { 0 }
+                if is_main == 0 {
+                    chosen_s = ns
+                    chosen_l = nl
+                    break
+                } else if have_fallback == 0 {
+                    fb_s = ns
+                    fb_l = nl
+                    have_fallback = 1
+                }
+            }
+        }
+    }
+    if chosen_l == 0 and have_fallback != 0 {
+        chosen_s = fb_s
+        chosen_l = fb_l
+    }
+    if chosen_l == 0 {
+        _ = ci_copy_slice(ptr_of(fn_name), "foreign")
+        _ = ci_copy_slice(ptr_of(fn_name_up), "FOREIGN")
+        fn_name_len[0] = 7
+        return 7
+    }
+    let i: u32 = 0
+    loop {
+        if i >= chosen_l { break }
+        let c: u8 = spec_buf[chosen_s + i]
+        fn_name[i] = c
+        fn_name_up[i] = to_upper_ascii(c)
+        i = i + 1
+    }
+    fn_name[chosen_l] = 0
+    fn_name_up[chosen_l] = 0
+    fn_name_len[0] = chosen_l
+    chosen_l
+
+fn ci_read_file_all(path_ptr: u64, dst_ptr: u64, max_cap: u32) cap(io) -> i64 =
+    let fd: i64 = sys_open_file(path_ptr, 0, 0)
+    if fd < 0 { return -1 }
+    let tot: u32 = 0
+    loop {
+        if tot >= max_cap { break }
+        let nr: i64 = sys_read_buf(fd, dst_ptr, u64(tot), u64(max_cap - tot))
+        if nr < 0 {
+            _ = sys_close(fd)
+            return -2
+        }
+        if nr == 0 { break }
+        let nu: u32 = if nr > i64(max_cap - tot) { max_cap - tot } else { u32(nr) }
+        tot = tot + nu
+    }
+    if tot >= max_cap {
+        let probe: [u8; 4]
+        if sys_read_buf(fd, ptr_of(probe), 0, 1) > 0 {
+            _ = sys_close(fd)
+            return -3
+        }
+    }
+    _ = sys_close(fd)
+    i64(tot)
+
+fn ci_write_file_trunc(path_ptr: u64, src_ptr: u64, n: u32) cap(io) -> i64 =
+    let fd: i64 = sys_open_file(path_ptr, 577, 420)
+    if fd < 0 { return -1 }
+    let wr: i64 = ci_write_all(fd, src_ptr, n)
+    let _c: i64 = sys_close(fd)
+    wr
+
+fn ci_cleanup_temps() cap(io) -> u32 =
+    _ = sys_unlink(ptr_of(p_math_tmp))
+    _ = sys_unlink(ptr_of(p_tv_tmp))
+    _ = sys_unlink(ptr_of(p_norm_tmp))
+    0
+
+// --- Foreign ELF64 `.symtab` / `.dynsym` Normalizer ---
+fn e_rd16(off: u32) with Inline cap(io) -> u32 =
+    u32(elf_buf[off]) | (u32(elf_buf[off + 1]) << 8)
+
+fn e_rd32(off: u32) with Inline cap(io) -> u32 =
+    u32(elf_buf[off]) | (u32(elf_buf[off + 1]) << 8) | (u32(elf_buf[off + 2]) << 16) | (u32(elf_buf[off + 3]) << 24)
+
+fn e_rd64(off: u32) with Inline cap(io) -> u64 =
+    u64(e_rd32(off)) | (u64(e_rd32(off + 4)) << 32)
+
+fn n_wr8(off: u32, v: u8) with Inline cap(io) -> u32 =
+    norm_elf[off] = v
+    off + 1
+
+fn n_wr16(off: u32, v: u32) with Inline cap(io) -> u32 =
+    norm_elf[off] = u8(v & 255)
+    norm_elf[off + 1] = u8((v >> 8) & 255)
+    off + 2
+
+fn n_wr32(off: u32, v: u32) with Inline cap(io) -> u32 =
+    norm_elf[off] = u8(v & 255)
+    norm_elf[off + 1] = u8((v >> 8) & 255)
+    norm_elf[off + 2] = u8((v >> 16) & 255)
+    norm_elf[off + 3] = u8((v >> 24) & 255)
+    off + 4
+
+fn n_wr64(off: u32, v: u64) with Inline cap(io) -> u32 =
+    _ = n_wr32(off, u32(v & 0xFFFFFFFF))
+    _ = n_wr32(off + 4, u32((v >> 32) & 0xFFFFFFFF))
+    off + 8
+
+fn cstr_eq_fn_name(str_off: u32, str_end: u32) cap(io) -> u32 =
+    let nl: u32 = fn_name_len[0]
+    if str_off >= str_end or str_end - str_off <= nl { return 0 }
+    let i: u32 = 0
+    loop {
+        if i >= nl { break }
+        if elf_buf[str_off + i] != fn_name[i] { return 0 }
+        i = i + 1
+    }
+    if elf_buf[str_off + nl] == 0 { 1 } else { 0 }
+
+fn is_layout_rejection(p: u64, n: u32) cap(io) -> u32 =
+    if bytes_contains(p, n, "overlapping_symtab") == 1 { return 1 }
+    if bytes_contains(p, n, "missing_gnu_stack") == 1 { return 1 }
+    if bytes_contains(p, n, "multi_exec_load") == 1 { return 1 }
+    if bytes_contains(p, n, "entry_outside_text") == 1 { return 1 }
+    if bytes_contains(p, n, "bad_phdr") == 1 { return 1 }
+    if bytes_contains(p, n, "bad_fn_prologue") == 1 { return 1 }
+    if bytes_contains(p, n, "bad_fn_epilogue") == 1 { return 1 }
+    if bytes_contains(p, n, "stack_frame_mismatch") == 1 { return 1 }
+    if bytes_contains(p, n, "empty_code") == 1 { return 1 }
+    0
+
+// Reject ET_REL symbol extraction if any SHT_RELA entry targets inside [sym_val, sym_val + sym_sz)
+fn rel_has_internal_rela(e_shoff: u64, e_shnum: u32, elen: u32, target_shndx: u32, sym_val: u64, sym_sz: u64) cap(io) -> u32 =
+    let sh: u32 = 0
+    loop {
+        if sh >= e_shnum { break }
+        let so: u32 = u32(e_shoff) + sh * 64
+        let sh_type: u32 = e_rd32(so + 4)
+        let sh_off: u64 = e_rd64(so + 24)
+        let sh_sz: u64 = e_rd64(so + 32)
+        let sh_info: u32 = e_rd32(so + 44)
+        let sh_entsz: u64 = e_rd64(so + 56)
+        if sh_type == 4 and sh_info == target_shndx and sh_entsz == 24
+            and sh_off <= u64(elen) and sh_sz <= u64(elen) - sh_off
+        {
+            let ro: u32 = u32(sh_off)
+            let rend: u32 = ro + u32(sh_sz)
+            loop {
+                if ro + 24 > rend { break }
+                let r_off: u64 = e_rd64(ro)
+                if r_off >= sym_val and r_off < sym_val + sym_sz { return 1 }
+                ro = ro + 24
+            }
+        }
+        sh = sh + 1
+    }
+    0
+
+// Search one SHT_SYMTAB or SHT_DYNSYM section for exact STT_FUNC match to `fn_name`.
+// Returns: 0 = not found, 1 = found (fills norm_meta[0]=fn_off, norm_meta[1]=fn_sz), 2 = error/conflict
+fn symtab_search(sym_off: u32, sym_sz: u32, str_off: u32, str_sz: u32, e_type: u32, e_shoff: u64, e_shnum: u32, elen: u32) cap(io) -> u32 =
+    let found: u32 = 0
+    let best_bind: u32 = 0
+    let best_off: u64 = 0
+    let best_sz: u64 = 0
+    let best_val: u64 = 0
+    let best_shndx: u32 = 0
+    let str_end: u32 = str_off + str_sz
+    let soff: u32 = sym_off
+    let send: u32 = sym_off + sym_sz
+    loop {
+        if soff + 24 > send { break }
+        let st_name: u32 = e_rd32(soff)
+        let st_info: u8 = elf_buf[soff + 4]
+        let st_shndx: u32 = e_rd16(soff + 6)
+        let st_val: u64 = e_rd64(soff + 8)
+        let st_size: u64 = e_rd64(soff + 16)
+        let st_type: u32 = u32(st_info & 15)
+        let st_bind: u32 = u32((st_info >> 4) & 15)
+        if st_type == 2 and st_shndx != 0 and st_shndx < e_shnum and st_size > 0
+            and st_name < str_sz and cstr_eq_fn_name(str_off + st_name, str_end) == 1
+        {
+            if st_size > 131072 { return 2 }
+            let sec_so: u32 = u32(e_shoff) + st_shndx * 64
+            let sec_type: u32 = e_rd32(sec_so + 4)
+            let sec_flags: u64 = e_rd64(sec_so + 8)
+            let sec_addr: u64 = e_rd64(sec_so + 16)
+            let sec_off: u64 = e_rd64(sec_so + 24)
+            let sec_sz: u64 = e_rd64(sec_so + 32)
+            if sec_type != 1 or (sec_flags & 4) == 0 { return 2 }
+            if sec_off > u64(elen) or sec_sz > u64(elen) - sec_off { return 2 }
+            let fn_off: u64 = 0
+            if e_type == 1 {
+                if st_val > sec_sz or st_size > sec_sz - st_val { return 2 }
+                fn_off = sec_off + st_val
+            } else {
+                if st_val < sec_addr { return 2 }
+                let rel_v: u64 = st_val - sec_addr
+                if rel_v > sec_sz or st_size > sec_sz - rel_v { return 2 }
+                fn_off = sec_off + rel_v
+            }
+            if fn_off > u64(elen) or st_size > u64(elen) - fn_off { return 2 }
+            let rank: u32 = if st_bind == 1 { 3 } else if st_bind == 2 { 2 } else { 1 }
+            if found == 0 or rank > best_bind {
+                found = 1
+                best_bind = rank
+                best_off = fn_off
+                best_sz = st_size
+                best_val = st_val
+                best_shndx = st_shndx
+            } else if rank == best_bind and (fn_off != best_off or st_size != best_sz) {
+                return 2
+            }
+        }
+        soff = soff + 24
+    }
+    if found == 0 { return 0 }
+    if e_type == 1 and rel_has_internal_rela(e_shoff, e_shnum, elen, best_shndx, best_val, best_sz) == 1 {
+        return 2
+    }
+    norm_meta[0] = best_off
+    norm_meta[1] = best_sz
+    1
+
+// Normalize a standard ELF64 foreign binary (ET_EXEC / ET_DYN / ET_REL) by extracting
+// the single named `STT_FUNC` symbol matching `fn_name` into a minimal static pure ELF64
+// with `PT_LOAD` RX + `PT_GNU_STACK` RW + `_start` exit_group(231) + clean `.symtab`.
+fn normalize_foreign_elf() cap(io) -> u32 =
+    let elen: u32 = ci_lens[8]
+    if elen < 64 { return 0 }
+    if elf_buf[0] != 0x7F or elf_buf[1] != 69 or elf_buf[2] != 76 or elf_buf[3] != 70 { return 0 }
+    if elf_buf[4] != 2 or elf_buf[5] != 1 { return 0 }
+    if e_rd16(18) != 62 { return 0 }
+    let e_type: u32 = e_rd16(16)
+    if e_type != 1 and e_type != 2 and e_type != 3 { return 0 }
+    let e_shoff: u64 = e_rd64(40)
+    let e_shentsz: u32 = e_rd16(58)
+    let e_shnum: u32 = e_rd16(60)
+    if e_shoff == 0 or e_shentsz != 64 or e_shnum == 0 or e_shnum > 512 { return 0 }
+    if e_shoff > u64(elen) or u64(e_shnum) * 64 > u64(elen) - e_shoff { return 0 }
+
+    let sr: u32 = 0
+    // Prefer SHT_SYMTAB (2) over SHT_DYNSYM (11)
+    let pass: u32 = 0
+    loop {
+        if pass >= 2 or sr != 0 { break }
+        let want_t: u32 = if pass == 0 { 2 } else { 11 }
+        let sh: u32 = 0
+        loop {
+            if sh >= e_shnum or sr != 0 { break }
+            let so: u32 = u32(e_shoff) + sh * 64
+            let sh_type: u32 = e_rd32(so + 4)
+            let sh_off: u64 = e_rd64(so + 24)
+            let sh_sz: u64 = e_rd64(so + 32)
+            let sh_link: u32 = e_rd32(so + 40)
+            let sh_entsz: u64 = e_rd64(so + 56)
+            if sh_type == want_t and sh_entsz == 24 and sh_link < e_shnum
+                and sh_off <= u64(elen) and sh_sz <= u64(elen) - sh_off
+            {
+                let lso: u32 = u32(e_shoff) + sh_link * 64
+                let ltype: u32 = e_rd32(lso + 4)
+                let loff: u64 = e_rd64(lso + 24)
+                let lsz: u64 = e_rd64(lso + 32)
+                if ltype == 3 and loff <= u64(elen) and lsz <= u64(elen) - loff {
+                    sr = symtab_search(u32(sh_off), u32(sh_sz), u32(loff), u32(lsz), e_type, e_shoff, e_shnum, elen)
+                }
+            }
+            sh = sh + 1
+        }
+        pass = pass + 1
+    }
+    if sr != 1 { return 0 }
+
+    let fn_off: u32 = u32(norm_meta[0])
+    let fn_sz: u32 = u32(norm_meta[1])
+    let nl: u32 = fn_name_len[0]
+    let text_end: u32 = 0x120 + fn_sz
+    // Zero header & metadata scratch area
+    let zi: u32 = 0
+    let zlim: u32 = text_end + 1024
+    if zlim > 135168 { return 0 }
+    loop {
+        if zi >= zlim { break }
+        norm_elf[zi] = 0
+        zi = zi + 1
+    }
+
+    // Build .strtab right after text_end: "\0_start\0<fn_name>\0"
+    let strtab_off: u32 = text_end
+    let p: u32 = strtab_off
+    p = n_wr8(p, 0)
+    let start_name_off: u32 = p - strtab_off
+    p = n_wr8(p, 95); p = n_wr8(p, 115); p = n_wr8(p, 116); p = n_wr8(p, 97); p = n_wr8(p, 114); p = n_wr8(p, 116); p = n_wr8(p, 0)
+    let fn_name_off: u32 = p - strtab_off
+    let ni: u32 = 0
+    loop {
+        if ni >= nl { break }
+        p = n_wr8(p, fn_name[ni])
+        ni = ni + 1
+    }
+    p = n_wr8(p, 0)
+    let strtab_sz: u32 = p - strtab_off
+
+    // Align .symtab to 8 bytes
+    let symtab_off: u32 = (p + 7) & 0xFFFFFFF8
+    p = symtab_off + 24 // sym 0: STN_UNDEF
+    // sym 1: _start (STB_GLOBAL|STT_FUNC, shndx=1, 0x400100, size=32)
+    p = n_wr32(p, start_name_off)
+    p = n_wr8(p, 0x12)
+    p = n_wr8(p, 0)
+    p = n_wr16(p, 1)
+    p = n_wr64(p, 0x400100)
+    p = n_wr64(p, 32)
+    // sym 2: <fn_name> (STB_GLOBAL|STT_FUNC, shndx=1, 0x400120, size=fn_sz)
+    p = n_wr32(p, fn_name_off)
+    p = n_wr8(p, 0x12)
+    p = n_wr8(p, 0)
+    p = n_wr16(p, 1)
+    p = n_wr64(p, 0x400120)
+    p = n_wr64(p, u64(fn_sz))
+    let symtab_sz: u32 = 72
+
+    // .shstrtab: "\0.text\0.symtab\0.strtab\0.shstrtab\0"
+    let shstr_off: u32 = p
+    p = n_wr8(p, 0)
+    let sh_n_text: u32 = p - shstr_off
+    p = n_wr8(p, 46); p = n_wr8(p, 116); p = n_wr8(p, 101); p = n_wr8(p, 120); p = n_wr8(p, 116); p = n_wr8(p, 0)
+    let sh_n_sym: u32 = p - shstr_off
+    p = n_wr8(p, 46); p = n_wr8(p, 115); p = n_wr8(p, 121); p = n_wr8(p, 109); p = n_wr8(p, 116); p = n_wr8(p, 97); p = n_wr8(p, 98); p = n_wr8(p, 0)
+    let sh_n_str: u32 = p - shstr_off
+    p = n_wr8(p, 46); p = n_wr8(p, 115); p = n_wr8(p, 116); p = n_wr8(p, 114); p = n_wr8(p, 116); p = n_wr8(p, 97); p = n_wr8(p, 98); p = n_wr8(p, 0)
+    let sh_n_shstr: u32 = p - shstr_off
+    p = n_wr8(p, 46); p = n_wr8(p, 115); p = n_wr8(p, 104); p = n_wr8(p, 115); p = n_wr8(p, 116); p = n_wr8(p, 114); p = n_wr8(p, 116); p = n_wr8(p, 97); p = n_wr8(p, 98); p = n_wr8(p, 0)
+    let shstr_sz: u32 = p - shstr_off
+
+    let shoff: u32 = (p + 7) & 0xFFFFFFF8
+    let total_sz: u32 = shoff + 5 * 64
+    if total_sz > 135168 { return 0 }
+
+    // ELF64 Header (64 B)
+    _ = n_wr8(0, 0x7F); _ = n_wr8(1, 69); _ = n_wr8(2, 76); _ = n_wr8(3, 70)
+    _ = n_wr8(4, 2); _ = n_wr8(5, 1); _ = n_wr8(6, 1)
+    _ = n_wr16(16, 2)            // ET_EXEC
+    _ = n_wr16(18, 62)           // EM_X86_64
+    _ = n_wr32(20, 1)            // EV_CURRENT
+    _ = n_wr64(24, 0x400100)     // e_entry
+    _ = n_wr64(32, 64)           // e_phoff
+    _ = n_wr64(40, u64(shoff))   // e_shoff
+    _ = n_wr32(48, 0)            // e_flags
+    _ = n_wr16(52, 64)           // e_ehsize
+    _ = n_wr16(54, 56)           // e_phentsize
+    _ = n_wr16(56, 2)            // e_phnum
+    _ = n_wr16(58, 64)           // e_shentsize
+    _ = n_wr16(60, 5)            // e_shnum
+    _ = n_wr16(62, 4)            // e_shstrndx
+
+    // PHDR 0: PT_LOAD R|X
+    _ = n_wr32(64, 1)
+    _ = n_wr32(68, 5)
+    _ = n_wr64(72, 0)
+    _ = n_wr64(80, 0x400000)
+    _ = n_wr64(88, 0x400000)
+    _ = n_wr64(96, u64(text_end))
+    _ = n_wr64(104, u64(text_end))
+    _ = n_wr64(112, 0x1000)
+
+    // PHDR 1: PT_GNU_STACK R|W (non-executable)
+    _ = n_wr32(120, 0x6474E551)
+    _ = n_wr32(124, 6)
+    _ = n_wr64(128, 0)
+    _ = n_wr64(136, 0)
+    _ = n_wr64(144, 0)
+    _ = n_wr64(152, 0)
+    _ = n_wr64(160, 0)
+    _ = n_wr64(168, 16)
+
+    // `_start` stub at 0x100 (32 B): and rsp,-16; call 0x400120; mov rdi,rax; mov eax,231; syscall; nop*13
+    let sp: u32 = 0x100
+    sp = n_wr8(sp, 0x48); sp = n_wr8(sp, 0x83); sp = n_wr8(sp, 0xE4); sp = n_wr8(sp, 0xF0)
+    sp = n_wr8(sp, 0xE8); sp = n_wr32(sp, 0x17)
+    sp = n_wr8(sp, 0x48); sp = n_wr8(sp, 0x89); sp = n_wr8(sp, 0xC7)
+    sp = n_wr8(sp, 0xB8); sp = n_wr32(sp, 231)
+    sp = n_wr8(sp, 0x0F); sp = n_wr8(sp, 0x05)
+    loop {
+        if sp >= 0x120 { break }
+        sp = n_wr8(sp, 0x90)
+    }
+
+    // Extracted foreign function bytes verbatim at 0x120
+    _ = bytes_copy(ptr_of(norm_elf) + 0x120, ptr_of(elf_buf) + u64(fn_off), u64(fn_sz))
+
+    // SHDR 1: .text
+    let s1: u32 = shoff + 64
+    _ = n_wr32(s1, sh_n_text)
+    _ = n_wr32(s1 + 4, 1)
+    _ = n_wr64(s1 + 8, 6)
+    _ = n_wr64(s1 + 16, 0x400100)
+    _ = n_wr64(s1 + 24, 0x100)
+    _ = n_wr64(s1 + 32, u64(0x20 + fn_sz))
+    _ = n_wr64(s1 + 48, 16)
+
+    // SHDR 2: .symtab
+    let s2: u32 = shoff + 128
+    _ = n_wr32(s2, sh_n_sym)
+    _ = n_wr32(s2 + 4, 2)
+    _ = n_wr64(s2 + 24, u64(symtab_off))
+    _ = n_wr64(s2 + 32, u64(symtab_sz))
+    _ = n_wr32(s2 + 40, 3)
+    _ = n_wr32(s2 + 44, 1)
+    _ = n_wr64(s2 + 48, 8)
+    _ = n_wr64(s2 + 56, 24)
+
+    // SHDR 3: .strtab
+    let s3: u32 = shoff + 192
+    _ = n_wr32(s3, sh_n_str)
+    _ = n_wr32(s3 + 4, 3)
+    _ = n_wr64(s3 + 24, u64(strtab_off))
+    _ = n_wr64(s3 + 32, u64(strtab_sz))
+    _ = n_wr64(s3 + 48, 1)
+
+    // SHDR 4: .shstrtab
+    let s4: u32 = shoff + 256
+    _ = n_wr32(s4, sh_n_shstr)
+    _ = n_wr32(s4 + 4, 3)
+    _ = n_wr64(s4 + 24, u64(shstr_off))
+    _ = n_wr64(s4 + 32, u64(shstr_sz))
+    _ = n_wr64(s4 + 48, 1)
+
+    if ci_write_file_trunc(ptr_of(p_norm_tmp), ptr_of(norm_elf), total_sz) < 0 { return 0 }
+    ci_lens[11] = 1
+    ci_lens[12] = total_sz
+    ci_lens[13] = fn_off
+    ci_lens[14] = fn_sz
+    1
+
+// Filter `vlv_frontend 2` Math IR JSON to only `def_<fn_name>` (and its `__loop_*` lines),
+// rewriting `"vir_id":<N>` -> `"vir_id":0` to match the single extracted symbol in `norm_elf`.
+fn filter_math_for_fn(src_ptr: u64, src_len: u32, dst_ptr: u64, dst_cap: u32) cap(io) -> u32 =
+    let needle: [u8; 300]
+    let k: u32 = ci_copy_slice(ptr_of(needle), "\"name\":\"def_")
+    let ni: u32 = 0
+    loop {
+        if ni >= fn_name_len[0] or k >= 280 { break }
+        needle[k] = fn_name[ni]
+        k = k + 1
+        ni = ni + 1
+    }
+    let out_pos: u32 = 0
+    let matched: u32 = 0
+    let pos: u32 = 0
+    loop {
+        if pos >= src_len { break }
+        let ls: u32 = pos
+        loop {
+            if pos >= src_len { break }
+            let ch: u8 = ptr_read_u8(src_ptr + u64(pos))
+            pos = pos + 1
+            if ch == 10 { break }
+        }
+        let ll: u32 = pos - ls
+        if ll < k + 10 { continue }
+        // Find exact `"name":"def_<fn_name>"` or `"name":"def_<fn_name>__loop_`
+        let line_ok: u32 = 0
+        let i: u32 = 0
+        let lim: u32 = ll - k
+        loop {
+            if i >= lim { break }
+            let eq: u32 = 1
+            let j: u32 = 0
+            loop {
+                if j >= k { break }
+                if ptr_read_u8(src_ptr + u64(ls + i + j)) != needle[j] { eq = 0; break }
+                j = j + 1
+            }
+            if eq == 1 {
+                let after: u32 = ls + i + k
+                let ac: u8 = ptr_read_u8(src_ptr + u64(after))
+                if ac == 34 {
+                    line_ok = 1
+                    break
+                }
+                if ac == 95 and after + 7 <= ls + ll
+                    and ptr_read_u8(src_ptr + u64(after + 1)) == 95
+                    and ptr_read_u8(src_ptr + u64(after + 2)) == 108
+                    and ptr_read_u8(src_ptr + u64(after + 3)) == 111
+                    and ptr_read_u8(src_ptr + u64(after + 4)) == 111
+                    and ptr_read_u8(src_ptr + u64(after + 5)) == 112
+                    and ptr_read_u8(src_ptr + u64(after + 6)) == 95
+                {
+                    line_ok = 1
+                    break
+                }
+            }
+            i = i + 1
+        }
+        if line_ok == 0 { continue }
+        // Copy line while rewriting `"vir_id":<digits>` -> `"vir_id":0`
+        let c: u32 = 0
+        let rewrote: u32 = 0
+        loop {
+            if c >= ll { break }
+            if rewrote == 0 and c + 9 < ll
+                and ptr_read_u8(src_ptr + u64(ls + c)) == 34
+                and ptr_read_u8(src_ptr + u64(ls + c + 1)) == 118
+                and ptr_read_u8(src_ptr + u64(ls + c + 2)) == 105
+                and ptr_read_u8(src_ptr + u64(ls + c + 3)) == 114
+                and ptr_read_u8(src_ptr + u64(ls + c + 4)) == 95
+                and ptr_read_u8(src_ptr + u64(ls + c + 5)) == 105
+                and ptr_read_u8(src_ptr + u64(ls + c + 6)) == 100
+                and ptr_read_u8(src_ptr + u64(ls + c + 7)) == 34
+                and ptr_read_u8(src_ptr + u64(ls + c + 8)) == 58
+            {
+                if out_pos + 10 >= dst_cap { return 0 }
+                let m: u32 = 0
+                loop {
+                    if m >= 9 { break }
+                    _ = ptr_write_u8(dst_ptr + u64(out_pos + m), u64(ptr_read_u8(src_ptr + u64(ls + c + m))))
+                    m = m + 1
+                }
+                _ = ptr_write_u8(dst_ptr + u64(out_pos + 9), 48)
+                out_pos = out_pos + 10
+                c = c + 9
+                loop {
+                    if c >= ll { break }
+                    let dc: u8 = ptr_read_u8(src_ptr + u64(ls + c))
+                    if dc < 48 or dc > 57 { break }
+                    c = c + 1
+                }
+                rewrote = 1
+                continue
+            }
+            if out_pos + 1 >= dst_cap { return 0 }
+            _ = ptr_write_u8(dst_ptr + u64(out_pos), u64(ptr_read_u8(src_ptr + u64(ls + c))))
+            out_pos = out_pos + 1
+            c = c + 1
+        }
+        if rewrote == 0 { return 0 }
+        matched = matched + 1
+    }
+    if matched == 0 { return 0 }
+    out_pos
+
+fn cleanup_outputs() cap(io) -> u32 =
+    _ = sys_unlink(ptr_of(p_vimp))
+    _ = sys_unlink(ptr_of(p_stub))
+    _ = sys_unlink(ptr_of(p_lean))
+    0
+
+// --- Subprocess Execution ---
+fn run_child(bin_path: u64, stdin_path: u64, out_cap: u32, err_cap: u32) cap(io) -> i64 =
+    ci_lens[6] = 0
+    ci_lens[7] = 0
+    if sys_pipe(ptr_of(out_pipe)) != 0 { return -1 }
+    if sys_pipe(ptr_of(err_pipe)) != 0 {
+        _ = sys_close(i64(out_pipe[0]))
+        _ = sys_close(i64(out_pipe[1]))
+        return -1
+    }
+    let out_r: i64 = i64(out_pipe[0])
+    let out_w: i64 = i64(out_pipe[1])
+    let err_r: i64 = i64(err_pipe[0])
+    let err_w: i64 = i64(err_pipe[1])
+    let pid: i64 = sys_fork()
+    if pid < 0 {
+        _ = sys_close(out_r); _ = sys_close(out_w)
+        _ = sys_close(err_r); _ = sys_close(err_w)
+        return -1
+    }
+    if pid == 0 {
+        if stdin_path != 0 {
+            let infd: i64 = sys_open_file(stdin_path, 0, 0)
+            if infd < 0 { _ = sys_exit(126) }
+            _ = sys_dup2(infd, 0)
+            if infd > 2 { _ = sys_close(infd) }
+        }
+        _ = sys_dup2(out_w, 1)
+        _ = sys_dup2(err_w, 2)
+        if out_r > 2 { _ = sys_close(out_r) }
+        if out_w > 2 { _ = sys_close(out_w) }
+        if err_r > 2 { _ = sys_close(err_r) }
+        if err_w > 2 { _ = sys_close(err_w) }
+        child_envp[0] = 0
+        _ = sys_execve_env(bin_path, ptr_of(child_argv), ptr_of(child_envp))
+        _ = sys_exit(127)
+    }
+    _ = sys_close(out_w)
+    _ = sys_close(err_w)
+    let olen: u32 = 0
+    loop {
+        if olen >= out_cap { break }
+        let nr: i64 = sys_read_buf(out_r, ptr_of(out_buf), u64(olen), u64(out_cap - olen))
+        if nr <= 0 { break }
+        let nu: u32 = if nr > i64(out_cap - olen) { out_cap - olen } else { u32(nr) }
+        olen = olen + nu
+    }
+    _ = sys_close(out_r)
+    let elen: u32 = 0
+    loop {
+        if elen >= err_cap { break }
+        let nr2: i64 = sys_read_buf(err_r, ptr_of(err_buf), u64(elen), u64(err_cap - elen))
+        if nr2 <= 0 { break }
+        let nu2: u32 = if nr2 > i64(err_cap - elen) { err_cap - elen } else { u32(nr2) }
+        elen = elen + nu2
+    }
+    _ = sys_close(err_r)
+    wstat_buf[0] = 0
+    let _wp: i64 = sys_wait4(pid, ptr_of(wstat_buf), 0, 0)
+    ci_lens[6] = olen
+    ci_lens[7] = elen
+    let st: u32 = wstat_buf[0]
+    if (st & 0x7F) != 0 { return -2 }
+    i64((st >> 8) & 0xFF)
+
+// --- Strict Prover NDJSON Status Verification ---
+fn line_has_proved(base: u64, start: u32, ln: u32) cap(io) -> u32 =
+    let m: u32 = u32(NEEDLE_PROVED.len)
+    if ln < m { return 0 }
+    let lim: u32 = ln - m
+    let i: u32 = 0
+    loop {
+        if i > lim { break }
+        let ok: u32 = 1
+        let j: u32 = 0
+        loop {
+            if j >= m { break }
+            if ptr_read_u8(base + u64(start + i + j)) != NEEDLE_PROVED[j] {
+                ok = 0
+                break
+            }
+            j = j + 1
+        }
+        if ok == 1 { return 1 }
+        i = i + 1
+    }
+    0
+
+fn line_has_bad_status(base: u64, start: u32, ln: u32) cap(io) -> u32 =
+    let m: u32 = u32(NEEDLE_STATUS.len)
+    if ln <= m { return 0 }
+    let lim: u32 = ln - m - 1
+    let i: u32 = 0
+    loop {
+        if i > lim { break }
+        let ok: u32 = 1
+        let j: u32 = 0
+        loop {
+            if j >= m { break }
+            if ptr_read_u8(base + u64(start + i + j)) != NEEDLE_STATUS[j] {
+                ok = 0
+                break
+            }
+            j = j + 1
+        }
+        if ok == 1 {
+            if line_has_proved(base, start + i, m + 7) == 0 { return 1 }
+        }
+        i = i + 1
+    }
+    0
+
+fn count_ndjson_objs(base: u64, total: u32) cap(io) -> u32 =
+    let cnt: u32 = 0
+    let pos: u32 = 0
+    loop {
+        if pos >= total { break }
+        let ls: u32 = pos
+        loop {
+            if pos >= total { break }
+            let ch: u8 = ptr_read_u8(base + u64(pos))
+            pos = pos + 1
+            if ch == 10 { break }
+        }
+        let ll: u32 = pos - ls
+        if ll >= 2 and ptr_read_u8(base + u64(ls)) == 123 { cnt = cnt + 1 }
+    }
+    cnt
+
+fn reject_with(stage: slice[u8], detail_ptr: u64, detail_len: u32, code: i64) cap(io) -> i64 =
+    _ = ci_cleanup_temps()
+    _ = cleanup_outputs()
+    _ = ci_write_str(2, "REJECTED [vimp:")
+    _ = ci_write_str(2, stage)
+    _ = ci_write_str(2, "] ")
+    if detail_len > 0 {
+        let dl: u32 = if detail_len > 512 { 512 } else { detail_len }
+        _ = ci_write_all(2, detail_ptr, dl)
+        if ptr_read_u8(detail_ptr + u64(dl - 1)) != 10 {
+            _ = ci_write_str(2, "\n")
+        }
+    } else {
+        _ = ci_write_str(2, "gate_failed\n")
+    }
+    code
+
+fn reject_msg(stage: slice[u8], msg: slice[u8], code: i64) cap(io) -> i64 =
+    reject_with(stage, ptr_of(msg), u32(msg.len), code)
+
+// Emit certified `<prefix>.vimp` JSON receipt via `std/json.vlv`
+fn emit_vimp_json(n_proved: u32) cap(io) -> u32 =
+    let h: u64 = ptr_of(ci_json_h)
+    if fmt_init(h, 4096) == 0 { return 0 }
+    _ = json_obj_open(h)
+    _ = json_kv_str(h, "schema", "velvet.vimp.v1", 0)
+    _ = json_key(h, "function", 1)
+    _ = json_str_bytes(h, ptr_of(fn_name), u64(fn_name_len[0]))
+    _ = json_key(h, "foreign_elf", 1)
+    _ = json_str_bytes(h, ptr_of(p_elf), u64(ci_lens[0]))
+    _ = json_kv_u64(h, "foreign_bytes", u64(ci_lens[8]), 1)
+    _ = json_key(h, "foreign_sha256", 1)
+    _ = json_str_bytes(h, ptr_of(ci_sha_hex), 64)
+    _ = json_key(h, "spec", 1)
+    _ = json_str_bytes(h, ptr_of(p_spec), u64(ci_lens[1]))
+    _ = json_kv_str(h, "verify", "OK", 1)
+    _ = json_kv_u64(h, "syscalls", 0, 1)
+    _ = json_kv_str(h, "tv", "PROVED", 1)
+    _ = json_kv_u64(h, "tv_obligations", u64(n_proved), 1)
+    if ci_lens[11] == 1 {
+        _ = json_kv_bool(h, "normalized_elf", 1, 1)
+        _ = json_kv_u64(h, "extracted_bytes", u64(ci_lens[14]), 1)
+    }
+    _ = json_kv_bool(h, "lean_exported", 1, 1)
+    _ = json_key(h, "lean_file", 1)
+    _ = json_str_bytes(h, ptr_of(p_lean), u64(ci_lens[5]))
+    _ = json_key(h, "import_stub", 1)
+    _ = json_str_bytes(h, ptr_of(p_stub), u64(ci_lens[4]))
+    _ = json_obj_close(h)
+    _ = fmt_byte(h, 10)
+    if fmt_ok(h) == 0 {
+        _ = fmt_free(h)
+        return 0
+    }
+    let wr: i64 = ci_write_file_trunc(ptr_of(p_vimp), fmt_ptr(h), u32(fmt_len(h)))
+    _ = fmt_free(h)
+    if wr < 0 { 0 } else { 1 }
+
+// Emit `<prefix>_import.vlv` typed Velvet import stub with auto-extracted symbol + contracts
+fn emit_import_stub(n_proved: u32) cap(io) -> u32 =
+    let h: u64 = ptr_of(stub_h)
+    if fmt_init(h, 4096) == 0 { return 0 }
+    _ = fmt_slice(h, "// ===========================================================================\n")
+    _ = fmt_slice(h, "// CERTIFIED FOREIGN x86-64 IMPORT STUB (auto-generated by vlv_cert_import)\n")
+    _ = fmt_slice(h, "//   symbol        : ")
+    _ = fmt_bytes(h, ptr_of(fn_name), u64(fn_name_len[0]))
+    _ = fmt_slice(h, "\n//   verify        : OK (Wall-2 zero-syscall, W^X, align16, decode)\n")
+    _ = fmt_slice(h, "//   syscalls      : 0\n")
+    _ = fmt_slice(h, "//   tv            : PROVED (raw x86-64 -> SMT bit-exact equivalence)\n")
+    _ = fmt_slice(h, "//   obligations   : ")
+    _ = fmt_dec(h, u64(n_proved))
+    _ = fmt_slice(h, "\n//   foreign_elf   : ")
+    _ = fmt_bytes(h, ptr_of(p_elf), u64(ci_lens[0]))
+    _ = fmt_slice(h, "\n//   foreign_bytes : ")
+    _ = fmt_dec(h, u64(ci_lens[8]))
+    _ = fmt_slice(h, "\n//   foreign_sha256: ")
+    _ = fmt_bytes(h, ptr_of(ci_sha_hex), 64)
+    _ = fmt_slice(h, "\n//   lean_exported : ")
+    _ = fmt_bytes(h, ptr_of(p_lean), u64(ci_lens[5]))
+    _ = fmt_slice(h, "\n//   spec_source   : ")
+    _ = fmt_bytes(h, ptr_of(p_spec), u64(ci_lens[1]))
+    _ = fmt_slice(h, "\n// ===========================================================================\n\n")
+    _ = fmt_slice(h, "// Certified pure contract(s) proved against the foreign machine code:\n")
+    let pos: u32 = 0
+    let slen: u32 = ci_lens[9]
+    loop {
+        if pos >= slen { break }
+        let ls: u32 = pos
+        loop {
+            if pos >= slen { break }
+            let ch: u8 = spec_buf[pos]
+            pos = pos + 1
+            if ch == 10 { break }
+        }
+        let ll: u32 = pos - ls
+        if ll > 0 {
+            let line_p: u64 = ptr_of(spec_buf) + u64(ls)
+            if bytes_contains(line_p, ll, "fn ") == 1 or bytes_contains(line_p, ll, "ensures ") == 1 or bytes_contains(line_p, ll, "requires ") == 1 {
+                _ = fmt_slice(h, "// ")
+                _ = fmt_bytes(h, line_p, u64(ll))
+                if spec_buf[ls + ll - 1] != 10 { _ = fmt_byte(h, 10) }
+            }
+        }
+    }
+    _ = fmt_slice(h, "\n// Certified binding receipt:\n")
+    _ = fmt_slice(h, "const FOREIGN_")
+    _ = fmt_bytes(h, ptr_of(fn_name_up), u64(fn_name_len[0]))
+    _ = fmt_slice(h, "_BYTES: u64 = ")
+    _ = fmt_dec(h, u64(ci_lens[8]))
+    _ = fmt_slice(h, "\nconst FOREIGN_")
+    _ = fmt_bytes(h, ptr_of(fn_name_up), u64(fn_name_len[0]))
+    _ = fmt_slice(h, "_SYSCALLS: u64 = 0\n")
+    _ = fmt_slice(h, "const FOREIGN_")
+    _ = fmt_bytes(h, ptr_of(fn_name_up), u64(fn_name_len[0]))
+    _ = fmt_slice(h, "_SHA256: [u8; 64] = \"")
+    _ = fmt_bytes(h, ptr_of(ci_sha_hex), 64)
+    _ = fmt_slice(h, "\"\n")
+    if fmt_ok(h) == 0 {
+        _ = fmt_free(h)
+        return 0
+    }
+    let wr: i64 = ci_write_file_trunc(ptr_of(p_stub), fmt_ptr(h), u32(fmt_len(h)))
+    _ = fmt_free(h)
+    if wr < 0 { 0 } else { 1 }
+
+fn ci_main(arg_base: u64) cap(io) -> i64 =
+    let l1: i64 = sys_argv_copy(arg_base, ptr_of(p_elf), 4090)
+    let l2: i64 = sys_argv_copy(arg_base + 1, ptr_of(p_spec), 4090)
+    let l3: i64 = sys_argv_copy(arg_base + 2, ptr_of(p_prefix), 4090)
+    if l1 <= 0 or l2 <= 0 or l3 <= 0 {
+        _ = ci_write_str(2, "usage: vlv_cert_import <foreign_elf> <spec_vlv> <out_prefix>\n")
+        return 2
+    }
+    p_elf[u32(l1)] = 0
+    p_spec[u32(l2)] = 0
+    p_prefix[u32(l3)] = 0
+    ci_lens[0] = u32(l1)
+    ci_lens[1] = u32(l2)
+    ci_lens[2] = u32(l3)
+
+    ci_lens[3] = make_path_suffix(ptr_of(p_vimp), 4199, ptr_of(p_prefix), u32(l3), ".vimp")
+    ci_lens[4] = make_path_suffix(ptr_of(p_stub), 4199, ptr_of(p_prefix), u32(l3), "_import.vlv")
+    ci_lens[5] = make_path_suffix(ptr_of(p_lean), 4199, ptr_of(p_prefix), u32(l3), ".lean")
+    let pid_i: i64 = sys_syscall(39)
+    let pid_u: u64 = if pid_i > 0 { u64(pid_i) } else { 0 }
+    let lm: u32 = make_pid_tmp_path(ptr_of(p_math_tmp), 4199, ptr_of(p_prefix), u32(l3), pid_u, ".math.tmp")
+    let lt: u32 = make_pid_tmp_path(ptr_of(p_tv_tmp), 4199, ptr_of(p_prefix), u32(l3), pid_u, ".tv.tmp")
+    let ln: u32 = make_pid_tmp_path(ptr_of(p_norm_tmp), 4199, ptr_of(p_prefix), u32(l3), pid_u, ".norm.elf.tmp")
+    if ci_lens[3] == 0 or ci_lens[4] == 0 or ci_lens[5] == 0 or lm == 0 or lt == 0 or ln == 0 {
+        return reject_msg("args", "output_prefix_too_long", 2)
+    }
+    ci_lens[11] = 0
+    _ = bytes_copy(ptr_of(p_active), ptr_of(p_elf), u64(ci_lens[0]) + 1)
+
+    // Fail closed: remove any stale outputs / temps before running gates
+    _ = ci_cleanup_temps()
+    _ = cleanup_outputs()
+
+    if sha256_self_test() == 0 {
+        return reject_msg("internal", "sha256_kat_failed", 9)
+    }
+    if ci_init_sibling_paths() == 0 {
+        return reject_msg("internal", "sibling_path_resolve_failed", 9)
+    }
+
+    // Read foreign ELF64 binary & compute SHA-256 via std/sha256.vlv
+    let elen_i: i64 = ci_read_file_all(ptr_of(p_elf), ptr_of(elf_buf), 4194304)
+    if elen_i <= 0 {
+        return reject_msg("input", "cannot_read_foreign_elf", 3)
+    }
+    ci_lens[8] = u32(elen_i)
+    _ = sha256_bytes(ptr_of(elf_buf), u64(ci_lens[8]), ptr_of(sha_out))
+    _ = sha256_to_hex(ptr_of(sha_out), ptr_of(ci_sha_hex))
+
+    // Read spec .vlv source and auto-extract exported pure function name
+    let slen_i: i64 = ci_read_file_all(ptr_of(p_spec), ptr_of(spec_buf), 1048576)
+    if slen_i <= 0 {
+        return reject_msg("input", "cannot_read_spec_vlv", 3)
+    }
+    ci_lens[9] = u32(slen_i)
+    _ = extract_spec_fn_name()
+
+    // Gate 1: Strict zero-syscall Wall-2 + W^X + align16 + decode check.
+    // On foreign ELF64 layout errors (e.g. gcc/rustc/zig unsorted `.symtab`, missing
+    // PT_GNU_STACK, `.so` ET_DYN, or `.o` ET_REL), normalize by extracting ONLY the named
+    // `STT_FUNC` matching the spec into a minimal static pure ELF64, then re-verify!
+    child_argv[0] = ptr_of(bin_verify)
+    child_argv[1] = ptr_of("verify\u0000")
+    child_argv[2] = ptr_of(ARG_1)
+    child_argv[3] = ptr_of(p_elf)
+    child_argv[4] = 0
+    let v_rc: i64 = run_child(ptr_of(bin_verify), 0, 65536, 65536)
+    if v_rc != 0 or ci_span_starts_with(ptr_of(out_buf), ci_lens[6], "VERIFIED ") == 0 {
+        let diag_p: u64 = if ci_lens[7] > 0 { ptr_of(err_buf) } else { ptr_of(out_buf) }
+        let diag_l: u32 = if ci_lens[7] > 0 { ci_lens[7] } else { ci_lens[6] }
+        if is_layout_rejection(diag_p, diag_l) == 1 and normalize_foreign_elf() == 1 {
+            _ = bytes_copy(ptr_of(p_active), ptr_of(p_norm_tmp), 4199)
+            child_argv[0] = ptr_of(bin_verify)
+            child_argv[1] = ptr_of("verify\u0000")
+            child_argv[2] = ptr_of(ARG_1)
+            child_argv[3] = ptr_of(p_active)
+            child_argv[4] = 0
+            let v2_rc: i64 = run_child(ptr_of(bin_verify), 0, 65536, 65536)
+            if v2_rc != 0 or ci_span_starts_with(ptr_of(out_buf), ci_lens[6], "VERIFIED ") == 0 {
+                if ci_lens[7] > 0 {
+                    return reject_with("verify", ptr_of(err_buf), ci_lens[7], 10)
+                }
+                return reject_with("verify", ptr_of(out_buf), ci_lens[6], 10)
+            }
+        } else {
+            return reject_with("verify", diag_p, diag_l, 10)
+        }
+    }
+
+    // Gate 2: Compile Velvet spec -> Math IR JSON (`vlv_frontend 2`)
+    child_argv[0] = ptr_of(bin_frontend)
+    child_argv[1] = ptr_of(ARG_2)
+    child_argv[2] = 0
+    let f_rc: i64 = run_child(ptr_of(bin_frontend), ptr_of(p_spec), 1048576, 65536)
+    if f_rc != 0 or ci_lens[6] == 0 {
+        if ci_lens[7] > 0 {
+            return reject_with("spec_frontend", ptr_of(err_buf), ci_lens[7], 11)
+        }
+        return reject_msg("spec_frontend", "empty_math_ir", 11)
+    }
+    if ci_lens[11] == 1 {
+        let nm_len: u32 = filter_math_for_fn(ptr_of(out_buf), ci_lens[6], ptr_of(norm_math), 1048576)
+        if nm_len == 0 {
+            return reject_msg("spec_frontend", "spec_fn_not_in_math_ir", 11)
+        }
+        if ci_write_file_trunc(ptr_of(p_math_tmp), ptr_of(norm_math), nm_len) < 0 {
+            return reject_msg("io", "cannot_write_math_tmp", 11)
+        }
+    } else {
+        if ci_write_file_trunc(ptr_of(p_math_tmp), ptr_of(out_buf), ci_lens[6]) < 0 {
+            return reject_msg("io", "cannot_write_math_tmp", 11)
+        }
+    }
+
+    // Gate 3: Raw-ELF64 x86-64 -> SMT Translation Validation (`velvet-cert tv`)
+    child_argv[0] = ptr_of(bin_tv)
+    child_argv[1] = ptr_of("tv\u0000")
+    child_argv[2] = ptr_of(p_math_tmp)
+    child_argv[3] = ptr_of(p_active)
+    child_argv[4] = ptr_of(ARG_1)
+    child_argv[5] = 0
+    let tv_rc: i64 = run_child(ptr_of(bin_tv), 0, 1048576, 65536)
+    _ = sys_unlink(ptr_of(p_math_tmp))
+    _ = sys_unlink(ptr_of(p_norm_tmp))
+    if tv_rc != 0 or ci_lens[6] == 0 {
+        if ci_lens[7] > 0 {
+            return reject_with("tv_lift", ptr_of(err_buf), ci_lens[7], 12)
+        }
+        return reject_msg("tv_lift", "empty_tv_ndjson", 12)
+    }
+    let tv_len: u32 = ci_lens[6]
+    let n_in: u32 = count_ndjson_objs(ptr_of(out_buf), tv_len)
+    if n_in == 0 {
+        return reject_msg("tv_lift", "zero_tv_obligations", 12)
+    }
+    _ = bytes_copy(ptr_of(tv_buf), ptr_of(out_buf), u64(tv_len))
+    ci_lens[10] = tv_len
+    if ci_write_file_trunc(ptr_of(p_tv_tmp), ptr_of(tv_buf), tv_len) < 0 {
+        return reject_msg("io", "cannot_write_tv_tmp", 12)
+    }
+
+    // Gate 4: Formal SMT equivalence proof (`prove-cli math -`)
+    child_argv[0] = ptr_of(bin_prove)
+    child_argv[1] = ptr_of(ARG_MATH)
+    child_argv[2] = ptr_of(ARG_DASH)
+    child_argv[3] = 0
+    let p_rc: i64 = run_child(ptr_of(bin_prove), ptr_of(p_tv_tmp), 1048576, 65536)
+    _ = sys_unlink(ptr_of(p_tv_tmp))
+    if p_rc != 0 {
+        if ci_lens[7] > 0 {
+            return reject_with("tv_prove", ptr_of(err_buf), ci_lens[7], 13)
+        }
+        return reject_with("tv_prove", ptr_of(out_buf), ci_lens[6], 13)
+    }
+    let p_len: u32 = ci_lens[6]
+    let n_out: u32 = 0
+    let n_proved: u32 = 0
+    let n_failed: u32 = 0
+    let fail_s: u32 = 0
+    let fail_l: u32 = 0
+    let pos: u32 = 0
+    loop {
+        if pos >= p_len { break }
+        let ls: u32 = pos
+        loop {
+            if pos >= p_len { break }
+            let ch: u8 = out_buf[pos]
+            pos = pos + 1
+            if ch == 10 { break }
+        }
+        let ll: u32 = pos - ls
+        if ll >= 2 and out_buf[ls] == 123 {
+            n_out = n_out + 1
+            if line_has_proved(ptr_of(out_buf), ls, ll) == 1 and line_has_bad_status(ptr_of(out_buf), ls, ll) == 0 {
+                n_proved = n_proved + 1
+            } else {
+                if n_failed == 0 {
+                    fail_s = ls
+                    fail_l = ll
+                }
+                n_failed = n_failed + 1
+            }
+        }
+    }
+    if n_out != n_in or n_proved != n_in or n_failed != 0 {
+        if n_failed > 0 {
+            return reject_with("tv_prove", ptr_of(out_buf) + u64(fail_s), fail_l, 13)
+        }
+        return reject_msg("tv_prove", "obligation_count_mismatch", 13)
+    }
+
+    // Gate 5: Export Lean 4 theorem (`velvetc --export-lean <spec_vlv>`)
+    child_argv[0] = ptr_of(bin_velvetc)
+    child_argv[1] = ptr_of(ARG_EXP_LEAN)
+    child_argv[2] = ptr_of(p_spec)
+    child_argv[3] = 0
+    let l_rc: i64 = run_child(ptr_of(bin_velvetc), 0, 1048576, 65536)
+    if l_rc != 0 or ci_lens[6] == 0 {
+        if ci_lens[7] > 0 {
+            return reject_with("lean_export", ptr_of(err_buf), ci_lens[7], 14)
+        }
+        return reject_msg("lean_export", "empty_lean_export", 14)
+    }
+    if bytes_contains(ptr_of(out_buf), ci_lens[6], "theorem ") == 0 {
+        return reject_msg("lean_export", "missing_lean_theorem", 14)
+    }
+    if ci_write_file_trunc(ptr_of(p_lean), ptr_of(out_buf), ci_lens[6]) < 0 {
+        return reject_msg("io", "cannot_write_lean", 14)
+    }
+
+    // Emit certified `.vimp` JSON receipt + `_import.vlv` stub
+    if emit_vimp_json(n_proved) == 0 {
+        return reject_msg("emit", "cannot_write_vimp", 15)
+    }
+    if emit_import_stub(n_proved) == 0 {
+        return reject_msg("emit", "cannot_write_import_stub", 15)
+    }
+
+    _ = ci_cleanup_temps()
+
+    let lh: u64 = ptr_of(ci_log_h)
+    if fmt_init(lh, 512) != 0 {
+        _ = fmt_slice(lh, "CERTIFIED [vimp:ok] symbol=")
+        _ = fmt_bytes(lh, ptr_of(fn_name), u64(fn_name_len[0]))
+        _ = fmt_slice(lh, " foreign_bytes=")
+        _ = fmt_dec(lh, u64(ci_lens[8]))
+        if ci_lens[11] == 1 {
+            _ = fmt_slice(lh, " normalized=true extracted_bytes=")
+            _ = fmt_dec(lh, u64(ci_lens[14]))
+        }
+        _ = fmt_slice(lh, " verify=OK syscalls=0 tv=PROVED obligations=")
+        _ = fmt_dec(lh, u64(n_proved))
+        _ = fmt_slice(lh, " lean_exported=true sha256=")
+        _ = fmt_bytes(lh, ptr_of(ci_sha_hex), 64)
+        _ = fmt_byte(lh, 10)
+        if fmt_ok(lh) != 0 {
+            _ = ci_write_all(1, fmt_ptr(lh), u32(fmt_len(lh)))
+        }
+        _ = fmt_free(lh)
+    }
+    0

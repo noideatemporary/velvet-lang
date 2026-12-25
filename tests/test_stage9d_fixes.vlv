@@ -1,0 +1,99 @@
+// ===========================================================================
+// Stage 9D Compiler Hardening & Intrinsics Verification Suite
+// Tests:
+//   1. First-class `continue` in `for`, `loop`, and nested loops
+//   2. Zero-slot discards (`_ = expr`, `let _: T = expr`, tuple `let (a, _)`)
+//   3. Raw pointer R/W (`ptr_read_u8/u32/u64`, `ptr_write_u8/u32/u64`)
+//   4. Hardware SSE `f32_from_i64` / `f32_to_i64`
+//   5. Hardware `cpu_pause()`
+//   6. Direct `sys_envp()` + `sys_execve_env()`
+//   7. Dynamic ELF automatic glibc `environ` initialization (zero /proc hack!)
+// ===========================================================================
+
+include "std/linux.vlv"
+
+const SYM_GETENV: [u8] = "getenv\u0000"
+const VAR_PATH:   [u8] = "PATH\u0000"
+const SH_PATH:    [u8] = "/bin/true\u0000"
+
+state mem_s9d:   [u8; 64]
+state argv_s9d:  [u64; 4]
+state acc_s9d:   [u64; 1]
+
+fn bump_s9d(v: u64) cap(io) -> u64 =
+    acc_s9d[0] = acc_s9d[0] + v
+    acc_s9d[0]
+
+fn pair_s9d(x: u64 in 0..=1000) -> (u64, u64) =
+    return (x + 1, x + 2)
+
+fn main() cap(io) -> i64 =
+    // 1. `continue` in `for`, `loop`, and nested loops
+    let s1: u64 = 0
+    for i in 0..20 max 20 {
+        if (i & 1) == 0 { continue }
+        s1 = s1 + u64(i)
+    }
+    let s2: u64 = 0
+    let k: u64 = 0
+    loop {
+        k = k + 1
+        if k > 16 { break }
+        if (k % 3) != 0 { continue }
+        s2 = s2 + k
+    }
+    let s3: u64 = 0
+    let o: u64 = 0
+    loop {
+        o = o + 1
+        if o > 5 { break }
+        if o == 3 { continue }
+        for j in 0..5 max 5 {
+            if j == 2 { continue }
+            s3 = s3 + o * 10 + u64(j)
+        }
+    }
+    if s1 != 100 or s2 != 45 or s3 != 512 { return 1 }
+
+    // 2. Zero-slot discards (`_ = expr`, `let _: u64 = expr`, tuple wildcard)
+    acc_s9d[0] = 0
+    let _: u64 = bump_s9d(10)
+    _ = bump_s9d(20)
+    let (a, _) = pair_s9d(40)
+    let (_, b) = pair_s9d(50)
+    if acc_s9d[0] != 30 or a != 41 or b != 52 { return 2 }
+
+    // 3. Raw pointer R/W
+    let base: u64 = ptr_of(mem_s9d)
+    ptr_write_u8(base, 0xAB)
+    ptr_write_u32(base + 4, 0xDEADBEEF)
+    ptr_write_u64(base + 16, 0x0123456789ABCDEF)
+    if ptr_read_u8(base) != 0xAB or ptr_read_u32(base + 4) != 0xDEADBEEF or ptr_read_u64(base + 16) != 0x0123456789ABCDEF { return 3 }
+
+    // 4. First-class native `f32` SSE conversions `f32(i64)` / `i64(f32)`
+    let f42: f32 = f32(42)
+    let fm7: f32 = f32(-7)
+    if u32(f42) != 0x42280000 or u32(fm7) != 0xC0E00000 { return 4 }
+    if i64(f42) != 42 or i64(fm7) != -7 { return 5 }
+
+    // 5. Hardware cpu_pause()
+    cpu_pause()
+
+    // 6. Direct sys_envp() + sys_execve_env()
+    let ep: u64 = sys_envp()
+    if ep == 0 or ptr_read_u64(ep) == 0 { return 6 }
+    let pid: i64 = sys_fork()
+    if pid == 0 {
+        argv_s9d[0] = ptr_of(SH_PATH)
+        argv_s9d[1] = 0
+        _ = sys_execve_env(ptr_of(SH_PATH), ptr_of(argv_s9d), ep)
+        _ = sys_exit(99)
+    }
+    if sys_waitpid(pid) < 0 { return 7 }
+
+    // 7. Dynamic ELF automatic glibc `environ` initialization
+    let h: u64 = ffi_dlopen(0, 1)
+    let fn_ge: u64 = ffi_dlsym(h, ptr_of(SYM_GETENV))
+    let pv: u64 = ffi_invoke(fn_ge, ptr_of(VAR_PATH))
+    if pv == 0 or ptr_read_u8(pv) == 0 { return 8 }
+    0

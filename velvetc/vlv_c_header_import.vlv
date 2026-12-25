@@ -1,0 +1,1279 @@
+// ===========================================================================
+// Velvet C Header Importer (`velvetc/vlv_c_header_import.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet C header -> typed Velvet `ffi_invoke` stub + JSON receipt
+// (Velvet's answer to Zig's `@cImport` / Rust's `bindgen`).
+//
+// Usage:
+//   vlv_c_header_import <in.h> <out.vlv> [out.chdr.json]
+//
+// If [out.chdr.json] is omitted, derives `<out>.chdr.json` by replacing a
+// trailing `.vlv` suffix when present (otherwise appends `.chdr.json`).
+//
+// Emits:
+//   1. `<out.vlv>`       : Pure Velvet `ffi_invoke` wrappers with `cap(io)`,
+//                          `header_sha256`, and explicit `TRUST BOUNDARY`
+//                          notice recommending `velvetc --cert-import`.
+//   2. `<out.chdr.json>` : RFC 8259 JSON manifest of imported functions and
+//                          `skipped_count`.
+//
+// Prints:
+//   IMPORTED [chdr:ok] functions=N skipped=M header_sha256=<64-hex>
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/bytes.vlv"
+include "std/fmt.vlv"
+include "std/json.vlv"
+include "std/sha256.vlv"
+
+const MAX_IN_BYTES: u32 = 2097152
+const MAX_STMT:     u32 = 65536
+const MAX_PARAMS:   u32 = 12
+const MAX_NAME:     u32 = 128
+const MAX_CTYPE:    u32 = 128
+
+// Velvet mapped type IDs:
+//   0=u8, 1=u16, 2=u32, 3=u64, 4=i8, 5=i16, 6=i32, 7=i64,
+//   8=bool, 9=f32, 10=f64, 11=void, 12=ptr(u64), 255=unsupported
+const TY_U8:    u32 = 0
+const TY_U16:   u32 = 1
+const TY_U32:   u32 = 2
+const TY_U64:   u32 = 3
+const TY_I8:    u32 = 4
+const TY_I16:   u32 = 5
+const TY_I32:   u32 = 6
+const TY_I64:   u32 = 7
+const TY_BOOL:  u32 = 8
+const TY_F32:   u32 = 9
+const TY_F64:   u32 = 10
+const TY_VOID:  u32 = 11
+const TY_PTR:   u32 = 12
+const TY_BAD:   u32 = 255
+
+// --- Global `.bss` state buffers ---
+state ch_p_in:         [u8; 4096]
+state p_out_vlv:    [u8; 4096]
+state p_out_json:   [u8; 4200]
+state ch_lens:         [u32; 8]
+// ch_lens[0]=in_path_len, [1]=out_vlv_len, [2]=out_json_len, [3]=in_bytes,
+// [4]=clean_bytes, [5]=fn_count, [6]=skipped_count, [7]=json_need_comma
+
+state in_buf:       [u8; 2097152]
+state clean_buf:    [u8; 2097152]
+state stmt_buf:     [u8; 65536]
+state norm_buf:     [u8; 65536]
+
+state ch_sha_raw:      [u8; 32]
+state ch_sha_hex:      [u8; 68]
+
+state vlv_h:        [u64; 4]
+state ch_json_h:       [u64; 4]
+state ch_log_h:        [u64; 4]
+
+// Per-function parse scratch
+state cur_fn_name:  [u8; 128]
+state cur_fn_len:   [u32; 1]
+state cur_ret_cty:  [u8; 128]
+state cur_ret_clen: [u32; 1]
+state cur_ret_ty:   [u32; 1]
+state cur_ret_ptr:  [u32; 1]
+state cur_has_ptr:  [u32; 1]
+state cur_has_fp:   [u32; 1]
+state cur_p_count:  [u32; 1]
+
+state p_names:      [u8; 1536]
+state p_name_lens:  [u32; 12]
+state p_ctypes:     [u8; 1536]
+state p_ctype_lens: [u32; 12]
+state p_tys:        [u32; 12]
+state p_ptrs:       [u32; 12]
+
+state tmp_tok:      [u8; 128]
+state tmp_cty:      [u8; 128]
+
+// --- Low-level I/O & byte helpers ---
+fn ch_write_all(fd: i64, p: u64, n: u32) cap(io) -> i64 =
+    let off: u32 = 0
+    loop {
+        if off >= n { break }
+        let nw: i64 = sys_write_buf(fd, p, u64(off), u64(n - off))
+        if nw <= 0 { return -1 }
+        let rem: u32 = n - off
+        let nu: u32 = if nw > i64(rem) { rem } else { u32(nw) }
+        off = off + nu
+    }
+    i64(n)
+
+fn ch_write_str(fd: i64, s: slice[u8]) cap(io) -> i64 =
+    if s.len == 0 { return 0 }
+    ch_write_all(fd, ptr_of(s), u32(s.len))
+
+fn fail_msg(msg: slice[u8], code: i64) cap(io) -> i64 =
+    _ = ch_write_str(2, "error: ")
+    _ = ch_write_str(2, msg)
+    _ = ch_write_str(2, "\n")
+    code
+
+fn ch_read_file_all(path: u64, dst: u64, cap_n: u32) cap(io) -> i64 =
+    let fd: i64 = sys_open_file(path, 0, 0)
+    if fd < 0 { return fd }
+    let total: u32 = 0
+    loop {
+        if total >= cap_n {
+            // Check if file has more bytes (reject oversize rather than truncating)
+            let probe: [u8; 1]
+            let extra: i64 = sys_read_buf(fd, ptr_of(probe), 0, 1)
+            _ = sys_close(fd)
+            if extra > 0 { return -75 }
+            return i64(total)
+        }
+        let nr: i64 = sys_read_buf(fd, dst, u64(total), u64(cap_n - total))
+        if nr < 0 {
+            _ = sys_close(fd)
+            return nr
+        }
+        if nr == 0 { break }
+        total = total + u32(nr)
+    }
+    _ = sys_close(fd)
+    i64(total)
+
+fn ch_write_file_trunc(path: u64, src: u64, n: u32) cap(io) -> i64 =
+    // O_WRONLY | O_CREAT | O_TRUNC = 1 | 64 | 512 = 577, mode 0644 = 420
+    let fd: i64 = sys_open_file(path, 577, 420)
+    if fd < 0 { return fd }
+    let w: i64 = ch_write_all(fd, src, n)
+    let c: i64 = sys_close(fd)
+    if w < 0 or c < 0 { return -5 }
+    w
+
+fn ch_is_ws(c: u8) with Inline -> u32 =
+    if c == 32 or c == 9 or c == 13 or c == 10 { 1 } else { 0 }
+
+fn is_ident_start(c: u8) with Inline -> u32 =
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 { 1 } else { 0 }
+
+fn ch_is_ident_char(c: u8) with Inline -> u32 =
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 { 1 } else { 0 }
+
+fn span_eq(p: u64, n: u32, s: slice[u8]) cap(io) -> u32 =
+    if u64(n) != s.len { return 0 }
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ptr_read_u8(p + u64(i)) != s[i] { return 0 }
+        i = i + 1
+    }
+    1
+
+fn ch_span_starts_with(p: u64, n: u32, pfx: slice[u8]) cap(io) -> u32 =
+    let m: u32 = u32(pfx.len)
+    if n < m { return 0 }
+    let i: u32 = 0
+    loop {
+        if i >= m { break }
+        if ptr_read_u8(p + u64(i)) != pfx[i] { return 0 }
+        i = i + 1
+    }
+    1
+
+fn span_ends_with(p: u64, n: u32, sfx: slice[u8]) cap(io) -> u32 =
+    let m: u32 = u32(sfx.len)
+    if n < m { return 0 }
+    let off: u32 = n - m
+    let i: u32 = 0
+    loop {
+        if i >= m { break }
+        if ptr_read_u8(p + u64(off + i)) != sfx[i] { return 0 }
+        i = i + 1
+    }
+    1
+
+fn ch_copy_slice(dst: u64, s: slice[u8]) cap(io) -> u32 =
+    let n: u32 = u32(s.len)
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + u64(i), u64(s[i]))
+        i = i + 1
+    }
+    n
+
+// Derive `<out>.chdr.json` from `<out.vlv>` (replacing trailing `.vlv` if present)
+fn ch_derive_json_path() cap(io) -> u32 =
+    let ol: u32 = ch_lens[1]
+    let base_l: u32 = if span_ends_with(ptr_of(p_out_vlv), ol, ".vlv") == 1 { ol - 4 } else { ol }
+    let slen: u32 = 10
+    if base_l + slen + 1 > 4199 { return 0 }
+    _ = bytes_copy(ptr_of(p_out_json), ptr_of(p_out_vlv), u64(base_l))
+    _ = ch_copy_slice(ptr_of(p_out_json) + u64(base_l), ".chdr.json")
+    p_out_json[base_l + slen] = 0
+    ch_lens[2] = base_l + slen
+    1
+
+// --- Pass 1: Strip comments (`//`, `/* */`) and `#...` preprocessor directives ---
+// Preserves string/char literals verbatim so `extern "C" {` remains intact.
+fn strip_comments_and_pp(in_len: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    let o: u32 = 0
+    let at_sol: u32 = 1
+    let in_str: u32 = 0
+    let in_chr: u32 = 0
+    let in_lcmt: u32 = 0
+    let in_bcmt: u32 = 0
+    let in_pp: u32 = 0
+    let prev_non_cr: u8 = 0
+    loop {
+        if i >= in_len { break }
+        let b: u8 = in_buf[i]
+        if in_pp != 0 {
+            if b == 10 {
+                if prev_non_cr != 92 {
+                    in_pp = 0
+                    at_sol = 1
+                }
+                clean_buf[o] = 32
+                o = o + 1
+                prev_non_cr = 10
+            } else if b != 13 {
+                prev_non_cr = b
+            }
+            i = i + 1
+        } else if in_lcmt != 0 {
+            if b == 10 {
+                in_lcmt = 0
+                at_sol = 1
+                clean_buf[o] = 32
+                o = o + 1
+            }
+            i = i + 1
+        } else if in_bcmt != 0 {
+            if b == 42 and i + 1 < in_len and in_buf[i + 1] == 47 {
+                in_bcmt = 0
+                clean_buf[o] = 32
+                o = o + 1
+                i = i + 2
+            } else if b == 10 {
+                at_sol = 1
+                clean_buf[o] = 32
+                o = o + 1
+                i = i + 1
+            } else {
+                i = i + 1
+            }
+        } else if in_str != 0 {
+            clean_buf[o] = b
+            o = o + 1
+            i = i + 1
+            if b == 92 and i < in_len {
+                clean_buf[o] = in_buf[i]
+                o = o + 1
+                i = i + 1
+            } else if b == 34 {
+                in_str = 0
+            }
+        } else if in_chr != 0 {
+            clean_buf[o] = b
+            o = o + 1
+            i = i + 1
+            if b == 92 and i < in_len {
+                clean_buf[o] = in_buf[i]
+                o = o + 1
+                i = i + 1
+            } else if b == 39 {
+                in_chr = 0
+            }
+        } else {
+            if at_sol != 0 and b == 35 {
+                in_pp = 1
+                prev_non_cr = 35
+                clean_buf[o] = 32
+                o = o + 1
+                i = i + 1
+            } else if b == 47 and i + 1 < in_len and in_buf[i + 1] == 47 {
+                in_lcmt = 1
+                clean_buf[o] = 32
+                o = o + 1
+                i = i + 2
+            } else if b == 47 and i + 1 < in_len and in_buf[i + 1] == 42 {
+                in_bcmt = 1
+                clean_buf[o] = 32
+                o = o + 1
+                i = i + 2
+            } else if b == 34 {
+                in_str = 1
+                at_sol = 0
+                clean_buf[o] = b
+                o = o + 1
+                i = i + 1
+            } else if b == 39 {
+                in_chr = 1
+                at_sol = 0
+                clean_buf[o] = b
+                o = o + 1
+                i = i + 1
+            } else if b == 10 {
+                at_sol = 1
+                clean_buf[o] = 32
+                o = o + 1
+                i = i + 1
+            } else if b == 9 or b == 13 {
+                clean_buf[o] = 32
+                o = o + 1
+                i = i + 1
+            } else {
+                if b != 32 { at_sol = 0 }
+                clean_buf[o] = b
+                o = o + 1
+                i = i + 1
+            }
+        }
+    }
+    o
+
+// Match `extern "C" {` starting at clean_buf[pos]; returns index after `{` or 0.
+fn match_extern_c_open(pos: u32, clen: u32) cap(io) -> u32 =
+    if pos + 6 > clen { return 0 }
+    if ch_span_starts_with(ptr_of(clean_buf) + u64(pos), clen - pos, "extern") == 0 { return 0 }
+    let k: u32 = pos + 6
+    if k >= clen or ch_is_ident_char(clean_buf[k]) != 0 { return 0 }
+    loop {
+        if k >= clen or clean_buf[k] != 32 { break }
+        k = k + 1
+    }
+    if k + 3 > clen or clean_buf[k] != 34 or clean_buf[k + 1] != 67 or clean_buf[k + 2] != 34 { return 0 }
+    k = k + 3
+    loop {
+        if k >= clen or clean_buf[k] != 32 { break }
+        k = k + 1
+    }
+    if k >= clen or clean_buf[k] != 123 { return 0 }
+    k + 1
+
+// --- Normalization: remove `__attribute__((...))`, `__declspec(...)`, `__asm__(...)`, `__asm(...)`,
+//     collapse whitespace, trim leading/trailing spaces. ---
+fn skip_balanced_paren(p: u64, n: u32, start: u32) cap(io) -> u32 =
+    let k: u32 = start
+    loop {
+        if k >= n or ptr_read_u8(p + u64(k)) != 32 { break }
+        k = k + 1
+    }
+    if k >= n or ptr_read_u8(p + u64(k)) != 40 { return start }
+    let dep: u32 = 0
+    let in_s: u32 = 0
+    let in_c: u32 = 0
+    loop {
+        if k >= n { break }
+        let b: u8 = ptr_read_u8(p + u64(k))
+        if in_s != 0 {
+            k = k + 1
+            if b == 92 and k < n { k = k + 1 }
+            else if b == 34 { in_s = 0 }
+        } else if in_c != 0 {
+            k = k + 1
+            if b == 92 and k < n { k = k + 1 }
+            else if b == 39 { in_c = 0 }
+        } else {
+            if b == 34 { in_s = 1 }
+            else if b == 39 { in_c = 1 }
+            else if b == 40 { dep = dep + 1 }
+            else if b == 41 {
+                dep = dep - 1
+                if dep == 0 { return k + 1 }
+            }
+            k = k + 1
+        }
+    }
+    n
+
+fn normalize_stmt(slen: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    let o: u32 = 0
+    let last_sp: u32 = 1
+    let sp: u64 = ptr_of(stmt_buf)
+    loop {
+        if i >= slen { break }
+        let b: u8 = stmt_buf[i]
+        if ch_is_ws(b) != 0 {
+            if last_sp == 0 and o < MAX_STMT - 1 {
+                norm_buf[o] = 32
+                o = o + 1
+                last_sp = 1
+            }
+            i = i + 1
+        } else if is_ident_start(b) != 0 {
+            let ns: u32 = i
+            loop {
+                if i >= slen or ch_is_ident_char(stmt_buf[i]) == 0 { break }
+                i = i + 1
+            }
+            let nl: u32 = i - ns
+            let tp: u64 = sp + u64(ns)
+            if span_eq(tp, nl, "__attribute__") == 1 or span_eq(tp, nl, "__attribute") == 1 or span_eq(tp, nl, "__declspec") == 1 or span_eq(tp, nl, "__asm__") == 1 or span_eq(tp, nl, "__asm") == 1 {
+                i = skip_balanced_paren(sp, slen, i)
+                if last_sp == 0 and o < MAX_STMT - 1 {
+                    norm_buf[o] = 32
+                    o = o + 1
+                    last_sp = 1
+                }
+            } else if span_eq(tp, nl, "__extension__") == 1 or span_eq(tp, nl, "__restrict__") == 1 or span_eq(tp, nl, "__restrict") == 1 or span_eq(tp, nl, "restrict") == 1 or span_eq(tp, nl, "__inline__") == 1 or span_eq(tp, nl, "__inline") == 1 {
+                if last_sp == 0 and o < MAX_STMT - 1 {
+                    norm_buf[o] = 32
+                    o = o + 1
+                    last_sp = 1
+                }
+            } else {
+                let k: u32 = 0
+                loop {
+                    if k >= nl or o >= MAX_STMT - 1 { break }
+                    norm_buf[o] = stmt_buf[ns + k]
+                    o = o + 1
+                    k = k + 1
+                }
+                last_sp = 0
+            }
+        } else {
+            if o < MAX_STMT - 1 {
+                norm_buf[o] = b
+                o = o + 1
+            }
+            last_sp = 0
+            i = i + 1
+        }
+    }
+    loop {
+        if o == 0 or norm_buf[o - 1] != 32 { break }
+        o = o - 1
+    }
+    o
+
+// Trim [s, e) of spaces in norm_buf -> (ns, ne)
+fn trim_norm(s: u32, e: u32) cap(io) -> (u32, u32) =
+    let a: u32 = s
+    let b: u32 = e
+    loop {
+        if a >= b or ch_is_ws(norm_buf[a]) == 0 { break }
+        a = a + 1
+    }
+    loop {
+        if b <= a or ch_is_ws(norm_buf[b - 1]) == 0 { break }
+        b = b - 1
+    }
+    (a, b)
+
+// --- C Type Classification ---
+fn is_c_qualifier_or_storage(p: u64, n: u32) cap(io) -> u32 =
+    if span_eq(p, n, "extern") == 1 or span_eq(p, n, "static") == 1 or span_eq(p, n, "inline") == 1 or span_eq(p, n, "const") == 1 or span_eq(p, n, "volatile") == 1 or span_eq(p, n, "restrict") == 1 {
+        1
+    } else { 0 }
+
+fn is_c_type_kw(p: u64, n: u32) cap(io) -> u32 =
+    if is_c_qualifier_or_storage(p, n) == 1 { return 1 }
+    if span_eq(p, n, "void") == 1 or span_eq(p, n, "char") == 1 or span_eq(p, n, "short") == 1 or span_eq(p, n, "int") == 1 or span_eq(p, n, "long") == 1 { return 1 }
+    if span_eq(p, n, "signed") == 1 or span_eq(p, n, "unsigned") == 1 or span_eq(p, n, "float") == 1 or span_eq(p, n, "double") == 1 { return 1 }
+    if span_eq(p, n, "bool") == 1 or span_eq(p, n, "_Bool") == 1 { return 1 }
+    if span_eq(p, n, "uint8_t") == 1 or span_eq(p, n, "uint16_t") == 1 or span_eq(p, n, "uint32_t") == 1 or span_eq(p, n, "uint64_t") == 1 { return 1 }
+    if span_eq(p, n, "int8_t") == 1 or span_eq(p, n, "int16_t") == 1 or span_eq(p, n, "int32_t") == 1 or span_eq(p, n, "int64_t") == 1 { return 1 }
+    if span_eq(p, n, "size_t") == 1 or span_eq(p, n, "ssize_t") == 1 or span_eq(p, n, "ptrdiff_t") == 1 { return 1 }
+    if span_eq(p, n, "struct") == 1 or span_eq(p, n, "union") == 1 or span_eq(p, n, "enum") == 1 { return 1 }
+    0
+
+fn is_vlv_reserved_param(p: u64, n: u32) cap(io) -> u32 =
+    if span_eq(p, n, "fn_ptr") == 1 or span_eq(p, n, "fn") == 1 or span_eq(p, n, "let") == 1 or span_eq(p, n, "in") == 1 { return 1 }
+    if span_eq(p, n, "if") == 1 or span_eq(p, n, "else") == 1 or span_eq(p, n, "loop") == 1 or span_eq(p, n, "break") == 1 { return 1 }
+    if span_eq(p, n, "continue") == 1 or span_eq(p, n, "return") == 1 or span_eq(p, n, "match") == 1 or span_eq(p, n, "true") == 1 { return 1 }
+    if span_eq(p, n, "false") == 1 or span_eq(p, n, "and") == 1 or span_eq(p, n, "or") == 1 or span_eq(p, n, "not") == 1 { return 1 }
+    if span_eq(p, n, "with") == 1 or span_eq(p, n, "cap") == 1 or span_eq(p, n, "buf") == 1 or span_eq(p, n, "state") == 1 { return 1 }
+    if span_eq(p, n, "const") == 1 or span_eq(p, n, "struct") == 1 or span_eq(p, n, "enum") == 1 or span_eq(p, n, "opaque") == 1 { return 1 }
+    if span_eq(p, n, "trust") == 1 or span_eq(p, n, "result") == 1 or span_eq(p, n, "requires") == 1 or span_eq(p, n, "ensures") == 1 { return 1 }
+    if span_eq(p, n, "invariant") == 1 or span_eq(p, n, "modifier") == 1 or span_eq(p, n, "slice") == 1 or span_eq(p, n, "bool") == 1 { return 1 }
+    0
+
+// Copy a clean C type string from norm_buf[s..e) into `dst` (max MAX_CTYPE-1 bytes).
+// Normalizes spacing around `*` and drops `extern`/`static`/`inline`.
+fn build_clean_ctype(s: u32, e: u32, dst: u64, force_array_ptr: u32) cap(io) -> u32 =
+    let (a, b) = trim_norm(s, e)
+    let i: u32 = a
+    let o: u32 = 0
+    let need_sp: u32 = 0
+    loop {
+        if i >= b { break }
+        let ch: u8 = norm_buf[i]
+        if ch_is_ws(ch) != 0 {
+            if o > 0 { need_sp = 1 }
+            i = i + 1
+        } else if ch == 42 {
+            if o > 0 and ptr_read_u8(dst + u64(o - 1)) != 32 and ptr_read_u8(dst + u64(o - 1)) != 42 and o < MAX_CTYPE - 2 {
+                _ = ptr_write_u8(dst + u64(o), 32)
+                o = o + 1
+            }
+            if o < MAX_CTYPE - 1 {
+                _ = ptr_write_u8(dst + u64(o), 42)
+                o = o + 1
+            }
+            need_sp = 0
+            i = i + 1
+        } else if is_ident_start(ch) != 0 {
+            let ts: u32 = i
+            loop {
+                if i >= b or ch_is_ident_char(norm_buf[i]) == 0 { break }
+                i = i + 1
+            }
+            let tl: u32 = i - ts
+            let tp: u64 = ptr_of(norm_buf) + u64(ts)
+            if span_eq(tp, tl, "extern") == 0 and span_eq(tp, tl, "static") == 0 and span_eq(tp, tl, "inline") == 0 {
+                if need_sp != 0 and o > 0 and o < MAX_CTYPE - 1 {
+                    _ = ptr_write_u8(dst + u64(o), 32)
+                    o = o + 1
+                }
+                let k: u32 = 0
+                loop {
+                    if k >= tl or o >= MAX_CTYPE - 1 { break }
+                    _ = ptr_write_u8(dst + u64(o), u64(norm_buf[ts + k]))
+                    o = o + 1
+                    k = k + 1
+                }
+                need_sp = 0
+            }
+        } else {
+            if o < MAX_CTYPE - 1 {
+                _ = ptr_write_u8(dst + u64(o), u64(ch))
+                o = o + 1
+            }
+            need_sp = 0
+            i = i + 1
+        }
+    }
+    if force_array_ptr != 0 and o < MAX_CTYPE - 2 {
+        if o > 0 and ptr_read_u8(dst + u64(o - 1)) != 32 and ptr_read_u8(dst + u64(o - 1)) != 42 {
+            _ = ptr_write_u8(dst + u64(o), 32)
+            o = o + 1
+        }
+        _ = ptr_write_u8(dst + u64(o), 42)
+        o = o + 1
+    }
+    o
+
+// Parse a C type span in norm_buf[s..e).
+// Returns (vlv_ty_id, is_ptr). `vlv_ty_id == TY_BAD` on unsupported type.
+fn parse_c_type(s: u32, e: u32, is_ret: u32, force_ptr: u32) cap(io) -> (u32, u32) =
+    let (a, b) = trim_norm(s, e)
+    if a >= b { return (TY_BAD, 0) }
+    let has_star: u32 = force_ptr
+    let i: u32 = a
+    // Counters for C fundamental type specifiers
+    let n_tokens: u32 = 0
+    let c_void: u32 = 0
+    let c_char: u32 = 0
+    let c_short: u32 = 0
+    let c_int: u32 = 0
+    let c_long: u32 = 0
+    let c_signed: u32 = 0
+    let c_unsigned: u32 = 0
+    let c_float: u32 = 0
+    let c_double: u32 = 0
+    let c_bool: u32 = 0
+    let c_exact: u32 = TY_BAD
+    let c_struct_like: u32 = 0
+    let c_unknown: u32 = 0
+    loop {
+        if i >= b { break }
+        let ch: u8 = norm_buf[i]
+        if ch_is_ws(ch) != 0 {
+            i = i + 1
+        } else if ch == 42 {
+            has_star = 1
+            i = i + 1
+        } else if is_ident_start(ch) != 0 {
+            let ts: u32 = i
+            loop {
+                if i >= b or ch_is_ident_char(norm_buf[i]) == 0 { break }
+                i = i + 1
+            }
+            let tl: u32 = i - ts
+            let tp: u64 = ptr_of(norm_buf) + u64(ts)
+            if is_c_qualifier_or_storage(tp, tl) == 1 {
+                // Skip qualifiers/storage class specifiers
+                n_tokens = n_tokens
+            } else {
+                n_tokens = n_tokens + 1
+                if span_eq(tp, tl, "void") == 1 { c_void = c_void + 1 }
+                else if span_eq(tp, tl, "char") == 1 { c_char = c_char + 1 }
+                else if span_eq(tp, tl, "short") == 1 { c_short = c_short + 1 }
+                else if span_eq(tp, tl, "int") == 1 { c_int = c_int + 1 }
+                else if span_eq(tp, tl, "long") == 1 { c_long = c_long + 1 }
+                else if span_eq(tp, tl, "signed") == 1 { c_signed = c_signed + 1 }
+                else if span_eq(tp, tl, "unsigned") == 1 { c_unsigned = c_unsigned + 1 }
+                else if span_eq(tp, tl, "float") == 1 { c_float = c_float + 1 }
+                else if span_eq(tp, tl, "double") == 1 { c_double = c_double + 1 }
+                else if span_eq(tp, tl, "bool") == 1 or span_eq(tp, tl, "_Bool") == 1 { c_bool = c_bool + 1 }
+                else if span_eq(tp, tl, "uint8_t") == 1 { c_exact = TY_U8 }
+                else if span_eq(tp, tl, "uint16_t") == 1 { c_exact = TY_U16 }
+                else if span_eq(tp, tl, "uint32_t") == 1 { c_exact = TY_U32 }
+                else if span_eq(tp, tl, "uint64_t") == 1 or span_eq(tp, tl, "size_t") == 1 { c_exact = TY_U64 }
+                else if span_eq(tp, tl, "int8_t") == 1 { c_exact = TY_I8 }
+                else if span_eq(tp, tl, "int16_t") == 1 { c_exact = TY_I16 }
+                else if span_eq(tp, tl, "int32_t") == 1 { c_exact = TY_I32 }
+                else if span_eq(tp, tl, "int64_t") == 1 or span_eq(tp, tl, "ssize_t") == 1 or span_eq(tp, tl, "ptrdiff_t") == 1 { c_exact = TY_I64 }
+                else if span_eq(tp, tl, "struct") == 1 or span_eq(tp, tl, "union") == 1 or span_eq(tp, tl, "enum") == 1 { c_struct_like = 1 }
+                else { c_unknown = 1 }
+            }
+        } else {
+            return (TY_BAD, 0)
+        }
+    }
+    if n_tokens == 0 { return (TY_BAD, 0) }
+    // Any pointer (T*, const T*, void*, struct Foo*) maps cleanly to u64
+    if has_star != 0 {
+        return (TY_PTR, 1)
+    }
+    // Reject non-pointer struct/union/enum or unknown typedefs by value
+    if c_struct_like != 0 or c_unknown != 0 {
+        return (TY_BAD, 0)
+    }
+    if c_exact != TY_BAD {
+        if n_tokens != 1 { return (TY_BAD, 0) }
+        return (c_exact, 0)
+    }
+    if c_void != 0 {
+        if n_tokens == 1 and is_ret != 0 { return (TY_VOID, 0) }
+        return (TY_BAD, 0)
+    }
+    if c_bool != 0 {
+        if n_tokens == 1 { return (TY_BOOL, 0) }
+        return (TY_BAD, 0)
+    }
+    if c_float != 0 {
+        if n_tokens == 1 { return (TY_F32, 0) }
+        return (TY_BAD, 0)
+    }
+    if c_double != 0 {
+        // Reject `long double` (80-bit extended precision not supported)
+        if n_tokens == 1 { return (TY_F64, 0) }
+        return (TY_BAD, 0)
+    }
+    if c_signed != 0 and c_unsigned != 0 { return (TY_BAD, 0) }
+    if c_char != 0 {
+        if c_short != 0 or c_int != 0 or c_long != 0 or c_char > 1 { return (TY_BAD, 0) }
+        if c_unsigned != 0 { return (TY_U8, 0) }
+        return (TY_I8, 0)
+    }
+    if c_short != 0 {
+        if c_long != 0 or c_short > 1 or c_int > 1 { return (TY_BAD, 0) }
+        if c_unsigned != 0 { return (TY_U16, 0) }
+        return (TY_I16, 0)
+    }
+    if c_long != 0 {
+        if c_long > 2 or c_int > 1 { return (TY_BAD, 0) }
+        if c_unsigned != 0 { return (TY_U64, 0) }
+        return (TY_I64, 0)
+    }
+    if c_unsigned != 0 {
+        if c_int <= 1 and c_unsigned == 1 { return (TY_U32, 0) }
+        return (TY_BAD, 0)
+    }
+    if c_signed != 0 or c_int != 0 {
+        if c_int <= 1 and c_signed <= 1 { return (TY_I32, 0) }
+        return (TY_BAD, 0)
+    }
+    (TY_BAD, 0)
+
+fn fmt_vlv_type(h: u64, ty: u32) cap(io) -> u32 =
+    if ty == TY_U8 { fmt_slice(h, "u8") }
+    else if ty == TY_U16 { fmt_slice(h, "u16") }
+    else if ty == TY_U32 { fmt_slice(h, "u32") }
+    else if ty == TY_U64 { fmt_slice(h, "u64") }
+    else if ty == TY_I8 { fmt_slice(h, "i8") }
+    else if ty == TY_I16 { fmt_slice(h, "i16") }
+    else if ty == TY_I32 { fmt_slice(h, "i32") }
+    else if ty == TY_I64 { fmt_slice(h, "i64") }
+    else if ty == TY_BOOL { fmt_slice(h, "bool") }
+    else if ty == TY_F32 { fmt_slice(h, "f32") }
+    else if ty == TY_F64 { fmt_slice(h, "f64") }
+    else if ty == TY_VOID { fmt_slice(h, "u64") }
+    else if ty == TY_PTR { fmt_slice(h, "u64") }
+    else { fmt_slice(h, "u64") }
+
+fn is_ignored_decl_head(p: u64, n: u32) cap(io) -> u32 =
+    if span_eq(p, n, "typedef") == 1 or span_eq(p, n, "struct") == 1 or span_eq(p, n, "union") == 1 or span_eq(p, n, "enum") == 1 {
+        1
+    } else { 0 }
+
+// --- Emission ---
+fn emit_vlv_header() cap(io) -> u32 =
+    let h: u64 = ptr_of(vlv_h)
+    _ = fmt_slice(h, "// ===========================================================================\n")
+    _ = fmt_slice(h, "// Auto-generated by `vlv_c_header_import` (100% pure Velvet C header import)\n")
+    _ = fmt_slice(h, "// Source header : ")
+    _ = fmt_bytes(h, ptr_of(ch_p_in), u64(ch_lens[0]))
+    _ = fmt_slice(h, "\n// header_sha256 : ")
+    _ = fmt_bytes(h, ptr_of(ch_sha_hex), 64)
+    _ = fmt_slice(h, "\n// ---------------------------------------------------------------------------\n")
+    _ = fmt_slice(h, "// TRUST BOUNDARY: Foreign C calls cross a pure Velvet `trust` boundary via\n")
+    _ = fmt_slice(h, "// `ffi_invoke` and require `cap(io)`. Raw C pointers are passed as `u64` and\n")
+    _ = fmt_slice(h, "// are NOT memory-proven by the compiler. For verified pure machine-code\n")
+    _ = fmt_slice(h, "// bindings, use `velvetc --cert-import` for formal binary proof where\n")
+    _ = fmt_slice(h, "// applicable. Note: `ffi_invoke` marshals GP registers (rdi..r9/rax) only;\n")
+    _ = fmt_slice(h, "// SysV x86-64 `f32`/`f64` XMM ABI calls require a certified shim.\n")
+    _ = fmt_slice(h, "// ===========================================================================\n\n")
+    fmt_ok(h)
+
+fn emit_json_header() cap(io) -> u32 =
+    let h: u64 = ptr_of(ch_json_h)
+    _ = json_obj_open(h)
+    _ = json_key(h, "header", 0)
+    _ = json_str_bytes(h, ptr_of(ch_p_in), u64(ch_lens[0]))
+    _ = json_key(h, "header_sha256", 1)
+    _ = json_str_bytes(h, ptr_of(ch_sha_hex), 64)
+    _ = json_key(h, "functions", 1)
+    _ = json_arr_open(h)
+    ch_lens[7] = 0
+    fmt_ok(h)
+
+fn emit_json_footer() cap(io) -> u32 =
+    let h: u64 = ptr_of(ch_json_h)
+    _ = json_arr_close(h)
+    _ = json_kv_u64(h, "skipped_count", u64(ch_lens[6]), 1)
+    _ = json_obj_close(h)
+    _ = fmt_byte(h, 10)
+    fmt_ok(h)
+
+fn emit_current_function() cap(io) -> u32 =
+    let vh: u64 = ptr_of(vlv_h)
+    let jh: u64 = ptr_of(ch_json_h)
+    let pc: u32 = cur_p_count[0]
+    let rt: u32 = cur_ret_ty[0]
+
+    // --- 1. Emit Velvet wrapper stub ---
+    _ = fmt_slice(vh, "// C: ")
+    _ = fmt_bytes(vh, ptr_of(cur_ret_cty), u64(cur_ret_clen[0]))
+    _ = fmt_byte(vh, 32)
+    _ = fmt_bytes(vh, ptr_of(cur_fn_name), u64(cur_fn_len[0]))
+    _ = fmt_byte(vh, 40)
+    let i: u32 = 0
+    loop {
+        if i >= pc { break }
+        if i > 0 { _ = fmt_slice(vh, ", ") }
+        _ = fmt_bytes(vh, ptr_of(p_ctypes) + u64(i * MAX_CTYPE), u64(p_ctype_lens[i]))
+        _ = fmt_byte(vh, 32)
+        _ = fmt_bytes(vh, ptr_of(p_names) + u64(i * MAX_NAME), u64(p_name_lens[i]))
+        i = i + 1
+    }
+    _ = fmt_slice(vh, ");\n")
+    if rt == TY_VOID {
+        _ = fmt_slice(vh, "// note: C return type is void; returns raw rax as u64\n")
+    }
+    if cur_has_ptr[0] != 0 {
+        _ = fmt_slice(vh, "// TRUST BOUNDARY: has_ptr=true (raw C pointer passed/returned as u64)\n")
+    }
+    if cur_has_fp[0] != 0 {
+        _ = fmt_slice(vh, "// ABI NOTE: f32/f64 uses raw bit transfer; SysV XMM ABI needs a shim\n")
+    }
+
+    _ = fmt_slice(vh, "fn ")
+    _ = fmt_bytes(vh, ptr_of(cur_fn_name), u64(cur_fn_len[0]))
+    _ = fmt_slice(vh, "(fn_ptr: u64")
+    i = 0
+    loop {
+        if i >= pc { break }
+        _ = fmt_slice(vh, ", ")
+        _ = fmt_bytes(vh, ptr_of(p_names) + u64(i * MAX_NAME), u64(p_name_lens[i]))
+        _ = fmt_slice(vh, ": ")
+        _ = fmt_vlv_type(vh, p_tys[i])
+        i = i + 1
+    }
+    _ = fmt_slice(vh, ") cap(io) -> ")
+    _ = fmt_vlv_type(vh, rt)
+    _ = fmt_slice(vh, " =\n    let raw: u64 = ffi_invoke(fn_ptr")
+    i = 0
+    loop {
+        if i >= pc { break }
+        _ = fmt_slice(vh, ", ")
+        let pt: u32 = p_tys[i]
+        let np: u64 = ptr_of(p_names) + u64(i * MAX_NAME)
+        let nl: u64 = u64(p_name_lens[i])
+        if pt == TY_U64 or pt == TY_PTR or pt == TY_F64 {
+            _ = fmt_bytes(vh, np, nl)
+        } else if pt == TY_BOOL {
+            _ = fmt_slice(vh, "if ")
+            _ = fmt_bytes(vh, np, nl)
+            _ = fmt_slice(vh, " { 1 } else { 0 }")
+        } else if pt == TY_F32 {
+            _ = fmt_slice(vh, "u64(f32_to_bits(")
+            _ = fmt_bytes(vh, np, nl)
+            _ = fmt_slice(vh, "))")
+        } else {
+            _ = fmt_slice(vh, "u64(")
+            _ = fmt_bytes(vh, np, nl)
+            _ = fmt_byte(vh, 41)
+        }
+        i = i + 1
+    }
+    _ = fmt_slice(vh, ")\n")
+    if rt == TY_U64 or rt == TY_PTR or rt == TY_VOID {
+        _ = fmt_slice(vh, "    raw\n\n")
+    } else if rt == TY_BOOL {
+        _ = fmt_slice(vh, "    raw != 0\n\n")
+    } else if rt == TY_F32 {
+        _ = fmt_slice(vh, "    bits_to_f32(u32(raw))\n\n")
+    } else if rt == TY_F64 {
+        _ = fmt_slice(vh, "    let out_f64: [f64; 1]\n")
+        _ = fmt_slice(vh, "    _ = ptr_write_u64(ptr_of(out_f64), raw)\n")
+        _ = fmt_slice(vh, "    out_f64[0]\n\n")
+    } else {
+        _ = fmt_slice(vh, "    ")
+        _ = fmt_vlv_type(vh, rt)
+        _ = fmt_slice(vh, "(raw)\n\n")
+    }
+
+    // --- 2. Emit JSON entry ---
+    let need: u32 = json_comma(jh, ch_lens[7])
+    ch_lens[7] = need
+    _ = json_obj_open(jh)
+    _ = json_key(jh, "name", 0)
+    _ = json_str_bytes(jh, ptr_of(cur_fn_name), u64(cur_fn_len[0]))
+    _ = json_key(jh, "c_ret", 1)
+    _ = json_str_bytes(jh, ptr_of(cur_ret_cty), u64(cur_ret_clen[0]))
+    _ = json_key(jh, "vlv_ret", 1)
+    _ = fmt_byte(jh, 34)
+    _ = fmt_vlv_type(jh, rt)
+    _ = fmt_byte(jh, 34)
+    _ = json_key(jh, "params", 1)
+    _ = json_arr_open(jh)
+    i = 0
+    loop {
+        if i >= pc { break }
+        if i > 0 { _ = fmt_byte(jh, 44) }
+        _ = json_obj_open(jh)
+        _ = json_key(jh, "name", 0)
+        _ = json_str_bytes(jh, ptr_of(p_names) + u64(i * MAX_NAME), u64(p_name_lens[i]))
+        _ = json_key(jh, "c_type", 1)
+        _ = json_str_bytes(jh, ptr_of(p_ctypes) + u64(i * MAX_CTYPE), u64(p_ctype_lens[i]))
+        _ = json_key(jh, "vlv_type", 1)
+        _ = fmt_byte(jh, 34)
+        _ = fmt_vlv_type(jh, p_tys[i])
+        _ = fmt_byte(jh, 34)
+        _ = json_kv_bool(jh, "is_ptr", p_ptrs[i], 1)
+        _ = json_obj_close(jh)
+        i = i + 1
+    }
+    _ = json_arr_close(jh)
+    _ = json_kv_bool(jh, "has_ptr", cur_has_ptr[0], 1)
+    _ = json_obj_close(jh)
+
+    ch_lens[5] = ch_lens[5] + 1
+    if fmt_ok(vh) != 0 and fmt_ok(jh) != 0 { 1 } else { 0 }
+
+// Parse one parameter slice norm_buf[ps..pe) at index `idx`.
+// Returns 1 on success, 0 on unsupported/error.
+fn parse_one_param(ps: u32, pe: u32, idx: u32) cap(io) -> u32 =
+    let (a, b) = trim_norm(ps, pe)
+    if a >= b { return 0 }
+    // Reject varargs `...`
+    if span_eq(ptr_of(norm_buf) + u64(a), b - a, "...") == 1 { return 0 }
+    // Reject function pointer parameter `int (*cb)(int)`
+    let k: u32 = a
+    loop {
+        if k + 1 >= b { break }
+        if norm_buf[k] == 40 {
+            let kk: u32 = k + 1
+            loop {
+                if kk >= b or ch_is_ws(norm_buf[kk]) == 0 { break }
+                kk = kk + 1
+            }
+            if kk < b and norm_buf[kk] == 42 { return 0 }
+        }
+        k = k + 1
+    }
+    // Check for trailing array decay `[...]`
+    let eff_e: u32 = b
+    let is_arr: u32 = 0
+    loop {
+        let (ta, tb) = trim_norm(a, eff_e)
+        if tb <= ta or norm_buf[tb - 1] != 93 { break }
+        let br: u32 = tb - 1
+        let found: u32 = 0
+        loop {
+            if br <= ta { break }
+            br = br - 1
+            if norm_buf[br] == 91 {
+                found = 1
+                break
+            }
+        }
+        if found == 0 { return 0 }
+        eff_e = br
+        is_arr = 1
+    }
+    let (sa, se) = trim_norm(a, eff_e)
+    if sa >= se { return 0 }
+
+    // Try to split trailing parameter identifier name
+    let name_s: u32 = 0
+    let name_l: u32 = 0
+    let ty_e: u32 = se
+    if ch_is_ident_char(norm_buf[se - 1]) != 0 {
+        let ns: u32 = se
+        loop {
+            if ns <= sa or ch_is_ident_char(norm_buf[ns - 1]) == 0 { break }
+            ns = ns - 1
+        }
+        if is_ident_start(norm_buf[ns]) != 0 {
+            let nl: u32 = se - ns
+            let (pa, pe2) = trim_norm(sa, ns)
+            if pe2 > pa and is_c_type_kw(ptr_of(norm_buf) + u64(ns), nl) == 0 {
+                name_s = ns
+                name_l = nl
+                ty_e = pe2
+            }
+        }
+    }
+
+    let (ty_id, is_ptr) = parse_c_type(sa, ty_e, 0, is_arr)
+    if ty_id == TY_BAD { return 0 }
+    if is_ptr != 0 { cur_has_ptr[0] = 1 }
+    if ty_id == TY_F32 or ty_id == TY_F64 { cur_has_fp[0] = 1 }
+
+    // Store clean C type string
+    let cty_dst: u64 = ptr_of(p_ctypes) + u64(idx * MAX_CTYPE)
+    let cty_l: u32 = build_clean_ctype(sa, ty_e, cty_dst, is_arr)
+    if cty_l == 0 { return 0 }
+    p_ctype_lens[idx] = cty_l
+
+    // Store sanitized Velvet parameter name (or synthesize `a<idx>`)
+    let nm_dst: u64 = ptr_of(p_names) + u64(idx * MAX_NAME)
+    let out_nl: u32 = 0
+    if name_l > 0 and name_l < MAX_NAME - 6 {
+        let i: u32 = 0
+        loop {
+            if i >= name_l { break }
+            _ = ptr_write_u8(nm_dst + u64(i), u64(norm_buf[name_s + i]))
+            i = i + 1
+        }
+        out_nl = name_l
+        if is_vlv_reserved_param(nm_dst, out_nl) == 1 {
+            out_nl = out_nl + ch_copy_slice(nm_dst + u64(out_nl), "_arg")
+        }
+    } else {
+        _ = ptr_write_u8(nm_dst, 97)
+        if idx >= 10 {
+            _ = ptr_write_u8(nm_dst + 1, 49)
+            _ = ptr_write_u8(nm_dst + 2, u64(48 + (idx - 10)))
+            out_nl = 3
+        } else {
+            _ = ptr_write_u8(nm_dst + 1, u64(48 + idx))
+            out_nl = 2
+        }
+    }
+    p_name_lens[idx] = out_nl
+    p_tys[idx] = ty_id
+    p_ptrs[idx] = is_ptr
+    1
+
+// Parse a single normalized statement `stmt_buf[0..slen]`.
+// Returns 1 on success, 0 on write/fmt error.
+fn process_statement(slen: u32, saw_brace: u32) cap(io) -> u32 =
+    if slen == 0 or saw_brace != 0 { return 1 }
+    let nlen: u32 = normalize_stmt(slen)
+    if nlen == 0 { return 1 }
+
+    // Ignore `typedef ...`, `struct ...`, `union ...`, `enum ...` declarations
+    // (note: a function returning `struct Foo make_foo(...)` starts with `struct`
+    //  so we check whether there is a `(...)` at depth 0 first!)
+    let first_e: u32 = 0
+    loop {
+        if first_e >= nlen or ch_is_ident_char(norm_buf[first_e]) == 0 { break }
+        first_e = first_e + 1
+    }
+    if first_e > 0 and span_eq(ptr_of(norm_buf), first_e, "typedef") == 1 {
+        return 1
+    }
+
+    // Locate first top-level `(` and its matching `)`
+    let lp: u32 = nlen
+    let k: u32 = 0
+    loop {
+        if k >= nlen { break }
+        if norm_buf[k] == 40 {
+            lp = k
+            break
+        }
+        k = k + 1
+    }
+    if lp >= nlen { return 1 }
+    // Skip C function pointer variable declarations `int (*fp)(...)`
+    let after_lp: u32 = lp + 1
+    loop {
+        if after_lp >= nlen or ch_is_ws(norm_buf[after_lp]) == 0 { break }
+        after_lp = after_lp + 1
+    }
+    if after_lp < nlen and norm_buf[after_lp] == 42 { return 1 }
+
+    let dep: u32 = 0
+    let rp: u32 = nlen
+    k = lp
+    loop {
+        if k >= nlen { break }
+        let ch: u8 = norm_buf[k]
+        if ch == 40 { dep = dep + 1 }
+        else if ch == 41 {
+            dep = dep - 1
+            if dep == 0 {
+                rp = k
+                break
+            }
+        }
+        k = k + 1
+    }
+    if rp >= nlen { return 1 }
+
+    // Trailing tokens after `)` must be empty (rejects `int f(int) = ...` or `(*fp)(...)`)
+    let (ta, tb) = trim_norm(rp + 1, nlen)
+    if tb > ta { return 1 }
+
+    // Extract function name (last identifier token before `(`)
+    let (pa, pe) = trim_norm(0, lp)
+    if pe <= pa { return 1 }
+    if ch_is_ident_char(norm_buf[pe - 1]) == 0 { return 1 }
+    let fn_s: u32 = pe
+    loop {
+        if fn_s <= pa or ch_is_ident_char(norm_buf[fn_s - 1]) == 0 { break }
+        fn_s = fn_s - 1
+    }
+    if is_ident_start(norm_buf[fn_s]) == 0 { return 1 }
+    let fn_l: u32 = pe - fn_s
+    if fn_l == 0 or fn_l >= MAX_NAME {
+        ch_lens[6] = ch_lens[6] + 1
+        return 1
+    }
+    let fn_p: u64 = ptr_of(norm_buf) + u64(fn_s)
+    if is_ignored_decl_head(fn_p, fn_l) == 1 { return 1 }
+
+    // Must have non-empty return type span before function name
+    let (rs, re) = trim_norm(pa, fn_s)
+    if re <= rs { return 1 }
+
+    // Now this is a genuine C function prototype!
+    cur_has_ptr[0] = 0
+    cur_has_fp[0] = 0
+    let (ret_ty, ret_ptr) = parse_c_type(rs, re, 1, 0)
+    if ret_ty == TY_BAD {
+        ch_lens[6] = ch_lens[6] + 1
+        return 1
+    }
+    if ret_ptr != 0 { cur_has_ptr[0] = 1 }
+    if ret_ty == TY_F32 or ret_ty == TY_F64 { cur_has_fp[0] = 1 }
+    cur_ret_ty[0] = ret_ty
+    cur_ret_ptr[0] = ret_ptr
+    let rcl: u32 = build_clean_ctype(rs, re, ptr_of(cur_ret_cty), 0)
+    if rcl == 0 {
+        ch_lens[6] = ch_lens[6] + 1
+        return 1
+    }
+    cur_ret_clen[0] = rcl
+
+    _ = bytes_copy(ptr_of(cur_fn_name), fn_p, u64(fn_l))
+    cur_fn_len[0] = fn_l
+
+    // Parse parameter list norm_buf[lp+1 .. rp)
+    let (pl_a, pl_b) = trim_norm(lp + 1, rp)
+    let pc: u32 = 0
+    if pl_b > pl_a and span_eq(ptr_of(norm_buf) + u64(pl_a), pl_b - pl_a, "void") == 0 {
+        let cur_s: u32 = pl_a
+        let idx: u32 = pl_a
+        let pdep: u32 = 0
+        loop {
+            if idx > pl_b { break }
+            let is_end: u32 = if idx == pl_b { 1 } else { 0 }
+            let ch: u8 = if is_end != 0 { 44 } else { norm_buf[idx] }
+            if ch == 40 { pdep = pdep + 1 }
+            else if ch == 41 and pdep > 0 { pdep = pdep - 1 }
+            else if ch == 44 and pdep == 0 {
+                if pc >= MAX_PARAMS {
+                    ch_lens[6] = ch_lens[6] + 1
+                    return 1
+                }
+                if parse_one_param(cur_s, idx, pc) == 0 {
+                    ch_lens[6] = ch_lens[6] + 1
+                    return 1
+                }
+                pc = pc + 1
+                cur_s = idx + 1
+            }
+            idx = idx + 1
+        }
+    }
+    cur_p_count[0] = pc
+    emit_current_function()
+
+// Walk `clean_buf[0..clen]`, unwrap `extern "C" { ... }`, split declarations by `;`.
+fn parse_header(clen: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    let extern_c_dep: u32 = 0
+    loop {
+        if i >= clen { break }
+        // Skip leading whitespace
+        loop {
+            if i >= clen or ch_is_ws(clean_buf[i]) == 0 { break }
+            i = i + 1
+        }
+        if i >= clen { break }
+
+        // Unwrap `extern "C" {`
+        let ec_next: u32 = match_extern_c_open(i, clen)
+        if ec_next != 0 {
+            extern_c_dep = extern_c_dep + 1
+            i = ec_next
+            continue
+        }
+        if clean_buf[i] == 125 {
+            if extern_c_dep > 0 { extern_c_dep = extern_c_dep - 1 }
+            i = i + 1
+            continue
+        }
+
+        // Collect statement up to top-level `;` (or closing `}` of inline fn body)
+        let slen: u32 = 0
+        let bdep: u32 = 0
+        let saw_brace: u32 = 0
+        let in_s: u32 = 0
+        let in_c: u32 = 0
+        let overflowed: u32 = 0
+        loop {
+            if i >= clen { break }
+            let ch: u8 = clean_buf[i]
+            if in_s != 0 {
+                if slen < MAX_STMT - 1 { stmt_buf[slen] = ch; slen = slen + 1 } else { overflowed = 1 }
+                i = i + 1
+                if ch == 92 and i < clen {
+                    if slen < MAX_STMT - 1 { stmt_buf[slen] = clean_buf[i]; slen = slen + 1 } else { overflowed = 1 }
+                    i = i + 1
+                } else if ch == 34 { in_s = 0 }
+            } else if in_c != 0 {
+                if slen < MAX_STMT - 1 { stmt_buf[slen] = ch; slen = slen + 1 } else { overflowed = 1 }
+                i = i + 1
+                if ch == 92 and i < clen {
+                    if slen < MAX_STMT - 1 { stmt_buf[slen] = clean_buf[i]; slen = slen + 1 } else { overflowed = 1 }
+                    i = i + 1
+                } else if ch == 39 { in_c = 0 }
+            } else {
+                if ch == 59 and bdep == 0 {
+                    i = i + 1
+                    break
+                }
+                if ch == 123 {
+                    bdep = bdep + 1
+                    saw_brace = 1
+                } else if ch == 125 and bdep > 0 {
+                    bdep = bdep - 1
+                    if bdep == 0 {
+                        // Consume optional trailing `;` after struct/enum/typedef block
+                        i = i + 1
+                        loop {
+                            if i >= clen or ch_is_ws(clean_buf[i]) == 0 { break }
+                            i = i + 1
+                        }
+                        if i < clen and clean_buf[i] == 59 { i = i + 1 }
+                        break
+                    }
+                } else if ch == 34 { in_s = 1 }
+                else if ch == 39 { in_c = 1 }
+                if slen < MAX_STMT - 1 { stmt_buf[slen] = ch; slen = slen + 1 } else { overflowed = 1 }
+                i = i + 1
+            }
+        }
+        if overflowed == 0 and slen > 0 {
+            if process_statement(slen, saw_brace) == 0 { return 0 }
+        }
+    }
+    1
+
+fn ch_main(arg_base: u64) cap(io) -> i64 =
+    let l1: i64 = sys_argv_copy(arg_base, ptr_of(ch_p_in), 4090)
+    let l2: i64 = sys_argv_copy(arg_base + 1, ptr_of(p_out_vlv), 4090)
+    let l3: i64 = sys_argv_copy(arg_base + 2, ptr_of(p_out_json), 4190)
+    if l1 <= 0 or l2 <= 0 {
+        return fail_msg("usage: vlv_c_header_import <in.h> <out.vlv> [out.chdr.json]", 2)
+    }
+    ch_p_in[u32(l1)] = 0
+    p_out_vlv[u32(l2)] = 0
+    ch_lens[0] = u32(l1)
+    ch_lens[1] = u32(l2)
+    if l3 > 0 {
+        p_out_json[u32(l3)] = 0
+        ch_lens[2] = u32(l3)
+    } else {
+        if ch_derive_json_path() == 0 {
+            return fail_msg("output path too long for derived .chdr.json", 2)
+        }
+    }
+
+    if sha256_self_test() == 0 {
+        return fail_msg("internal sha256 KAT failed", 9)
+    }
+
+    let in_len_i: i64 = ch_read_file_all(ptr_of(ch_p_in), ptr_of(in_buf), MAX_IN_BYTES)
+    if in_len_i < 0 {
+        return fail_msg("cannot read input C header (missing or >2 MiB)", 3)
+    }
+    ch_lens[3] = u32(in_len_i)
+
+    _ = sha256_bytes(ptr_of(in_buf), u64(ch_lens[3]), ptr_of(ch_sha_raw))
+    _ = sha256_to_hex(ptr_of(ch_sha_raw), ptr_of(ch_sha_hex))
+
+    let vh: u64 = ptr_of(vlv_h)
+    let jh: u64 = ptr_of(ch_json_h)
+    if fmt_init(vh, 8192) == 0 or fmt_init(jh, 8192) == 0 {
+        _ = fmt_free(vh)
+        _ = fmt_free(jh)
+        return fail_msg("out of memory initializing output builders", 4)
+    }
+
+    ch_lens[5] = 0
+    ch_lens[6] = 0
+    ch_lens[7] = 0
+
+    if emit_vlv_header() == 0 or emit_json_header() == 0 {
+        _ = fmt_free(vh)
+        _ = fmt_free(jh)
+        return fail_msg("failed formatting output headers", 4)
+    }
+
+    let clen: u32 = strip_comments_and_pp(ch_lens[3])
+    ch_lens[4] = clen
+    if parse_header(clen) == 0 or emit_json_footer() == 0 {
+        _ = fmt_free(vh)
+        _ = fmt_free(jh)
+        return fail_msg("failed emitting output buffers", 4)
+    }
+
+    if fmt_ok(vh) == 0 or fmt_ok(jh) == 0 {
+        _ = fmt_free(vh)
+        _ = fmt_free(jh)
+        return fail_msg("output buffer overflow", 4)
+    }
+
+    let wv: i64 = ch_write_file_trunc(ptr_of(p_out_vlv), fmt_ptr(vh), u32(fmt_len(vh)))
+    let wj: i64 = ch_write_file_trunc(ptr_of(p_out_json), fmt_ptr(jh), u32(fmt_len(jh)))
+    _ = fmt_free(vh)
+    _ = fmt_free(jh)
+    if wv < 0 or wj < 0 {
+        return fail_msg("failed writing output file(s)", 4)
+    }
+
+    let lh: u64 = ptr_of(ch_log_h)
+    if fmt_init(lh, 256) != 0 {
+        _ = fmt_slice(lh, "IMPORTED [chdr:ok] functions=")
+        _ = fmt_dec(lh, u64(ch_lens[5]))
+        _ = fmt_slice(lh, " skipped=")
+        _ = fmt_dec(lh, u64(ch_lens[6]))
+        _ = fmt_slice(lh, " header_sha256=")
+        _ = fmt_bytes(lh, ptr_of(ch_sha_hex), 64)
+        _ = fmt_byte(lh, 10)
+        if fmt_ok(lh) != 0 {
+            _ = ch_write_all(1, fmt_ptr(lh), u32(fmt_len(lh)))
+        }
+        _ = fmt_free(lh)
+    }
+    0

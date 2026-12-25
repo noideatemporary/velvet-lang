@@ -1,0 +1,64 @@
+// ===========================================================================
+// Shared Linux helpers for the epoll/blocking HTTP servers in `apps/httpd/`
+// (`httpd_sys.vlv`): velvet_httpd, velvet_httpd_v2, velvet_httpd_v3, velvet_httpd_te
+// and the velvet_bench clients.
+// ---------------------------------------------------------------------------
+// These replace pre-Stage-13 compiler builtins that no longer exist
+// (`sys_set_nonblock`, `sys_epoll_wait_buf`, `sys_sendfile`, ...) with
+// `sys_syscall` wrappers on top of `std/linux.vlv`. Errors are the raw
+// kernel `-errno`, exactly like `std/linux.vlv`.
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/simd.vlv"
+
+// fcntl(fd, F_SETFL, O_NONBLOCK)
+fn sys_set_nonblock(fd: i64) with Inline cap(io) -> i64 =
+    sys_fcntl_fl(fd, 2048)
+
+// rt_sigaction(SIGPIPE, {SIG_IGN}, NULL, 8): a write/sendfile to a peer that already
+// reset the connection must return -EPIPE instead of killing the (zero-libc) process.
+fn sys_ignore_sigpipe() with Inline cap(io) -> i64 =
+    let act: [u64; 4]
+    let p: u64 = ptr_of(act)
+    _ = ptr_write_u64(p, 1)
+    _ = ptr_write_u64(p + 8, 0)
+    _ = ptr_write_u64(p + 16, 0)
+    _ = ptr_write_u64(p + 24, 0)
+    sys_syscall(13, 13, p, 0, 8)
+
+// setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO=20 / SO_SNDTIMEO=21, {sec, 0}, 16)
+fn sys_set_io_timeout_sec(fd: i64, sec: u64) with Inline cap(io) -> i64 =
+    let tv: [u64; 2]
+    let p: u64 = ptr_of(tv)
+    _ = ptr_write_u64(p, sec)
+    _ = ptr_write_u64(p + 8, 0)
+    let r1: i64 = sys_syscall(54, fd, 1, 20, p, 16)
+    if r1 < 0 { return r1 }
+    sys_syscall(54, fd, 1, 21, p, 16)
+
+// sendfile(out_fd, in_fd, NULL, count)
+fn sys_sendfile(out_fd: i64, in_fd: i64, count: u64) with Inline cap(io) -> i64 =
+    sys_syscall(40, out_fd, in_fd, 0, count)
+
+// epoll_wait into a packed 12-byte `struct epoll_event` scratch area, then unpack
+// event i into dst[2*i] = events (u32), dst[2*i + 1] = data (u64).
+// `dst` must hold 2 * maxev u64 words; maxev is clamped to 64.
+fn sys_epoll_wait_pairs(epfd: i64, dst: u64, maxev: u64, timeout_ms: i64) cap(io) -> i64 =
+    let raw: [u64; 96]
+    let rp: u64 = ptr_of(raw)
+    let mx: u64 = if maxev > 64 { 64 } else { maxev }
+    let n: i64 = sys_syscall(232, epfd, rp, mx, timeout_ms)
+    if n > 0 {
+        let cnt: u64 = if u64(n) > mx { mx } else { u64(n) }
+        let i: u64 = 0
+        loop {
+            if i >= cnt { break }
+            let ev: u64 = ptr_read_u32(rp + i * 12)
+            let dat: u64 = ptr_read_u64(rp + i * 12 + 4)
+            _ = ptr_write_u64(dst + i * 16, ev)
+            _ = ptr_write_u64(dst + i * 16 + 8, dat)
+            i = i + 1
+        }
+    }
+    n

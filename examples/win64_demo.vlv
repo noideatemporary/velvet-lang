@@ -1,0 +1,218 @@
+// ===========================================================================
+// Pure-Velvet Windows x64 OS abstraction (`examples/win64_demo.vlv`)
+// ===========================================================================
+// Portable Velvet code talks to the OS through a handful of `os_*` entry
+// points whose bodies are the ordinary Velvet syscall wrappers.  What makes a
+// target "Windows" is the `modifier` stacked on each entry point:
+//
+//   fn os_write(fd, buf, off, len) with OsWindows cap(io) -> i64 = sys_write_buf(...)
+//
+// `OsWindows*` modifiers enforce the Win32 contracts *before* the call reaches
+// the backend, and normalise results to one portable convention (>= 0 ok,
+// < 0 = -errno), so callers never see Win32 BOOL/HANDLE details:
+//   * handles     : only the three GetStdHandle() handles exist on this target
+//                   (STD_INPUT_HANDLE=-10, STD_OUTPUT_HANDLE=-11, STD_ERROR_HANDLE=-12
+//                   <=> fd 0/1/2); anything else is -EBADF.
+//   * WriteFile   : nNumberOfBytesToWrite is a DWORD -> transfers are chunked
+//                   to <= 0x7FFFF000 bytes (the same cap Linux applies).
+//   * VirtualAlloc: reservations are made in 64 KiB allocation-granularity
+//                   units; sizes are rounded up so no granule is wasted silently.
+//   * ExitProcess : takes a UINT exit code -> the code is truncated to 32 bits.
+//
+// The Win64 backend (`vlv_win64_backend`) lowers the underlying Linux syscall
+// numbers to kernel32 imports through the IAT (read/write -> GetStdHandle +
+// ReadFile/WriteFile, exit/exit_group -> ExitProcess, anonymous mmap/munmap ->
+// VirtualAlloc/VirtualFree, clock_gettime -> QueryPerformanceCounter/Frequency
+// or GetSystemTimeAsFileTime). Swapping `with OsWindows` for `with OsPosix`
+// retargets the very same bodies to Linux.
+//
+// Build:   velvetc --allow-cap -I /home/jan/velvet-lang examples/win64_demo.vlv -o win64_demo   (Linux ELF)
+//          velvetc --allow-cap --target win64 -I /home/jan/velvet-lang examples/win64_demo.vlv -o win64_demo.exe   (Windows PE32+)
+// ===========================================================================
+
+include "std/linux.vlv"
+
+// Win32 constants used below (inlined; the frontend has no scalar `const`):
+//   STD_INPUT_HANDLE = -10, STD_OUTPUT_HANDLE = -11, STD_ERROR_HANDLE = -12
+//   allocation granularity = 65536, max I/O chunk = 2147479552 (0x7FFFF000)
+//   portable errors: -9 EBADF, -12 ENOMEM, -22 EINVAL
+
+const MSG_HELLO: [u8] = "Hello from Velvet on Windows x64 (PE32+, kernel32 via IAT)\n"
+const MSG_ALLOC: [u8] = "VirtualAlloc'd 64 KiB granules, checksum="
+const MSG_BADFD: [u8] = "fd 7 rejected by OsWindows with errno="
+const MSG_STDH:  [u8] = "std handles: in/out/err = "
+const MSG_NL:    [u8] = "\n"
+const MSG_SP:    [u8] = " "
+const MSG_MINUS: [u8] = "-"
+
+state numbuf: [u8; 32]
+
+// ---------------------------------------------------------------------------
+// 1. Pure Win32 contract helpers (Wall-1 proved)
+// ---------------------------------------------------------------------------
+
+// fd <-> GetStdHandle() constant: 0 -> -10, 1 -> -11, 2 -> -12.
+// Laws are stated on the magnitude because law IR types negative literals as u64.
+fn win_std_handle_mag(fd: u32 in 0..=2) -> u32
+    ensures result >= 10 and result <= 12
+=
+    10 + fd
+
+fn win_std_handle_for_fd(fd: i64 in 0..=2) -> i64 =
+    0 - i64(win_std_handle_mag(u32(fd)))
+
+fn win_is_std_fd(fd: i64) -> u32
+    ensures result <= 1
+=
+    if fd >= 0 and fd <= 2 { 1 } else { 0 }
+
+// Round a reservation up to VirtualAlloc's 64 KiB allocation granularity.
+// (Overflow-freedom is proved for the whole domain; the rounding contract is
+// pinned by `win_alloc_not_granular` below — the prover cannot yet bound `%`.)
+fn win_alloc_round(len: u64 in 1..=1099511627776) -> u64 =
+    let rem: u64 = len % 65536
+    if rem == 0 { len } else { len + (65536 - rem) }
+
+// One WriteFile call never moves more than WIN_MAX_IO_CHUNK bytes.
+fn win_io_chunk(len: u64) -> u64
+    ensures result <= 2147479552 and result <= len
+=
+    if len > 2147479552 { 2147479552 } else { len }
+
+// ExitProcess(UINT): only the low 32 bits of the exit code survive.
+fn win_exit_code(code: u64) -> u64
+    ensures result <= 4294967295
+=
+    code & 4294967295
+
+law win_handle_out_of_range(fd: u32 in 0..=2):
+    not (win_std_handle_mag(fd) < 10 or win_std_handle_mag(fd) > 12)
+
+law win_stdout_is_not_11():
+    not (win_std_handle_mag(1) != 11)
+
+law win_alloc_not_granular():
+    not (win_alloc_round(1) != 65536 or win_alloc_round(65536) != 65536 or win_alloc_round(65537) != 131072)
+
+law win_chunk_exceeds_dword(len: u64):
+    not (win_io_chunk(len) > 4294967295)
+
+// ---------------------------------------------------------------------------
+// 2. Target modifiers
+// ---------------------------------------------------------------------------
+
+// Windows: std-handle domain + DWORD-sized transfers; result normalised.
+modifier OsWindows(fd: i64, buf: u64, off: u64, len: u64) cap(io) -> i64 =
+    if win_is_std_fd(fd) == 0 { return -9 }
+    proceed(fd, buf, off, win_io_chunk(len))
+
+// POSIX: plain pass-through (same bodies, different target contract).
+modifier OsPosix(fd: i64, buf: u64, off: u64, len: u64) cap(io) -> i64 =
+    if fd < 0 { return -9 }
+    proceed(fd, buf, off, len)
+
+// Windows allocation contract: 64 KiB granules; NULL from VirtualAlloc -> -ENOMEM.
+modifier OsWindowsAlloc(len: u64) cap(io) -> i64 =
+    if len == 0 or len > 1099511627776 { return -22 }
+    let r: i64 = proceed(win_alloc_round(len))
+    if r == 0 { -12 } else { r }
+
+// Windows exit contract: ExitProcess(UINT).
+modifier OsWindowsExit(code: u64) cap(io) -> i64 =
+    proceed(win_exit_code(code))
+
+// ---------------------------------------------------------------------------
+// 3. Portable OS entry points (bodies are target-neutral Velvet)
+// ---------------------------------------------------------------------------
+
+fn os_write(fd: i64, buf: u64, off: u64, len: u64) with OsWindows cap(io) -> i64 =
+    sys_write_buf(fd, buf, off, len)
+
+fn os_write_posix(fd: i64, buf: u64, off: u64, len: u64) with OsPosix cap(io) -> i64 =
+    sys_write_buf(fd, buf, off, len)
+
+fn os_alloc(len: u64) with OsWindowsAlloc cap(io) -> i64 =
+    sys_mmap_anon_rw(len)
+
+fn os_exit(code: u64) with OsWindowsExit cap(io) -> i64 =
+    sys_exit(code)
+
+// Write everything, looping over short writes and DWORD-sized chunks.
+fn os_write_all(fd: i64, buf: u64, off: u64, len: u64) cap(io) -> i64 =
+    let done: u64 = 0
+    loop {
+        if done >= len { break }
+        let n: i64 = os_write(fd, buf, off + done, len - done)
+        if n <= 0 { return if n < 0 { n } else { -22 } }
+        done = done + u64(n)
+    }
+    i64(done)
+
+fn os_print_u64(fd: i64, v: u64) cap(io) -> i64 =
+    let n: u64 = v
+    let k: u32 = 0
+    loop {
+        numbuf[31 - k] = u8(48 + (n % 10))
+        n = n / 10
+        k = k + 1
+        if n == 0 or k >= 20 { break }
+    }
+    os_write_all(fd, numbuf, u64(32 - k), u64(k))
+
+fn os_print_i64(fd: i64, v: i64) cap(io) -> i64 =
+    if v < 0 {
+        let _m: i64 = os_write_all(fd, MSG_MINUS, 0, 1)
+        let mag: u64.wrap = 0 - u64(v)
+        os_print_u64(fd, mag)
+    } else {
+        os_print_u64(fd, u64(v))
+    }
+
+// ---------------------------------------------------------------------------
+// 4. Demo driver (same source runs as Linux ELF and as Windows PE32+)
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    if os_write_all(1, MSG_HELLO, 0, MSG_HELLO.len) != i64(MSG_HELLO.len) { return 1 }
+
+    // VirtualAlloc-backed heap: 100000 bytes -> 2 granules (131072 bytes)
+    let mem: i64 = os_alloc(100000)
+    if mem <= 0 { return 2 }
+    let base: u64 = u64(mem)
+    let i: u64 = 0
+    loop {
+        if i >= 131072 { break }
+        ptr_write_u8(base + i, u8(i % 251))
+        i = i + 4096
+    }
+    ptr_write_u64(base + 131064, 0x1122334455667788)
+    let sum: u64 = 0
+    i = 0
+    loop {
+        if i >= 131072 { break }
+        sum = sum + u64(ptr_read_u8(base + i))
+        i = i + 4096
+    }
+    sum = sum + (ptr_read_u64(base + 131064) >> 56)
+    let _a: i64 = os_write_all(1, MSG_ALLOC, 0, MSG_ALLOC.len)
+    let _b: i64 = os_print_u64(1, sum)
+    let _c: i64 = os_write_all(1, MSG_NL, 0, 1)
+
+    // OsWindows rejects non-std handles before any syscall is issued
+    let bad: i64 = os_write(7, MSG_NL, 0, 1)
+    let _d: i64 = os_write_all(1, MSG_BADFD, 0, MSG_BADFD.len)
+    let _e: i64 = os_print_i64(1, bad)
+    let _f: i64 = os_write_all(1, MSG_NL, 0, 1)
+    if bad != -9 { return 3 }
+
+    let _g: i64 = os_write_all(1, MSG_STDH, 0, MSG_STDH.len)
+    let _h: i64 = os_print_i64(1, win_std_handle_for_fd(0))
+    let _i: i64 = os_write_all(1, MSG_SP, 0, 1)
+    let _j: i64 = os_print_i64(1, win_std_handle_for_fd(1))
+    let _k: i64 = os_write_all(1, MSG_SP, 0, 1)
+    let _l: i64 = os_print_i64(1, win_std_handle_for_fd(2))
+    let _m: i64 = os_write_all(1, MSG_NL, 0, 1)
+
+    // POSIX-contract twin of the same body still works on this target
+    if os_write_posix(1, MSG_NL, 0, 0) != 0 { return 4 }
+    0

@@ -1,0 +1,1641 @@
+// ===========================================================================
+// apps/vbench/vstd_fs_walk_lib.vlv — Reusable Pure-Velvet FS Walk, Safe
+//   `rmdir_rf`, Atomic `write_file_0600`, & Mmap Open-Addressed Hash Tables
+// ---------------------------------------------------------------------------
+// Addresses PP-100 (missing shared stdlib helpers):
+//   - Iterative `getdents64` recursive directory walker (DFS stack in mmap,
+//     zero recursion, skips `.`/`..`, optional extension suffix filter,
+//     exact `(st_dev, st_ino)` symlink-loop protection via `VfwBMap`)
+//   - Safe iterative post-order `rmdir_rf` (refuses `/`, empty, `.`, `..`,
+//     never follows directory symlinks — unlinks them directly)
+//   - Atomic `write_file_0600` (same-dir `O_CREAT|O_EXCL|O_NOFOLLOW`,
+//     `fchmod(0600)`, full-write loop, `fdatasync`, `rename`, best-effort
+//     parent-dir `fsync`, cleans up temp file on any error)
+//   - Mmap-backed open-addressed `u64 -> u64` hash table (`vfw_map_*`) with
+//     1-byte 7-bit fingerprint `ctrl` tags + packed 16B `(key, val)` slots
+//     (SplitMix64 finalizer, tombstone reuse, auto-grow & shrink-free rehash)
+//   - Mmap-backed open-addressed `(bytes -> u64)` FNV-1a hash table
+//     (`vfw_bmap_*`) with copied byte-key arena and 32B descriptor slots
+//
+// Library invariants:
+//   - 0 `fn main()` — safe to `include` from any Velvet program.
+//   - All exported symbols use prefix `vfw_` / `VFW_`.
+//   - Zero global mutable `state` — all handles are caller-owned arrays.
+//   - 100% pure Velvet, zero libc, Linux x86-64 syscalls via `std/linux.vlv`.
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/bytes.vlv"
+
+// ---------------------------------------------------------------------------
+// Constants (`VFW_*`)
+// ---------------------------------------------------------------------------
+
+// Directory entry types (`struct linux_dirent64.d_type`)
+const VFW_DT_UNKNOWN: u8 = 0
+const VFW_DT_FIFO: u8 = 1
+const VFW_DT_CHR: u8 = 2
+const VFW_DT_DIR: u8 = 4
+const VFW_DT_BLK: u8 = 6
+const VFW_DT_REG: u8 = 8
+const VFW_DT_LNK: u8 = 10
+const VFW_DT_SOCK: u8 = 12
+
+// `st_mode` masks (Linux x86-64 `struct stat` offset +24)
+const VFW_S_IFMT: u32 = 0xF000
+const VFW_S_IFDIR: u32 = 0x4000
+const VFW_S_IFREG: u32 = 0x8000
+const VFW_S_IFLNK: u32 = 0xA000
+
+// File mode 0600 (rw-------)
+const VFW_MODE_0600: u64 = 384
+
+// Walk flags
+const VFW_WALK_DEFAULT: u32 = 0
+const VFW_WALK_INCLUDE_DIRS: u32 = 1
+const VFW_WALK_FOLLOW_SYMLINKS: u32 = 2
+const VFW_WALK_INCLUDE_SYMLINKS: u32 = 4
+const VFW_WALK_SKIP_DOTFILES: u32 = 8
+const VFW_WALK_DEDUP_INODES: u32 = 16
+
+// Walk entry kinds
+const VFW_KIND_OTHER: u32 = 0
+const VFW_KIND_FILE: u32 = 1
+const VFW_KIND_DIR: u32 = 2
+const VFW_KIND_SYMLINK: u32 = 3
+
+// Error codes (negative Linux errnos)
+const VFW_OK: i64 = 0
+const VFW_ERR_REFUSED: i64 = -1
+const VFW_ERR_NOENT: i64 = -2
+const VFW_ERR_INTR: i64 = -4
+const VFW_ERR_OOM: i64 = -12
+const VFW_ERR_BAD_ARG: i64 = -22
+const VFW_ERR_NAMETOOLONG: i64 = -36
+const VFW_ERR_LOOP: i64 = -40
+
+// Limits & buffer sizes
+const VFW_PATH_MAX: u64 = 4096
+const VFW_GETDENTS_BUF: u64 = 32768
+const VFW_DEFAULT_MAX_DEPTH: u64 = 128
+
+// Hash table constants
+const VFW_MAP_MIN_CAP: u64 = 16
+const VFW_MAP_MAX_CAP: u64 = 0x0400000000000000
+const VFW_CTRL_EMPTY: u8 = 0
+const VFW_CTRL_TOMB: u8 = 1
+const VFW_MAP_SLOT_BYTES: u64 = 16
+const VFW_BMAP_SLOT_BYTES: u64 = 32
+
+// Walk list record layout (32 bytes per entry)
+const VFW_REC_BYTES: u64 = 32
+
+// Handle sizes in u64 words (for caller documentation):
+//   VfwMap      : 5 x u64 (40 bytes) — [base, cap, len, tombs, map_bytes]
+//   VfwBMap     : 8 x u64 (64 bytes) — [base, cap, len, tombs, map_bytes,
+//                                       arena_base, arena_used, arena_cap]
+//   VfwWalkList : 12 x u64 (96 bytes) — [paths_base, paths_used, paths_cap,
+//                                        recs_base, recs_len, recs_cap,
+//                                        dirs_visited, symlinks_skipped,
+//                                        loops_prevented, errors,
+//                                        max_depth_hits, reserved]
+const VFW_MAP_HANDLE_U64S: u64 = 5
+const VFW_BMAP_HANDLE_U64S: u64 = 8
+const VFW_WALK_HANDLE_U64S: u64 = 12
+
+// ---------------------------------------------------------------------------
+// Internal Syscall Helpers (not already in `std/linux.vlv`)
+// ---------------------------------------------------------------------------
+
+fn vfw_sys_stat(path_ptr: u64, stat_buf_ptr: u64) with Inline cap(io) -> i64 =
+    sys_syscall(4, path_ptr, stat_buf_ptr, 0, 0, 0, 0)
+
+fn vfw_sys_fsync(fd: i64) with Inline cap(io) -> i64 =
+    sys_syscall(74, u64(fd), 0, 0, 0, 0, 0)
+
+fn vfw_round_pow2(n: u64) with Inline -> u64 =
+    if n <= VFW_MAP_MIN_CAP { return VFW_MAP_MIN_CAP }
+    if n > VFW_MAP_MAX_CAP { return 0 }
+    let lz: u64 = clz_u64(n - 1)
+    u64(1) << (64 - lz)
+
+fn vfw_is_pow2(n: u64) with Inline -> u32 =
+    if n < VFW_MAP_MIN_CAP or n > VFW_MAP_MAX_CAP { return 0 }
+    if (n & (n - 1)) == 0 { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// Hash Functions (`vfw_hash_*`, `vfw_fnv1a64`)
+// ---------------------------------------------------------------------------
+
+// SplitMix64 finalizer — fast, full-avalanche 64-bit hash for `u64` keys.
+fn vfw_hash_u64(x: u64) with Inline -> u64 =
+    let z: u64.wrap = x + 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+
+// Inline 64-bit FNV-1a hash over `[p, p + n)`.
+fn vfw_fnv1a64(p: u64, n: u64) with Inline cap(io) -> u64 =
+    let h: u64.wrap = 14695981039346656037
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        h = (h ^ u64(ptr_read_u8(p + i))) * 1099511628211
+        i = i + 1
+    }
+    h
+
+fn vfw_hash_fp(h: u64) with Inline -> u8 =
+    u8(0x80 | ((h >> 57) & 0x7F))
+
+// ---------------------------------------------------------------------------
+// Mmap-Backed Open-Addressed `u64 -> u64` Hash Table (`vfw_map_*`)
+// ---------------------------------------------------------------------------
+// Single contiguous mmap layout:
+//   [base + 0 .. base + cap)                     : 1-byte ctrl tags
+//   [base + cap .. base + cap + cap * 16)        : packed (key: u64, val: u64)
+// Since `cap >= 16` is a power of 2, `base + cap` is 16-byte aligned (and
+// page-aligned when `cap >= 4096`).
+// Max load factor: 70% (`(len + tombs + 1) * 10 > cap * 7`), wait: integer-safe
+// check `used >= (cap >> 1) + (cap >> 3)` (62.5%!) gives fast ~1.3 avg probes
+// and guarantees zero overflow.
+// ---------------------------------------------------------------------------
+
+fn vfw_map_layout_bytes(capacity: u64) with Inline -> u64 =
+    if vfw_is_pow2(capacity) == 0 { return 0 }
+    // capacity * 17 bytes total (1B ctrl + 16B slot), check overflow
+    if capacity > 0x0E00000000000000 { return 0 }
+    page_align_up(capacity + (capacity * VFW_MAP_SLOT_BYTES))
+
+fn vfw_map_init(h: u64, init_cap: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    _ = ptr_write_u64(h, 0)
+    _ = ptr_write_u64(h + 8, 0)
+    _ = ptr_write_u64(h + 16, 0)
+    _ = ptr_write_u64(h + 24, 0)
+    _ = ptr_write_u64(h + 32, 0)
+    let c: u64 = vfw_round_pow2(init_cap)
+    if c == 0 { return 0 }
+    let map_bytes: u64 = vfw_map_layout_bytes(c)
+    if map_bytes == 0 { return 0 }
+    let p: u64 = mmap_alloc_pages(map_bytes)
+    if p == 0 { return 0 }
+    _ = ptr_write_u64(h, p)
+    _ = ptr_write_u64(h + 8, c)
+    _ = ptr_write_u64(h + 16, 0)
+    _ = ptr_write_u64(h + 24, 0)
+    _ = ptr_write_u64(h + 32, map_bytes)
+    1
+
+fn vfw_map_free(h: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let map_bytes: u64 = ptr_read_u64(h + 32)
+    _ = ptr_write_u64(h, 0)
+    _ = ptr_write_u64(h + 8, 0)
+    _ = ptr_write_u64(h + 16, 0)
+    _ = ptr_write_u64(h + 24, 0)
+    _ = ptr_write_u64(h + 32, 0)
+    if mmap_ptr_ok(base) == 0 { return 1 }
+    if map_bytes == 0 { return 0 }
+    mmap_free_pages(base, map_bytes)
+
+fn vfw_map_len(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 16)
+
+fn vfw_map_cap(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 8)
+
+fn vfw_map_tombstones(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 24)
+
+fn vfw_map_clear(h: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 8)
+    if mmap_ptr_ok(base) == 0 or vfw_is_pow2(capacity) == 0 { return 0 }
+    _ = bytes_fill(base, 0, capacity)
+    _ = ptr_write_u64(h + 16, 0)
+    _ = ptr_write_u64(h + 24, 0)
+    1
+
+fn vfw_map_rehash(h: u64, new_cap: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let old_base: u64 = ptr_read_u64(h)
+    let old_cap: u64 = ptr_read_u64(h + 8)
+    let old_bytes: u64 = ptr_read_u64(h + 32)
+    let len: u64 = ptr_read_u64(h + 16)
+    if mmap_ptr_ok(old_base) == 0 or vfw_is_pow2(old_cap) == 0 { return 0 }
+    let nc: u64 = vfw_round_pow2(new_cap)
+    if nc == 0 or nc <= len { return 0 }
+    let new_bytes: u64 = vfw_map_layout_bytes(nc)
+    if new_bytes == 0 { return 0 }
+    let new_base: u64 = mmap_alloc_pages(new_bytes)
+    if new_base == 0 { return 0 }
+    let old_slots: u64 = old_base + old_cap
+    let new_slots: u64 = new_base + nc
+    let nmask: u64 = nc - 1
+    let idx: u64 = 0
+    let inserted: u64 = 0
+    loop {
+        if idx >= old_cap { break }
+        let tag: u8 = ptr_read_u8(old_base + idx)
+        if tag >= 0x80 {
+            let sp: u64 = old_slots + (idx << 4)
+            let k: u64 = ptr_read_u64(sp)
+            let v: u64 = ptr_read_u64(sp + 8)
+            let hv: u64 = vfw_hash_u64(k)
+            let slot: u64 = hv & nmask
+            let fp: u8 = vfw_hash_fp(hv)
+            loop {
+                if ptr_read_u8(new_base + slot) == VFW_CTRL_EMPTY {
+                    _ = ptr_write_u8(new_base + slot, u64(fp))
+                    let dp: u64 = new_slots + (slot << 4)
+                    _ = ptr_write_u64(dp, k)
+                    _ = ptr_write_u64(dp + 8, v)
+                    inserted = inserted + 1
+                    break
+                }
+                slot = (slot + 1) & nmask
+            }
+        }
+        idx = idx + 1
+    }
+    _ = mmap_free_pages(old_base, old_bytes)
+    _ = ptr_write_u64(h, new_base)
+    _ = ptr_write_u64(h + 8, nc)
+    _ = ptr_write_u64(h + 16, inserted)
+    _ = ptr_write_u64(h + 24, 0)
+    _ = ptr_write_u64(h + 32, new_bytes)
+    1
+
+fn vfw_map_grow_if_needed(h: u64) cap(io) -> u32 =
+    let capacity: u64 = ptr_read_u64(h + 8)
+    let len: u64 = ptr_read_u64(h + 16)
+    let tombs: u64 = ptr_read_u64(h + 24)
+    let max_used: u64 = (capacity >> 1) + (capacity >> 3)
+    if len + tombs + 1 <= max_used { return 1 }
+    let target_cap: u64 = capacity
+    if len + 1 > (capacity >> 1) {
+        if capacity >= VFW_MAP_MAX_CAP { return 0 }
+        target_cap = capacity * 2
+    }
+    vfw_map_rehash(h, target_cap)
+
+fn vfw_map_put(h: u64, key: u64, val: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 8)
+    if mmap_ptr_ok(base) == 0 or vfw_is_pow2(capacity) == 0 { return 0 }
+    let len: u64 = ptr_read_u64(h + 16)
+    let tombs: u64 = ptr_read_u64(h + 24)
+    let max_used: u64 = (capacity >> 1) + (capacity >> 3)
+    if len + tombs + 1 > max_used {
+        if vfw_map_grow_if_needed(h) == 0 { return 0 }
+        base = ptr_read_u64(h)
+        capacity = ptr_read_u64(h + 8)
+        len = ptr_read_u64(h + 16)
+        tombs = ptr_read_u64(h + 24)
+    }
+    let slots: u64 = base + capacity
+    let mask: u64 = capacity - 1
+    let hv: u64 = vfw_hash_u64(key)
+    let fp: u8 = vfw_hash_fp(hv)
+    let slot: u64 = hv & mask
+    let first_tomb: u64 = capacity
+    let probes: u64 = 0
+    loop {
+        if probes >= capacity { break }
+        let tag: u8 = ptr_read_u8(base + slot)
+        if tag == VFW_CTRL_EMPTY {
+            let ins: u64 = if first_tomb < capacity { first_tomb } else { slot }
+            if ptr_read_u8(base + ins) == VFW_CTRL_TOMB {
+                _ = ptr_write_u64(h + 24, tombs - 1)
+            }
+            _ = ptr_write_u8(base + ins, u64(fp))
+            let dp: u64 = slots + (ins << 4)
+            _ = ptr_write_u64(dp, key)
+            _ = ptr_write_u64(dp + 8, val)
+            _ = ptr_write_u64(h + 16, len + 1)
+            return 1
+        }
+        if tag == fp {
+            let dp: u64 = slots + (slot << 4)
+            if ptr_read_u64(dp) == key {
+                _ = ptr_write_u64(dp + 8, val)
+                return 1
+            }
+        } else if tag == VFW_CTRL_TOMB and first_tomb == capacity {
+            first_tomb = slot
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    if first_tomb < capacity {
+        _ = ptr_write_u8(base + first_tomb, u64(fp))
+        let dp: u64 = slots + (first_tomb << 4)
+        _ = ptr_write_u64(dp, key)
+        _ = ptr_write_u64(dp + 8, val)
+        _ = ptr_write_u64(h + 24, tombs - 1)
+        _ = ptr_write_u64(h + 16, len + 1)
+        return 1
+    }
+    0
+
+fn vfw_map_get(h: u64, key: u64) with Inline cap(io) -> (u64, u32) =
+    if h == 0 { return (0, 0) }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 8)
+    if mmap_ptr_ok(base) == 0 or vfw_is_pow2(capacity) == 0 { return (0, 0) }
+    let slots: u64 = base + capacity
+    let mask: u64 = capacity - 1
+    let hv: u64 = vfw_hash_u64(key)
+    let fp: u8 = vfw_hash_fp(hv)
+    let slot: u64 = hv & mask
+    let probes: u64 = 0
+    loop {
+        if probes >= capacity { break }
+        let tag: u8 = ptr_read_u8(base + slot)
+        if tag == VFW_CTRL_EMPTY {
+            return (0, 0)
+        }
+        if tag == fp {
+            let dp: u64 = slots + (slot << 4)
+            if ptr_read_u64(dp) == key {
+                return (ptr_read_u64(dp + 8), 1)
+            }
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    (0, 0)
+
+fn vfw_map_has(h: u64, key: u64) with Inline cap(io) -> u32 =
+    let (_v: u64, ok: u32) = vfw_map_get(h, key)
+    ok
+
+fn vfw_map_del(h: u64, key: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 8)
+    if mmap_ptr_ok(base) == 0 or vfw_is_pow2(capacity) == 0 { return 0 }
+    let slots: u64 = base + capacity
+    let mask: u64 = capacity - 1
+    let hv: u64 = vfw_hash_u64(key)
+    let fp: u8 = vfw_hash_fp(hv)
+    let slot: u64 = hv & mask
+    let probes: u64 = 0
+    loop {
+        if probes >= capacity { break }
+        let tag: u8 = ptr_read_u8(base + slot)
+        if tag == VFW_CTRL_EMPTY {
+            return 0
+        }
+        if tag == fp {
+            let dp: u64 = slots + (slot << 4)
+            if ptr_read_u64(dp) == key {
+                _ = ptr_write_u8(base + slot, u64(VFW_CTRL_TOMB))
+                _ = ptr_write_u64(dp, 0)
+                _ = ptr_write_u64(dp + 8, 0)
+                _ = ptr_write_u64(h + 16, ptr_read_u64(h + 16) - 1)
+                _ = ptr_write_u64(h + 24, ptr_read_u64(h + 24) + 1)
+                return 1
+            }
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Mmap-Backed Open-Addressed `(bytes -> u64)` FNV-1a Hash Table (`vfw_bmap_*`)
+// ---------------------------------------------------------------------------
+// Table layout:
+//   [base + 0 .. base + cap)              : 1-byte ctrl tags
+//   [base + cap .. base + cap + cap * 32) : 32B slots:
+//     +0  key_off : u64  (offset into key arena)
+//     +8  key_len : u64
+//     +16 hash    : u64  (full 64-bit FNV-1a hash)
+//     +24 val     : u64
+// Key arena: separate growable mmap holding raw copied key bytes (zero caller
+// lifetime hazard, even for deleted/replaced keys — simple bump arena cleared
+// on `vfw_bmap_clear`).
+// ---------------------------------------------------------------------------
+
+fn vfw_bmap_layout_bytes(capacity: u64) with Inline -> u64 =
+    if vfw_is_pow2(capacity) == 0 { return 0 }
+    if capacity > 0x0700000000000000 { return 0 }
+    page_align_up(capacity + (capacity * VFW_BMAP_SLOT_BYTES))
+
+fn vfw_bmap_init(h: u64, init_cap: u64, init_arena_bytes: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        _ = ptr_write_u64(h + i, 0)
+        i = i + 8
+    }
+    let c: u64 = vfw_round_pow2(init_cap)
+    if c == 0 { return 0 }
+    let map_bytes: u64 = vfw_bmap_layout_bytes(c)
+    if map_bytes == 0 { return 0 }
+    let ab: u64 = page_align_up(if init_arena_bytes == 0 { 4096 } else { init_arena_bytes })
+    if ab == 0 { return 0 }
+    let base: u64 = mmap_alloc_pages(map_bytes)
+    if base == 0 { return 0 }
+    let arena: u64 = mmap_alloc_pages(ab)
+    if arena == 0 {
+        _ = mmap_free_pages(base, map_bytes)
+        return 0
+    }
+    _ = ptr_write_u64(h, base)
+    _ = ptr_write_u64(h + 8, c)
+    _ = ptr_write_u64(h + 16, 0)
+    _ = ptr_write_u64(h + 24, 0)
+    _ = ptr_write_u64(h + 32, map_bytes)
+    _ = ptr_write_u64(h + 40, arena)
+    _ = ptr_write_u64(h + 48, 0)
+    _ = ptr_write_u64(h + 56, ab)
+    1
+
+fn vfw_bmap_free(h: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let map_bytes: u64 = ptr_read_u64(h + 32)
+    let arena: u64 = ptr_read_u64(h + 40)
+    let arena_cap: u64 = ptr_read_u64(h + 56)
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        _ = ptr_write_u64(h + i, 0)
+        i = i + 8
+    }
+    let ok: u32 = 1
+    if mmap_ptr_ok(base) != 0 and map_bytes > 0 {
+        if mmap_free_pages(base, map_bytes) == 0 { ok = 0 }
+    }
+    if mmap_ptr_ok(arena) != 0 and arena_cap > 0 {
+        if mmap_free_pages(arena, arena_cap) == 0 { ok = 0 }
+    }
+    ok
+
+fn vfw_bmap_len(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 16)
+
+fn vfw_bmap_cap(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 8)
+
+fn vfw_bmap_clear(h: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 8)
+    if mmap_ptr_ok(base) == 0 or vfw_is_pow2(capacity) == 0 { return 0 }
+    _ = bytes_fill(base, 0, capacity)
+    _ = ptr_write_u64(h + 16, 0)
+    _ = ptr_write_u64(h + 24, 0)
+    _ = ptr_write_u64(h + 48, 0)
+    1
+
+fn vfw_bmap_arena_alloc(h: u64, klen: u64) cap(io) -> (u64, u32) =
+    let arena: u64 = ptr_read_u64(h + 40)
+    let used: u64 = ptr_read_u64(h + 48)
+    let cap_b: u64 = ptr_read_u64(h + 56)
+    if klen == 0 { return (used, 1) }
+    if used > 0xFFFFFFFFFFFFFFFF - klen { return (0, 0) }
+    let need: u64 = used + klen
+    if need > cap_b {
+        let new_cap: u64 = cap_b
+        loop {
+            if new_cap >= need { break }
+            if new_cap > 0x3FFFFFFFFFFFFFFF {
+                new_cap = need
+                break
+            }
+            new_cap = new_cap * 2
+        }
+        let new_map: u64 = page_align_up(new_cap)
+        if new_map == 0 { return (0, 0) }
+        let np: u64 = mmap_grow_pages(arena, cap_b, new_map)
+        if np == 0 { return (0, 0) }
+        _ = ptr_write_u64(h + 40, np)
+        _ = ptr_write_u64(h + 56, new_map)
+    }
+    _ = ptr_write_u64(h + 48, need)
+    (used, 1)
+
+fn vfw_bmap_rehash(h: u64, new_cap: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let old_base: u64 = ptr_read_u64(h)
+    let old_cap: u64 = ptr_read_u64(h + 8)
+    let old_bytes: u64 = ptr_read_u64(h + 32)
+    let len: u64 = ptr_read_u64(h + 16)
+    if mmap_ptr_ok(old_base) == 0 or vfw_is_pow2(old_cap) == 0 { return 0 }
+    let nc: u64 = vfw_round_pow2(new_cap)
+    if nc == 0 or nc <= len { return 0 }
+    let new_bytes: u64 = vfw_bmap_layout_bytes(nc)
+    if new_bytes == 0 { return 0 }
+    let new_base: u64 = mmap_alloc_pages(new_bytes)
+    if new_base == 0 { return 0 }
+    let old_slots: u64 = old_base + old_cap
+    let new_slots: u64 = new_base + nc
+    let nmask: u64 = nc - 1
+    let idx: u64 = 0
+    let inserted: u64 = 0
+    loop {
+        if idx >= old_cap { break }
+        let tag: u8 = ptr_read_u8(old_base + idx)
+        if tag >= 0x80 {
+            let sp: u64 = old_slots + (idx << 5)
+            let koff: u64 = ptr_read_u64(sp)
+            let klen: u64 = ptr_read_u64(sp + 8)
+            let hv: u64 = ptr_read_u64(sp + 16)
+            let val: u64 = ptr_read_u64(sp + 24)
+            let slot: u64 = hv & nmask
+            loop {
+                if ptr_read_u8(new_base + slot) == VFW_CTRL_EMPTY {
+                    _ = ptr_write_u8(new_base + slot, u64(tag))
+                    let dp: u64 = new_slots + (slot << 5)
+                    _ = ptr_write_u64(dp, koff)
+                    _ = ptr_write_u64(dp + 8, klen)
+                    _ = ptr_write_u64(dp + 16, hv)
+                    _ = ptr_write_u64(dp + 24, val)
+                    inserted = inserted + 1
+                    break
+                }
+                slot = (slot + 1) & nmask
+            }
+        }
+        idx = idx + 1
+    }
+    _ = mmap_free_pages(old_base, old_bytes)
+    _ = ptr_write_u64(h, new_base)
+    _ = ptr_write_u64(h + 8, nc)
+    _ = ptr_write_u64(h + 16, inserted)
+    _ = ptr_write_u64(h + 24, 0)
+    _ = ptr_write_u64(h + 32, new_bytes)
+    1
+
+fn vfw_bmap_put(h: u64, key_ptr: u64, key_len: u64, val: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    if key_len > 0 and key_ptr == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 8)
+    let arena: u64 = ptr_read_u64(h + 40)
+    if mmap_ptr_ok(base) == 0 or vfw_is_pow2(capacity) == 0 or mmap_ptr_ok(arena) == 0 { return 0 }
+    let len: u64 = ptr_read_u64(h + 16)
+    let tombs: u64 = ptr_read_u64(h + 24)
+    let max_used: u64 = (capacity >> 1) + (capacity >> 3)
+    if len + tombs + 1 > max_used {
+        let target_cap: u64 = capacity
+        if len + 1 > (capacity >> 1) {
+            if capacity >= VFW_MAP_MAX_CAP { return 0 }
+            target_cap = capacity * 2
+        }
+        if vfw_bmap_rehash(h, target_cap) == 0 { return 0 }
+        base = ptr_read_u64(h)
+        capacity = ptr_read_u64(h + 8)
+        len = ptr_read_u64(h + 16)
+        tombs = ptr_read_u64(h + 24)
+    }
+    let slots: u64 = base + capacity
+    let mask: u64 = capacity - 1
+    let hv: u64 = vfw_fnv1a64(key_ptr, key_len)
+    let fp: u8 = vfw_hash_fp(hv)
+    let slot: u64 = hv & mask
+    let first_tomb: u64 = capacity
+    let probes: u64 = 0
+    loop {
+        if probes >= capacity { break }
+        let tag: u8 = ptr_read_u8(base + slot)
+        if tag == VFW_CTRL_EMPTY {
+            let (koff: u64, aok: u32) = vfw_bmap_arena_alloc(h, key_len)
+            if aok == 0 { return 0 }
+            if key_len > 0 {
+                _ = bytes_copy(ptr_read_u64(h + 40) + koff, key_ptr, key_len)
+            }
+            let ins: u64 = if first_tomb < capacity { first_tomb } else { slot }
+            if ptr_read_u8(base + ins) == VFW_CTRL_TOMB {
+                _ = ptr_write_u64(h + 24, tombs - 1)
+            }
+            _ = ptr_write_u8(base + ins, u64(fp))
+            let dp: u64 = slots + (ins << 5)
+            _ = ptr_write_u64(dp, koff)
+            _ = ptr_write_u64(dp + 8, key_len)
+            _ = ptr_write_u64(dp + 16, hv)
+            _ = ptr_write_u64(dp + 24, val)
+            _ = ptr_write_u64(h + 16, len + 1)
+            return 1
+        }
+        if tag == fp {
+            let dp: u64 = slots + (slot << 5)
+            if ptr_read_u64(dp + 16) == hv and ptr_read_u64(dp + 8) == key_len {
+                let koff: u64 = ptr_read_u64(dp)
+                if key_len == 0 or bytes_eq(arena + koff, key_ptr, key_len) == 1 {
+                    _ = ptr_write_u64(dp + 24, val)
+                    return 1
+                }
+            }
+        } else if tag == VFW_CTRL_TOMB and first_tomb == capacity {
+            first_tomb = slot
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    if first_tomb < capacity {
+        let (koff: u64, aok: u32) = vfw_bmap_arena_alloc(h, key_len)
+        if aok == 0 { return 0 }
+        if key_len > 0 {
+            _ = bytes_copy(ptr_read_u64(h + 40) + koff, key_ptr, key_len)
+        }
+        _ = ptr_write_u8(base + first_tomb, u64(fp))
+        let dp: u64 = slots + (first_tomb << 5)
+        _ = ptr_write_u64(dp, koff)
+        _ = ptr_write_u64(dp + 8, key_len)
+        _ = ptr_write_u64(dp + 16, hv)
+        _ = ptr_write_u64(dp + 24, val)
+        _ = ptr_write_u64(h + 24, tombs - 1)
+        _ = ptr_write_u64(h + 16, len + 1)
+        return 1
+    }
+    0
+
+fn vfw_bmap_get(h: u64, key_ptr: u64, key_len: u64) cap(io) -> (u64, u32) =
+    if h == 0 { return (0, 0) }
+    if key_len > 0 and key_ptr == 0 { return (0, 0) }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 8)
+    let arena: u64 = ptr_read_u64(h + 40)
+    if mmap_ptr_ok(base) == 0 or vfw_is_pow2(capacity) == 0 or mmap_ptr_ok(arena) == 0 { return (0, 0) }
+    let slots: u64 = base + capacity
+    let mask: u64 = capacity - 1
+    let hv: u64 = vfw_fnv1a64(key_ptr, key_len)
+    let fp: u8 = vfw_hash_fp(hv)
+    let slot: u64 = hv & mask
+    let probes: u64 = 0
+    loop {
+        if probes >= capacity { break }
+        let tag: u8 = ptr_read_u8(base + slot)
+        if tag == VFW_CTRL_EMPTY {
+            return (0, 0)
+        }
+        if tag == fp {
+            let dp: u64 = slots + (slot << 5)
+            if ptr_read_u64(dp + 16) == hv and ptr_read_u64(dp + 8) == key_len {
+                let koff: u64 = ptr_read_u64(dp)
+                if key_len == 0 or bytes_eq(arena + koff, key_ptr, key_len) == 1 {
+                    return (ptr_read_u64(dp + 24), 1)
+                }
+            }
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    (0, 0)
+
+fn vfw_bmap_has(h: u64, key_ptr: u64, key_len: u64) cap(io) -> u32 =
+    let (_v: u64, ok: u32) = vfw_bmap_get(h, key_ptr, key_len)
+    ok
+
+fn vfw_bmap_del(h: u64, key_ptr: u64, key_len: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    if key_len > 0 and key_ptr == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 8)
+    let arena: u64 = ptr_read_u64(h + 40)
+    if mmap_ptr_ok(base) == 0 or vfw_is_pow2(capacity) == 0 or mmap_ptr_ok(arena) == 0 { return 0 }
+    let slots: u64 = base + capacity
+    let mask: u64 = capacity - 1
+    let hv: u64 = vfw_fnv1a64(key_ptr, key_len)
+    let fp: u8 = vfw_hash_fp(hv)
+    let slot: u64 = hv & mask
+    let probes: u64 = 0
+    loop {
+        if probes >= capacity { break }
+        let tag: u8 = ptr_read_u8(base + slot)
+        if tag == VFW_CTRL_EMPTY {
+            return 0
+        }
+        if tag == fp {
+            let dp: u64 = slots + (slot << 5)
+            if ptr_read_u64(dp + 16) == hv and ptr_read_u64(dp + 8) == key_len {
+                let koff: u64 = ptr_read_u64(dp)
+                if key_len == 0 or bytes_eq(arena + koff, key_ptr, key_len) == 1 {
+                    _ = ptr_write_u8(base + slot, u64(VFW_CTRL_TOMB))
+                    _ = ptr_write_u64(dp, 0)
+                    _ = ptr_write_u64(dp + 8, 0)
+                    _ = ptr_write_u64(dp + 16, 0)
+                    _ = ptr_write_u64(dp + 24, 0)
+                    _ = ptr_write_u64(h + 16, ptr_read_u64(h + 16) - 1)
+                    _ = ptr_write_u64(h + 24, ptr_read_u64(h + 24) + 1)
+                    return 1
+                }
+            }
+        }
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Path Helpers
+// ---------------------------------------------------------------------------
+
+fn vfw_is_dot_or_dotdot(p: u64, n: u64) with Inline cap(io) -> u32 =
+    if n == 1 and ptr_read_u8(p) == 46 { return 1 }
+    if n == 2 and ptr_read_u8(p) == 46 and ptr_read_u8(p + 1) == 46 { return 1 }
+    0
+
+// Strip trailing slashes (preserving `"/"` itself).
+fn vfw_trim_trailing_slashes(p: u64, n: u64) with Inline cap(io) -> u64 =
+    let len: u64 = n
+    loop {
+        if len <= 1 { break }
+        if ptr_read_u8(p + len - 1) != 47 { break }
+        len = len - 1
+    }
+    len
+
+// Join `parent` + `/` + `name` into NUL-terminated `out` (capacity `out_cap`).
+// Returns joined byte length (excluding NUL), or 0 on overflow / invalid input.
+fn vfw_join_path(parent_p: u64, parent_len: u64, name_p: u64, name_len: u64, out_p: u64, out_cap: u64) cap(io) -> u64 =
+    if parent_p == 0 or name_p == 0 or out_p == 0 or parent_len == 0 or name_len == 0 { return 0 }
+    let need_sep: u64 = if ptr_read_u8(parent_p + parent_len - 1) == 47 { 0 } else { 1 }
+    if parent_len > out_cap or need_sep > out_cap - parent_len { return 0 }
+    let rem: u64 = out_cap - parent_len - need_sep
+    if name_len + 1 > rem { return 0 }
+    _ = bytes_copy(out_p, parent_p, parent_len)
+    if need_sep == 1 {
+        _ = ptr_write_u8(out_p + parent_len, 47)
+    }
+    _ = bytes_copy(out_p + parent_len + need_sep, name_p, name_len)
+    let total: u64 = parent_len + need_sep + name_len
+    _ = ptr_write_u8(out_p + total, 0)
+    total
+
+// Extract parent directory length (for `open(parent, O_DIRECTORY)` fsync).
+// Returns 0 if path has no `/` (meaning `"."`).
+fn vfw_parent_dir_len(p: u64, n: u64) with Inline cap(io) -> u64 =
+    let i: u64 = n
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if ptr_read_u8(p + i) == 47 {
+            if i == 0 { return 1 }
+            return i
+        }
+    }
+    0
+
+// Validate path safety for destructive operations (`rmdir_rf`):
+// Rejects null, empty, `"/"`, `"///"`, `"."`, `".."`, and any path whose
+// final component (after trimming trailing slashes) is `.` or `..`.
+fn vfw_is_safe_rm_path(p: u64, n: u64) cap(io) -> u32 =
+    if p == 0 or n == 0 or n >= VFW_PATH_MAX { return 0 }
+    // Check for embedded NUL
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if ptr_read_u8(p + i) == 0 { return 0 }
+        i = i + 1
+    }
+    let trimmed: u64 = vfw_trim_trailing_slashes(p, n)
+    if trimmed == 0 { return 0 }
+    if trimmed == 1 and ptr_read_u8(p) == 47 { return 0 }
+    // Find last slash to inspect final component
+    let base_start: u64 = 0
+    let j: u64 = trimmed
+    loop {
+        if j == 0 { break }
+        j = j - 1
+        if ptr_read_u8(p + j) == 47 {
+            base_start = j + 1
+            break
+        }
+    }
+    let base_len: u64 = trimmed - base_start
+    if base_len == 0 { return 0 }
+    if vfw_is_dot_or_dotdot(p + base_start, base_len) == 1 { return 0 }
+    1
+
+// Append decimal `u64` ASCII digits to `dst`, returning new offset.
+fn vfw_write_u64_dec(dst: u64, off: u64, v: u64) with Inline cap(io) -> u64 =
+    let tmp: [u8; 24]
+    let tp: u64 = ptr_of(tmp)
+    let x: u64 = v
+    let n: u64 = 0
+    if x == 0 {
+        _ = ptr_write_u8(dst + off, 48)
+        return off + 1
+    }
+    loop {
+        if x == 0 { break }
+        let d: u64 = x % 10
+        _ = ptr_write_u8(tp + n, 48 + d)
+        x = x / 10
+        n = n + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + off + i, u64(ptr_read_u8(tp + n - 1 - i)))
+        i = i + 1
+    }
+    off + n
+
+// ---------------------------------------------------------------------------
+// Atomic `write_file_0600`
+// ---------------------------------------------------------------------------
+// Writes `[data_ptr, data_ptr + data_len)` atomically to `path`:
+//   1. Creates unique same-dir temp file with `O_CREAT|O_EXCL|O_NOFOLLOW|0600`
+//   2. Calls `fchmod(fd, 0600)` so permissions are exact regardless of umask
+//   3. Loops `write(2)` until all bytes written (retrying on `EINTR`)
+//   4. Calls `fdatasync(fd)` and `close(fd)`
+//   5. Calls `rename(tmp, path)`
+//   6. Best-effort `fsync` on parent directory
+// On any error after temp creation, unlinks temp and returns `-errno`.
+// ---------------------------------------------------------------------------
+
+fn vfw_write_file_0600(path_ptr: u64, path_len: u64, data_ptr: u64, data_len: u64) cap(io) -> i64 =
+    if path_ptr == 0 or path_len == 0 or path_len >= VFW_PATH_MAX - 64 { return VFW_ERR_BAD_ARG }
+    if data_len > 0 and data_ptr == 0 { return VFW_ERR_BAD_ARG }
+    let i: u64 = 0
+    loop {
+        if i >= path_len { break }
+        if ptr_read_u8(path_ptr + i) == 0 { return VFW_ERR_BAD_ARG }
+        i = i + 1
+    }
+    let dst_buf: [u8; 4096]
+    let tmp_buf: [u8; 4096]
+    let dst_p: u64 = ptr_of(dst_buf)
+    let tmp_p: u64 = ptr_of(tmp_buf)
+    _ = bytes_copy(dst_p, path_ptr, path_len)
+    _ = ptr_write_u8(dst_p + path_len, 0)
+
+    let pid: i64 = sys_getpid()
+    let pid_u: u64 = if pid < 0 { 0 } else { u64(pid) }
+    let flags: u64 = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+    let fd: i64 = -1
+    let attempt: u64 = 0
+    loop {
+        if attempt >= 16 { break }
+        let ns: i64 = sys_clock_gettime_ns()
+        let ns_u: u64 = if ns < 0 { attempt } else { u64(ns) ^ attempt }
+        _ = bytes_copy(tmp_p, path_ptr, path_len)
+        let off: u64 = path_len
+        // ".tmp."
+        _ = ptr_write_u8(tmp_p + off, 46)
+        _ = ptr_write_u8(tmp_p + off + 1, 116)
+        _ = ptr_write_u8(tmp_p + off + 2, 109)
+        _ = ptr_write_u8(tmp_p + off + 3, 112)
+        _ = ptr_write_u8(tmp_p + off + 4, 46)
+        off = off + 5
+        off = vfw_write_u64_dec(tmp_p, off, pid_u)
+        _ = ptr_write_u8(tmp_p + off, 46)
+        off = off + 1
+        off = vfw_write_u64_dec(tmp_p, off, ns_u)
+        _ = ptr_write_u8(tmp_p + off, 0)
+        fd = sys_open_file(tmp_p, flags, VFW_MODE_0600)
+        if fd >= 0 { break }
+        if fd != -17 { return fd } // != -EEXIST
+        attempt = attempt + 1
+    }
+    if fd < 0 { return fd }
+
+    let rc: i64 = sys_fchmod(fd, VFW_MODE_0600)
+    if rc < 0 {
+        _ = sys_close(fd)
+        _ = sys_unlink(tmp_p)
+        return rc
+    }
+
+    let written: u64 = 0
+    loop {
+        if written >= data_len { break }
+        let n: i64 = sys_write_buf(fd, data_ptr, written, data_len - written)
+        if n == VFW_ERR_INTR {
+            // retry
+        } else if n < 0 {
+            _ = sys_close(fd)
+            _ = sys_unlink(tmp_p)
+            return n
+        } else if n == 0 {
+            _ = sys_close(fd)
+            _ = sys_unlink(tmp_p)
+            return -5 // -EIO
+        } else {
+            written = written + u64(n)
+        }
+    }
+
+    rc = sys_fdatasync(fd)
+    if rc < 0 {
+        _ = sys_close(fd)
+        _ = sys_unlink(tmp_p)
+        return rc
+    }
+
+    rc = sys_close(fd)
+    if rc < 0 {
+        _ = sys_unlink(tmp_p)
+        return rc
+    }
+
+    rc = sys_rename(tmp_p, dst_p)
+    if rc < 0 {
+        _ = sys_unlink(tmp_p)
+        return rc
+    }
+
+    // Best-effort parent directory fsync for crash durability.
+    let pdir_len: u64 = vfw_parent_dir_len(dst_p, path_len)
+    let pdir_fd: i64 = -1
+    if pdir_len == 0 {
+        _ = ptr_write_u8(tmp_p, 46)
+        _ = ptr_write_u8(tmp_p + 1, 0)
+        pdir_fd = sys_open_file(tmp_p, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    } else {
+        _ = bytes_copy(tmp_p, dst_p, pdir_len)
+        _ = ptr_write_u8(tmp_p + pdir_len, 0)
+        pdir_fd = sys_open_file(tmp_p, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    }
+    if pdir_fd >= 0 {
+        _ = vfw_sys_fsync(pdir_fd)
+        _ = sys_close(pdir_fd)
+    }
+    VFW_OK
+
+fn vfw_write_file_0600_cstr(path_cstr: u64, data_ptr: u64, data_len: u64) with Inline cap(io) -> i64 =
+    if path_cstr == 0 { return VFW_ERR_BAD_ARG }
+    let plen: u64 = cstr_len(path_cstr, VFW_PATH_MAX)
+    if plen == 0 or plen >= VFW_PATH_MAX { return VFW_ERR_BAD_ARG }
+    vfw_write_file_0600(path_cstr, plen, data_ptr, data_len)
+
+// ---------------------------------------------------------------------------
+// Internal Growable Byte Arena & Frame Stack (for Walker & `rmdir_rf`)
+// ---------------------------------------------------------------------------
+// Arena handle (3 x u64 = 24 bytes): [base, used, cap]
+
+fn vfw_arena_init(h: u64, init_cap: u64) with Inline cap(io) -> u32 =
+    let c: u64 = page_align_up(if init_cap == 0 { 4096 } else { init_cap })
+    if c == 0 { return 0 }
+    let p: u64 = mmap_alloc_pages(c)
+    if p == 0 { return 0 }
+    _ = ptr_write_u64(h, p)
+    _ = ptr_write_u64(h + 8, 0)
+    _ = ptr_write_u64(h + 16, c)
+    1
+
+fn vfw_arena_free(h: u64) with Inline cap(io) -> u32 =
+    let base: u64 = ptr_read_u64(h)
+    let cap_b: u64 = ptr_read_u64(h + 16)
+    _ = ptr_write_u64(h, 0)
+    _ = ptr_write_u64(h + 8, 0)
+    _ = ptr_write_u64(h + 16, 0)
+    if mmap_ptr_ok(base) == 0 { return 1 }
+    mmap_free_pages(base, cap_b)
+
+fn vfw_arena_reserve(h: u64, extra: u64) cap(io) -> u32 =
+    let base: u64 = ptr_read_u64(h)
+    let used: u64 = ptr_read_u64(h + 8)
+    let cap_b: u64 = ptr_read_u64(h + 16)
+    if used > 0xFFFFFFFFFFFFFFFF - extra { return 0 }
+    let need: u64 = used + extra
+    if need <= cap_b { return 1 }
+    let nc: u64 = cap_b
+    loop {
+        if nc >= need { break }
+        if nc > 0x3FFFFFFFFFFFFFFF {
+            nc = need
+            break
+        }
+        nc = nc * 2
+    }
+    let np_bytes: u64 = page_align_up(nc)
+    if np_bytes == 0 { return 0 }
+    let np: u64 = mmap_grow_pages(base, cap_b, np_bytes)
+    if np == 0 { return 0 }
+    _ = ptr_write_u64(h, np)
+    _ = ptr_write_u64(h + 16, np_bytes)
+    1
+
+fn vfw_arena_push_cstr(h: u64, src: u64, len: u64) cap(io) -> (u64, u32) =
+    if vfw_arena_reserve(h, len + 1) == 0 { return (0, 0) }
+    let base: u64 = ptr_read_u64(h)
+    let off: u64 = ptr_read_u64(h + 8)
+    if len > 0 {
+        _ = bytes_copy(base + off, src, len)
+    }
+    _ = ptr_write_u8(base + off + len, 0)
+    _ = ptr_write_u64(h + 8, off + len + 1)
+    (off, 1)
+
+// ---------------------------------------------------------------------------
+// Safe Iterative Post-Order `rmdir_rf`
+// ---------------------------------------------------------------------------
+// Refuses empty paths, `"/"`, `"///"`, `"."`, `".."`, paths ending in `.`/`..`.
+// Never follows directory symlinks (unlinks symlinks directly).
+// Returns `VFW_OK` (0) on success (including if target does not exist),
+// or negative `-errno` on error.
+// ---------------------------------------------------------------------------
+
+fn vfw_rmdir_rf(path_ptr: u64, path_len: u64) cap(io) -> i64 =
+    if vfw_is_safe_rm_path(path_ptr, path_len) == 0 { return VFW_ERR_REFUSED }
+    let trimmed: u64 = vfw_trim_trailing_slashes(path_ptr, path_len)
+    let root_buf: [u8; 4096]
+    let child_buf: [u8; 4096]
+    let stat_buf: [u64; 18]
+    let root_p: u64 = ptr_of(root_buf)
+    let child_p: u64 = ptr_of(child_buf)
+    let sp: u64 = ptr_of(stat_buf)
+    _ = bytes_copy(root_p, path_ptr, trimmed)
+    _ = ptr_write_u8(root_p + trimmed, 0)
+
+    let lr: i64 = sys_lstat(root_p, sp)
+    if lr == VFW_ERR_NOENT { return VFW_OK }
+    if lr < 0 { return lr }
+    let rmode: u32 = ptr_read_u32(sp + 24) & VFW_S_IFMT
+    if rmode != VFW_S_IFDIR {
+        return sys_unlink(root_p)
+    }
+
+    let dbuf: u64 = mmap_alloc_pages(VFW_GETDENTS_BUF)
+    if dbuf == 0 { return VFW_ERR_OOM }
+    let path_arena: [u64; 3]
+    let frame_arena: [u64; 3]
+    let pah: u64 = ptr_of(path_arena)
+    let fah: u64 = ptr_of(frame_arena)
+    if vfw_arena_init(pah, 16384) == 0 {
+        _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+        return VFW_ERR_OOM
+    }
+    if vfw_arena_init(fah, 4096) == 0 {
+        _ = vfw_arena_free(pah)
+        _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+        return VFW_ERR_OOM
+    }
+
+    // Frame layout (24 bytes): [path_off: u64, path_len: u64, phase: u64]
+    let (roff: u64, rok: u32) = vfw_arena_push_cstr(pah, root_p, trimmed)
+    if rok == 0 or vfw_arena_reserve(fah, 24) == 0 {
+        _ = vfw_arena_free(fah)
+        _ = vfw_arena_free(pah)
+        _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+        return VFW_ERR_OOM
+    }
+    let fb: u64 = ptr_read_u64(fah)
+    _ = ptr_write_u64(fb, roff)
+    _ = ptr_write_u64(fb + 8, trimmed)
+    _ = ptr_write_u64(fb + 16, 0)
+    _ = ptr_write_u64(fah + 8, 24)
+
+    let first_err: i64 = VFW_OK
+    loop {
+        let f_used: u64 = ptr_read_u64(fah + 8)
+        if f_used == 0 { break }
+        let top_off: u64 = f_used - 24
+        let fbase: u64 = ptr_read_u64(fah)
+        let cur_off: u64 = ptr_read_u64(fbase + top_off)
+        let cur_len: u64 = ptr_read_u64(fbase + top_off + 8)
+        let phase: u64 = ptr_read_u64(fbase + top_off + 16)
+
+        if phase == 1 {
+            _ = ptr_write_u64(fah + 8, top_off)
+            let pcur: u64 = ptr_read_u64(pah) + cur_off
+            let rc: i64 = sys_rmdir(pcur)
+            if rc < 0 and rc != VFW_ERR_NOENT and first_err == VFW_OK {
+                first_err = rc
+            }
+        } else {
+            // Mark phase=1 before pushing any children.
+            _ = ptr_write_u64(fbase + top_off + 16, 1)
+            let pcur: u64 = ptr_read_u64(pah) + cur_off
+            let dfd: i64 = sys_open_file(pcur, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
+            if dfd < 0 {
+                if dfd != VFW_ERR_NOENT and first_err == VFW_OK {
+                    first_err = dfd
+                }
+            } else {
+                loop {
+                    let nr: i64 = sys_getdents64(dfd, dbuf, VFW_GETDENTS_BUF)
+                    if nr < 0 {
+                        if first_err == VFW_OK { first_err = nr }
+                        break
+                    }
+                    if nr == 0 { break }
+                    let off: u64 = 0
+                    let lim: u64 = u64(nr)
+                    loop {
+                        if off >= lim { break }
+                        let ent: u64 = dbuf + off
+                        let reclen: u64 = u64(ptr_read_u16(ent + 16))
+                        if reclen == 0 { break }
+                        let dtype: u8 = ptr_read_u8(ent + 18)
+                        let name_p: u64 = ent + 19
+                        let name_l: u64 = cstr_len(name_p, 256)
+                        if vfw_is_dot_or_dotdot(name_p, name_l) == 0 {
+                            // Re-read pcur because path arena may grow inside this loop.
+                            let cur_p_live: u64 = ptr_read_u64(pah) + cur_off
+                            let clen: u64 = vfw_join_path(cur_p_live, cur_len, name_p, name_l, child_p, VFW_PATH_MAX)
+                            if clen == 0 {
+                                if first_err == VFW_OK { first_err = VFW_ERR_NAMETOOLONG }
+                            } else {
+                                let is_dir: u32 = 0
+                                if dtype == VFW_DT_DIR {
+                                    is_dir = 1
+                                } else if dtype == VFW_DT_UNKNOWN {
+                                    let slr: i64 = sys_lstat(child_p, sp)
+                                    if slr == 0 {
+                                        if (ptr_read_u32(sp + 24) & VFW_S_IFMT) == VFW_S_IFDIR {
+                                            is_dir = 1
+                                        }
+                                    } else if slr != VFW_ERR_NOENT and first_err == VFW_OK {
+                                        first_err = slr
+                                    }
+                                }
+                                if is_dir == 1 {
+                                    let (coff: u64, cok: u32) = vfw_arena_push_cstr(pah, child_p, clen)
+                                    if cok == 0 or vfw_arena_reserve(fah, 24) == 0 {
+                                        if first_err == VFW_OK { first_err = VFW_ERR_OOM }
+                                    } else {
+                                        let fb2: u64 = ptr_read_u64(fah)
+                                        let fo2: u64 = ptr_read_u64(fah + 8)
+                                        _ = ptr_write_u64(fb2 + fo2, coff)
+                                        _ = ptr_write_u64(fb2 + fo2 + 8, clen)
+                                        _ = ptr_write_u64(fb2 + fo2 + 16, 0)
+                                        _ = ptr_write_u64(fah + 8, fo2 + 24)
+                                    }
+                                } else {
+                                    let urc: i64 = sys_unlink(child_p)
+                                    if urc < 0 and urc != VFW_ERR_NOENT and first_err == VFW_OK {
+                                        first_err = urc
+                                    }
+                                }
+                            }
+                        }
+                        off = off + reclen
+                    }
+                }
+                _ = sys_close(dfd)
+            }
+        }
+    }
+
+    _ = vfw_arena_free(fah)
+    _ = vfw_arena_free(pah)
+    _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+    first_err
+
+fn vfw_rmdir_rf_cstr(path_cstr: u64) with Inline cap(io) -> i64 =
+    if path_cstr == 0 { return VFW_ERR_REFUSED }
+    let plen: u64 = cstr_len(path_cstr, VFW_PATH_MAX)
+    if plen == 0 or plen >= VFW_PATH_MAX { return VFW_ERR_REFUSED }
+    vfw_rmdir_rf(path_cstr, plen)
+
+// ---------------------------------------------------------------------------
+// Walk Result List (`VfwWalkList`, handle = 12 x u64 = 96 bytes)
+// ---------------------------------------------------------------------------
+
+fn vfw_walk_list_init(h: u64, init_path_bytes: u64, init_recs: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= 96 { break }
+        _ = ptr_write_u64(h + i, 0)
+        i = i + 8
+    }
+    let pc: u64 = page_align_up(if init_path_bytes == 0 { 16384 } else { init_path_bytes })
+    let rc_want: u64 = if init_recs == 0 { 256 } else { init_recs }
+    let rc_bytes: u64 = page_align_up(rc_want * VFW_REC_BYTES)
+    if pc == 0 or rc_bytes == 0 { return 0 }
+    let pb: u64 = mmap_alloc_pages(pc)
+    if pb == 0 { return 0 }
+    let rb: u64 = mmap_alloc_pages(rc_bytes)
+    if rb == 0 {
+        _ = mmap_free_pages(pb, pc)
+        return 0
+    }
+    _ = ptr_write_u64(h, pb)
+    _ = ptr_write_u64(h + 8, 0)
+    _ = ptr_write_u64(h + 16, pc)
+    _ = ptr_write_u64(h + 24, rb)
+    _ = ptr_write_u64(h + 32, 0)
+    _ = ptr_write_u64(h + 40, rc_bytes / VFW_REC_BYTES)
+    1
+
+fn vfw_walk_list_free(h: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let pb: u64 = ptr_read_u64(h)
+    let pc: u64 = ptr_read_u64(h + 16)
+    let rb: u64 = ptr_read_u64(h + 24)
+    let rc_cap: u64 = ptr_read_u64(h + 40)
+    let i: u64 = 0
+    loop {
+        if i >= 96 { break }
+        _ = ptr_write_u64(h + i, 0)
+        i = i + 8
+    }
+    let ok: u32 = 1
+    if mmap_ptr_ok(pb) != 0 and pc > 0 {
+        if mmap_free_pages(pb, pc) == 0 { ok = 0 }
+    }
+    if mmap_ptr_ok(rb) != 0 and rc_cap > 0 {
+        if mmap_free_pages(rb, rc_cap * VFW_REC_BYTES) == 0 { ok = 0 }
+    }
+    ok
+
+fn vfw_walk_list_reset(h: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    _ = ptr_write_u64(h + 8, 0)
+    _ = ptr_write_u64(h + 32, 0)
+    _ = ptr_write_u64(h + 48, 0)
+    _ = ptr_write_u64(h + 56, 0)
+    _ = ptr_write_u64(h + 64, 0)
+    _ = ptr_write_u64(h + 72, 0)
+    _ = ptr_write_u64(h + 80, 0)
+    _ = ptr_write_u64(h + 88, 0)
+    1
+
+fn vfw_walk_list_count(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 32)
+
+fn vfw_walk_dirs_visited(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 48)
+
+fn vfw_walk_symlinks_skipped(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 56)
+
+fn vfw_walk_loops_prevented(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 64)
+
+fn vfw_walk_errors(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 72)
+
+fn vfw_walk_max_depth_hits(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 80)
+
+fn vfw_walk_entry_path(h: u64, idx: u64) with Inline cap(io) -> (u64, u64) =
+    if h == 0 or idx >= ptr_read_u64(h + 32) { return (0, 0) }
+    let rec: u64 = ptr_read_u64(h + 24) + (idx * VFW_REC_BYTES)
+    let poff: u64 = ptr_read_u64(rec)
+    let plen: u64 = ptr_read_u64(rec + 8)
+    (ptr_read_u64(h) + poff, plen)
+
+fn vfw_walk_entry_name(h: u64, idx: u64) with Inline cap(io) -> (u64, u64) =
+    if h == 0 or idx >= ptr_read_u64(h + 32) { return (0, 0) }
+    let rec: u64 = ptr_read_u64(h + 24) + (idx * VFW_REC_BYTES)
+    let poff: u64 = ptr_read_u64(rec)
+    let plen: u64 = ptr_read_u64(rec + 8)
+    let noff: u64 = ptr_read_u64(rec + 16)
+    (ptr_read_u64(h) + noff, (poff + plen) - noff)
+
+fn vfw_walk_entry_kind(h: u64, idx: u64) with Inline cap(io) -> u32 =
+    if h == 0 or idx >= ptr_read_u64(h + 32) { return VFW_KIND_OTHER }
+    let rec: u64 = ptr_read_u64(h + 24) + (idx * VFW_REC_BYTES)
+    ptr_read_u32(rec + 24)
+
+fn vfw_walk_entry_depth(h: u64, idx: u64) with Inline cap(io) -> u32 =
+    if h == 0 or idx >= ptr_read_u64(h + 32) { return 0 }
+    let rec: u64 = ptr_read_u64(h + 24) + (idx * VFW_REC_BYTES)
+    ptr_read_u32(rec + 28)
+
+fn vfw_walk_list_push(h: u64, path_p: u64, path_len: u64, name_len: u64, kind: u32, depth: u32) cap(io) -> u32 =
+    // Ensure path arena capacity
+    let pb: u64 = ptr_read_u64(h)
+    let pused: u64 = ptr_read_u64(h + 8)
+    let pcap: u64 = ptr_read_u64(h + 16)
+    if pused > 0xFFFFFFFFFFFFFFFF - (path_len + 1) { return 0 }
+    let pneed: u64 = pused + path_len + 1
+    if pneed > pcap {
+        let nc: u64 = pcap
+        loop {
+            if nc >= pneed { break }
+            if nc > 0x3FFFFFFFFFFFFFFF {
+                nc = pneed
+                break
+            }
+            nc = nc * 2
+        }
+        let nbytes: u64 = page_align_up(nc)
+        if nbytes == 0 { return 0 }
+        let np: u64 = mmap_grow_pages(pb, pcap, nbytes)
+        if np == 0 { return 0 }
+        pb = np
+        _ = ptr_write_u64(h, np)
+        _ = ptr_write_u64(h + 16, nbytes)
+    }
+    // Ensure records capacity
+    let rb: u64 = ptr_read_u64(h + 24)
+    let rlen: u64 = ptr_read_u64(h + 32)
+    let rcap: u64 = ptr_read_u64(h + 40)
+    if rlen >= rcap {
+        let old_rb: u64 = rcap * VFW_REC_BYTES
+        let new_rcap: u64 = rcap * 2
+        let new_rb: u64 = page_align_up(new_rcap * VFW_REC_BYTES)
+        if new_rb == 0 { return 0 }
+        let nrb: u64 = mmap_grow_pages(rb, old_rb, new_rb)
+        if nrb == 0 { return 0 }
+        rb = nrb
+        _ = ptr_write_u64(h + 24, nrb)
+        _ = ptr_write_u64(h + 40, new_rb / VFW_REC_BYTES)
+    }
+    _ = bytes_copy(pb + pused, path_p, path_len)
+    _ = ptr_write_u8(pb + pused + path_len, 0)
+    let noff: u64 = pused + (path_len - name_len)
+    let rec: u64 = rb + (rlen * VFW_REC_BYTES)
+    _ = ptr_write_u64(rec, pused)
+    _ = ptr_write_u64(rec + 8, path_len)
+    _ = ptr_write_u64(rec + 16, noff)
+    _ = ptr_write_u32(rec + 24, u64(kind))
+    _ = ptr_write_u32(rec + 28, u64(depth))
+    _ = ptr_write_u64(h + 8, pused + path_len + 1)
+    _ = ptr_write_u64(h + 32, rlen + 1)
+    1
+
+// ---------------------------------------------------------------------------
+// Iterative `getdents64` Recursive Directory Walker (`vfw_walk`)
+// ---------------------------------------------------------------------------
+// Uses explicit mmap DFS stack (no recursion!) + exact 128-bit `(st_dev, st_ino)`
+// visited set backed by `VfwBMap` so symlink loops, bind mounts, and self-loops
+// terminate deterministically.
+// Returns entry count (>= 0) on success, or negative `-errno` on fatal error.
+// ---------------------------------------------------------------------------
+
+fn vfw_inode_check_and_mark(set_h: u64, dev: u64, ino: u64) with Inline cap(io) -> u32 =
+    let key: [u64; 2]
+    let kp: u64 = ptr_of(key)
+    _ = ptr_write_u64(kp, dev)
+    _ = ptr_write_u64(kp + 8, ino)
+    if vfw_bmap_has(set_h, kp, 16) == 1 { return 1 } // already visited
+    _ = vfw_bmap_put(set_h, kp, 16, 1)
+    0
+
+fn vfw_ext_match(name_p: u64, name_len: u64, ext_p: u64, ext_len: u64) with Inline cap(io) -> u32 =
+    if ext_p == 0 or ext_len == 0 { return 1 }
+    bytes_ends_with(name_p, name_len, ext_p, ext_len)
+
+fn vfw_walk(out_h: u64, root_ptr: u64, root_len: u64, ext_ptr: u64, ext_len: u64, flags: u32, max_depth: u64) cap(io) -> i64 =
+    if out_h == 0 or root_ptr == 0 or root_len == 0 or root_len >= VFW_PATH_MAX {
+        return VFW_ERR_BAD_ARG
+    }
+    let i: u64 = 0
+    loop {
+        if i >= root_len { break }
+        if ptr_read_u8(root_ptr + i) == 0 { return VFW_ERR_BAD_ARG }
+        i = i + 1
+    }
+    let trimmed: u64 = vfw_trim_trailing_slashes(root_ptr, root_len)
+    let depth_lim: u64 = if max_depth == 0 { VFW_DEFAULT_MAX_DEPTH } else { max_depth }
+    let follow: u32 = if (flags & VFW_WALK_FOLLOW_SYMLINKS) != 0 { 1 } else { 0 }
+    let inc_dirs: u32 = if (flags & VFW_WALK_INCLUDE_DIRS) != 0 { 1 } else { 0 }
+    let inc_syms: u32 = if (flags & VFW_WALK_INCLUDE_SYMLINKS) != 0 { 1 } else { 0 }
+    let skip_dot: u32 = if (flags & VFW_WALK_SKIP_DOTFILES) != 0 { 1 } else { 0 }
+    let dedup_ino: u32 = if (flags & VFW_WALK_DEDUP_INODES) != 0 { 1 } else { 0 }
+
+    _ = vfw_walk_list_reset(out_h)
+
+    let root_buf: [u8; 4096]
+    let child_buf: [u8; 4096]
+    let stat_buf: [u64; 18]
+    let root_p: u64 = ptr_of(root_buf)
+    let child_p: u64 = ptr_of(child_buf)
+    let sp: u64 = ptr_of(stat_buf)
+    _ = bytes_copy(root_p, root_ptr, trimmed)
+    _ = ptr_write_u8(root_p + trimmed, 0)
+
+    let sr: i64 = if follow == 1 { vfw_sys_stat(root_p, sp) } else { sys_lstat(root_p, sp) }
+    if sr < 0 { return sr }
+    if (ptr_read_u32(sp + 24) & VFW_S_IFMT) != VFW_S_IFDIR {
+        return -20 // -ENOTDIR
+    }
+    let root_dev: u64 = ptr_read_u64(sp)
+    let root_ino: u64 = ptr_read_u64(sp + 8)
+
+    let dbuf: u64 = mmap_alloc_pages(VFW_GETDENTS_BUF)
+    if dbuf == 0 { return VFW_ERR_OOM }
+    let dir_arena: [u64; 3]
+    let stk_arena: [u64; 3]
+    let dir_seen: [u64; 8]
+    let file_seen: [u64; 8]
+    let dah: u64 = ptr_of(dir_arena)
+    let sah: u64 = ptr_of(stk_arena)
+    let dsh: u64 = ptr_of(dir_seen)
+    let fsh: u64 = ptr_of(file_seen)
+
+    if vfw_arena_init(dah, 16384) == 0 {
+        _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+        return VFW_ERR_OOM
+    }
+    if vfw_arena_init(sah, 4096) == 0 {
+        _ = vfw_arena_free(dah)
+        _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+        return VFW_ERR_OOM
+    }
+    if vfw_bmap_init(dsh, 256, 4096) == 0 {
+        _ = vfw_arena_free(sah)
+        _ = vfw_arena_free(dah)
+        _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+        return VFW_ERR_OOM
+    }
+    if dedup_ino == 1 {
+        if vfw_bmap_init(fsh, 512, 8192) == 0 {
+            _ = vfw_bmap_free(dsh)
+            _ = vfw_arena_free(sah)
+            _ = vfw_arena_free(dah)
+            _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+            return VFW_ERR_OOM
+        }
+    }
+
+    _ = vfw_inode_check_and_mark(dsh, root_dev, root_ino)
+
+    // Stack frame (24 bytes): [path_off: u64, path_len: u64, depth: u64]
+    let (roff: u64, rok: u32) = vfw_arena_push_cstr(dah, root_p, trimmed)
+    if rok == 0 or vfw_arena_reserve(sah, 24) == 0 {
+        if dedup_ino == 1 { _ = vfw_bmap_free(fsh) }
+        _ = vfw_bmap_free(dsh)
+        _ = vfw_arena_free(sah)
+        _ = vfw_arena_free(dah)
+        _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+        return VFW_ERR_OOM
+    }
+    let sb0: u64 = ptr_read_u64(sah)
+    _ = ptr_write_u64(sb0, roff)
+    _ = ptr_write_u64(sb0 + 8, trimmed)
+    _ = ptr_write_u64(sb0 + 16, 0)
+    _ = ptr_write_u64(sah + 8, 24)
+
+    let open_flags: u64 = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (if follow == 1 { 0 } else { O_NOFOLLOW })
+
+    loop {
+        let s_used: u64 = ptr_read_u64(sah + 8)
+        if s_used == 0 { break }
+        let top_off: u64 = s_used - 24
+        let sbase: u64 = ptr_read_u64(sah)
+        let cur_off: u64 = ptr_read_u64(sbase + top_off)
+        let cur_len: u64 = ptr_read_u64(sbase + top_off + 8)
+        let cur_depth: u64 = ptr_read_u64(sbase + top_off + 16)
+        _ = ptr_write_u64(sah + 8, top_off)
+
+        let pcur: u64 = ptr_read_u64(dah) + cur_off
+        let dfd: i64 = sys_open_file(pcur, open_flags, 0)
+        if dfd < 0 {
+            _ = ptr_write_u64(out_h + 72, ptr_read_u64(out_h + 72) + 1)
+        } else {
+            _ = ptr_write_u64(out_h + 48, ptr_read_u64(out_h + 48) + 1)
+            loop {
+                let nr: i64 = sys_getdents64(dfd, dbuf, VFW_GETDENTS_BUF)
+                if nr < 0 {
+                    _ = ptr_write_u64(out_h + 72, ptr_read_u64(out_h + 72) + 1)
+                    break
+                }
+                if nr == 0 { break }
+                let off: u64 = 0
+                let lim: u64 = u64(nr)
+                loop {
+                    if off >= lim { break }
+                    let ent: u64 = dbuf + off
+                    let reclen: u64 = u64(ptr_read_u16(ent + 16))
+                    if reclen == 0 { break }
+                    let dtype: u8 = ptr_read_u8(ent + 18)
+                    let name_p: u64 = ent + 19
+                    let name_l: u64 = cstr_len(name_p, 256)
+                    let skip: u32 = vfw_is_dot_or_dotdot(name_p, name_l)
+                    if skip == 0 and skip_dot == 1 and name_l > 0 and ptr_read_u8(name_p) == 46 {
+                        skip = 1
+                    }
+                    if skip == 0 {
+                        let cur_p_live: u64 = ptr_read_u64(dah) + cur_off
+                        let clen: u64 = vfw_join_path(cur_p_live, cur_len, name_p, name_l, child_p, VFW_PATH_MAX)
+                        if clen == 0 {
+                            _ = ptr_write_u64(out_h + 72, ptr_read_u64(out_h + 72) + 1)
+                        } else {
+                            let kind: u32 = VFW_KIND_OTHER
+                            let have_stat: u32 = 0
+                            if dtype == VFW_DT_DIR {
+                                kind = VFW_KIND_DIR
+                            } else if dtype == VFW_DT_REG {
+                                kind = VFW_KIND_FILE
+                            } else if dtype == VFW_DT_LNK {
+                                if follow == 1 {
+                                    if vfw_sys_stat(child_p, sp) == 0 {
+                                        have_stat = 1
+                                        let m: u32 = ptr_read_u32(sp + 24) & VFW_S_IFMT
+                                        if m == VFW_S_IFDIR { kind = VFW_KIND_DIR }
+                                        else if m == VFW_S_IFREG { kind = VFW_KIND_FILE }
+                                        else { kind = VFW_KIND_OTHER }
+                                    } else {
+                                        // Dangling symlink
+                                        _ = ptr_write_u64(out_h + 56, ptr_read_u64(out_h + 56) + 1)
+                                        if inc_syms == 1 {
+                                            _ = vfw_walk_list_push(out_h, child_p, clen, name_l, VFW_KIND_SYMLINK, u32(cur_depth + 1))
+                                        }
+                                        kind = 99
+                                    }
+                                } else {
+                                    _ = ptr_write_u64(out_h + 56, ptr_read_u64(out_h + 56) + 1)
+                                    kind = VFW_KIND_SYMLINK
+                                }
+                            } else if dtype == VFW_DT_UNKNOWN {
+                                let esr: i64 = if follow == 1 { vfw_sys_stat(child_p, sp) } else { sys_lstat(child_p, sp) }
+                                if esr == 0 {
+                                    have_stat = 1
+                                    let m: u32 = ptr_read_u32(sp + 24) & VFW_S_IFMT
+                                    if m == VFW_S_IFDIR { kind = VFW_KIND_DIR }
+                                    else if m == VFW_S_IFREG { kind = VFW_KIND_FILE }
+                                    else if m == VFW_S_IFLNK {
+                                        _ = ptr_write_u64(out_h + 56, ptr_read_u64(out_h + 56) + 1)
+                                        kind = VFW_KIND_SYMLINK
+                                    }
+                                }
+                            }
+
+                            if kind == VFW_KIND_DIR {
+                                let push_dir: u32 = 1
+                                if have_stat == 0 {
+                                    let dsr: i64 = if follow == 1 { vfw_sys_stat(child_p, sp) } else { sys_lstat(child_p, sp) }
+                                    if dsr == 0 { have_stat = 1 } else { push_dir = 0 }
+                                }
+                                if push_dir == 1 and have_stat == 1 {
+                                    let cdev: u64 = ptr_read_u64(sp)
+                                    let cino: u64 = ptr_read_u64(sp + 8)
+                                    if vfw_inode_check_and_mark(dsh, cdev, cino) == 1 {
+                                        _ = ptr_write_u64(out_h + 64, ptr_read_u64(out_h + 64) + 1)
+                                        push_dir = 0
+                                    }
+                                }
+                                if inc_dirs == 1 {
+                                    _ = vfw_walk_list_push(out_h, child_p, clen, name_l, VFW_KIND_DIR, u32(cur_depth + 1))
+                                }
+                                if push_dir == 1 {
+                                    if cur_depth + 1 >= depth_lim {
+                                        _ = ptr_write_u64(out_h + 80, ptr_read_u64(out_h + 80) + 1)
+                                    } else {
+                                        let (coff: u64, cok: u32) = vfw_arena_push_cstr(dah, child_p, clen)
+                                        if cok == 1 and vfw_arena_reserve(sah, 24) == 1 {
+                                            let sb2: u64 = ptr_read_u64(sah)
+                                            let so2: u64 = ptr_read_u64(sah + 8)
+                                            _ = ptr_write_u64(sb2 + so2, coff)
+                                            _ = ptr_write_u64(sb2 + so2 + 8, clen)
+                                            _ = ptr_write_u64(sb2 + so2 + 16, cur_depth + 1)
+                                            _ = ptr_write_u64(sah + 8, so2 + 24)
+                                        } else {
+                                            _ = ptr_write_u64(out_h + 72, ptr_read_u64(out_h + 72) + 1)
+                                        }
+                                    }
+                                }
+                            } else if kind == VFW_KIND_FILE {
+                                if vfw_ext_match(name_p, name_l, ext_ptr, ext_len) == 1 {
+                                    let emit: u32 = 1
+                                    if dedup_ino == 1 {
+                                        if have_stat == 0 {
+                                            let fsr: i64 = if follow == 1 { vfw_sys_stat(child_p, sp) } else { sys_lstat(child_p, sp) }
+                                            if fsr == 0 { have_stat = 1 }
+                                        }
+                                        if have_stat == 1 {
+                                            if vfw_inode_check_and_mark(fsh, ptr_read_u64(sp), ptr_read_u64(sp + 8)) == 1 {
+                                                emit = 0
+                                            }
+                                        }
+                                    }
+                                    if emit == 1 {
+                                        _ = vfw_walk_list_push(out_h, child_p, clen, name_l, VFW_KIND_FILE, u32(cur_depth + 1))
+                                    }
+                                }
+                            } else if kind == VFW_KIND_SYMLINK and inc_syms == 1 {
+                                if vfw_ext_match(name_p, name_l, ext_ptr, ext_len) == 1 {
+                                    _ = vfw_walk_list_push(out_h, child_p, clen, name_l, VFW_KIND_SYMLINK, u32(cur_depth + 1))
+                                }
+                            }
+                        }
+                    }
+                    off = off + reclen
+                }
+            }
+            _ = sys_close(dfd)
+        }
+    }
+
+    if dedup_ino == 1 { _ = vfw_bmap_free(fsh) }
+    _ = vfw_bmap_free(dsh)
+    _ = vfw_arena_free(sah)
+    _ = vfw_arena_free(dah)
+    _ = mmap_free_pages(dbuf, VFW_GETDENTS_BUF)
+    i64(vfw_walk_list_count(out_h))
+
+fn vfw_walk_cstr(out_h: u64, root_cstr: u64, ext_cstr: u64, flags: u32, max_depth: u64) with Inline cap(io) -> i64 =
+    if root_cstr == 0 { return VFW_ERR_BAD_ARG }
+    let rlen: u64 = cstr_len(root_cstr, VFW_PATH_MAX)
+    if rlen == 0 or rlen >= VFW_PATH_MAX { return VFW_ERR_BAD_ARG }
+    let elen: u64 = if ext_cstr == 0 { 0 } else { cstr_len(ext_cstr, 256) }
+    vfw_walk(out_h, root_cstr, rlen, ext_cstr, elen, flags, max_depth)

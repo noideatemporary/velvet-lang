@@ -1,0 +1,158 @@
+// ===========================================================================
+// Velvet Stage 20: Pure-Velvet NVIDIA CUDA Driver API Runtime (`libcuda.so.1`)
+// (`gpu/cuda_driver.vlv`) — Zero CUDA Toolkit, Zero nvcc, Zero C!
+// ===========================================================================
+// Dynamically loads `libcuda.so.1` via `ffi_dlopen` so binaries run on ANY
+// Linux host:
+//   - On non-NVIDIA hosts (e.g. Intel/AMD): `cuda_available() == 0` cleanly.
+//   - On NVIDIA hosts (RTX/T4/A100/H100/B200): JIT-compiles PTX 7.8 modules
+//     emitted by `gpu/ptx_llm_kernels.vlv` via `cuModuleLoadData` and launches
+//     kernels directly via 11-arg `ffi_invoke` (`cuLaunchKernel`)!
+// ===========================================================================
+
+// Wall-1 proved 32-bit CUresult check (CUDA_SUCCESS == 0)
+fn cu_ok(r: u64) -> u32
+    ensures result <= 1
+=
+    if i32(r & 0xFFFFFFFF) == 0 { 1 } else { 0 }
+
+const CU_S_LIBCUDA: [u8] = "libcuda.so.1\u0000"
+const CU_SYM_00: [u8] = "cuInit\u0000"
+const CU_SYM_01: [u8] = "cuDeviceGetCount\u0000"
+const CU_SYM_02: [u8] = "cuDeviceGet\u0000"
+const CU_SYM_03: [u8] = "cuDeviceGetName\u0000"
+const CU_SYM_04: [u8] = "cuDeviceTotalMem_v2\u0000"
+const CU_SYM_05: [u8] = "cuCtxCreate_v2\u0000"
+const CU_SYM_06: [u8] = "cuCtxDestroy_v2\u0000"
+const CU_SYM_07: [u8] = "cuMemAlloc_v2\u0000"
+const CU_SYM_08: [u8] = "cuMemFree_v2\u0000"
+const CU_SYM_09: [u8] = "cuMemcpyHtoD_v2\u0000"
+const CU_SYM_10: [u8] = "cuMemcpyDtoH_v2\u0000"
+const CU_SYM_11: [u8] = "cuModuleLoadData\u0000"
+const CU_SYM_12: [u8] = "cuModuleUnload\u0000"
+const CU_SYM_13: [u8] = "cuModuleGetFunction\u0000"
+const CU_SYM_14: [u8] = "cuLaunchKernel\u0000"
+const CU_SYM_15: [u8] = "cuCtxSynchronize\u0000"
+
+state cu_fp:       [u64; 20]
+// cu_h: 0=libcuda, 1=probed, 2=available, 3=dev_count, 4=dev, 5=ctx, 6=vram_bytes, 7=mod
+state cu_h:        [u64; 16]
+state cu_dev_name: [u8; 256]
+state cu_sc:       [u64; 16]
+
+fn cuda_load_syms(lib: u64) cap(io) -> u32 =
+    cu_fp[0]  = ffi_dlsym(lib, CU_SYM_00)
+    cu_fp[1]  = ffi_dlsym(lib, CU_SYM_01)
+    cu_fp[2]  = ffi_dlsym(lib, CU_SYM_02)
+    cu_fp[3]  = ffi_dlsym(lib, CU_SYM_03)
+    cu_fp[4]  = ffi_dlsym(lib, CU_SYM_04)
+    cu_fp[5]  = ffi_dlsym(lib, CU_SYM_05)
+    cu_fp[6]  = ffi_dlsym(lib, CU_SYM_06)
+    cu_fp[7]  = ffi_dlsym(lib, CU_SYM_07)
+    cu_fp[8]  = ffi_dlsym(lib, CU_SYM_08)
+    cu_fp[9]  = ffi_dlsym(lib, CU_SYM_09)
+    cu_fp[10] = ffi_dlsym(lib, CU_SYM_10)
+    cu_fp[11] = ffi_dlsym(lib, CU_SYM_11)
+    cu_fp[12] = ffi_dlsym(lib, CU_SYM_12)
+    cu_fp[13] = ffi_dlsym(lib, CU_SYM_13)
+    cu_fp[14] = ffi_dlsym(lib, CU_SYM_14)
+    cu_fp[15] = ffi_dlsym(lib, CU_SYM_15)
+    let i: u32 = 0
+    loop {
+        if i >= 16 { break }
+        if cu_fp[i] == 0 { return i + 1 }
+        i = i + 1
+    }
+    0
+
+// Graceful runtime probe: returns 1 if libcuda.so.1 + >=1 NVIDIA GPU are present, 0 otherwise.
+fn cuda_available() cap(io) -> u32 =
+    if cu_h[1] != 0 { return u32(cu_h[2]) }
+    cu_h[1] = 1
+    cu_h[2] = 0
+    let lib: u64 = ffi_dlopen(CU_S_LIBCUDA, 1)
+    if lib == 0 { return 0 }
+    cu_h[0] = lib
+    if cuda_load_syms(lib) != 0 { return 0 }
+    if cu_ok(ffi_invoke(cu_fp[0], 0)) == 0 { return 0 } // cuInit(0)
+    cu_sc[0] = 0
+    if cu_ok(ffi_invoke(cu_fp[1], ptr_of(cu_sc))) == 0 { return 0 } // cuDeviceGetCount
+    let cnt: u32 = ptr_read_u32(ptr_of(cu_sc))
+    if cnt == 0 { return 0 }
+    cu_h[3] = u64(cnt)
+    cu_h[2] = 1
+    1
+
+// Initialize CUDA context on device `dev_idx` (0 = primary GPU). Returns 0 on success.
+fn cuda_init(dev_idx: u32) cap(io) -> u32 =
+    if cuda_available() == 0 { return 1 }
+    cu_sc[0] = 0
+    if cu_ok(ffi_invoke(cu_fp[2], ptr_of(cu_sc), u64(dev_idx))) == 0 { return 2 } // cuDeviceGet
+    let dev: u64 = u64(ptr_read_u32(ptr_of(cu_sc)))
+    cu_h[4] = dev
+    cu_dev_name[0] = 0
+    _ = ffi_invoke(cu_fp[3], ptr_of(cu_dev_name), 255, dev) // cuDeviceGetName
+    cu_sc[1] = 0
+    _ = ffi_invoke(cu_fp[4], ptr_of(cu_sc) + 8, dev) // cuDeviceTotalMem_v2
+    cu_h[6] = cu_sc[1]
+    cu_sc[2] = 0
+    if cu_ok(ffi_invoke(cu_fp[5], ptr_of(cu_sc) + 16, 0, dev)) == 0 { return 3 } // cuCtxCreate_v2
+    cu_h[5] = cu_sc[2]
+    0
+
+fn cuda_malloc(bytes: u64) cap(io) -> u64 =
+    if cu_h[5] == 0 or bytes == 0 { return 0 }
+    cu_sc[0] = 0
+    if cu_ok(ffi_invoke(cu_fp[7], ptr_of(cu_sc), bytes)) == 0 { return 0 } // cuMemAlloc_v2
+    cu_sc[0]
+
+fn cuda_free(dptr: u64) cap(io) -> u32 =
+    if cu_h[5] == 0 or dptr == 0 { return 0 }
+    if cu_ok(ffi_invoke(cu_fp[8], dptr)) == 0 { 1 } else { 0 } // cuMemFree_v2
+
+fn cuda_memcpy_htod(dst_dev: u64, src_host: u64, bytes: u64) cap(io) -> u32 =
+    if cu_h[5] == 0 { return 1 }
+    if cu_ok(ffi_invoke(cu_fp[9], dst_dev, src_host, bytes)) == 0 { 2 } else { 0 }
+
+fn cuda_memcpy_dtoh(dst_host: u64, src_dev: u64, bytes: u64) cap(io) -> u32 =
+    if cu_h[5] == 0 { return 1 }
+    if cu_ok(ffi_invoke(cu_fp[10], dst_host, src_dev, bytes)) == 0 { 2 } else { 0 }
+
+fn cuda_load_ptx(ptx_nul_ptr: u64) cap(io) -> u64 =
+    if cu_h[5] == 0 or ptx_nul_ptr == 0 { return 0 }
+    cu_sc[0] = 0
+    if cu_ok(ffi_invoke(cu_fp[11], ptr_of(cu_sc), ptx_nul_ptr)) == 0 { return 0 } // cuModuleLoadData
+    cu_h[7] = cu_sc[0]
+    cu_sc[0]
+
+fn cuda_get_func(mod_h: u64, name_ptr: u64) cap(io) -> u64 =
+    if cu_h[5] == 0 or mod_h == 0 { return 0 }
+    cu_sc[0] = 0
+    if cu_ok(ffi_invoke(cu_fp[13], ptr_of(cu_sc), mod_h, name_ptr)) == 0 { return 0 } // cuModuleGetFunction
+    cu_sc[0]
+
+// Launch a PTX kernel using 11-argument `cuLaunchKernel` via direct 12-arg `ffi_invoke`!
+fn cuda_launch(
+    func: u64,
+    gx: u32, gy: u32, gz: u32,
+    bx: u32, by: u32, bz: u32,
+    smem_bytes: u32, stream: u64, kernel_params: u64
+) cap(io) -> u32 =
+    if cu_h[5] == 0 or func == 0 { return 1 }
+    let r: u64 = ffi_invoke(
+        cu_fp[14],
+        func,
+        u64(gx), u64(gy), u64(gz),
+        u64(bx), u64(by), u64(bz),
+        u64(smem_bytes), stream, kernel_params, 0
+    )
+    if cu_ok(r) == 0 { 2 } else { 0 }
+
+fn cuda_sync() cap(io) -> u32 =
+    if cu_h[5] == 0 { return 1 }
+    if cu_ok(ffi_invoke(cu_fp[15])) == 0 { 2 } else { 0 } // cuCtxSynchronize
+
+fn cuda_destroy() cap(io) -> u32 =
+    if cu_h[7] != 0 and cu_fp[12] != 0 { _ = ffi_invoke(cu_fp[12], cu_h[7]); cu_h[7] = 0 }
+    if cu_h[5] != 0 and cu_fp[6]  != 0 { _ = ffi_invoke(cu_fp[6],  cu_h[5]); cu_h[5] = 0 }
+    0

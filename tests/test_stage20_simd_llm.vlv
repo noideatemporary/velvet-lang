@@ -1,0 +1,252 @@
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+
+state a_f32: [f32; 64] align(32)
+state b_f32: [f32; 64] align(32)
+state out_f32: [f32; 64] align(32)
+state w_f16: [u16; 64] align(32)
+state a_i8: [u8; 64] align(32)
+state b_i8: [u8; 64] align(32)
+state q4_packed: [u8; 32] align(32)
+state arena_a: [u64; 2]
+state arena_b: [u64; 2]
+state arena_w: [u64; 2]
+
+// Pure Wall-1/Wall-2 scalar bit helpers (no cap(io)!)
+fn pure_bit_roundtrip(x: f32) -> f32 =
+    let bits: u32 = f32_to_bits(x)
+    bits_to_f32(bits)
+
+fn pure_fast_abs_f32(x: f32) -> f32 =
+    bits_to_f32(f32_to_bits(x) & 0x7FFFFFFF)
+
+fn test_f32x8_all_ops() cap(io) -> u64 =
+    let pa: u64 = ptr_of(a_f32)
+    let pb: u64 = ptr_of(b_f32)
+    let po: u64 = ptr_of(out_f32)
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        a_f32[i] = f32(i64(i + 1))
+        b_f32[i] = f32(i64(i + 1)) * 2.0
+        i = i + 1
+    }
+    // Allocate 14 f32x8 registers (exercising ymm0..ymm13, both VEX2 and VEX3!)
+    let v0: Vec[f32, 8] = 0
+    let v1: Vec[f32, 8] = 0
+    let v2: Vec[f32, 8] = 0
+    let v3: Vec[f32, 8] = 0
+    let v4: Vec[f32, 8] = 0
+    let v5: Vec[f32, 8] = 0
+    let v6: Vec[f32, 8] = 0
+    let v7: Vec[f32, 8] = 0
+    let v8: Vec[f32, 8] = 0
+    let v9: Vec[f32, 8] = 0
+    let v10: Vec[f32, 8] = 0
+    let v11: Vec[f32, 8] = 0
+    let v12: Vec[f32, 8] = 0
+    let v13: Vec[f32, 8] = 0
+
+    // Test splat (ymm0 and ymm11), add, sub, mul, div, max, sqrt, fma
+    _ = simd_splat_f32(v0, 1.5)
+    _ = simd_splat_f32(v11, 2.5)
+    _ = simd_add_f32(v12, v0, v11) // 8 x 4.0 -> hsum = 32.0
+    _ = simd_sqrt_f32(v13, v12)    // 8 x 2.0 -> hsum = 16.0
+    if simd_hsum_f32(v12) != 32.0 { return 1 }
+    if simd_hsum_f32(v13) != 16.0 { return 2 }
+
+    // Test hsum on ymm0 and ymm3 too (note: hsum(v12) clobbered ymm0 only)
+    _ = simd_splat_f32(v0, 3.0)
+    if simd_hsum_f32(v0) != 24.0 { return 3 }
+    _ = simd_splat_f32(v3, 0.5)
+    if simd_hsum_f32(v3) != 4.0 { return 4 }
+
+    // Test load + FMA + sub + mul + div + max on high regs (ymm8..ymm11)
+    _ = simd_load(v8, pa)         // [1,2,3,4,5,6,7,8]
+    _ = simd_load(v9, pb)         // [2,4,6,8,10,12,14,16]
+    _ = simd_splat_f32(v10, 1.0)
+    _ = simd_fma_f32(v10, v8, v9) // 1 + 2*(1+4+9+16+25+36+49+64) = 8 + 2*204 = 416.0
+    if simd_hsum_f32(v10) != 416.0 { return 5 }
+
+    _ = simd_sub_f32(v10, v9, v8) // [1..8] -> sum = 36.0
+    if simd_hsum_f32(v10) != 36.0 { return 6 }
+
+    _ = simd_div_f32(v10, v9, v8) // [2,2,2,2,2,2,2,2] -> sum = 16.0
+    if simd_hsum_f32(v10) != 16.0 { return 7 }
+
+    _ = simd_splat_f32(v4, 5.0)
+    _ = simd_max_f32(v10, v8, v4) // [5,5,5,5,5,6,7,8] -> sum = 46.0
+    if simd_hsum_f32(v10) != 46.0 { return 8 }
+
+    // Test bcast_f32 (direct [local+disp] and dynamic ptr)
+    _ = simd_bcast_f32(v10, pa + 12) // a_f32[3] = 4.0 -> 8 * 4.0 = 32.0
+    if simd_hsum_f32(v10) != 32.0 { return 9 }
+    let off_dyn: u64 = 16
+    _ = simd_bcast_f32(v11, pa + off_dyn) // a_f32[4] = 5.0 -> 8 * 5.0 = 40.0
+    if simd_hsum_f32(v11) != 40.0 { return 10 }
+
+    // Test cvt_f32_i32 + cvt_i32_f32 + add_i32 + sub_i32 + hsum_i32 (pos & neg)
+    _ = simd_cvt_f32_i32(v10, v8)     // [1..8]
+    _ = simd_splat_i32(v11, 10)
+    _ = simd_sub_i32(v12, v10, v11)   // [-9,-8,-7,-6,-5,-4,-3,-2] -> sum = -44
+    let hs_neg: i32 = simd_hsum_i32(v12)
+    if hs_neg != -44 { return 11 }
+    _ = simd_add_i32(v0, v10, v11)    // [11..18] -> sum = 116
+    if simd_hsum_i32(v0) != 116 { return 12 }
+    _ = simd_cvt_i32_f32(v3, v12)     // [-9.0..-2.0] -> sum = -44.0
+    if simd_hsum_f32(v3) != -44.0 { return 13 }
+
+    _ = simd_store(v8, po)
+    _ = simd_end()
+    if out_f32[0] != 1.0 or out_f32[7] != 8.0 { return 14 }
+    0
+
+fn test_f16c() cap(io) -> u64 =
+    // IEEE-754 FP16 values: 1.0, -2.5, 0.5, 0.0, 3.0, 4.25, -0.125, 2.0
+    // sum = 1.0 - 2.5 + 0.5 + 0.0 + 3.0 + 4.25 - 0.125 + 2.0 = 8.125
+    w_f16[0] = 0x3C00
+    w_f16[1] = 0xC100
+    w_f16[2] = 0x3800
+    w_f16[3] = 0x0000
+    w_f16[4] = 0x4200
+    w_f16[5] = 0x4440
+    w_f16[6] = 0xB000
+    w_f16[7] = 0x4000
+    let pw: u64 = ptr_of(w_f16)
+    let po: u64 = ptr_of(out_f32)
+    let v0: Vec[f32, 8] = 0
+    let v1: Vec[f32, 8] = 0
+    let v2: Vec[f32, 8] = 0
+    let v3: Vec[f32, 8] = 0
+    let v4: Vec[f32, 8] = 0
+    let v5: Vec[f32, 8] = 0
+    let v6: Vec[f32, 8] = 0
+    let v7: Vec[f32, 8] = 0
+    let v8: Vec[f32, 8] = 0
+    let v9: Vec[f32, 8] = 0
+    // Direct fused [local+disp] F16C load into high reg ymm9!
+    _ = simd_load_f16x8(v9, pw)
+    _ = simd_store(v9, po)
+    let s1: f32 = simd_hsum_f32(v9)
+    // Dynamic address fallback F16C load into ymm2!
+    let off0: u64 = 0
+    _ = simd_load_f16x8(v2, pw + off0)
+    let s2: f32 = simd_hsum_f32(v2)
+    _ = simd_end()
+    if s1 != 8.125 or s2 != 8.125 { return 1 }
+    if out_f32[0] != 1.0 or out_f32[1] != -2.5 or out_f32[5] != 4.25 or out_f32[6] != -0.125 { return 2 }
+    0
+
+fn test_quant_i8_q4() cap(io) -> u64 =
+    // Fill 32 signed i8 weights and activations in [-127, 127]
+    let ref_s: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        let wa: i64 = i64((i * 7 + 3) % 21) - 10 // [-10..10]
+        let wb: i64 = i64((i * 11 + 5) % 19) - 9 // [-9..9]
+        a_i8[i] = u8(wa & 255)
+        b_i8[i] = u8(wb & 255)
+        ref_s = ref_s + wa * wb
+        i = i + 1
+    }
+    let pa: u64 = ptr_of(a_i8)
+    let pb: u64 = ptr_of(b_i8)
+    let d_avx2: i32 = simd_dot_i8x32(pa, pb)
+    if i64(d_avx2) != ref_s { return 1 }
+
+    // Test AVX-VNNI vpdpbusd (unsigned x signed) + Q4_0 16-byte nibble unpack!
+    // Pack 32 nibbles into 16 bytes: low nibbles = weights 0..15, high nibbles = weights 16..31
+    let ref_q4: i64 = 0
+    i = 0
+    loop {
+        if i >= 16 { break }
+        let lo_w: u64 = (i * 3 + 1) & 15
+        let hi_w: u64 = (i * 5 + 2) & 15
+        q4_packed[i] = u8(lo_w | (hi_w << 4))
+        let act_lo: i64 = i64(i8(b_i8[i]))
+        let act_hi: i64 = i64(i8(b_i8[i + 16]))
+        ref_q4 = ref_q4 + i64(lo_w) * act_lo + i64(hi_w) * act_hi
+        i = i + 1
+    }
+    let pq: u64 = ptr_of(q4_packed)
+    let v0: Vec[u8, 32] = 0
+    let v1: Vec[u8, 32] = 0
+    let v2: Vec[u8, 32] = 0
+    let v3: Vec[u8, 32] = 0
+    let v4: Vec[u8, 32] = 0
+    let v5: Vec[u8, 32] = 0
+    let v6: Vec[u8, 32] = 0
+    let v7: Vec[u8, 32] = 0
+    let v8: Vec[i32, 8] = 0
+    let v9: Vec[u8, 32] = 0
+    let v10: Vec[u8, 32] = 0
+    let v11: Vec[u8, 32] = 0
+    let v12: Vec[u8, 32] = 0
+    _ = simd_xor(v8, v8, v8)
+    _ = simd_splat_u8(v12, 0x0F)
+    _ = simd_load_128(v9, pq)
+    _ = simd_shr_u16(v10, v9, 4)
+    _ = simd_merge_128(v9, v9, v10)
+    _ = simd_and(v9, v9, v12)
+    _ = simd_load(v11, pb)
+    _ = simd_dpbusd(v8, v9, v11)
+    let d_vnni: i32 = simd_hsum_i32(v8)
+    _ = simd_end()
+    if i64(d_vnni) != ref_q4 { return 2 }
+
+    // Also verify arena helpers
+    arena_a[0] = pa; arena_a[1] = 64
+    arena_b[0] = pb; arena_b[1] = 64
+    let d_arena: i32 = mmap_dot_i8x32(ptr_of(arena_a), 0, ptr_of(arena_b), 0)
+    if i64(d_arena) != ref_s { return 3 }
+    // OOB check returns 0
+    if mmap_dot_i8x32(ptr_of(arena_a), 40, ptr_of(arena_b), 0) != 0 { return 4 }
+
+    // Verify mmap_dot_f32 and mmap_dot_f16_f32
+    let af: u64 = ptr_of(a_f32)
+    let bf: u64 = ptr_of(b_f32)
+    let wf: u64 = ptr_of(w_f16)
+    i = 0
+    let ref_f32: f32 = 0.0
+    loop {
+        if i >= 45 { break }
+        let fv: f32 = f32(i64(i + 1)) * 0.25
+        a_f32[i] = fv
+        b_f32[i] = 2.0
+        ref_f32 = ref_f32 + fv * 2.0
+        i = i + 1
+    }
+    arena_a[0] = af; arena_a[1] = 256
+    arena_b[0] = bf; arena_b[1] = 256
+    arena_w[0] = wf; arena_w[1] = 128
+    let df: f32 = mmap_dot_f32(ptr_of(arena_a), 0, ptr_of(arena_b), 0, 45)
+    if df != ref_f32 { return 5 }
+    // Set 40 fp16 weights to 1.5 (0x3E00) and x to 2.0 -> 40 * 3.0 = 120.0
+    i = 0
+    loop {
+        if i >= 40 { break }
+        w_f16[i] = 0x3E00
+        i = i + 1
+    }
+    let df16: f32 = mmap_dot_f16_f32(ptr_of(arena_w), 0, ptr_of(arena_b), 0, 40)
+    if df16 != 120.0 { return 6 }
+    // mmap_load_f32 / mmap_store_f32
+    _ = mmap_store_f32(ptr_of(arena_a), 0, -7.25)
+    if mmap_load_f32(ptr_of(arena_a), 0) != -7.25 { return 7 }
+    0
+
+fn main() cap(io) -> i64 =
+    if pure_bit_roundtrip(-3.5) != -3.5 { return 1 }
+    if pure_fast_abs_f32(-9.25) != 9.25 { return 2 }
+    if f32_to_bits(1.0) != 0x3F800000 { return 3 }
+    if bits_to_f32(0xC0400000) != -3.0 { return 4 }
+    if sqrt_f32(25.0) != 5.0 { return 5 }
+    let r1: u64 = test_f32x8_all_ops()
+    if r1 != 0 { return i64(10 + r1) }
+    let r2: u64 = test_f16c()
+    if r2 != 0 { return i64(30 + r2) }
+    let r3: u64 = test_quant_i8_q4()
+    if r3 != 0 { return i64(50 + r3) }
+    0

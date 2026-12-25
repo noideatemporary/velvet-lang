@@ -1,0 +1,422 @@
+// ===========================================================================
+// DermaVelvet — Pure-Velvet Skin-Mark ABCDE Analyzer & Doctor Visit Companion
+// (`velvet/modifiers/derma_modifiers.vlv`)
+// ===========================================================================
+// Educational pre-visit skin-mark documentation & ABCDE computer-vision tool
+// (NOT a medical diagnosis — designed to test Velvet Wasm limits & produce a
+// clean printable summary for a clinician / dermatologist).
+//
+// Full-Stack Composable Velvet Architecture:
+//   - Slice 1 (Browser UI): Camera / phone photo capture, drag-to-center crop
+//     reticle, live Wasm segmentation overlay, printable Doctor Visit Handout.
+//   - Slice 2 (Live-Compiled `.vlv -> .wasm` Pixel Vision):
+//       `/app/derma-velvet/abcde.wasm` compiled LIVE via `velvetc 3` with
+//       Wall-1 proved `ClinicalSafetyFloor`, `ScoreClamp100`, 64x64 skin-tone
+//       calibrated segmentation, Asymmetry (A), Border compactness (B),
+//       6-bucket dermoscopy Color variegation (C), Diameter (D), Evolution (E).
+//   - Slice 3 (Composable Backend + VelvetDB HTTP Modifier):
+//       `modifier DermaReportVault(cfd: i64) cap(io) -> u32`
+//       Longitudinal body-location scan log persisted in VelvetDB WAL rt == 30
+//       at `GET/POST /api/derma/reports`, plus `/app/derma-velvet/` & X-Ray.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Formally Proved Clinical Triage Safety Guardrails
+// ---------------------------------------------------------------------------
+
+modifier ClinicalSafetyFloor(score: u32, evo: u32, bleed: u32) -> u32 =
+    let r: u32 = proceed(score, evo, bleed)
+    if bleed == 1 { 2 }
+    else if score >= 60 and r == 0 { 1 }
+    else if evo >= 2 and r == 0 { 1 }
+    else if r > 2 { 2 } else { r }
+
+fn derma_triage_level(score: u32 in 0..=100, evo: u32 in 0..=2, bleed: u32 in 0..=1) with ClinicalSafetyFloor -> u32
+    ensures result <= 2
+=
+    if bleed == 1 or score >= 65 or (score >= 48 and evo == 2) { 2 }
+    else if score >= 34 or evo >= 1 { 1 }
+    else { 0 }
+
+law derma_bleed_never_routine(score: u32 in 0..=100, evo: u32 in 0..=2):
+    not (derma_triage_level(score, evo, 1) != 2)
+
+law derma_high_never_routine(score: u32 in 60..=100, evo: u32 in 0..=2, bleed: u32 in 0..=1):
+    not (derma_triage_level(score, evo, bleed) == 0)
+
+law derma_evolving_never_routine(score: u32 in 0..=100, bleed: u32 in 0..=1):
+    not (derma_triage_level(score, 2, bleed) == 0)
+
+fn derma_clamp100(v: u32) -> u32
+    ensures result <= 100
+=
+    if v > 100 { 100 } else { v }
+
+// ---------------------------------------------------------------------------
+// 2. Live-Compiled Pure-Velvet ABCDE Computer-Vision Wasm Source
+//    (Compiled on-demand -> `/app/derma-velvet/abcde.wasm`. `analyze_lesion` and
+//    `main` write the shared `state` buffers the page reads, so they are
+//    `cap(io)` and need `--allow-cap`; strict `velvetc 3` rejects them.)
+// ---------------------------------------------------------------------------
+
+const DERMA_WASM_SRC_0: [u8] = "state img_rgb:  [u8; 12288]\nstate seg_mask: [u8; 4096]\nstate out_stat: [u32; 16]\nstate col_bins: [u32; 8]\n\nmodifier ClinicalSafetyFloor(score: u32, evo: u32, bleed: u32) -> u32 =\n    let r: u32 = proceed(score, evo, bleed)\n    if bleed == 1 { 2 }\n    else if score >= 60 and r == 0 { 1 }\n    else if evo >= 2 and r == 0 { 1 }\n    else if r > 2 { 2 } else { r }\n\nmodifier ScoreClamp100(x: u32) -> u32 =\n    let v: u32 = proceed(x)\n    if v > 100 { 100 } else { v }\n\nfn clamp100(v: u32) with ScoreClamp100 -> u32\n    ensures result <= 100\n=\n    v\n\nfn triage_level(score: u32 in 0..=100, evo: u32 in 0..=2, bleed: u32 in 0..=1) with ClinicalSafetyFloor -> u32\n    ensures result <= 2\n=\n    if bleed == 1 or score >= 65 or (score >= 48 and evo == 2) { 2 }\n    else if score >= 34 or evo >= 1 { 1 }\n    else { 0 }\n\nlaw bleeding_marked_routine(score: u32 in 0..=100, evo: u32 in 0..=2):\n    not (triage_level(score, evo, 1) != 2)\n\nlaw high_abcde_marked_routine(score: u32 in 60..=100, evo: u32 in 0..=2, bleed: u32 in 0..=1):\n    not (triage_level(score, evo, bleed) == 0)\n\nlaw evolving_marked_routine(score: u32 in 0..=100, bleed: u32 in 0..=1):\n    not (triage_level(score, 2, bleed) == 0)\n\nfn diam_score(diam_mm10: u32 in 0..=300) -> u32\n    ensures result <= 100\n=\n    if diam_mm10 <= 20 { 5 }\n    else if diam_mm10 < 60 { 5 + ((diam_mm10 - 20) * 45) / 40 }\n    else if diam_mm10 < 120 { 55 + ((diam_mm10 - 60) * 45) / 60 }\n    else { 100 }\n\nlaw large_lesion_low_d(d: u32 in 60..=300):\n    not (diam_score(d) < 55)\n\nfn evo_score(evo: u32 in 0..=2, bleed: u32 in 0..=1) -> u32\n    ensures result <= 100\n=\n    if bleed == 1 { 100 }\n    else if evo == 2 { 80 }\n    else if evo == 1 { 40 }\n    else { 0 }\n\nfn composite_abcde(a: u32 in 0..=100, b: u32 in 0..=100, c: u32 in 0..=100, d: u32 in 0..=100, e: u32 in 0..=100) -> u32\n    ensures result <= 100\n=\n    let raw: u32 = (a * 22 + b * 22 + c * 24 + d * 16 + e * 16) / 100\n    if raw > 100 { 100 } else { raw }\n\n"
+
+const DERMA_WASM_SRC_1: [u8] = "fn analyze_lesion(diam_mm10: u32 in 0..=300, evo: u32 in 0..=2, bleed: u32 in 0..=1) cap(io) -> u32\n    ensures result <= 100\n=\n    let bg_r_s: u32 = 0\n    let bg_g_s: u32 = 0\n    let bg_b_s: u32 = 0\n    let bg_cnt: u32 = 0\n    for y in 0..64 max 64 {\n        for x in 0..64 max 64 {\n            if x < 4 or x >= 60 or y < 4 or y >= 60 {\n                let idx: u32 = (y * 64 + x) * 3\n                bg_r_s = bg_r_s + u32(img_rgb[idx])\n                bg_g_s = bg_g_s + u32(img_rgb[idx + 1])\n                bg_b_s = bg_b_s + u32(img_rgb[idx + 2])\n                bg_cnt = bg_cnt + 1\n            }\n        }\n    }\n    let bg_r: u32 = if bg_cnt > 0 { bg_r_s / bg_cnt } else { 210 }\n    let bg_g: u32 = if bg_cnt > 0 { bg_g_s / bg_cnt } else { 175 }\n    let bg_b: u32 = if bg_cnt > 0 { bg_b_s / bg_cnt } else { 150 }\n    let bg_luma: u32 = (bg_r * 30 + bg_g * 59 + bg_b * 11) / 100\n    let bg_red_ex: u32 = if bg_r > bg_g { bg_r - bg_g } else { 0 }\n    let drop: u32 = if bg_luma / 6 > 18 { bg_luma / 6 } else { 18 }\n    let thresh: u32 = if bg_luma > drop { bg_luma - drop } else { 35 }\n\n    for b in 0..8 max 8 { col_bins[b] = 0 }\n    let area: u32 = 0\n    let sum_x: u32 = 0\n    let sum_y: u32 = 0\n    let min_x: u32 = 63\n    let max_x: u32 = 0\n    let min_y: u32 = 63\n    let max_y: u32 = 0\n    for y in 0..64 max 64 {\n        for x in 0..64 max 64 {\n            let p: u32 = y * 64 + x\n            let idx: u32 = p * 3\n            let r: u32 = u32(img_rgb[idx])\n            let g: u32 = u32(img_rgb[idx + 1])\n            let bl: u32 = u32(img_rgb[idx + 2])\n            let luma: u32 = (r * 30 + g * 59 + bl * 11) / 100\n            let red_ex: u32 = if r > g { r - g } else { 0 }\n            let is_red: u32 = if red_ex > bg_red_ex + 32 and r > bl + 35 { 1 } else { 0 }\n            let inside_roi: u32 = if x >= 3 and x <= 60 and y >= 3 and y <= 60 { 1 } else { 0 }\n            if inside_roi == 1 and (luma < thresh or is_red == 1) {\n                seg_mask[p] = 1\n                area = area + 1\n                sum_x = sum_x + x\n                sum_y = sum_y + y\n                if x < min_x { min_x = x }\n                if x > max_x { max_x = x }\n                if y < min_y { min_y = y }\n                if y > max_y { max_y = y }\n                if is_red == 1 { col_bins[4] = col_bins[4] + 1 }\n                else if bl > r + 8 and luma < 155 { col_bins[5] = col_bins[5] + 1 }\n                else if luma < 45 { col_bins[3] = col_bins[3] + 1 }\n                else if luma < 85 { col_bins[2] = col_bins[2] + 1 }\n                else if luma < 125 { col_bins[1] = col_bins[1] + 1 }\n                else { col_bins[0] = col_bins[0] + 1 }\n            } else {\n                seg_mask[p] = 0\n            }\n        }\n    }\n\n    let cx: u32 = if area > 0 { sum_x / area } else { 32 }\n    let cy: u32 = if area > 0 { sum_y / area } else { 32 }\n    let bw: u32 = if area > 0 and max_x >= min_x { max_x - min_x + 1 } else { 0 }\n    let bh: u32 = if area > 0 and max_y >= min_y { max_y - min_y + 1 } else { 0 }\n\n    let asym_diff: u32 = 0\n    let perim: u32 = 0\n    for y in 1..63 max 62 {\n        for x in 1..63 max 62 {\n            let p: u32 = y * 64 + x\n            if seg_mask[p] >= 1 {\n                let u_on: u32 = if seg_mask[(y - 1) * 64 + x] >= 1 { 1 } else { 0 }\n                let d_on: u32 = if seg_mask[(y + 1) * 64 + x] >= 1 { 1 } else { 0 }\n                let l_on: u32 = if seg_mask[y * 64 + (x - 1)] >= 1 { 1 } else { 0 }\n                let r_on: u32 = if seg_mask[y * 64 + (x + 1)] >= 1 { 1 } else { 0 }\n                if u_on == 0 or d_on == 0 or l_on == 0 or r_on == 0 {\n                    seg_mask[p] = 2\n                    perim = perim + 1\n                }\n                let mx_raw: u32 = cx * 2\n                let mx_ok: u32 = if mx_raw >= x and mx_raw - x < 64 { 1 } else { 0 }\n                if mx_ok == 0 { asym_diff = asym_diff + 1 }\n                else if seg_mask[y * 64 + (mx_raw - x)] == 0 { asym_diff = asym_diff + 1 }\n                let my_raw: u32 = cy * 2\n                let my_ok: u32 = if my_raw >= y and my_raw - y < 64 { 1 } else { 0 }\n                if my_ok == 0 { asym_diff = asym_diff + 1 }\n                else if seg_mask[(my_raw - y) * 64 + x] == 0 { asym_diff = asym_diff + 1 }\n            }\n        }\n    }\n\n    let score_a: u32 =\n        if area < 12 { 0 }\n        else { clamp100((asym_diff * 190) / (area * 2)) }\n\n    let compact_x10: u32 = if area >= 12 { (perim * perim * 10) / area } else { 0 }\n    let score_b: u32 =\n        if area < 12 or compact_x10 <= 115 { 6 }\n        else { clamp100(((compact_x10 - 115) * 100) / 170) }\n\n    let min_bin: u32 = if area / 25 > 3 { area / 25 } else { 3 }\n    let n_cols: u32 = 0\n    for b in 0..6 max 6 {\n        if col_bins[b] >= min_bin { n_cols = n_cols + 1 }\n    }\n    let has_veil: u32 = if col_bins[5] >= min_bin { 22 } else { 0 }\n    let has_black: u32 = if col_bins[3] >= min_bin { 14 } else { 0 }\n    let c_raw: u32 =\n        if area < 12 { 0 }\n        else if n_cols <= 1 { 10 + has_veil }\n        else { (n_cols - 1) * 24 + has_veil + has_black }\n    let score_c: u32 = clamp100(c_raw)\n\n    let score_d: u32 = diam_score(diam_mm10)\n    let score_e: u32 = evo_score(evo, bleed)\n    let total: u32 = composite_abcde(score_a, score_b, score_c, score_d, score_e)\n    let risk: u32 = triage_level(total, evo, bleed)\n\n    out_stat[0] = area; out_stat[1] = perim; out_stat[2] = cx; out_stat[3] = cy\n    out_stat[4] = bw; out_stat[5] = bh; out_stat[6] = score_a; out_stat[7] = score_b\n    out_stat[8] = score_c; out_stat[9] = score_d; out_stat[10] = score_e; out_stat[11] = total\n    out_stat[12] = risk; out_stat[13] = thresh; out_stat[14] = n_cols; out_stat[15] = bg_luma\n    total\n\nfn main(diam_mm10: u32 in 0..=300, evo: u32 in 0..=2, bleed: u32 in 0..=1) cap(io) -> u32\n    ensures result <= 100\n=\n    analyze_lesion(diam_mm10, evo, bleed)\n"
+
+// ---------------------------------------------------------------------------
+// 3. DermaReportVault Routes, JSON Keys & VelvetDB WAL (rt == 30)
+// ---------------------------------------------------------------------------
+
+const DR_PATH_APP:   [u8] = "/app/derma-velvet"
+const DR_PATH_WASM:  [u8] = "/app/derma-velvet/abcde.wasm"
+const DR_PATH_API:   [u8] = "/api/derma/reports"
+const DR_PATH_XRAY:  [u8] = "/api/xray/derma-velvet"
+const DR_WALL_SLUG:  [u8] = "derma-velvet"
+const DR_WALL_TEXT:  [u8] = "DermaVelvet: Skin-Mark ABCDE — take a photo or test a sample mark using real 64x64 pixel computer vision compiled from pure Velvet to WebAssembly (<1ms), guarded by Wall-1 ClinicalSafetyFloor + printable Doctor Visit Summary. (Educational pre-visit demo, not a medical diagnosis.)"
+
+// NUL-delimited JSON keys for GET/POST /api/derma/reports
+const DR_JK: [u8] = "location\u0000notes\u0000diam_mm10\u0000a\u0000b\u0000c\u0000d\u0000e\u0000total\u0000risk\u0000evo\u0000bleed\u0000cols\u0000\u0000"
+const DR_SEED_L1: [u8] = "Left forearm (sample baseline)"
+const DR_SEED_N1: [u8] = "Symmetric 3.5mm uniform tan mole — saved baseline for future E-evolution comparison."
+const DR_SEED_L2: [u8] = "Upper back (sample follow-up)"
+const DR_SEED_N2: [u8] = "7.2mm irregular border mark noticed recently — flagged to show dermatologist at next visit."
+
+const DR_XRAY_JSON: [u8] = "{\"target\":\"derma-velvet\",\"title\":\"DermaVelvet: Skin-Mark ABCDE\",\"tagline\":\"Pure-Velvet 64x64 WebAssembly pixel ABCDE analyzer + Wall-1 ClinicalSafetyFloor + Doctor Visit Handout\",\"live_url\":\"/app/derma-velvet/\",\"binary\":\"abcde.wasm (live velvetc 3) + DermaReportVault WAL rt=30\",\"wall1_proofs\":10,\"wall2_caps\":[\"pure Wasm 64x64 pixel vision (0 syscalls)\",\"cap(io) DermaReportVault WAL rt=30\"],\"modifiers\":[{\"name\":\"ClinicalSafetyFloor\",\"signature\":\"fn triage_level(score, evo, bleed) with ClinicalSafetyFloor\",\"role\":\"Formally proves bleeding/high-ABCDE/evolving marks can NEVER be marked Routine\"},{\"name\":\"AsymmetryScanner\",\"signature\":\"analyze_lesion() -> out_stat[6] (Wasm)\",\"role\":\"Mirrors segmented 64x64 lesion pixels across centroid cx/cy in <1ms\"},{\"name\":\"BorderCompactness\",\"signature\":\"analyze_lesion() -> out_stat[7] (Wasm)\",\"role\":\"4-neighbor perimeter^2/area boundary irregularity + live magenta contour\"},{\"name\":\"ColorVariegation\",\"signature\":\"analyze_lesion() -> out_stat[8] (Wasm)\",\"role\":\"Skin-tone normalized 6-pigment dermoscopy classifier (tan/brown/black/red/veil)\"},{\"name\":\"DermaReportVault\",\"signature\":\"fn handle_api_request(cfd) with DermaReportVault cap(io)\",\"role\":\"Longitudinal body-location VelvetDB WAL rt=30 report log & Doctor Summary\"}],\"laws\":[\"law derma_bleed_never_routine\",\"law derma_high_never_routine\",\"law derma_evolving_never_routine\",\"law large_lesion_low_d\"],\"source\":\"// DermaVelvet — Wall-1 Clinical Safety Floor (compiled to .wasm via velvetc 3)\\nmodifier ClinicalSafetyFloor(score: u32, evo: u32, bleed: u32) -> u32 =\\n    let r: u32 = proceed(score, evo, bleed)\\n    if bleed == 1 { 2 }\\n    else if score >= 60 and r == 0 { 1 }\\n    else if evo >= 2 and r == 0 { 1 }\\n    else if r > 2 { 2 } else { r }\\n\\nfn triage_level(score: u32 in 0..100, evo: u32 in 0..2, bleed: u32 in 0..1) with ClinicalSafetyFloor -> u32\\n    ensures result <= 2\\n=\\n    if bleed == 1 or score >= 65 or (score >= 48 and evo == 2) { 2 }\\n    else if score >= 34 or evo >= 1 { 1 }\\n    else { 0 }\\n\",\"elements\":[]}"
+
+fn dr_path_is(kind: u32) cap(io) -> u32 =
+    let plen: u32 = req_meta[15]
+    let ln: u32 =
+        if kind == 0 { DR_PATH_APP.len }
+        else if kind == 1 { DR_PATH_WASM.len }
+        else if kind == 2 { DR_PATH_API.len }
+        else { DR_PATH_XRAY.len }
+    if plen != ln { 0 } else {
+        let eq: u32 = 1; let i: u32 = 0
+        loop {
+            if i >= ln { break }
+            let b: u8 =
+                if kind == 0 { DR_PATH_APP[i] }
+                else if kind == 1 { DR_PATH_WASM[i] }
+                else if kind == 2 { DR_PATH_API[i] }
+                else { DR_PATH_XRAY[i] }
+            if norm_path[i] != b { eq = 0; break }
+            i = i + 1
+        }
+        eq
+    }
+
+fn dr_jk_to_tmpd(idx: u32) cap(io) -> u32 =
+    let p: u32 = 0; let cur: u32 = 0
+    loop {
+        if cur >= idx or p >= DR_JK.len { break }
+        if DR_JK[p] == 0 { cur = cur + 1 }
+        p = p + 1
+    }
+    let n: u32 = 0
+    loop {
+        if p + n >= DR_JK.len or n >= 32 { break }
+        let b: u8 = DR_JK[p + n]
+        if b == 0 { break }
+        tmp_d[n] = b; n = n + 1
+    }
+    n
+
+fn dr_body_find(idx: u32) cap(io) -> u32 =
+    let kl: u32 = dr_jk_to_tmpd(idx)
+    json_find_k(0, req_meta[6], req_meta[6] + req_meta[7], kl)
+
+fn dr_r_key(comma: u32, idx: u32) cap(io) -> u32 =
+    if comma == 1 { let _c: u32 = r_byte(44) }
+    let kl: u32 = dr_jk_to_tmpd(idx)
+    let _q0: u32 = r_byte(34)
+    let i: u32 = 0
+    loop { if i >= kl { break }; let _w: u32 = r_byte(tmp_d[i]); i = i + 1 }
+    let _q1: u32 = r_byte(34)
+    r_byte(58)
+
+fn wal_write_derma(s: u32) cap(io) -> u32 =
+    if s < 64 {
+        let p: u32 = 16
+        p = wal_put_u32(p, dr_id[s])
+        p = wal_put_u32(p, dr_uid[s])
+        p = wal_put_u32(p, dr_diam[s])
+        p = wal_put_i64(p, dr_created[s])
+        wal_rec[p] = dr_a[s];     wal_rec[p + 1] = dr_b[s];    wal_rec[p + 2] = dr_c[s]
+        wal_rec[p + 3] = dr_d[s]; wal_rec[p + 4] = dr_e[s];    wal_rec[p + 5] = dr_total[s]
+        wal_rec[p + 6] = dr_risk[s]; wal_rec[p + 7] = dr_evo[s]; wal_rec[p + 8] = dr_bleed[s]
+        wal_rec[p + 9] = dr_cols[s]
+        p = p + 10
+        let ll: u32 = u32(dr_loc_len[s]); wal_rec[p] = u8(ll); p = p + 1
+        if ll > 0 { wal_rec.copy_from(p, dr_loc, s * 64, ll); p = p + ll }
+        let nl: u32 = u32(dr_notes_len[s]); wal_rec[p] = u8(nl); p = p + 1
+        if nl > 0 { wal_rec.copy_from(p, dr_notes, s * 256, nl); p = p + nl }
+        let _c: u32 = wal_commit(30, p - 16)
+    }
+    0
+
+fn wal_replay_derma(plen: u32) cap(io) -> u32 =
+    let end: u32 = 16 + plen
+    if plen >= 32 {
+        let id: u32 = wal_get_u32(16); let uid: u32 = wal_get_u32(20); let diam: u32 = wal_get_u32(24)
+        let cr: i64 = wal_get_i64(28); let p: u32 = 36
+        let s: u32 = 9999; let i: u32 = 0
+        loop { if i >= 64 { break }; if dr_used[i] == 1 and dr_id[i] == id { s = i; break }; i = i + 1 }
+        if s >= 64 { i = 0; loop { if i >= 64 { break }; if dr_used[i] == 0 { s = i; break }; i = i + 1 } }
+        if s < 64 and p + 12 <= end {
+            dr_used[s] = 1; dr_id[s] = id; dr_uid[s] = uid; dr_diam[s] = diam; dr_created[s] = cr
+            dr_a[s] = wal_rec[p];     dr_b[s] = wal_rec[p + 1];    dr_c[s] = wal_rec[p + 2]
+            dr_d[s] = wal_rec[p + 3]; dr_e[s] = wal_rec[p + 4];    dr_total[s] = wal_rec[p + 5]
+            dr_risk[s] = wal_rec[p + 6]; dr_evo[s] = wal_rec[p + 7]; dr_bleed[s] = wal_rec[p + 8]
+            dr_cols[s] = wal_rec[p + 9]
+            p = p + 10
+            if id > db_seq[15] { db_seq[15] = id }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { dr_loc.copy_from(s * 64, wal_rec, p, l); dr_loc_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 250 and p + l <= end { dr_notes.copy_from(s * 256, wal_rec, p, l); dr_notes_len[s] = u8(l) } }
+        }
+    }
+    0
+
+fn derma_has_wall_post() cap(io) -> u32 =
+    let found: u32 = 0; let i: u32 = 0
+    loop {
+        if i >= 1024 { break }
+        if sp_used[i] == 1 and u32(sp_app_len[i]) == DR_WALL_SLUG.len {
+            let eq: u32 = 1; let k: u32 = 0
+            loop {
+                if k >= DR_WALL_SLUG.len { break }
+                if sp_app[i * 32 + k] != DR_WALL_SLUG[k] { eq = 0; break }
+                k = k + 1
+            }
+            if eq == 1 { found = 1; break }
+        }
+        i = i + 1
+    }
+    found
+
+fn seed_derma_defaults(now_sec: i64) cap(io) -> u32 =
+    if db_seq[15] == 0 {
+        dr_used[0] = 1; dr_id[0] = 1; dr_uid[0] = 1; dr_diam[0] = 35; dr_created[0] = now_sec - 86400 * 14
+        dr_a[0] = 4; dr_b[0] = 6; dr_c[0] = 10; dr_d[0] = 21; dr_e[0] = 0; dr_total[0] = 8; dr_risk[0] = 0; dr_evo[0] = 0; dr_bleed[0] = 0; dr_cols[0] = 1
+        for i in 0..DR_SEED_L1.len max 63 { dr_loc[i] = DR_SEED_L1[i] }
+        dr_loc_len[0] = u8(DR_SEED_L1.len)
+        for i in 0..DR_SEED_N1.len max 250 { dr_notes[i] = DR_SEED_N1[i] }
+        dr_notes_len[0] = u8(DR_SEED_N1.len)
+
+        dr_used[1] = 1; dr_id[1] = 2; dr_uid[1] = 1; dr_diam[1] = 72; dr_created[1] = now_sec - 86400 * 2
+        dr_a[1] = 44; dr_b[1] = 52; dr_c[1] = 58; dr_d[1] = 64; dr_e[1] = 40; dr_total[1] = 52; dr_risk[1] = 1; dr_evo[1] = 1; dr_bleed[1] = 0; dr_cols[1] = 3
+        for i in 0..DR_SEED_L2.len max 63 { dr_loc[64 + i] = DR_SEED_L2[i] }
+        dr_loc_len[1] = u8(DR_SEED_L2.len)
+        for i in 0..DR_SEED_N2.len max 250 { dr_notes[256 + i] = DR_SEED_N2[i] }
+        dr_notes_len[1] = u8(DR_SEED_N2.len)
+        db_seq[15] = 2
+    }
+    if derma_has_wall_post() == 0 {
+        for i in 0..DR_WALL_TEXT.len max 500 { tmp_b[i] = DR_WALL_TEXT[i] }
+        for i in 0..DR_WALL_SLUG.len max 31 { tmp_a[i] = DR_WALL_SLUG[i] }
+        let ps: u32 = social_create_post_buf(1, DR_WALL_TEXT.len, DR_WALL_SLUG.len, 0, now_sec - 10, 0)
+        if ps < 1024 {
+            let pid: u32 = sp_id[ps]
+            let _l1: u32 = like_set(pid, 1, 1)
+            let _l2: u32 = like_set(pid, 2, 1)
+            let _l3: u32 = like_set(pid, 3, 1)
+        }
+    }
+    0
+
+// Seeded sample reports (ids 1..2, owner uid 1, created by seed_derma_defaults on an
+// empty table) are public demo data; every other report is visible only to its author.
+fn derma_report_visible(s: u32, viewer: u32) cap(io) -> u32 =
+    if viewer > 0 and dr_uid[s] == viewer { 1 }
+    else if dr_uid[s] == 1 and dr_id[s] <= 2 { 1 }
+    else { 0 }
+
+fn r_derma_obj(s: u32) cap(io) -> u32 =
+    let _o0: u32 = r_byte(123)
+    let _k0: u32 = r_k(0, 0, 0); let _v0: u32 = r_u64(u64(dr_id[s]))
+    let _kl: u32 = dr_r_key(1, 0)
+    let ll: u32 = u32(dr_loc_len[s]); tmp_a.copy_from(0, dr_loc, s * 64, ll); let _vl: u32 = r_jstr_buf(0, ll)
+    let _kn: u32 = dr_r_key(1, 1)
+    let nl: u32 = u32(dr_notes_len[s]); tmp_b.copy_from(0, dr_notes, s * 256, nl); let _vn: u32 = r_jstr_buf(1, nl)
+    let _kd: u32 = dr_r_key(1, 2); let _vd: u32 = r_u64(u64(dr_diam[s]))
+    let _ka: u32 = dr_r_key(1, 3); let _va: u32 = r_u64(u64(dr_a[s]))
+    let _kb: u32 = dr_r_key(1, 4); let _vb: u32 = r_u64(u64(dr_b[s]))
+    let _kc: u32 = dr_r_key(1, 5); let _vc: u32 = r_u64(u64(dr_c[s]))
+    let _kdm: u32 = dr_r_key(1, 6); let _vdm: u32 = r_u64(u64(dr_d[s]))
+    let _ke: u32 = dr_r_key(1, 7); let _ve: u32 = r_u64(u64(dr_e[s]))
+    let _kt: u32 = dr_r_key(1, 8); let _vt: u32 = r_u64(u64(dr_total[s]))
+    let _kr: u32 = dr_r_key(1, 9); let _vr: u32 = r_u64(u64(dr_risk[s]))
+    let _kv: u32 = dr_r_key(1, 10); let _vv: u32 = r_u64(u64(dr_evo[s]))
+    let _kbl: u32 = dr_r_key(1, 11); let _vbl: u32 = r_u64(u64(dr_bleed[s]))
+    let _kcl: u32 = dr_r_key(1, 12); let _vcl: u32 = r_u64(u64(dr_cols[s]))
+    let _kts: u32 = r_k(1, 0, 7); let _vts: u32 = r_ts_or_null(dr_created[s])
+    r_byte(125)
+
+// ---------------------------------------------------------------------------
+// 4. Interactive Camera / Photo ABCDE Dermatology UI (`GET /app/derma-velvet/`)
+//    Includes: Live Camera, Photo Upload, 3 Demo Lesions, Drag/Zoom Crop,
+//    Real <1ms Velvet Wasm Pixel Vision, Magenta Segmentation Overlay,
+//    Wall-1 ClinicalSafetyFloor Triage, VelvetDB History, Printable Doctor
+//    Visit Handout (@media print), & 3-Slice 3D See-Through!
+// ---------------------------------------------------------------------------
+
+const DERMA_HTML_0: [u8] = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>DermaVelvet — Skin-Mark ABCDE Companion</title><style>\n:root{--bg:#090d14;--card:#111827;--bd:#1f2937;--fg:#f1f5f9;--mut:#94a3b8;--teal:#14b8a6;--vio:#a78bfa;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444}\n*{box-sizing:border-box}[hidden]{display:none!important}html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif;font-size:13.5px;line-height:1.45}\n#stage{position:relative;min-height:100vh;perspective:1150px}\n#world{position:relative;min-height:100vh;transform-style:preserve-3d;transition:transform .42s cubic-bezier(.22,1,.36,1)}\n#world.xr{transform:scale(.76) rotateX(var(--rx,15deg)) rotateY(var(--ry,-20deg));cursor:grab;overflow:visible}\n#world.xr.drag{transition:none;cursor:grabbing}\n.slice{transform-style:preserve-3d;transition:transform .38s cubic-bezier(.22,1,.36,1),opacity .28s}\n#s-app{position:relative;z-index:3;max-width:860px;margin:0 auto;padding:12px 14px 64px}\n#world.xr #s-app{transform:translateZ(56px);background:var(--bg);border-radius:14px;box-shadow:0 22px 60px rgba(0,0,0,.65);outline:1.5px solid rgba(20,184,166,.5)}\n#s-mods,#s-back{position:fixed;inset:14px;opacity:0;pointer-events:none;padding:14px;border-radius:14px;display:flex;flex-direction:column;gap:8px;max-width:780px;margin:auto;max-height:500px}\n#world.xr #s-mods{opacity:1;pointer-events:auto;transform:translateZ(4px);background:rgba(15,12,28,.9);border:1.5px solid rgba(167,139,250,.55);box-shadow:0 18px 44px rgba(0,0,0,.55)}\n#world.xr #s-back{opacity:1;pointer-events:auto;transform:translateZ(-46px);background:rgba(8,22,28,.92);border:1.5px dashed rgba(20,184,166,.6);box-shadow:0 22px 54px rgba(0,0,0,.65)}\n.sl-lbl{font-size:10.5px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:#a78bfa}\n#s-back .sl-lbl{color:#2dd4bf}\n.mod-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:4px}\n.mcard{background:rgba(255,255,255,.06);border:1px solid rgba(167,139,250,.38);border-radius:11px;padding:9px 10px;cursor:pointer}\n.mcard:hover{background:rgba(167,139,250,.22);border-color:#c4b5fd}\n.mcard b{display:block;font-size:12.5px;color:#f3e8ff}.mcard span{display:block;font-size:11px;color:#cbd5e1;margin-top:2px}.mcard code{display:block;font-size:10px;color:#5eead4;margin-top:4px}\n.disc{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fde68a;border-radius:10px;padding:8px 11px;font-size:12px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}\n.top-h{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}\n.top-h h1{margin:0;font-size:18px;letter-spacing:-.02em;display:flex;align-items:center;gap:7px}\n.pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#e2e8f0;border:1px solid var(--bd)}\n.pill.ok{background:rgba(34,197,94,.16);color:#86efac;border-color:rgba(34,197,94,.4)}\n.pill.warn{background:rgba(245,158,11,.16);color:#fde68a;border-color:rgba(245,158,11,.45)}\n.pill.err{background:rgba(239,68,68,.18);color:#fca5a5;border-color:rgba(239,68,68,.5)}\n.grid{display:grid;grid-template-columns:1.05fr 1fr;gap:12px}\n@media(max-width:680px){.grid{grid-template-columns:1fr}}\n.card{background:var(--card);border:1px solid var(--bd);border-radius:13px;padding:12px}\n.card h2{margin:0 0 8px;font-size:13.5px;color:#e2e8f0;display:flex;justify-content:space-between;align-items:center}\n.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}\n.btn{background:#1e293b;color:#f1f5f9;border:1px solid #334155;padding:7px 11px;border-radius:9px;font-size:12px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:5px}\n.btn:hover{background:#283548}.btn.pri{background:var(--teal);color:#042f2e;border-color:var(--teal)}.btn.pri:hover{background:#2dd4bf}\n.btn.sm{padding:5px 9px;font-size:11.5px}\n.cam-wrap{position:relative;width:100%;aspect-ratio:4/3;background:#030712;border-radius:10px;overflow:hidden;border:1px solid var(--bd);margin:8px 0;touch-action:none}\n#cam-vid,#src-cv{width:100%;height:100%;object-fit:cover;display:block}\n#src-cv{cursor:move}\n.reticle{position:absolute;left:50%;top:50%;width:128px;height:128px;transform:translate(-50%,-50%);border:2px dashed rgba(20,184,166,.9);border-radius:50%;pointer-events:none;box-shadow:0 0 0 999px rgba(0,0,0,.32)}\n.vis-pair{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}\n.vis-box{background:#030712;border:1px solid var(--bd);border-radius:9px;padding:6px;text-align:center}\n.vis-box canvas{width:100%;max-width:136px;aspect-ratio:1/1;image-rendering:pixelated;border-radius:6px;display:block;margin:0 auto}\n.vis-box span{display:block;font-size:10.5px;color:var(--mut);margin-top:4px}\n.triage{border-radius:11px;padding:10px 12px;margin-bottom:10px;border:1.5px solid var(--bd)}\n.triage.r0{background:rgba(34,197,94,.12);border-color:rgba(34,197,94,.45)}\n.triage.r1{background:rgba(245,158,11,.13);border-color:rgba(245,158,11,.5)}\n.triage.r2{background:rgba(239,68,68,.15);border-color:rgba(239,68,68,.55)}\n.triage h3{margin:0 0 3px;font-size:14.5px}\n.bar-row{display:grid;grid-template-columns:110px 1fr 34px;gap:8px;align-items:center;margin:5px 0;font-size:12px}\n.bar-t{height:8px;background:#1e293b;border-radius:999px;overflow:hidden}.bar-f{height:100%;border-radius:999px;transition:width .25s}\n.swatches{display:flex;gap:5px;flex-wrap:wrap;margin:8px 0}\n.sw{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:10.5px;background:#0f172a;border:1px solid var(--bd)}\n.sw i{width:9px;height:9px;border-radius:50%;display:inline-block}\nlabel.fl{display:block;font-size:11px;color:var(--mut);margin:7px 0 3px;font-weight:600}\ninput.in,select.in,textarea.in{width:100%;background:#0b1220;color:var(--fg);border:1px solid #334155;border-radius:8px;padding:6px 9px;font:inherit;font-size:12.5px}\n.lim-box{background:#0b1220;border:1px dashed #334155;border-radius:9px;padding:8px 10px;font-size:11.5px;color:#cbd5e1;margin-top:8px}\n.hist-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--bd);font-size:12px}\n.print-only{display:none}\nbody.feed-glass .no-feed{display:none!important}body.feed-glass #s-app{padding:10px 12px 54px}\n.glass-pill{display:none;position:fixed;top:10px;left:50%;transform:translateX(-50%);background:rgba(10,12,18,.82);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.16);color:#e2e8f0;padding:4px 12px;border-radius:999px;font-size:11px;font-weight:700;z-index:20;pointer-events:none}\nbody.feed-glass .glass-pill{display:block}\n@media print{body{background:#fff;color:#111}#s-mods,#s-back,.no-print{display:none!important}.print-only{display:block!important}.card{background:#fff;border:1px solid #cbd5e1;color:#111;break-inside:avoid}.triage{border:2px solid #111;background:#f8fafc!important;color:#111}.pill{border:1px solid #64748b;color:#111;background:#f1f5f9}.disc{background:#fffbeb;color:#78350f;border:1px solid #f59e0b}.vis-box{background:#f8fafc;border-color:#cbd5e1}.lim-box{background:#f8fafc;color:#334155;border-color:#94a3b8}}\n</style></head><body>\n<div id=\"stage\"><div id=\"world\">\n"
+
+const DERMA_HTML_1: [u8] = "<div class=\"slice\" id=\"s-back\">\n  <div class=\"sl-lbl\">SLICE 3 · VELVETDB LONGITUDINAL VAULT &amp; DOCTOR SUMMARY</div>\n  <div class=\"mod-grid\">\n    <div class=\"mcard\" onclick=\"takeDerma('DermaReportVault')\"><b>with DermaReportVault</b><span>Longitudinal body-location scan log in VelvetDB WAL rt=30</span><code>GET/POST /api/derma/reports</code></div>\n    <div class=\"mcard\" onclick=\"takeDerma('ClinicalSafetyFloor')\"><b>with ClinicalSafetyFloor</b><span>Wall-1 proof: bleeding or ABCDE &ge; 60 can NEVER be marked Routine</span><code>law derma_bleed_never_routine</code></div>\n  </div>\n</div>\n<div class=\"slice\" id=\"s-mods\">\n  <div class=\"sl-lbl\">SLICE 2 · LIVE VELVET-COMPILED WEBASSEMBLY PIXEL VISION (CLICK TO TAKE)</div>\n  <div class=\"mod-grid\">\n    <div class=\"mcard\" onclick=\"takeDerma('AsymmetryScanner')\"><b>AsymmetryScanner (Wasm)</b><span>64x64 centroid mirror asymmetry across X &amp; Y axes in &lt;1ms</span><code>abcde.wasm · linear memory</code></div>\n    <div class=\"mcard\" onclick=\"takeDerma('BorderCompactness')\"><b>BorderCompactness (Wasm)</b><span>4-neighbor perimeter&sup2;/area irregularity + live contour mask</span><code>seg_mask[4096] -> border=2</code></div>\n    <div class=\"mcard\" onclick=\"takeDerma('ColorVariegation')\"><b>ColorVariegation (Wasm)</b><span>Skin-tone normalized 6-pigment dermoscopy classifier</span><code>tan/brown/black/red/blue-veil</code></div>\n    <div class=\"mcard\" onclick=\"takeDerma('DiameterFlag')\"><b>DiameterFlag (Wasm)</b><span>Wall-1 proved &ge;6mm ABCDE diameter threshold guard</span><code>law large_lesion_low_d</code></div>\n  </div>\n</div>\n<div class=\"slice\" id=\"s-app\">\n  <div class=\"glass-pill\" id=\"dgp\">Live replay · Tap to interact</div>\n  <div class=\"disc\">\n    <span><b>Educational Pre-Visit Tool (Not a Diagnosis):</b> ABCDE skin-mark visual organizer to track changes and discuss with a doctor.</span>\n  </div>\n  <div class=\"top-h\">\n    <h1>DermaVelvet · Skin-Mark ABCDE</h1>\n    <div class=\"row no-print no-feed\">\n      <button class=\"btn pri sm\" onclick=\"window.print()\">Print / PDF for Doctor</button>\n    </div>\n  </div>\n  <div class=\"print-only\" style=\"margin-bottom:10px;border-bottom:2px solid #0f172a;padding-bottom:6px\">\n    <b>PATIENT PRE-VISIT DERMATOLOGY SUMMARY</b> · Generated <span id=\"pr-date\"></span> · Location: <b id=\"pr-loc\"></b><br>\n    <small>Prepared by patient using automated ABCDE image measurements (not a clinical diagnosis; intended to assist clinician review).</small>\n  </div>\n  <div class=\"grid\">\n    <div class=\"card\">\n      <h2>1. Capture or Upload Mark</h2>\n      <div class=\"row no-print no-feed\">\n        <button class=\"btn pri sm\" id=\"cam-btn\" onclick=\"toggleCam()\">Open Camera</button>\n        <label class=\"btn sm\" style=\"cursor:pointer\">Photo / Phone Cam<input id=\"file-in\" type=\"file\" accept=\"image/*\" capture=\"environment\" hidden onchange=\"loadFile(this.files[0])\"></label>\n        <button class=\"btn sm\" id=\"snap-btn\" hidden onclick=\"snapCam()\">Capture Frame</button>\n      </div>\n      <div class=\"row no-print no-feed\" style=\"margin-top:6px\">\n        <span style=\"font-size:11px;color:var(--mut)\">Samples:</span>\n        <button class=\"btn sm\" onclick=\"loadSample(0)\">Uniform 3.5mm</button>\n        <button class=\"btn sm\" onclick=\"loadSample(1)\">Atypical 9.5mm</button>\n        <button class=\"btn sm\" onclick=\"loadSample(2)\">Red Angioma</button>\n      </div>\n      <div class=\"cam-wrap\">\n        <video id=\"cam-vid\" autoplay playsinline muted hidden></video>\n        <canvas id=\"src-cv\" width=\"320\" height=\"240\"></canvas>\n        <div class=\"reticle\"></div>\n      </div>\n      <div class=\"no-print no-feed\">\n        <label class=\"fl\">Drag photo above to center mark in circle · Crop Zoom: <b id=\"zm-v\">2.0×</b></label>\n        <input id=\"zm\" type=\"range\" min=\"1\" max=\"5\" step=\"0.1\" value=\"2.0\" style=\"width:100%\" oninput=\"reanalyze()\">\n        <label class=\"fl\">Estimated Mark Diameter: <b id=\"dm-v\">4.0 mm</b> <span style=\"opacity:.75\">(pencil eraser ≈ 6mm, 1c coin ≈ 16mm)</span></label>\n        <input id=\"dm\" type=\"range\" min=\"10\" max=\"220\" step=\"5\" value=\"40\" style=\"width:100%\" oninput=\"reanalyze()\">\n        <div class=\"row\" style=\"margin-top:6px\">\n          <div style=\"flex:1;min-width:140px\"><label class=\"fl\">E · Evolution / Change</label>\n            <select id=\"evo\" class=\"in\" onchange=\"reanalyze()\"><option value=\"0\">Stable (no recent change)</option><option value=\"1\">Slowly changing / new mark</option><option value=\"2\">Rapid growth / shape or color shift</option></select>\n          </div>\n          <div style=\"flex:1;min-width:140px\"><label class=\"fl\">Body Location</label>\n            <input id=\"loc\" class=\"in\" value=\"Left forearm\" placeholder=\"e.g. Upper back, Right calf\" oninput=\"syncPrint()\">\n          </div>\n        </div>\n        <label style=\"display:flex;gap:7px;align-items:center;margin-top:8px;font-size:12px;cursor:pointer\"><input id=\"bleed\" type=\"checkbox\" onchange=\"reanalyze()\"> Bleeding, oozing, crusting, itching, or non-healing sore</label>\n      </div>\n    </div>\n    <div class=\"card\">\n      <h2>2. ABCDE Visual Breakdown <span class=\"pill\" id=\"seg-info\">64×64</span></h2>\n      <div class=\"vis-pair\">\n        <div class=\"vis-box\"><canvas id=\"crop-cv\" width=\"64\" height=\"64\"></canvas><span>Cropped Input</span></div>\n        <div class=\"vis-box\"><canvas id=\"mask-cv\" width=\"64\" height=\"64\"></canvas><span>Segmentation &amp; Border</span></div>\n      </div>\n      <div id=\"tri-box\" class=\"triage r0\"><h3 id=\"tri-h\">Loading…</h3><div id=\"tri-p\" style=\"font-size:12px\"></div></div>\n      <div id=\"bars\"></div>\n      <div class=\"swatches\" id=\"swatches\"></div>\n      <div id=\"diff-box\" class=\"no-feed\" style=\"font-size:12px;margin-top:6px\"></div>\n      <div class=\"lim-box no-feed\"><b>Real-World Limits:</b> Phone cameras lack polarized dermoscopy (subsurface pigment networks are invisible). Shadows, hair, flash glare, or pale/amelanotic lesions can affect segmentation. Always have changing or concerning spots examined by a clinician.</div>\n    </div>\n  </div>\n  <div class=\"card no-feed\" style=\"margin-top:12px\">\n    <h2>3. Doctor Visit Notes &amp; Longitudinal Tracking</h2>\n    <div class=\"row no-print\" style=\"margin-bottom:8px\">\n      <input id=\"notes\" class=\"in\" style=\"flex:1\" placeholder=\"Notes for doctor (when first noticed, sunburn history, itching…)\">\n      <button class=\"btn pri sm\" onclick=\"saveReport()\">Save Scan to Log</button>\n    </div>\n    <div id=\"hist-list\"><span style=\"color:var(--mut)\">Loading saved scans…</span></div>\n  </div>\n</div>\n</div></div>\n<script>\n"
+
+const DERMA_HTML_2: [u8] = "const WASM_URL='/app/derma-velvet/abcde.wasm';\nconst FEED_MODE=new URLSearchParams(location.search).get('feed')==='1';\nlet WASM=null,BSS=0,LAST=null,IMG=null,CAM_STREAM=null,XR=false,TAPE_TIMER=null;\nif(FEED_MODE)document.body.classList.add('feed-glass');\nlet panX=0,panY=0,draggingImg=false,dx0=0,dy0=0;\nconst srcCv=document.getElementById('src-cv'),sctx=srcCv.getContext('2d');\nconst cropCv=document.getElementById('crop-cv'),cctx=cropCv.getContext('2d');\nconst maskCv=document.getElementById('mask-cv'),mctx=maskCv.getContext('2d');\nconst PIGMENTS=[{n:'Light Tan',c:'#d4a373'},{n:'Med Brown',c:'#9c6644'},{n:'Dark Brown',c:'#582f0e'},{n:'Black',c:'#18181b'},{n:'Red / Vascular',c:'#dc2626'},{n:'Blue-Gray Veil',c:'#64748b'}];\nfunction syncPrint(){document.getElementById('pr-date').textContent=new Date().toLocaleString();document.getElementById('pr-loc').textContent=document.getElementById('loc').value||'Unspecified'}\nsyncPrint();\nfunction wakeDerma(){if(TAPE_TIMER){clearInterval(TAPE_TIMER);TAPE_TIMER=null}document.body.classList.remove('feed-glass')}\nfunction startDermaTape(tape){if(!tape||!tape.ev)return;if(TAPE_TIMER)clearInterval(TAPE_TIMER);let t=0,idx=0;const dur=tape.dur||10000;TAPE_TIMER=setInterval(()=>{if(XR)return;t+=120;if(t>dur){t=0;idx=0}while(idx<tape.ev.length&&tape.ev[idx][0]<=t){const[,act,v1,v2]=tape.ev[idx++];if(act==='sample')loadSample(Number(v1)||0);else if(act==='zoom'){document.getElementById('zm').value=String(v1);reanalyze()}else if(act==='pan'){panX=Number(v1)||0;panY=Number(v2)||0;reanalyze()}}},120)}\nwindow.__VELVET_WAKE=wakeDerma;window.__VELVET_PLAY_TAPE=t=>{document.body.classList.add('feed-glass');startDermaTape(t)};\ndocument.getElementById('s-app').addEventListener('pointerdown',()=>{if(document.body.classList.contains('feed-glass'))wakeDerma()},true);\n(async()=>{try{const r=await fetch(WASM_URL);const buf=await r.arrayBuffer();const{instance}=await WebAssembly.instantiate(buf,{});WASM=instance.exports;BSS=WASM.__bss_base.value;loadSample(0);loadHistory();if(FEED_MODE){const tr=await fetch('/api/tapes/derma-velvet');const td=await tr.json();const dm=(td.tapes||[]).find(x=>x.is_demo)||td.tapes?.[0];if(dm&&dm.tape)startDermaTape(dm.tape)}}catch{}})();\nfunction makeSampleCanvas(kind){\n  const c=document.createElement('canvas');c.width=320;c.height=240;const g=c.getContext('2d');\n  const gr=g.createRadialGradient(160,120,20,160,120,190);gr.addColorStop(0,'#e8c2a5');gr.addColorStop(1,'#d9ae8e');g.fillStyle=gr;g.fillRect(0,0,320,240);\n  for(let i=0;i<900;i++){g.fillStyle='rgba(120,75,45,0.035)';g.fillRect(Math.random()*320,Math.random()*240,2,2)}\n  if(kind===0){\n    g.fillStyle='#8d5b3e';g.beginPath();g.arc(160,120,22,0,Math.PI*2);g.fill();\n    g.fillStyle='#7f5136';g.beginPath();g.arc(160,120,15,0,Math.PI*2);g.fill();\n  }else if(kind===1){\n    g.save();g.translate(158,120);g.beginPath();\n    for(let a=0;a<Math.PI*2;a+=0.08){const r=34+12*Math.sin(a*5)+(Math.cos(a)>0?10:-5);const x=Math.cos(a)*r,y=Math.sin(a)*r;a===0?g.moveTo(x,y):g.lineTo(x,y)}\n    g.closePath();g.fillStyle='#5c3a21';g.fill();g.clip();\n    g.fillStyle='#161316';g.beginPath();g.arc(-6,-4,14,0,Math.PI*2);g.fill();\n    g.fillStyle='#4e5d84';g.beginPath();g.arc(16,-10,16,0,Math.PI*2);g.fill();\n    g.fillStyle='#b33d36';g.beginPath();g.arc(8,16,17,0,Math.PI*2);g.fill();\n    g.restore();\n  }else{\n    g.fillStyle='#c42828';g.beginPath();g.arc(160,120,16,0,Math.PI*2);g.fill();\n    g.fillStyle='#e04848';g.beginPath();g.arc(157,117,7,0,Math.PI*2);g.fill();\n  }\n  return c;\n}\nfunction loadSample(kind){\n  stopCam();IMG=makeSampleCanvas(kind);panX=0;panY=0;\n  document.getElementById('zm').value=kind===1?'1.7':'2.0';\n  document.getElementById('dm').value=kind===0?'35':kind===1?'95':'30';\n  document.getElementById('evo').value=kind===1?'2':'0';\n  document.getElementById('bleed').checked=false;\n  document.getElementById('loc').value=kind===0?'Left forearm':kind===1?'Upper back':'Chest';\n  syncPrint();reanalyze();\n}\nfunction loadFile(f){\n  if(!f)return;stopCam();const im=new Image();im.onload=()=>{IMG=im;panX=0;panY=0;reanalyze()};im.src=URL.createObjectURL(f);\n}\nasync function toggleCam(){\n  if(CAM_STREAM){stopCam();return}\n  try{\n    CAM_STREAM=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}}});\n    const v=document.getElementById('cam-vid');v.srcObject=CAM_STREAM;v.hidden=false;srcCv.hidden=true;\n    document.getElementById('snap-btn').hidden=false;document.getElementById('cam-btn').textContent='Close Camera';\n  }catch(e){alert('Camera unavailable ('+e.message+'). Use Photo / Phone Cam upload instead.')}\n}\nfunction stopCam(){\n  if(CAM_STREAM){CAM_STREAM.getTracks().forEach(t=>t.stop());CAM_STREAM=null}\n  const v=document.getElementById('cam-vid');v.hidden=true;srcCv.hidden=false;\n  document.getElementById('snap-btn').hidden=true;document.getElementById('cam-btn').textContent='Open Camera';\n}\nfunction snapCam(){\n  const v=document.getElementById('cam-vid');if(!v.videoWidth)return;\n  const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;c.getContext('2d').drawImage(v,0,0);\n  IMG=c;panX=0;panY=0;stopCam();reanalyze();\n}\nsrcCv.addEventListener('pointerdown',e=>{draggingImg=true;dx0=e.clientX;dy0=e.clientY;srcCv.setPointerCapture?.(e.pointerId)});\nsrcCv.addEventListener('pointermove',e=>{if(!draggingImg)return;panX+=e.clientX-dx0;panY+=e.clientY-dy0;dx0=e.clientX;dy0=e.clientY;reanalyze()});\nsrcCv.addEventListener('pointerup',()=>{draggingImg=false});\n"
+
+const DERMA_HTML_3: [u8] = "function reanalyze(){\n  if(!IMG||!WASM)return;\n  const zm=parseFloat(document.getElementById('zm').value)||2.0;\n  const dm=parseInt(document.getElementById('dm').value,10)||40;\n  const evo=parseInt(document.getElementById('evo').value,10)||0;\n  const bleed=document.getElementById('bleed').checked?1:0;\n  document.getElementById('zm-v').textContent=zm.toFixed(1)+'×';\n  document.getElementById('dm-v').textContent=(dm/10).toFixed(1)+' mm';\n  const iw=IMG.naturalWidth||IMG.width,ih=IMG.naturalHeight||IMG.height;\n  const fit=Math.max(320/iw,240/ih)*zm;\n  const dw=iw*fit,dh=ih*fit,ox=(320-dw)/2+panX,oy=(240-dh)/2+panY;\n  sctx.fillStyle='#0a0e16';sctx.fillRect(0,0,320,240);sctx.drawImage(IMG,ox,oy,dw,dh);\n  cctx.drawImage(srcCv,96,56,128,128,0,0,64,64);\n  const rgba=cctx.getImageData(0,0,64,64).data;\n  const rgbMem=new Uint8Array(WASM.memory.buffer,BSS,12288);\n  for(let i=0;i<4096;i++){rgbMem[i*3]=rgba[i*4];rgbMem[i*3+1]=rgba[i*4+1];rgbMem[i*3+2]=rgba[i*4+2]}\n  const total=WASM.main(dm,evo,bleed);\n  const maskMem=new Uint8Array(WASM.memory.buffer,BSS+12288,4096);\n  const stat=new Uint32Array(WASM.memory.buffer,BSS+16384,16);\n  const bins=new Uint32Array(WASM.memory.buffer,BSS+16448,8);\n  const outImg=mctx.createImageData(64,64);\n  for(let i=0;i<4096;i++){\n    const m=maskMem[i],r=rgba[i*4],g=rgba[i*4+1],b=rgba[i*4+2];\n    if(m===2){outImg.data[i*4]=244;outImg.data[i*4+1]=63;outImg.data[i*4+2]=215;outImg.data[i*4+3]=255}\n    else if(m===1){outImg.data[i*4]=Math.min(255,r*0.75+20);outImg.data[i*4+1]=Math.min(255,g*0.75+95);outImg.data[i*4+2]=Math.min(255,b*0.75+75);outImg.data[i*4+3]=255}\n    else{outImg.data[i*4]=r*0.55;outImg.data[i*4+1]=g*0.55;outImg.data[i*4+2]=b*0.55;outImg.data[i*4+3]=255}\n  }\n  mctx.putImageData(outImg,0,0);\n  const area=stat[0],perim=stat[1],A=stat[6],B=stat[7],C=stat[8],D=stat[9],E=stat[10],risk=stat[12],nCols=stat[14];\n  LAST={diam_mm10:dm,a:A,b:B,c:C,d:D,e:E,total,risk,evo,bleed,cols:nCols,area,perim};\n  document.getElementById('seg-info').textContent=area+' px · '+nCols+' pigment'+(nCols===1?'':'s');\n  const tb=document.getElementById('tri-box');tb.className='triage r'+risk;\n  const titles=['Low ABCDE Signal — Routine Monitoring','Moderate ABCDE Features — Schedule Dermatologist Check','Elevated Warning Features — Prompt Clinical Evaluation'];\n  const descs=[\n    'Segmented mark appears symmetric with uniform pigment and no reported red flags. Re-check in 3 months or sooner if it changes.',\n    'One or more ABCDE indicators (asymmetry, border, color variation, size ≥6mm, or change) are elevated. Bring this summary to a routine dermatology exam.',\n    bleed?'Bleeding/oozing/non-healing symptom detected. Please have a doctor examine this spot promptly.':'Multiple ABCDE criteria are strongly elevated. Book a prompt in-person dermoscopy evaluation with a dermatologist.'\n  ];\n  document.getElementById('tri-h').textContent=titles[risk]+' ('+total+'/100)';\n  document.getElementById('tri-p').textContent=descs[risk];\n  const items=[['A · Asymmetry',A],['B · Border',B],['C · Color',C],['D · Diameter ('+(dm/10).toFixed(1)+'mm)',D],['E · Evolution',E]];\n  document.getElementById('bars').innerHTML=items.map(([k,v])=>`<div class=\"bar-row\"><span>${k}</span><div class=\"bar-t\"><div class=\"bar-f\" style=\"width:${v}%;background:${v>=65?'#ef4444':v>=35?'#f59e0b':'#22c55e'}\"></div></div><b>${v}</b></div>`).join('');\n  const sw=[];for(let i=0;i<6;i++)if(bins[i]>=Math.max(3,area/25))sw.push(`<span class=\"sw\"><i style=\"background:${PIGMENTS[i].c}\"></i>${PIGMENTS[i].n} (${Math.round(bins[i]*100/Math.max(1,area))}%)</span>`);\n  document.getElementById('swatches').innerHTML=sw.join('')||'<span style=\"font-size:11px;color:var(--mut)\">No distinct mark segmented — center the spot inside the dashed circle &amp; zoom in.</span>';\n  const redDom=area>12&&bins[4]>area*0.6;\n  const pattern=area<15?'No dark or vascular lesion clearly separated from surrounding skin. Try better lighting or zoom closer.':redDom?'<b>Visual Pattern (for doctor discussion):</b> Predominantly red/vascular signature (common differentials doctors consider include benign cherry angioma, irritated papule, or vascular lesion).':risk===0?'<b>Visual Pattern (for doctor discussion):</b> Regular border &amp; uniform single-tone pigment (often seen in benign common nevi / freckles, though only dermoscopy can confirm).':risk===1?'<b>Visual Pattern (for doctor discussion):</b> Mild-to-moderate ABCDE asymmetry/variation (doctors evaluate atypical/dysplastic nevus, seborrheic keratosis, or early pigmented change via dermoscopy).':'<b>Visual Pattern (for doctor discussion):</b> Multi-color variegation, irregular contour, or red-flag symptom meeting ABCDE referral criteria — ask a dermatologist for polarized dermoscopy.';\n  document.getElementById('diff-box').innerHTML=pattern;\n}\nconst H=s=>String(s??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));\nasync function loadHistory(){\n  try{\n    const r=await fetch('/api/derma/reports');const d=await r.json();const list=d.reports||[];\n    const rk=['Routine','Derm Check','Prompt Eval'],rc=['ok','warn','err'];\n    document.getElementById('hist-list').innerHTML=list.map(x=>`<div class=\"hist-row\"><div><b>${H(x.location)}</b> <span style=\"color:var(--mut)\">· ${(Number(x.diam_mm10)/10).toFixed(1)}mm · A:${Number(x.a)} B:${Number(x.b)} C:${Number(x.c)} D:${Number(x.d)} E:${Number(x.e)}</span><div style=\"font-size:11px;color:var(--mut)\">${H(x.notes||'')}</div></div><span class=\"pill ${rc[x.risk]||'ok'}\">${rk[x.risk]||'Routine'} (${Number(x.total)})</span></div>`).join('')||'<div style=\"color:var(--mut)\">No saved scans yet.</div>';\n  }catch{}\n}\nasync function saveReport(){\n  if(!LAST)return;\n  const body=Object.assign({},LAST,{location:document.getElementById('loc').value||'Unspecified',notes:document.getElementById('notes').value||''});\n  const h={'Content-Type':'application/json'};const utk=localStorage.getItem('vp_utk');if(utk)h['x-user-token']=utk;\n  const r=await fetch('/api/derma/reports',{method:'POST',headers:h,body:JSON.stringify(body)});\n  if(r.ok){document.getElementById('notes').value='';loadHistory()}\n}\nconst DMOD={ClinicalSafetyFloor:'modifier ClinicalSafetyFloor(score: u32, evo: u32, bleed: u32) -> u32 =\\n    let r: u32 = proceed(score, evo, bleed)\\n    if bleed == 1 { 2 }\\n    else if score >= 60 and r == 0 { 1 }\\n    else if r > 2 { 2 } else { r }\\nfn triage(score: u32 in 0..100, evo: u32 in 0..2, bleed: u32 in 0..1) with ClinicalSafetyFloor -> u32 ensures result <= 2 =\\n    if bleed == 1 or score >= 65 { 2 } else if score >= 34 { 1 } else { 0 }',AsymmetryScanner:'fn asym_pct(diff: u32 in 0..8192, area: u32 in 12..4096) -> u32 ensures result <= 100 =\\n    let v: u32 = (diff * 190) / (area * 2)\\n    if v > 100 { 100 } else { v }',BorderCompactness:'fn border_score(perim: u32 in 0..500, area: u32 in 12..4096) -> u32 ensures result <= 100 =\\n    let c: u32 = (perim * perim * 10) / area\\n    if c <= 115 { 6 } else if ((c - 115) * 100) / 170 > 100 { 100 } else { ((c - 115) * 100) / 170 }',ColorVariegation:'fn color_score(n_cols: u32 in 0..6, has_veil: u32 in 0..1) -> u32 ensures result <= 100 =\\n    let raw: u32 = if n_cols <= 1 { 10 + has_veil * 22 } else { (n_cols - 1) * 24 + has_veil * 22 }\\n    if raw > 100 { 100 } else { raw }',DiameterFlag:'fn diam_score(mm10: u32 in 0..300) -> u32 ensures result <= 100 =\\n    if mm10 <= 20 { 5 } else if mm10 < 60 { 5 + ((mm10 - 20) * 45) / 40 } else { 100 }',DermaReportVault:'fn derma_ok(score: u32 in 0..100, risk: u32 in 0..2) -> u32 ensures result <= 1 =\\n    if score >= 60 and risk == 0 { 0 } else { 1 }'};\nfunction takeDerma(name){window.parent.postMessage({type:'velvet-take',piece:{label:name,from:'DermaVelvet: Skin-Mark ABCDE',slug:'derma-velvet',mod:'with '+name,vlv:DMOD[name]||DMOD.ClinicalSafetyFloor,html:'<div class=\"vx-piece\"><b>DermaVelvet · '+name+'</b><iframe src=\"/app/derma-velvet/\" style=\"width:100%;height:340px;border:0;border-radius:10px\"></iframe></div>'}},'*')}\nlet rx=15,ry=-20,drag3=false,sx=0,sy=0,srx=15,sry=-20;const world=document.getElementById('world');\nworld.addEventListener('pointerdown',e=>{if(!XR||e.target.closest('.mcard'))return;drag3=true;sx=e.clientX;sy=e.clientY;srx=rx;sry=ry;world.classList.add('drag');world.setPointerCapture?.(e.pointerId)});\nworld.addEventListener('pointermove',e=>{if(!drag3)return;ry=Math.max(-60,Math.min(60,sry+(e.clientX-sx)*0.35));rx=Math.max(-36,Math.min(44,srx-(e.clientY-sy)*0.35));world.style.setProperty('--rx',rx.toFixed(1)+'deg');world.style.setProperty('--ry',ry.toFixed(1)+'deg')});\nworld.addEventListener('pointerup',()=>{drag3=false;world.classList.remove('drag')});\nwindow.__VELVET_FPS_XRAY=on=>{XR=!!on;world.classList.toggle('xr',XR);if(XR){rx=15;ry=-20;world.style.setProperty('--rx','15deg');world.style.setProperty('--ry','-20deg')}};\n</script></body></html>"
+
+fn derma_write_html(kind: u32) cap(io) -> u32 =
+    let ln: u32 =
+        if kind == 0 { DERMA_HTML_0.len }
+        else if kind == 1 { DERMA_HTML_1.len }
+        else if kind == 2 { DERMA_HTML_2.len }
+        else { DERMA_HTML_3.len }
+    let i: u32 = 0
+    loop {
+        if i >= ln { break }
+        let b: u8 =
+            if kind == 0 { DERMA_HTML_0[i] }
+            else if kind == 1 { DERMA_HTML_1[i] }
+            else if kind == 2 { DERMA_HTML_2[i] }
+            else { DERMA_HTML_3[i] }
+        let _w: u32 = r_byte(b); i = i + 1
+    }
+    ln
+
+// ---------------------------------------------------------------------------
+// 5. Composable Backend HTTP Modifier: `modifier DermaReportVault`
+// ---------------------------------------------------------------------------
+
+fn derma_try_handle(cfd: i64) cap(io) -> u32 =
+    let m: u32 = req_meta[0]
+    let is_get: u32 = if m == 1 or m == 7 { 1 } else { 0 }
+    if is_get == 1 and dr_path_is(0) == 1 {
+        // GET/HEAD /app/derma-velvet -> live Camera + Wasm ABCDE Skin-Mark Companion
+        let _r0: u32 = r_reset()
+        let _h0: u32 = derma_write_html(0)
+        let _h1: u32 = derma_write_html(1)
+        let _h2: u32 = derma_write_html(2)
+        let _h3: u32 = derma_write_html(3)
+        let _sr: u32 = send_html_resp(cfd, 200, r_len())
+        1
+    } else if is_get == 1 and dr_path_is(1) == 1 {
+        // GET /app/derma-velvet/abcde.wasm -> LIVE velvetc 3 compiled pixel-vision Wasm!
+        if derma_wasm_len[0] == 0 {
+            let l0: u32 = DERMA_WASM_SRC_0.len
+            let l1: u32 = DERMA_WASM_SRC_1.len
+            for i in 0..l0 max 8192 { pv_src[i] = DERMA_WASM_SRC_0[i] }
+            for i in 0..l1 max 8192 { pv_src[l0 + i] = DERMA_WASM_SRC_1[i] }
+            let wl: u32 = run_live_velvetc_wasm(l0 + l1)
+            if pv_meta[2] == 1 and wl > 0 and wl <= 16384 {
+                derma_wasm_cache.copy_from(0, resp_buf, 0, wl)
+                derma_wasm_len[0] = wl
+            }
+        }
+        if derma_wasm_len[0] > 0 {
+            let wl: u32 = derma_wasm_len[0]
+            resp_buf.copy_from(0, derma_wasm_cache, 0, wl)
+            let _sw: u32 = send_wasm_resp(cfd, 200, wl)
+        } else {
+            let _e: u32 = send_err_json(cfd, 500, 2, 24)
+        }
+        1
+    } else if m == 1 and dr_path_is(3) == 1 {
+        // GET /api/xray/derma-velvet
+        let _r0: u32 = r_reset()
+        for i in 0..DR_XRAY_JSON.len max 4096 { let _w: u32 = r_byte(DR_XRAY_JSON[i]) }
+        let _sr: u32 = send_json_resp(cfd, 200, r_len())
+        1
+    } else if m == 1 and dr_path_is(2) == 1 {
+        // GET /api/derma/reports -> the viewer's own longitudinal scan history (newest first).
+        // Reports are private health data: guests and other users only see the two seeded samples.
+        let viewer: u32 = resolve_social_uid(sys_clock_gettime_real_sec())
+        let _r0: u32 = r_reset()
+        let _p0: u32 = r_byte(123); let _q0: u32 = r_byte(34)
+        let _r1: u32 = r_byte(114); let _r2: u32 = r_byte(101); let _r3: u32 = r_byte(112); let _r4: u32 = r_byte(111); let _r5: u32 = r_byte(114); let _r6: u32 = r_byte(116); let _r7: u32 = r_byte(115)
+        let _q1: u32 = r_byte(34); let _c0: u32 = r_byte(58); let _a0: u32 = r_byte(91)
+        let emitted: u32 = 0
+        let cur_id: u32 = db_seq[15] + 1
+        loop {
+            if cur_id == 0 or emitted >= 25 { break }
+            cur_id = cur_id - 1
+            let i: u32 = 0
+            loop {
+                if i >= 64 { break }
+                if dr_used[i] == 1 and dr_id[i] == cur_id {
+                    if derma_report_visible(i, viewer) == 1 {
+                        if emitted > 0 { let _cm: u32 = r_byte(44) }
+                        let _ro: u32 = r_derma_obj(i)
+                        emitted = emitted + 1
+                    }
+                    break
+                }
+                i = i + 1
+            }
+        }
+        let _a1: u32 = r_byte(93); let _o1: u32 = r_byte(125)
+        let _sr: u32 = send_json_resp(cfd, 200, r_len())
+        1
+    } else if m == 2 and dr_path_is(2) == 1 {
+        // POST /api/derma/reports -> requires sign-in + Wall-1 ClinicalSafetyFloor + WAL rt=30!
+        let now_sec: i64 = sys_clock_gettime_real_sec()
+        let uid: u32 = resolve_social_uid(now_sec)
+        if social_can_write(if uid <= 10000 { uid } else { 0 }) == 0 {
+            let _e: u32 = send_err_json(cfd, 401, 4, 8)
+            return 1
+        }
+        let s: u32 = 9999; let i: u32 = 0
+        loop { if i >= 64 { break }; if dr_used[i] == 0 { s = i; break }; i = i + 1 }
+        if s >= 64 {
+            // Table full: recycle the author's own oldest report (never another user's record).
+            let best_id: u32 = 0xFFFFFFFF
+            i = 0
+            loop {
+                if i >= 64 { break }
+                if dr_used[i] == 1 and dr_uid[i] == uid and dr_id[i] < best_id { s = i; best_id = dr_id[i] }
+                i = i + 1
+            }
+        }
+        if s >= 64 {
+            let _e: u32 = send_err_json(cfd, 400, 2, 24)
+            return 1
+        }
+        let ll: u32 = 0; let nl: u32 = 0
+        if dr_body_find(0) == 1 and jp_res[3] == 1 { ll = json_unescape_to(0, jp_res[1], jp_res[2], 0, 63) }
+        if dr_body_find(1) == 1 and jp_res[3] == 1 { nl = json_unescape_to(0, jp_res[1], jp_res[2], 1, 240) }
+        let diam: u32 = if dr_body_find(2) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 40 }
+        let a: u32 = derma_clamp100(if dr_body_find(3) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 })
+        let b: u32 = derma_clamp100(if dr_body_find(4) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 })
+        let c: u32 = derma_clamp100(if dr_body_find(5) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 })
+        let d: u32 = derma_clamp100(if dr_body_find(6) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 })
+        let e: u32 = derma_clamp100(if dr_body_find(7) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 })
+        let tot: u32 = derma_clamp100(if dr_body_find(8) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 })
+        let evo_raw: u32 = if dr_body_find(10) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 }
+        let bleed_raw: u32 = if dr_body_find(11) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 }
+        let cols_raw: u32 = if dr_body_find(12) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 1 }
+        let evo_c: u32 = if evo_raw <= 2 { evo_raw } else { 2 }
+        let bleed_c: u32 = if bleed_raw >= 1 { 1 } else { 0 }
+        // Server-side Wall-1 ClinicalSafetyFloor re-computes authoritative risk level!
+        let risk: u32 = derma_triage_level(tot, evo_c, bleed_c)
+
+        let id: u32 = db_seq[15] + 1; db_seq[15] = id
+        dr_used[s] = 1; dr_id[s] = id; dr_uid[s] = uid; dr_diam[s] = if diam <= 300 { diam } else { 300 }; dr_created[s] = now_sec
+        dr_a[s] = u8(a); dr_b[s] = u8(b); dr_c[s] = u8(c); dr_d[s] = u8(d); dr_e[s] = u8(e)
+        dr_total[s] = u8(tot); dr_risk[s] = u8(risk); dr_evo[s] = u8(evo_c); dr_bleed[s] = u8(bleed_c)
+        dr_cols[s] = u8(if cols_raw <= 6 { cols_raw } else { 6 })
+        if ll > 0 { dr_loc.copy_from(s * 64, tmp_a, 0, ll); dr_loc_len[s] = u8(ll) }
+        else { dr_loc[s * 64] = 83; dr_loc[s * 64 + 1] = 107; dr_loc[s * 64 + 2] = 105; dr_loc[s * 64 + 3] = 110; dr_loc_len[s] = 4 }
+        if nl > 0 { dr_notes.copy_from(s * 256, tmp_b, 0, nl) }
+        dr_notes_len[s] = u8(nl)
+        let _wd: u32 = wal_write_derma(s)
+        let _r0: u32 = r_reset(); let _ro: u32 = r_derma_obj(s)
+        let _sr: u32 = send_json_resp(cfd, 201, r_len())
+        1
+    } else {
+        0
+    }
+
+modifier DermaReportVault(cfd: i64) cap(io) -> u32 =
+    if derma_try_handle(cfd) != 0 { return 1 }
+    proceed(cfd)

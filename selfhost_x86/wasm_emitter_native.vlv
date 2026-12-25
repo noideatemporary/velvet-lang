@@ -1,0 +1,165 @@
+// ===========================================================================
+// Self-Hosted Native x86_64 WebAssembly 1.0 Binary Compiler
+// (`wasm_emitter_native.vlv`) — written in Velvet (.vlv)
+// ===========================================================================
+// Zero Python at emit time, zero C, zero libc, zero dynamic linker.
+//
+// Binary stdin protocol (`in_buf[0..256]`):
+//   byte 0                : n_ops (0..32)
+//   bytes 1 .. 1+n_ops    : ops[0..n_ops-1]
+//                           (32=local.get, 65=i32.const, 106=add, 107=sub,
+//                            108=mul, 115=xor, 119=rotl, 105=popcnt, 103=clz)
+//   bytes 1+n_ops .. end  : imms[0..n_ops-1]
+//
+// Binary stdout output (`out_buf[0..256]`):
+//   Complete runnable WebAssembly 1.0 module exporting:
+//     (func (export "main") (param i32 i32) (result i32) ...)
+
+include "std/linux.vlv"
+
+state in_buf:   [u8; 256]
+state code_buf: [u8; 128]
+state out_buf:  [u8; 256]
+
+// ---------------------------------------------------------------------------
+// 1. Pass 1: Postfix IR -> Wasm 1.0 Instruction Bytecode Emitter
+// ---------------------------------------------------------------------------
+
+fn emit_wasm_code(n_ops: u32 in 0..=32) -> u32
+    ensures result <= 120
+=
+    for i in 0..n_ops max 32 with (cpos: u32.wrap = 0) {
+        let opc: u8 = in_buf[1 + i]
+        let imm: u8 = in_buf[1 + n_ops + i]
+        if cpos <= 118 {
+            code_buf[cpos] = opc
+            if opc == 32 or opc == 65 {
+                code_buf[cpos + 1] = imm
+                cpos = cpos + 2
+            } else {
+                cpos = cpos + 1
+            }
+        }
+    }
+    if cpos <= 120 { cpos } else { 120 }
+
+// ---------------------------------------------------------------------------
+// 2. Pass 2: Wasm 1.0 Module Binary Packer (`out_buf[0..157]`)
+// ---------------------------------------------------------------------------
+
+fn wasm_write_hdr() -> u32
+    ensures result == 36
+=
+    // \0asm + version 1
+    out_buf[0] = 0x00
+    out_buf[1] = 0x61
+    out_buf[2] = 0x73
+    out_buf[3] = 0x6D
+    out_buf[4] = 0x01
+    out_buf[5] = 0x00
+    out_buf[6] = 0x00
+    out_buf[7] = 0x00
+    // Type section: 1 type (i32, i32) -> i32
+    out_buf[8] = 0x01
+    out_buf[9] = 0x07
+    out_buf[10] = 0x01
+    out_buf[11] = 0x60
+    out_buf[12] = 0x02
+    out_buf[13] = 0x7F
+    out_buf[14] = 0x7F
+    out_buf[15] = 0x01
+    out_buf[16] = 0x7F
+    // Function section: func 0 -> type 0
+    out_buf[17] = 0x03
+    out_buf[18] = 0x02
+    out_buf[19] = 0x01
+    out_buf[20] = 0x00
+    // Export section: export "main" -> func 0
+    out_buf[21] = 0x07
+    out_buf[22] = 0x08
+    out_buf[23] = 0x01
+    out_buf[24] = 0x04
+    out_buf[25] = 0x6D
+    out_buf[26] = 0x61
+    out_buf[27] = 0x69
+    out_buf[28] = 0x6E
+    out_buf[29] = 0x00
+    out_buf[30] = 0x00
+    // Code section header: 1 body, 0 locals
+    out_buf[31] = 0x0A
+    out_buf[32] = 0x04
+    out_buf[33] = 0x01
+    out_buf[34] = 0x02
+    out_buf[35] = 0x00
+    36
+
+fn pack_wasm_module(code_len: u32 in 0..=120) -> u32
+    ensures result == code_len + 37 and result >= 37 and result <= 157
+=
+    let total: u32 = code_len + 37
+    out_buf.copy_from(36, code_buf, 0, code_len)
+    out_buf[36 + code_len] = 0x0B
+    out_buf[32] = u8(code_len + 4)
+    out_buf[34] = u8(code_len + 2)
+    total
+
+// ---------------------------------------------------------------------------
+// 3. Laws: CONDITIONAL on unchecked `ensures` (read before trusting)
+// ---------------------------------------------------------------------------
+// `velvetc --check --allow-cap` reports every law below as proved, but only RELATIVE to the
+// callees' `ensures`. Every function above writes `state` arrays; Wall 1 cannot lower state
+// stores, so under `--allow-cap` the frontend emits NO obligation for those `ensures` and still
+// uses them as call summaries here (`velvetc --axioms` receipt: `proved_defs: 0`). A false
+// `ensures` therefore yields a "proved" law (repro: a fn with `ensures result == 99` that stores
+// to state and returns 3 -> `law put(n) == 99` proved, binary returns 3). What IS checked:
+// each law is arithmetically consistent with the callee contracts (a mutated law is disproved).
+// State/array stores are neither proved nor runtime-checked; every store index in this file is
+// kept in range by an explicit guard. The evidence that the contracts hold is the runtime
+// suite `test_selfhost_x86.py`.
+
+law wasm_code_overflow(n_ops: u32 in 0..=32):
+    not (emit_wasm_code(n_ops) > 120)
+
+law wasm_module_overflow(code_len: u32 in 0..=120):
+    not (pack_wasm_module(code_len) > 157)
+
+law wasm_module_size_exact(code_len: u32 in 0..=120):
+    pack_wasm_module(code_len) == code_len + 37
+
+// ---------------------------------------------------------------------------
+// 4. Capability-Gated Standalone Native Wasm Compiler CLI (`cap(io)`: needs `velvetc --allow-cap`)
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    let rlen: u32 = 0
+    loop {
+        if rlen >= 256 {
+            break
+        }
+        let rem: u32 = 256 - rlen
+        let nread: i64 = sys_read_buf(0, in_buf, rlen, rem)
+        if nread <= 0 {
+            break
+        }
+        let n_u32: u32 = if nread > i64(rem) { rem } else { u32(nread) }
+        rlen = rlen + n_u32
+    }
+    let raw_n: u32 = if rlen >= 1 { u32(in_buf[0]) } else { 0 }
+    let n_ops: u32 = if raw_n > 32 { 32 } else { raw_n }
+    let clen: u32 = emit_wasm_code(n_ops)
+    let _hdr: u32 = wasm_write_hdr()
+    let wlen: u32 = pack_wasm_module(clen)
+    let woff: u32 = 0
+    loop {
+        if woff >= wlen {
+            break
+        }
+        let wrem: u32 = wlen - woff
+        let nw: i64 = sys_write_buf(1, out_buf, woff, wrem)
+        if nw <= 0 {
+            break
+        }
+        let nw_u32: u32 = if nw > i64(wrem) { wrem } else { u32(nw) }
+        woff = woff + nw_u32
+    }
+    0

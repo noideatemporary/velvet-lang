@@ -1,0 +1,80 @@
+// Self-Hosted Velvet Compiler Helper #1: LEB128 Codec (leb128.vlv)
+// Stage 16 syntax. Unsigned 5-byte LEB128 codec for u32.
+//
+// What the prover discharges (Wall 1, pure scalar kernels):
+//   - `leb128_len`  : encoded length is always 1..5 bytes, for all 2^32 inputs
+//   - `leb128_byte` : every encoded byte is <= 255
+// What it does NOT discharge: the bit-level roundtrip decode(encode(x)) == x. The current prover
+// returns `unknown` even for `leb128_byte(x, 0) == x` on x in 0..127 (no bit-vector reasoning over
+// `&`/`>>`), so the roundtrip is covered by the runtime sweep in `selfhost_pipeline.vlv` instead.
+//
+// Slice wrappers: Wall 1 cannot model slice stores, and the compiler neither proves nor
+// runtime-checks slice store bounds, so every store below is explicitly guarded by `.len`.
+
+// Decode-failure sentinel (2^32: outside the u32 value range). A function, because scalar `const`
+// literals wider than 32 bits are currently rejected by the frontend.
+fn leb128_bad() -> u64 =
+    u64(1) << 32
+
+// Byte `i` (0..4) of the 5-byte LEB128 encoding of `val` (continuation bit set iff more follow).
+// Kept in u32 (with a 0..255 contract) because Wall 1 cannot lower u32 -> u8 narrowing casts.
+fn leb128_byte(val: u32, i: u32 in 0..4) -> u32
+    ensures result <= 255
+=
+    let rem: u32 = val >> (i * 7)
+    let hi: u32 = if (rem >> 7) != 0 { 128 } else { 0 }
+    (rem & 127) | hi
+
+// Minimal encoded length of `val` in bytes.
+fn leb128_len(val: u32) -> u32
+    ensures 1 <= result and result <= 5
+=
+    1 + u32((val >> 7) != 0) + u32((val >> 14) != 0) + u32((val >> 21) != 0) + u32((val >> 28) != 0)
+
+// Decode the first `n` bytes; payload bits beyond bit 31 (only possible in byte 4) are dropped.
+fn leb128_decode5(b0: u32 in 0..255, b1: u32 in 0..255, b2: u32 in 0..255, b3: u32 in 0..255, b4: u32 in 0..255, n: u32 in 1..5) -> u32 =
+    let p0: u32 = b0 & 127
+    let p1: u32 = if n >= 2 { (b1 & 127) << 7 } else { 0 }
+    let p2: u32 = if n >= 3 { (b2 & 127) << 14 } else { 0 }
+    let p3: u32 = if n >= 4 { (b3 & 127) << 21 } else { 0 }
+    let p4: u32 = if n >= 5 { (b4 & 15) << 28 } else { 0 }
+    p0 | p1 | p2 | p3 | p4
+
+// Writes the minimal encoding of `val` into out[0..len) and returns len (1..5).
+// Returns 0 (nothing written) if `out` is shorter than the encoding.
+fn leb128_encode_u32(val: u32, out: slice[u8]) cap(io) -> u32 =
+    let n: u32 = leb128_len(val)
+    if out.len < u64(n) { return 0 }
+    for i in 0..5 max 5 {
+        if i < n and u64(i) < out.len {
+            out[i] = u8(leb128_byte(val, i))
+        }
+    }
+    n
+
+// 1 iff buf bytes b0..b{n-1} are a canonical n-byte encoding: continuation bit set on every byte
+// but the last, clear on the last, the 5th byte carries no payload beyond bit 31, and the final
+// byte of a multi-byte encoding is non-zero (no redundant trailing zero groups).
+fn leb128_canonical5(b0: u32 in 0..255, b1: u32 in 0..255, b2: u32 in 0..255, b3: u32 in 0..255, b4: u32 in 0..255, n: u32 in 1..5) -> u32
+    ensures result <= 1
+=
+    let c0: u32 = if n > 1 { b0 >> 7 } else { 1 - (b0 >> 7) }
+    let c1: u32 = if n > 2 { b1 >> 7 } else if n == 2 { if b1 >= 1 and b1 <= 127 { 1 } else { 0 } } else { 1 }
+    let c2: u32 = if n > 3 { b2 >> 7 } else if n == 3 { if b2 >= 1 and b2 <= 127 { 1 } else { 0 } } else { 1 }
+    let c3: u32 = if n > 4 { b3 >> 7 } else if n == 4 { if b3 >= 1 and b3 <= 127 { 1 } else { 0 } } else { 1 }
+    let c4: u32 = if n == 5 { if b4 >= 1 and b4 <= 15 { 1 } else { 0 } } else { 1 }
+    c0 & c1 & c2 & c3 & c4
+
+// Decodes the canonical n-byte (1..5) encoding at buf[0..n).
+// Returns the value (< 2^32), or leb128_bad() if `buf` is too short or the bytes are not canonical.
+fn leb128_decode_u32(buf: slice[u8], n: u32 in 1..5) -> u64 =
+    if buf.len < u64(n) { leb128_bad() }
+    else {
+        let b0: u32 = u32(buf[0])
+        let b1: u32 = if n >= 2 { u32(buf[1]) } else { 0 }
+        let b2: u32 = if n >= 3 { u32(buf[2]) } else { 0 }
+        let b3: u32 = if n >= 4 { u32(buf[3]) } else { 0 }
+        let b4: u32 = if n >= 5 { u32(buf[4]) } else { 0 }
+        if leb128_canonical5(b0, b1, b2, b3, b4, n) == 0 { leb128_bad() }
+        else { u64(leb128_decode5(b0, b1, b2, b3, b4, n)) }
+    }

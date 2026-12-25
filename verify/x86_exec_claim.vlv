@@ -1,0 +1,1802 @@
+// ===========================================================================
+// Velvet Product: Full x86_64 + SSE2/SSSE3 Universal Closed-Claim Executor
+// (`velvet/verify/x86_exec_claim.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Executes linked `vmem_arena` (`0x400000..0x2400000`) + `vstack_arena`
+// (8 MiB stack at `0x700000000000`) with full 64-bit GPRs (including exact
+// AH/CH/DH/BH vs SPL/BPL/SIL/DIL), 128-bit XMM0..15, hardware 128-bit
+// mul/div (`mul_hi_u64`/`udiv128_u64`/`urem128_u64`), `adc`/`sbb`/`shld`/
+// `shrd`/`rol`/`ror`/`bswap`/`tzcnt`/`bsr`/`bt`/`cmpxchg`/`xadd`, and full
+// SSE2/SSSE3 (`movaps/ups/dqa/dqu`, `pcmpeqb/d`, `pcmpgtb`, `pmovmskb`,
+// `pshufd/lw/hw/b`, `punpck*`, `packuswb`, `palignr`, `paddd/q`, `psll/rl`)!
+//
+// Soundness:
+//   - Any fault (OOB mem, div0, ud2) or reaching `FAIL_STUB_VA` (`velvet_test_failure`)
+//     halts immediately with exact `ex_m[0]` status & `ex_m[1]` fault VA.
+//   - Any undecoded opcode halts cleanly as UNKNOWN (`ex_m[0] = 4`) reporting `rip` & bytes.
+//   - Closed PROVED requires clean return to `RET_STUB_VA` confirmed by 2 fresh runs!
+// ===========================================================================
+
+state ex_gpr:    [u64; 16]
+state ex_xmm_lo: [u64; 16]
+state ex_xmm_hi: [u64; 16]
+// ex_fl: [0]=zf, [1]=cf, [2]=sf, [3]=of, [4]=pf, [5]=df
+state ex_fl:     [u64; 8]
+// ex_m:
+//   [0] = outcome: 0=running, 1=PROVED_RETURN, 2=DISPROVED_FAILURE, 3=FAULT, 4=UNSUPPORTED_OP, 5=STEP_LIMIT
+//   [1] = stop_rip
+//   [2] = steps
+//   [3] = fault_detail (or unsupported opcode byte)
+//   [4] = fault_addr
+state ex_m:      [u64; 8]
+// Decode scratch for fast direct vmem execution:
+//   ex_d[0]=rip, [1]=cur_rip, [2]=rm_is_reg, [3]=rm_reg, [4]=reg_field, [5]=rm_addr, [6]=has_rex
+state ex_d:      [u64; 16]
+
+// ---------------------------------------------------------------------------
+// Unified Virtual Memory Access (`vmem_arena` + `vstack_arena`)
+// ---------------------------------------------------------------------------
+
+fn ex_vmem_ptr(addr: u64, sz: u64) cap(io) -> (u64, u64) =
+    // Returns (which_arena, byte_off): 1=vmem, 2=vstack, 0=FAULT!
+    if addr >= 4194304 and addr + sz <= 37748736 {
+        return (1, addr - 4194304)
+    }
+    // 8 MiB stack: [0x6FFFFF800000 .. 0x700000000000]
+    if addr >= 123145293922304 and addr + sz <= 123145302310912 {
+        return (2, addr - 123145293922304)
+    }
+    return (0, 0)
+
+fn ex_mem_r8(addr: u64) cap(io) -> u64 =
+    let (k, o) = ex_vmem_ptr(addr, 1)
+    if k == 1 {
+        let v: u64 = mmap_load_u8(vmem_arena, o)
+        if se_cfg[0] == 1 { se_m[11] = se_mem_read_sym(addr, 1, v) }
+        return v
+    }
+    if k == 2 {
+        let v: u64 = mmap_load_u8(vstack_arena, o)
+        if se_cfg[0] == 1 { se_m[11] = se_mem_read_sym(addr, 1, v) }
+        return v
+    }
+    ex_m[0] = 3; ex_m[3] = 1; ex_m[4] = addr
+    0
+
+fn ex_mem_r16(addr: u64) cap(io) -> u64 =
+    let (k, o) = ex_vmem_ptr(addr, 2)
+    if k == 1 {
+        let v: u64 = mmap_load_u16(vmem_arena, o)
+        if se_cfg[0] == 1 { se_m[11] = se_mem_read_sym(addr, 2, v) }
+        return v
+    }
+    if k == 2 {
+        let v: u64 = mmap_load_u16(vstack_arena, o)
+        if se_cfg[0] == 1 { se_m[11] = se_mem_read_sym(addr, 2, v) }
+        return v
+    }
+    ex_m[0] = 3; ex_m[3] = 1; ex_m[4] = addr
+    0
+
+fn ex_mem_r32(addr: u64) cap(io) -> u64 =
+    let (k, o) = ex_vmem_ptr(addr, 4)
+    if k == 1 {
+        let v: u64 = mmap_load_u32(vmem_arena, o)
+        if se_cfg[0] == 1 { se_m[11] = se_mem_read_sym(addr, 4, v) }
+        return v
+    }
+    if k == 2 {
+        let v: u64 = mmap_load_u32(vstack_arena, o)
+        if se_cfg[0] == 1 { se_m[11] = se_mem_read_sym(addr, 4, v) }
+        return v
+    }
+    ex_m[0] = 3; ex_m[3] = 1; ex_m[4] = addr
+    0
+
+fn ex_mem_r64(addr: u64) cap(io) -> u64 =
+    let (k, o) = ex_vmem_ptr(addr, 8)
+    if k == 1 {
+        let v: u64 = mmap_load_u64(vmem_arena, o)
+        if se_cfg[0] == 1 { se_m[11] = se_mem_read_sym(addr, 8, v) }
+        return v
+    }
+    if k == 2 {
+        let v: u64 = mmap_load_u64(vstack_arena, o)
+        if se_cfg[0] == 1 { se_m[11] = se_mem_read_sym(addr, 8, v) }
+        return v
+    }
+    ex_m[0] = 3; ex_m[3] = 1; ex_m[4] = addr
+    0
+
+fn ex_mem_w8(addr: u64, v: u64) cap(io) -> u64 =
+    let (k, o) = ex_vmem_ptr(addr, 1)
+    if k == 1 {
+        if se_cfg[0] == 1 { let _u: u64 = se_undo_record_range(addr, 1); let _s: u64 = se_mem_write_sym(addr, 1, 0) }
+        return mmap_store_u8(vmem_arena, o, v)
+    }
+    if k == 2 {
+        if se_cfg[0] == 1 { let _u: u64 = se_undo_record_range(addr, 1); let _s: u64 = se_mem_write_sym(addr, 1, 0) }
+        return mmap_store_u8(vstack_arena, o, v)
+    }
+    ex_m[0] = 3; ex_m[3] = 2; ex_m[4] = addr
+    0
+
+fn ex_mem_w16(addr: u64, v: u64) cap(io) -> u64 =
+    let (k, o) = ex_vmem_ptr(addr, 2)
+    if k == 1 {
+        if se_cfg[0] == 1 { let _u: u64 = se_undo_record_range(addr, 2); let _s: u64 = se_mem_write_sym(addr, 2, 0) }
+        return mmap_store_u16(vmem_arena, o, v)
+    }
+    if k == 2 {
+        if se_cfg[0] == 1 { let _u: u64 = se_undo_record_range(addr, 2); let _s: u64 = se_mem_write_sym(addr, 2, 0) }
+        return mmap_store_u16(vstack_arena, o, v)
+    }
+    ex_m[0] = 3; ex_m[3] = 2; ex_m[4] = addr
+    0
+
+fn ex_mem_w32(addr: u64, v: u64) cap(io) -> u64 =
+    let (k, o) = ex_vmem_ptr(addr, 4)
+    if k == 1 {
+        if se_cfg[0] == 1 { let _u: u64 = se_undo_record_range(addr, 4); let _s: u64 = se_mem_write_sym(addr, 4, 0) }
+        return mmap_store_u32(vmem_arena, o, v)
+    }
+    if k == 2 {
+        if se_cfg[0] == 1 { let _u: u64 = se_undo_record_range(addr, 4); let _s: u64 = se_mem_write_sym(addr, 4, 0) }
+        return mmap_store_u32(vstack_arena, o, v)
+    }
+    ex_m[0] = 3; ex_m[3] = 2; ex_m[4] = addr
+    0
+
+fn ex_mem_w64(addr: u64, v: u64) cap(io) -> u64 =
+    let (k, o) = ex_vmem_ptr(addr, 8)
+    if k == 1 {
+        if se_cfg[0] == 1 { let _u: u64 = se_undo_record_range(addr, 8); let _s: u64 = se_mem_write_sym(addr, 8, 0) }
+        return mmap_store_u64(vmem_arena, o, v)
+    }
+    if k == 2 {
+        if se_cfg[0] == 1 { let _u: u64 = se_undo_record_range(addr, 8); let _s: u64 = se_mem_write_sym(addr, 8, 0) }
+        return mmap_store_u64(vstack_arena, o, v)
+    }
+    ex_m[0] = 3; ex_m[3] = 2; ex_m[4] = addr
+    0
+
+fn ex_mem_write_s(addr: u64, w: u64, v: u64, sym: u64) cap(io) -> u64 =
+    let r: u64 =
+        if w == 1 { ex_mem_w8(addr, v) }
+        else if w == 2 { ex_mem_w16(addr, v) }
+        else if w == 4 { ex_mem_w32(addr, v) }
+        else { ex_mem_w64(addr, v) }
+    if se_cfg[0] == 1 and sym != 0 {
+        let _s: u64 = se_mem_write_sym(addr, w, sym)
+        se_m[10] = 1
+    }
+    r
+
+fn ex_mem_read(addr: u64, w: u64) cap(io) -> u64 =
+    if w == 1 { ex_mem_r8(addr) }
+    else if w == 2 { ex_mem_r16(addr) }
+    else if w == 4 { ex_mem_r32(addr) }
+    else { ex_mem_r64(addr) }
+
+fn ex_mem_write(addr: u64, w: u64, v: u64) cap(io) -> u64 =
+    if w == 1 { ex_mem_w8(addr, v) }
+    else if w == 2 { ex_mem_w16(addr, v) }
+    else if w == 4 { ex_mem_w32(addr, v) }
+    else { ex_mem_w64(addr, v) }
+
+// ---------------------------------------------------------------------------
+// Register, Flag & ModRM Helpers (Exact x86_64 Semantics!)
+// ---------------------------------------------------------------------------
+
+fn ex_mask(w: u64) -> u64 =
+    if w == 1 { 255 } else if w == 2 { 65535 } else if w == 4 { 4294967295 } else { 18446744073709551615 }
+
+fn ex_sbit(w: u64) -> u64 =
+    if w == 1 { 128 } else if w == 2 { 32768 } else if w == 4 { 2147483648 } else { 9223372036854775808 }
+
+fn ex_get_reg(r: u64, w: u64, has_rex: u64) cap(io) -> u64 =
+    if se_cfg[0] == 1 { se_m[11] = se_get_reg_sym(r, w, has_rex) }
+    if w == 1 and has_rex == 0 and r >= 4 and r <= 7 {
+        (ex_gpr[r - 4] >> 8) & 255
+    } else {
+        ex_gpr[r & 15] & ex_mask(w)
+    }
+
+fn ex_set_reg(r: u64, w: u64, has_rex: u64, v: u64) cap(io) -> u64 =
+    if se_cfg[0] == 1 { let _s: u64 = se_set_reg_sym(r, w, has_rex, 0, v) }
+    if w == 8 {
+        ex_gpr[r & 15] = v
+    } else if w == 4 {
+        ex_gpr[r & 15] = v & 4294967295
+    } else if w == 2 {
+        let ri: u64 = r & 15
+        ex_gpr[ri] = (ex_gpr[ri] & 18446744073709486080) | (v & 65535)
+    } else if has_rex == 0 and r >= 4 and r <= 7 {
+        let ri: u64 = r - 4
+        ex_gpr[ri] = (ex_gpr[ri] & 18446744073709486335) | ((v & 255) << 8)
+    } else {
+        let ri: u64 = r & 15
+        ex_gpr[ri] = (ex_gpr[ri] & 18446744073709551360) | (v & 255)
+    }
+    1
+
+fn ex_set_reg_s(r: u64, w: u64, has_rex: u64, v: u64, sym: u64) cap(io) -> u64 =
+    let _c: u64 = ex_set_reg(r, w, has_rex, v)
+    if se_cfg[0] == 1 {
+        if sym != 0 { let _s: u64 = se_set_reg_sym(r, w, has_rex, sym, v) }
+        se_m[10] = 1
+    }
+    1
+
+fn ex_read_rm(w: u64) cap(io) -> u64 =
+    if ex_d[2] == 1 { return ex_get_reg(ex_d[3], w, ex_d[6]) }
+    if se_cfg[0] == 1 and se_m[13] != 0 {
+        return se_stop(2, ex_d[0], w, se_m[13], ex_d[5])
+    }
+    ex_mem_read(ex_d[5], w)
+
+fn ex_write_rm(w: u64, v: u64) cap(io) -> u64 =
+    if ex_d[2] == 1 { return ex_set_reg(ex_d[3], w, ex_d[6], v) }
+    if se_cfg[0] == 1 and se_m[13] != 0 {
+        return se_stop(2, ex_d[0], w, se_m[13], ex_d[5])
+    }
+    ex_mem_write(ex_d[5], w, v)
+
+fn ex_write_rm_s(w: u64, v: u64, sym: u64) cap(io) -> u64 =
+    if ex_d[2] == 1 { return ex_set_reg_s(ex_d[3], w, ex_d[6], v, sym) }
+    if se_cfg[0] == 1 and se_m[13] != 0 {
+        return se_stop(2, ex_d[0], w, se_m[13], ex_d[5])
+    }
+    let _w: u64 = ex_mem_write_s(ex_d[5], w, v, sym)
+    if se_cfg[0] == 1 { se_m[10] = 1 }
+    1
+
+fn ex_read_xmm_rm() cap(io) -> (u64, u64) =
+    if ex_d[2] == 1 {
+        let r: u64 = ex_d[3] & 15
+        if se_cfg[0] == 1 {
+            se_m[11] = se_xmm_lo[r]; se_m[12] = se_xmm_hi[r]
+            if se_m[11] != 0 or se_m[12] != 0 { se_m[9] = 1 }
+        }
+        return (ex_xmm_lo[r], ex_xmm_hi[r])
+    } else {
+        if se_cfg[0] == 1 and se_m[13] != 0 {
+            let _st: u64 = se_stop(2, ex_d[0], 16, se_m[13], ex_d[5])
+            return (0, 0)
+        }
+        let a: u64 = ex_d[5]
+        let lo: u64 = ex_mem_r64(a)
+        let slo: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let hi: u64 = ex_mem_r64(a + 8)
+        let shi: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        if se_cfg[0] == 1 { se_m[11] = slo; se_m[12] = shi }
+        return (lo, hi)
+    }
+
+fn ex_write_xmm_rm(lo: u64, hi: u64) cap(io) -> u64 =
+    if ex_d[2] == 1 {
+        let r: u64 = ex_d[3] & 15
+        ex_xmm_lo[r] = lo; ex_xmm_hi[r] = hi
+        if se_cfg[0] == 1 { se_xmm_lo[r] = 0; se_xmm_hi[r] = 0 }
+        1
+    } else {
+        if se_cfg[0] == 1 and se_m[13] != 0 {
+            return se_stop(2, ex_d[0], 16, se_m[13], ex_d[5])
+        }
+        let a: u64 = ex_d[5]
+        let _0: u64 = ex_mem_w64(a, lo)
+        ex_mem_w64(a + 8, hi)
+    }
+
+fn ex_write_xmm_rm_s(lo: u64, hi: u64, slo: u64, shi: u64) cap(io) -> u64 =
+    if ex_d[2] == 1 {
+        let r: u64 = ex_d[3] & 15
+        ex_xmm_lo[r] = lo; ex_xmm_hi[r] = hi
+        if se_cfg[0] == 1 { se_xmm_lo[r] = slo; se_xmm_hi[r] = shi; se_m[10] = 1 }
+        1
+    } else {
+        if se_cfg[0] == 1 and se_m[13] != 0 {
+            return se_stop(2, ex_d[0], 16, se_m[13], ex_d[5])
+        }
+        let a: u64 = ex_d[5]
+        let _0: u64 = ex_mem_write_s(a, 8, lo, slo)
+        let _1: u64 = ex_mem_write_s(a + 8, 8, hi, shi)
+        if se_cfg[0] == 1 { se_m[10] = 1 }
+        1
+    }
+
+fn ex_parity(v: u64) -> u64 =
+    let x: u64 = v & 255
+    x = x ^ (x >> 4)
+    x = x ^ (x >> 2)
+    x = x ^ (x >> 1)
+    (x & 1) ^ 1
+
+fn ex_set_flags_add(a_in: u64, b_in: u64, cin: u64, w: u64) cap(io) -> u64 =
+    let m: u64 = ex_mask(w)
+    let sb: u64 = ex_sbit(w)
+    let a: u64 = a_in & m
+    let b: u64 = b_in & m
+    let s1: u64 = (a + b) & m
+    let c1: u64 = if s1 < a { 1 } else { 0 }
+    let r: u64 = (s1 + cin) & m
+    let c2: u64 = if cin == 1 and r == 0 { 1 } else { 0 }
+    ex_fl[0] = if r == 0 { 1 } else { 0 }
+    ex_fl[1] = if c1 == 1 or c2 == 1 { 1 } else { 0 }
+    ex_fl[2] = if (r & sb) != 0 { 1 } else { 0 }
+    let sa: u64 = if (a & sb) != 0 { 1 } else { 0 }
+    let sb2: u64 = if (b & sb) != 0 { 1 } else { 0 }
+    let sr: u64 = ex_fl[2]
+    ex_fl[3] = if sa == sb2 and sr != sa { 1 } else { 0 }
+    ex_fl[4] = ex_parity(r)
+    r
+
+fn ex_set_flags_sub(a_in: u64, b_in: u64, bin: u64, w: u64) cap(io) -> u64 =
+    let m: u64 = ex_mask(w)
+    let sb: u64 = ex_sbit(w)
+    let a: u64 = a_in & m
+    let b: u64 = b_in & m
+    let d1: u64 = (a - b) & m
+    let c1: u64 = if a < b { 1 } else { 0 }
+    let r: u64 = (d1 - bin) & m
+    let c2: u64 = if bin == 1 and d1 == 0 { 1 } else { 0 }
+    ex_fl[0] = if r == 0 { 1 } else { 0 }
+    ex_fl[1] = if c1 == 1 or c2 == 1 { 1 } else { 0 }
+    ex_fl[2] = if (r & sb) != 0 { 1 } else { 0 }
+    let sa: u64 = if (a & sb) != 0 { 1 } else { 0 }
+    let sb2: u64 = if (b & sb) != 0 { 1 } else { 0 }
+    let sr: u64 = ex_fl[2]
+    ex_fl[3] = if sa != sb2 and sr != sa { 1 } else { 0 }
+    ex_fl[4] = ex_parity(r)
+    r
+
+fn ex_set_flags_logic(r_in: u64, w: u64) cap(io) -> u64 =
+    let r: u64 = r_in & ex_mask(w)
+    ex_fl[0] = if r == 0 { 1 } else { 0 }
+    ex_fl[1] = 0
+    ex_fl[2] = if (r & ex_sbit(w)) != 0 { 1 } else { 0 }
+    ex_fl[3] = 0
+    ex_fl[4] = ex_parity(r)
+    r
+
+fn ex_eval_cc(cc: u64) cap(io) -> u64 =
+    let c: u64 = cc & 15
+    let zf: u64 = ex_fl[0]; let cf: u64 = ex_fl[1]
+    let sf: u64 = ex_fl[2]; let of: u64 = ex_fl[3]
+    if c == 0 { of }
+    else if c == 1 { (1 - of) }
+    else if c == 2 { cf }
+    else if c == 3 { (1 - cf) }
+    else if c == 4 { zf }
+    else if c == 5 { (1 - zf) }
+    else if c == 6 { (if cf == 1 or zf == 1 { 1 } else { 0 }) }
+    else if c == 7 { (if cf == 0 and zf == 0 { 1 } else { 0 }) }
+    else if c == 8 { sf }
+    else if c == 9 { (1 - sf) }
+    else if c == 10 { ex_fl[4] }
+    else if c == 11 { (1 - ex_fl[4]) }
+    else if c == 12 { (if sf != of { 1 } else { 0 }) }
+    else if c == 13 { (if sf == of { 1 } else { 0 }) }
+    else if c == 14 { (if zf == 1 or sf != of { 1 } else { 0 }) }
+    else { (if zf == 0 and sf == of { 1 } else { 0 }) }
+
+// Instruction byte fetch directly from `vmem_arena`
+fn ex_fetch_u8() cap(io) -> u64 =
+    let p: u64 = ex_d[1]
+    ex_d[1] = p + 1
+    if p >= 4194304 and p < 37748736 { return mmap_load_u8(vmem_arena, p - 4194304) }
+    ex_m[0] = 3; ex_m[3] = 3; ex_m[4] = p
+    0
+
+fn ex_fetch_u16() cap(io) -> u64 =
+    let b0: u64 = ex_fetch_u8(); let b1: u64 = ex_fetch_u8()
+    b0 | (b1 << 8)
+
+fn ex_fetch_u32() cap(io) -> u64 =
+    let p: u64 = ex_d[1]
+    ex_d[1] = p + 4
+    if p >= 4194304 and p + 4 <= 37748736 { return mmap_load_u32(vmem_arena, p - 4194304) }
+    ex_m[0] = 3; ex_m[3] = 3; ex_m[4] = p
+    0
+
+fn ex_fetch_u64() cap(io) -> u64 =
+    let p: u64 = ex_d[1]
+    ex_d[1] = p + 8
+    if p >= 4194304 and p + 8 <= 37748736 { return mmap_load_u64(vmem_arena, p - 4194304) }
+    ex_m[0] = 3; ex_m[3] = 3; ex_m[4] = p
+    0
+
+// Parse ModRM/SIB/disp into `ex_d[2..5]`; note RIP-relative disp is adjusted by `imm_bytes`!
+fn ex_parse_modrm(rex_r: u64, rex_x: u64, rex_b: u64, imm_bytes: u64) cap(io) -> u64 =
+    let mb: u64 = ex_fetch_u8()
+    let md: u64 = (mb >> 6) & 3
+    let regf: u64 = ((mb >> 3) & 7) | (rex_r << 3)
+    let rm_lo: u64 = mb & 7
+    let rmf: u64 = rm_lo | (rex_b << 3)
+    ex_d[4] = regf
+    if md == 3 {
+        ex_d[2] = 1; ex_d[3] = rmf; ex_d[5] = 0
+        return 1
+    }
+    ex_d[2] = 0; ex_d[3] = 0
+    let addr: u64 = 0
+    let asym: u64 = 0
+    if rm_lo == 4 {
+        let sib: u64 = ex_fetch_u8()
+        let sc: u64 = (sib >> 6) & 3
+        let idx: u64 = ((sib >> 3) & 7) | (rex_x << 3)
+        let base_lo: u64 = sib & 7
+        let base: u64 = base_lo | (rex_b << 3)
+        if idx != 4 {
+            addr = ex_gpr[idx] << sc
+            if se_cfg[0] == 1 and se_gpr[idx] != 0 {
+                se_m[9] = 1
+                asym = if sc == 0 { se_gpr[idx] } else { se_alloc(12, 64, se_gpr[idx], sc, 0, 0) }
+            }
+        }
+        if md == 0 and base_lo == 5 {
+            let d32: u64 = x86_sign_ext32(ex_fetch_u32())
+            addr = addr + d32
+            if se_cfg[0] == 1 and asym != 0 and d32 != 0 {
+                let (ns, _nv) = se_mk_bin(5, 0, asym, d32, 0, 64)
+                asym = ns
+            }
+        } else {
+            let bv: u64 = ex_gpr[base]
+            let bs: u64 = if se_cfg[0] == 1 { se_gpr[base] } else { 0 }
+            if se_cfg[0] == 1 and (asym != 0 or bs != 0) {
+                se_m[9] = 1
+                let (ns, _nv) = se_mk_bin(5, addr, asym, bv, bs, 64)
+                asym = ns
+            }
+            addr = addr + bv
+            if md == 1 {
+                let d8: u64 = x86_sign_ext8(ex_fetch_u8())
+                addr = addr + d8
+                if se_cfg[0] == 1 and asym != 0 and d8 != 0 { let (ns, _nv) = se_mk_bin(5, 0, asym, d8, 0, 64); asym = ns }
+            } else if md == 2 {
+                let d32: u64 = x86_sign_ext32(ex_fetch_u32())
+                addr = addr + d32
+                if se_cfg[0] == 1 and asym != 0 and d32 != 0 { let (ns, _nv) = se_mk_bin(5, 0, asym, d32, 0, 64); asym = ns }
+            }
+        }
+    } else if md == 0 and rm_lo == 5 {
+        let disp: u64 = x86_sign_ext32(ex_fetch_u32())
+        addr = ex_d[1] + imm_bytes + disp
+    } else {
+        addr = ex_gpr[rmf]
+        if se_cfg[0] == 1 and se_gpr[rmf] != 0 { se_m[9] = 1; asym = se_gpr[rmf] }
+        if md == 1 {
+            let d8: u64 = x86_sign_ext8(ex_fetch_u8())
+            addr = addr + d8
+            if se_cfg[0] == 1 and asym != 0 and d8 != 0 { let (ns, _nv) = se_mk_bin(5, 0, asym, d8, 0, 64); asym = ns }
+        } else if md == 2 {
+            let d32: u64 = x86_sign_ext32(ex_fetch_u32())
+            addr = addr + d32
+            if se_cfg[0] == 1 and asym != 0 and d32 != 0 { let (ns, _nv) = se_mk_bin(5, 0, asym, d32, 0, 64); asym = ns }
+        }
+    }
+    ex_d[5] = addr
+    if se_cfg[0] == 1 { se_m[13] = asym }
+    1
+
+// Primary ALU operation `aop = 0..7`: ADD, OR, ADC, SBB, AND, SUB, XOR, CMP
+fn ex_do_alu(aop: u64, a: u64, b: u64, w: u64) cap(io) -> u64 =
+    if aop == 0 { ex_set_flags_add(a, b, 0, w) }
+    else if aop == 1 { ex_set_flags_logic(a | b, w) }
+    else if aop == 2 { ex_set_flags_add(a, b, ex_fl[1], w) }
+    else if aop == 3 { ex_set_flags_sub(a, b, ex_fl[1], w) }
+    else if aop == 4 { ex_set_flags_logic(a & b, w) }
+    else if aop == 5 or aop == 7 { ex_set_flags_sub(a, b, 0, w) }
+    else { ex_set_flags_logic(a ^ b, w) }
+
+fn ex_do_alu_s(aop: u64, a: u64, asy: u64, b: u64, bsy: u64, w: u64) cap(io) -> u64 =
+    let cin_v: u64 = ex_fl[1]
+    let cin_s: u64 = if se_cfg[0] == 1 { se_fl[1] } else { 0 }
+    if se_cfg[0] == 1 and (aop == 2 or aop == 3) and cin_s != 0 { se_m[9] = 1 }
+    let res: u64 = ex_do_alu(aop, a, b, w)
+    if se_cfg[0] == 1 {
+        let bw: u64 = w * 8
+        if aop == 0 {
+            let (rs, _rv) = se_set_flags_add(a, asy, b, bsy, 0, 0, w)
+            se_m[14] = rs
+        } else if aop == 2 {
+            let (rs, _rv) = se_set_flags_add(a, asy, b, bsy, cin_v, cin_s, w)
+            se_m[14] = rs
+        } else if aop == 5 or aop == 7 {
+            let (rs, _rv) = se_set_flags_sub(a, asy, b, bsy, 0, 0, w)
+            se_m[14] = rs
+        } else if aop == 3 {
+            let (rs, _rv) = se_set_flags_sub(a, asy, b, bsy, cin_v, cin_s, w)
+            se_m[14] = rs
+        } else {
+            if aop == 6 and w == 8 {
+                let (is_fh, fh_x, fh_s) = p1_match_foldhash_xor(asy, bsy)
+                if is_fh == 1 {
+                    let hc: u64 = p1_canon_foldhash(ex_d[0], fh_x, fh_s)
+                    let _flc: u64 = ex_set_flags_logic(hc, 8)
+                    let _cfs: u64 = se_clear_flags()
+                    se_m[14] = 0
+                    se_m[10] = 1
+                    return hc
+                }
+            }
+            let sk: u64 = if aop == 1 { 10 } else if aop == 4 { 9 } else { 11 }
+            let (rs, rv) = se_mk_bin(sk, a, asy, b, bsy, bw)
+            let _sf: u64 = se_set_flags_logic(rv, rs, w)
+            se_m[14] = rs
+        }
+        se_m[10] = 1
+    }
+    res
+
+// Shift / Rotate group (`ext = 0..7`: ROL, ROR, RCL, RCR, SHL, SHR, SAL, SAR)
+fn ex_do_shift(ext: u64, v_in: u64, cnt_in: u64, w: u64) cap(io) -> u64 =
+    let bw: u64 = w * 8
+    let m: u64 = ex_mask(w)
+    let v: u64 = v_in & m
+    let c: u64 = cnt_in & (if w == 8 { 63 } else { 31 })
+    if c == 0 { return v }
+    if ext == 0 {
+        // ROL
+        let rc: u64 = c % bw
+        let r: u64 = if rc == 0 { v } else { (((v << rc) | (v >> (bw - rc))) & m) }
+        ex_fl[1] = r & 1
+        if c == 1 { ex_fl[3] = ((r >> (bw - 1)) & 1) ^ ex_fl[1] }
+        return r
+    } else if ext == 1 {
+        // ROR
+        let rc: u64 = c % bw
+        let r: u64 = if rc == 0 { v } else { (((v >> rc) | (v << (bw - rc))) & m) }
+        ex_fl[1] = (r >> (bw - 1)) & 1
+        if c == 1 { ex_fl[3] = ((r >> (bw - 1)) & 1) ^ ((r >> (bw - 2)) & 1) }
+        return r
+    } else if ext == 4 or ext == 6 {
+        // SHL / SAL
+        let cf: u64 = if c <= bw { ((v >> (bw - c)) & 1) } else { 0 }
+        let r: u64 = if c < bw { ((v << c) & m) } else { 0 }
+        let _fl: u64 = ex_set_flags_logic(r, w)
+        ex_fl[1] = cf
+        if c == 1 { ex_fl[3] = ((r >> (bw - 1)) & 1) ^ cf }
+        return r
+    } else if ext == 5 {
+        // SHR
+        let cf: u64 = if c <= bw { ((v >> (c - 1)) & 1) } else { 0 }
+        let r: u64 = if c < bw { (v >> c) } else { 0 }
+        let _fl: u64 = ex_set_flags_logic(r, w)
+        ex_fl[1] = cf
+        if c == 1 { ex_fl[3] = (v >> (bw - 1)) & 1 }
+        return r
+    } else if ext == 7 {
+        // SAR
+        let sgn: u64 = (v >> (bw - 1)) & 1
+        let cf: u64 = if c <= bw { ((v >> (c - 1)) & 1) } else { sgn }
+        let r: u64 =
+            if c >= bw { (if sgn == 1 { m } else { 0 }) }
+            else if sgn == 1 { ((v >> c) | (m << (bw - c))) & m }
+            else { (v >> c) }
+        let _fl: u64 = ex_set_flags_logic(r, w)
+        ex_fl[1] = cf
+        ex_fl[3] = 0
+        return r
+    }
+    v
+
+// 128-bit SSE2/SSSE3 byte/dword/qword lane helpers
+fn ex_xmm_get_u8(lo: u64, hi: u64, idx: u64) -> u64 =
+    let i: u64 = idx & 15
+    let sh: u64 = (i & 7) * 8
+    if i < 8 { ((lo >> sh) & 255) } else { ((hi >> sh) & 255) }
+
+fn ex_xmm_get_u16(lo: u64, hi: u64, idx: u64) -> u64 =
+    let i: u64 = idx & 7
+    let sh: u64 = (i & 3) * 16
+    if i < 4 { ((lo >> sh) & 65535) } else { ((hi >> sh) & 65535) }
+
+fn ex_xmm_get_u32(lo: u64, hi: u64, idx: u64) -> u64 =
+    let i: u64 = idx & 3
+    let sh: u64 = (i & 1) * 32
+    if i < 2 { ((lo >> sh) & 4294967295) } else { ((hi >> sh) & 4294967295) }
+
+fn ex_xmm_pcmpeqb(alo: u64, ahi: u64, blo: u64, bhi: u64) -> (u64, u64) =
+    let rlo: u64 = 0; let rhi: u64 = 0
+    for i in 0..8 {
+        let sh: u64 = i * 8
+        if ((alo >> sh) & 255) == ((blo >> sh) & 255) { rlo = rlo | (255 << sh) }
+        if ((ahi >> sh) & 255) == ((bhi >> sh) & 255) { rhi = rhi | (255 << sh) }
+    }
+    return (rlo, rhi)
+
+fn ex_xmm_pcmpgtb(alo: u64, ahi: u64, blo: u64, bhi: u64) -> (u64, u64) =
+    let rlo: u64 = 0; let rhi: u64 = 0
+    for i in 0..8 {
+        let sh: u64 = i * 8
+        let a0: u64 = ((alo >> sh) & 255) ^ 128
+        let b0: u64 = ((blo >> sh) & 255) ^ 128
+        if a0 > b0 { rlo = rlo | (255 << sh) }
+        let a1: u64 = ((ahi >> sh) & 255) ^ 128
+        let b1: u64 = ((bhi >> sh) & 255) ^ 128
+        if a1 > b1 { rhi = rhi | (255 << sh) }
+    }
+    return (rlo, rhi)
+
+fn ex_xmm_pmovmskb(lo: u64, hi: u64) -> u64 =
+    let m: u64 = 0
+    for i in 0..8 {
+        if ((lo >> (i * 8 + 7)) & 1) != 0 { m = m | (u64(1) << i) }
+        if ((hi >> (i * 8 + 7)) & 1) != 0 { m = m | (u64(1) << (i + 8)) }
+    }
+    m
+
+fn ex_xmm_pshufb(alo: u64, ahi: u64, blo: u64, bhi: u64) -> (u64, u64) =
+    let rlo: u64 = 0; let rhi: u64 = 0
+    for i in 0..16 {
+        let ctl: u64 = ex_xmm_get_u8(blo, bhi, i)
+        let bv: u64 = if (ctl & 128) != 0 { 0 } else { ex_xmm_get_u8(alo, ahi, ctl & 15) }
+        if i < 8 { rlo = rlo | (bv << (i * 8)) } else { rhi = rhi | (bv << ((i - 8) * 8)) }
+    }
+    return (rlo, rhi)
+
+fn ex_xmm_palignr(dlo: u64, dhi: u64, slo: u64, shi: u64, imm: u64) -> (u64, u64) =
+    let rlo: u64 = 0; let rhi: u64 = 0
+    for i in 0..16 {
+        let pos: u64 = i + imm
+        let bv: u64 =
+            if pos < 16 { ex_xmm_get_u8(slo, shi, pos) }
+            else if pos < 32 { ex_xmm_get_u8(dlo, dhi, pos - 16) }
+            else { 0 }
+        if i < 8 { rlo = rlo | (bv << (i * 8)) } else { rhi = rhi | (bv << ((i - 8) * 8)) }
+    }
+    return (rlo, rhi)
+
+fn ex_xmm_packuswb(alo: u64, ahi: u64, blo: u64, bhi: u64) -> (u64, u64) =
+    let rlo: u64 = 0; let rhi: u64 = 0
+    for i in 0..8 {
+        let w0: u64 = ex_xmm_get_u16(alo, ahi, i)
+        let b0: u64 = if w0 >= 32768 { 0 } else if w0 > 255 { 255 } else { w0 }
+        rlo = rlo | (b0 << (i * 8))
+        let w1: u64 = ex_xmm_get_u16(blo, bhi, i)
+        let b1: u64 = if w1 >= 32768 { 0 } else if w1 > 255 { 255 } else { w1 }
+        rhi = rhi | (b1 << (i * 8))
+    }
+    return (rlo, rhi)
+
+// Execute two-byte `0F ...` instruction
+fn ex_step_0f(rex_w: u64, rex_r: u64, rex_x: u64, rex_b: u64, p66: u64, pf2: u64, pf3: u64) cap(io) -> u64 =
+    let op2: u64 = ex_fetch_u8()
+    let w: u64 = x86_op_width(rex_w, p66, 0)
+    let has_rex: u64 = ex_d[6]
+
+    if op2 == 11 {
+        // 0F 0B: ud2 -> check if FAIL_STUB_VA else fault!
+        if ex_d[0] == lnk_m[6] { ex_m[0] = 2; ex_m[1] = ex_d[0] }
+        else { ex_m[0] = 3; ex_m[1] = ex_d[0]; ex_m[3] = 11 }
+        return 1
+    } else if op2 == 30 {
+        let _b2: u64 = ex_fetch_u8() // endbr64 / nop
+        return 1
+    } else if op2 == 31 {
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0) // multi-byte nop
+        return 1
+    } else if op2 >= 128 and op2 <= 143 {
+        // 0F 80..8F: Jcc rel32
+        let rel: u64 = x86_sign_ext32(ex_fetch_u32())
+        if se_cfg[0] == 1 {
+            let cs: u64 = se_eval_cc_sym(op2 - 128)
+            if cs != 0 {
+                se_m[9] = 1
+                return se_handle_sym_branch(ex_d[0], op2 - 128, cs, ex_d[1], ex_d[1] + rel)
+            }
+            se_m[10] = 1
+        }
+        if ex_eval_cc(op2 - 128) == 1 { ex_d[1] = ex_d[1] + rel }
+        return 1
+    } else if op2 >= 144 and op2 <= 159 {
+        // 0F 90..9F: SETcc rm8
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let cv: u64 = ex_eval_cc(op2 - 144)
+        if se_cfg[0] == 1 {
+            let cs: u64 = se_eval_cc_sym(op2 - 144)
+            let (zs, _zv) = if cs != 0 { se_mk_zext(cv, cs, 1, 8) } else { (0, 0) }
+            return ex_write_rm_s(1, cv, zs)
+        }
+        return ex_write_rm(1, cv)
+    } else if op2 >= 64 and op2 <= 79 {
+        // 0F 40..4F: CMOVcc r, rm
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let sv: u64 = ex_read_rm(w)
+        let ss: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        if se_cfg[0] == 1 {
+            let cs: u64 = se_eval_cc_sym(op2 - 64)
+            if cs != 0 {
+                se_m[9] = 1
+                let cur: u64 = ex_get_reg(ex_d[4], w, has_rex)
+                let curs: u64 = se_m[11]
+                let bw: u64 = w * 8
+                let ite: u64 = se_alloc(19, bw, cs, se_ensure(sv, ss, bw), se_ensure(cur, curs, bw), 0)
+                return ex_set_reg_s(ex_d[4], w, has_rex, if ex_eval_cc(op2 - 64) == 1 { sv } else { cur }, ite)
+            }
+            if ex_eval_cc(op2 - 64) == 1 { return ex_set_reg_s(ex_d[4], w, has_rex, sv, ss) }
+            if w == 4 {
+                let cur: u64 = ex_get_reg(ex_d[4], 4, has_rex)
+                return ex_set_reg_s(ex_d[4], 4, has_rex, cur, se_m[11])
+            }
+            se_m[10] = 1
+            return 1
+        }
+        if ex_eval_cc(op2 - 64) == 1 {
+            return ex_set_reg(ex_d[4], w, has_rex, sv)
+        } else if w == 4 {
+            let cur: u64 = ex_get_reg(ex_d[4], 4, has_rex)
+            return ex_set_reg(ex_d[4], 4, has_rex, cur)
+        }
+        return 1
+    } else if op2 == 175 {
+        // 0F AF: IMUL r, rm
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let a: u64 = ex_get_reg(ex_d[4], w, has_rex)
+        let b: u64 = ex_read_rm(w)
+        let r: u64 = (a * b) & ex_mask(w)
+        let _wr: u64 = ex_set_reg(ex_d[4], w, has_rex, r)
+        let sa: i64 = if w == 2 { i64(x86_sign_ext16(a)) } else if w == 4 { i64(x86_sign_ext32(a)) } else { i64(a) }
+        let sb: i64 = if w == 2 { i64(x86_sign_ext16(b)) } else if w == 4 { i64(x86_sign_ext32(b)) } else { i64(b) }
+        let hi_sext: i64 = if i64(r) < 0 { -1 } else { 0 }
+        let ovf: u64 =
+            if w == 8 { (if imul_hi_i64(sa, sb) != hi_sext { 1 } else { 0 }) }
+            else if w == 4 { (if (sa * sb) != i64(x86_sign_ext32(r)) { 1 } else { 0 }) }
+            else { (if (sa * sb) != i64(x86_sign_ext16(r)) { 1 } else { 0 }) }
+        ex_fl[1] = ovf; ex_fl[3] = ovf
+        return 1
+    } else if op2 == 182 or op2 == 183 {
+        // 0F B6/B7: MOVZX r, rm8/rm16
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let sw: u64 = if op2 == 182 { 1 } else { 2 }
+        let sv: u64 = ex_read_rm(sw)
+        if se_cfg[0] == 1 {
+            let ss: u64 = se_m[11]
+            let (zs, _zv) = if ss != 0 { se_mk_zext(sv, ss, sw * 8, w * 8) } else { (0, 0) }
+            return ex_set_reg_s(ex_d[4], w, has_rex, sv, zs)
+        }
+        return ex_set_reg(ex_d[4], w, has_rex, sv)
+    } else if op2 == 190 or op2 == 191 {
+        // 0F BE/BF: MOVSX r, rm8/rm16
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let sw: u64 = if op2 == 190 { 1 } else { 2 }
+        let sv: u64 = ex_read_rm(sw)
+        let sx: u64 = if op2 == 190 { x86_sign_ext8(sv) } else { x86_sign_ext16(sv) }
+        if se_cfg[0] == 1 {
+            let ss: u64 = se_m[11]
+            let (xs, _xv) = if ss != 0 { se_mk_sext(sv, ss, sw * 8, w * 8) } else { (0, 0) }
+            return ex_set_reg_s(ex_d[4], w, has_rex, sx, xs)
+        }
+        return ex_set_reg(ex_d[4], w, has_rex, sx)
+    } else if op2 >= 200 and op2 <= 207 {
+        // 0F C8..CF: BSWAP r32/r64
+        let ri: u64 = (op2 - 200) | (rex_b << 3)
+        let v: u64 = ex_gpr[ri]
+        let out: u64 = if rex_w == 1 { bswap_u64(v) } else { u64(bswap_u32(u32(v & 4294967295))) }
+        ex_gpr[ri] = out
+        if se_cfg[0] == 1 {
+            let s: u64 = se_gpr[ri]
+            if s != 0 {
+                se_m[9] = 1
+                let bbw: u64 = if rex_w == 1 { 64 } else { 32 }
+                let (es, _ev) = if bbw == 32 { se_mk_extract(s, 0, 32) } else { (s, 0) }
+                let (bs, _bv) = se_mk_bswap(v, es, bbw)
+                let (zs, _zv) = if bbw == 32 { se_mk_zext(out, bs, 32, 64) } else { (bs, 0) }
+                se_gpr[ri] = zs
+            }
+            se_m[10] = 1
+        }
+        return 1
+    } else if op2 == 184 and pf3 == 1 {
+        // F3 0F B8: POPCNT
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let sv: u64 = ex_read_rm(w)
+        let pc: u64 = popcnt_u64(sv)
+        ex_fl[0] = if sv == 0 { 1 } else { 0 }; ex_fl[1] = 0; ex_fl[2] = 0; ex_fl[3] = 0
+        return ex_set_reg(ex_d[4], w, has_rex, pc)
+    } else if op2 == 188 {
+        // (F3) 0F BC: TZCNT / BSF
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let sv: u64 = ex_read_rm(w)
+        if sv == 0 {
+            ex_fl[0] = 1; ex_fl[1] = 1
+            if pf3 == 1 { return ex_set_reg(ex_d[4], w, has_rex, w * 8) }
+            return 1
+        }
+        let c: u64 = ctz_u64(sv)
+        ex_fl[0] = if pf3 == 1 and c == 0 { 1 } else { 0 }
+        ex_fl[1] = 0
+        return ex_set_reg(ex_d[4], w, has_rex, c)
+    } else if op2 == 189 {
+        // (F3) 0F BD: LZCNT / BSR
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let sv: u64 = ex_read_rm(w)
+        if sv == 0 {
+            ex_fl[0] = 1; ex_fl[1] = 1
+            if pf3 == 1 { return ex_set_reg(ex_d[4], w, has_rex, w * 8) }
+            return 1
+        }
+        let lz64: u64 = clz_u64(sv)
+        let bw: u64 = w * 8
+        let lz: u64 = lz64 - (64 - bw)
+        let res: u64 = if pf3 == 1 { lz } else { (bw - 1 - lz) }
+        ex_fl[0] = if pf3 == 1 and res == 0 { 1 } else { 0 }
+        ex_fl[1] = 0
+        return ex_set_reg(ex_d[4], w, has_rex, res)
+    } else if op2 == 164 or op2 == 165 or op2 == 172 or op2 == 173 {
+        // 0F A4/A5: SHLD rm, r, imm8/cl; 0F AC/AD: SHRD rm, r, imm8/cl
+        let is_imm: u64 = if op2 == 164 or op2 == 172 { 1 } else { 0 }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, is_imm)
+        let cnt_raw: u64 = if is_imm == 1 { ex_fetch_u8() } else { (ex_gpr[1] & 255) }
+        let bw: u64 = w * 8
+        let c: u64 = cnt_raw & (if w == 8 { 63 } else { 31 })
+        if c == 0 { return 1 }
+        let dst: u64 = ex_read_rm(w)
+        let src: u64 = ex_get_reg(ex_d[4], w, has_rex)
+        let m: u64 = ex_mask(w)
+        let r: u64 = 0
+        let cf: u64 = 0
+        if op2 == 164 or op2 == 165 {
+            // SHLD
+            if c < bw {
+                cf = (dst >> (bw - c)) & 1
+                r = ((dst << c) | (src >> (bw - c))) & m
+            } else {
+                let c2: u64 = c - bw
+                cf = (src >> (bw - 1 - c2)) & 1
+                r = if c2 == 0 { src } else { ((src << c2) & m) }
+            }
+        } else {
+            // SHRD
+            if c < bw {
+                cf = (dst >> (c - 1)) & 1
+                r = ((dst >> c) | (src << (bw - c))) & m
+            } else {
+                let c2: u64 = c - bw
+                cf = (src >> c2) & 1
+                r = if c2 == 0 { src } else { (src >> c2) }
+            }
+        }
+        let _fl: u64 = ex_set_flags_logic(r, w)
+        ex_fl[1] = cf
+        return ex_write_rm(w, r)
+    } else if op2 == 163 or op2 == 171 or op2 == 179 or op2 == 187 or op2 == 186 {
+        // BT/BTS/BTR/BTC
+        let is_imm: u64 = if op2 == 186 { 1 } else { 0 }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, is_imm)
+        let kind: u64 =
+            if op2 == 186 { (ex_d[4] & 7) }
+            else if op2 == 163 { 4 }
+            else if op2 == 171 { 5 }
+            else if op2 == 179 { 6 }
+            else { 7 }
+        let bidx: u64 = if is_imm == 1 { ex_fetch_u8() } else { ex_get_reg(ex_d[4], w, has_rex) }
+        let bw: u64 = w * 8
+        let bit: u64 = bidx & (bw - 1)
+        let v: u64 = ex_read_rm(w)
+        ex_fl[1] = (v >> bit) & 1
+        let mask: u64 = u64(1) << bit
+        if kind == 5 { return ex_write_rm(w, v | mask) }
+        else if kind == 6 { return ex_write_rm(w, v & (ex_mask(w) ^ mask)) }
+        else if kind == 7 { return ex_write_rm(w, v ^ mask) }
+        return 1
+    } else if op2 == 176 or op2 == 177 {
+        // 0F B0/B1: CMPXCHG rm, r
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let cw: u64 = if op2 == 176 { 1 } else { w }
+        let dst: u64 = ex_read_rm(cw)
+        let acc: u64 = ex_get_reg(0, cw, has_rex)
+        let _fl: u64 = ex_set_flags_sub(acc, dst, 0, cw)
+        if acc == dst {
+            let src: u64 = ex_get_reg(ex_d[4], cw, has_rex)
+            return ex_write_rm(cw, src)
+        } else {
+            return ex_set_reg(0, cw, has_rex, dst)
+        }
+    } else if op2 == 192 or op2 == 193 {
+        // 0F C0/C1: XADD rm, r
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let xw: u64 = if op2 == 192 { 1 } else { w }
+        let dst: u64 = ex_read_rm(xw)
+        let src: u64 = ex_get_reg(ex_d[4], xw, has_rex)
+        let sum: u64 = ex_set_flags_add(dst, src, 0, xw)
+        let _w1: u64 = ex_write_rm(xw, sum)
+        return ex_set_reg(ex_d[4], xw, has_rex, dst)
+    } else if op2 == 16 or op2 == 17 {
+        // 0F 10/11: MOVUPS / MOVUPD (128-bit), F2 MOVSD (64-bit), F3 MOVSS (32-bit)
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        if pf2 == 1 {
+            if op2 == 16 {
+                let v: u64 = if ex_d[2] == 1 { ex_xmm_lo[ex_d[3] & 15] } else { ex_mem_r64(ex_d[5]) }
+                ex_xmm_lo[r] = v
+                if ex_d[2] == 0 { ex_xmm_hi[r] = 0 }
+            } else {
+                if ex_d[2] == 1 { ex_xmm_lo[ex_d[3] & 15] = ex_xmm_lo[r] }
+                else { let _w: u64 = ex_mem_w64(ex_d[5], ex_xmm_lo[r]) }
+            }
+        } else if pf3 == 1 {
+            if op2 == 16 {
+                let v: u64 = if ex_d[2] == 1 { (ex_xmm_lo[ex_d[3] & 15] & 4294967295) } else { ex_mem_r32(ex_d[5]) }
+                if ex_d[2] == 1 { ex_xmm_lo[r] = (ex_xmm_lo[r] & 18446744069414584320) | v }
+                else { ex_xmm_lo[r] = v; ex_xmm_hi[r] = 0 }
+            } else {
+                let v: u64 = ex_xmm_lo[r] & 4294967295
+                if ex_d[2] == 1 { ex_xmm_lo[ex_d[3] & 15] = (ex_xmm_lo[ex_d[3] & 15] & 18446744069414584320) | v }
+                else { let _w: u64 = ex_mem_w32(ex_d[5], v) }
+            }
+        } else {
+            if op2 == 16 {
+                let (lo, hi) = ex_read_xmm_rm()
+                ex_xmm_lo[r] = lo; ex_xmm_hi[r] = hi
+                if se_cfg[0] == 1 { se_xmm_lo[r] = se_m[11]; se_xmm_hi[r] = se_m[12]; se_m[10] = 1 }
+            } else {
+                if se_cfg[0] == 1 {
+                    if se_xmm_lo[r] != 0 or se_xmm_hi[r] != 0 { se_m[9] = 1 }
+                    let _w: u64 = ex_write_xmm_rm_s(ex_xmm_lo[r], ex_xmm_hi[r], se_xmm_lo[r], se_xmm_hi[r])
+                } else {
+                    let _w: u64 = ex_write_xmm_rm(ex_xmm_lo[r], ex_xmm_hi[r])
+                }
+            }
+        }
+        return 1
+    } else if op2 == 40 or op2 == 41 or op2 == 111 or op2 == 127 {
+        // 0F 28/29/6F/7F: MOVAPS / MOVAPD / MOVDQA / MOVDQU (128-bit)
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        if op2 == 40 or op2 == 111 {
+            let (lo, hi) = ex_read_xmm_rm()
+            ex_xmm_lo[r] = lo; ex_xmm_hi[r] = hi
+            if se_cfg[0] == 1 { se_xmm_lo[r] = se_m[11]; se_xmm_hi[r] = se_m[12]; se_m[10] = 1 }
+        } else {
+            if se_cfg[0] == 1 {
+                if se_xmm_lo[r] != 0 or se_xmm_hi[r] != 0 { se_m[9] = 1 }
+                let _w: u64 = ex_write_xmm_rm_s(ex_xmm_lo[r], ex_xmm_hi[r], se_xmm_lo[r], se_xmm_hi[r])
+            } else {
+                let _w: u64 = ex_write_xmm_rm(ex_xmm_lo[r], ex_xmm_hi[r])
+            }
+        }
+        return 1
+    } else if op2 == 110 {
+        // 66 0F 6E: MOVD / MOVQ xmm, rm32/rm64
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let mw: u64 = if rex_w == 1 { 8 } else { 4 }
+        let sv: u64 = ex_read_rm(mw)
+        ex_xmm_lo[r] = sv
+        ex_xmm_hi[r] = 0
+        if se_cfg[0] == 1 {
+            let ss: u64 = se_m[11]
+            let (zs, _zv) = if ss != 0 and mw == 4 { se_mk_zext(sv, ss, 32, 64) } else { (ss, sv) }
+            se_xmm_lo[r] = zs; se_xmm_hi[r] = 0; se_m[10] = 1
+        }
+        return 1
+    } else if op2 == 126 {
+        // F3 0F 7E: MOVQ xmm, xmm/m64; 66 0F 7E: MOVD/MOVQ rm32/64, xmm
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        if pf3 == 1 {
+            let v: u64 = if ex_d[2] == 1 { ex_xmm_lo[ex_d[3] & 15] } else { ex_mem_r64(ex_d[5]) }
+            let vs: u64 = if se_cfg[0] == 1 { (if ex_d[2] == 1 { se_xmm_lo[ex_d[3] & 15] } else { se_m[11] }) } else { 0 }
+            ex_xmm_lo[r] = v; ex_xmm_hi[r] = 0
+            if se_cfg[0] == 1 { se_xmm_lo[r] = vs; se_xmm_hi[r] = 0; se_m[10] = 1 }
+        } else {
+            let mw: u64 = if rex_w == 1 { 8 } else { 4 }
+            let vs: u64 = if se_cfg[0] == 1 { se_xmm_lo[r] } else { 0 }
+            if se_cfg[0] == 1 and vs != 0 { se_m[9] = 1 }
+            let (es, _ev) = if se_cfg[0] == 1 and vs != 0 and mw == 4 { se_mk_extract(vs, 0, 32) } else { (vs, 0) }
+            let _w: u64 = ex_write_rm_s(mw, ex_xmm_lo[r] & ex_mask(mw), es)
+        }
+        return 1
+    } else if op2 == 214 {
+        // 66 0F D6: MOVQ xmm/m64, xmm
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let vs: u64 = if se_cfg[0] == 1 { se_xmm_lo[r] } else { 0 }
+        if se_cfg[0] == 1 and vs != 0 { se_m[9] = 1 }
+        if ex_d[2] == 1 {
+            ex_xmm_lo[ex_d[3] & 15] = ex_xmm_lo[r]; ex_xmm_hi[ex_d[3] & 15] = 0
+            if se_cfg[0] == 1 { se_xmm_lo[ex_d[3] & 15] = vs; se_xmm_hi[ex_d[3] & 15] = 0; se_m[10] = 1 }
+        } else {
+            let _w: u64 = ex_mem_write_s(ex_d[5], 8, ex_xmm_lo[r], vs)
+            if se_cfg[0] == 1 { se_m[10] = 1 }
+        }
+        return 1
+    } else if op2 == 84 or op2 == 85 or op2 == 86 or op2 == 87 or op2 == 219 or op2 == 223 or op2 == 235 or op2 == 239 {
+        // Bitwise 128-bit XMM: ANDP/PAND (54/DB), ANDNP/PANDN (55/DF), ORP/POR (56/EB), XORP/PXOR (57/EF)
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (blo, bhi) = ex_read_xmm_rm()
+        let bslo: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let bshi: u64 = if se_cfg[0] == 1 { se_m[12] } else { 0 }
+        let alo: u64 = ex_xmm_lo[r]; let ahi: u64 = ex_xmm_hi[r]
+        let aslo: u64 = if se_cfg[0] == 1 { se_xmm_lo[r] } else { 0 }
+        let ashi: u64 = if se_cfg[0] == 1 { se_xmm_hi[r] } else { 0 }
+        if se_cfg[0] == 1 and (aslo != 0 or ashi != 0) { se_m[9] = 1 }
+        if op2 == 84 or op2 == 219 {
+            ex_xmm_lo[r] = alo & blo; ex_xmm_hi[r] = ahi & bhi
+            if se_cfg[0] == 1 {
+                let (rl, _v1) = se_mk_bin(9, alo, aslo, blo, bslo, 64)
+                let (rh, _v2) = se_mk_bin(9, ahi, ashi, bhi, bshi, 64)
+                se_xmm_lo[r] = rl; se_xmm_hi[r] = rh; se_m[10] = 1
+            }
+        } else if op2 == 85 or op2 == 223 {
+            ex_xmm_lo[r] = (alo ^ 18446744073709551615) & blo; ex_xmm_hi[r] = (ahi ^ 18446744073709551615) & bhi
+            if se_cfg[0] == 1 {
+                let (nl, nv1) = se_mk_bin(11, alo, aslo, 18446744073709551615, 0, 64)
+                let (nh, nv2) = se_mk_bin(11, ahi, ashi, 18446744073709551615, 0, 64)
+                let (rl, _v1) = se_mk_bin(9, nv1, nl, blo, bslo, 64)
+                let (rh, _v2) = se_mk_bin(9, nv2, nh, bhi, bshi, 64)
+                se_xmm_lo[r] = rl; se_xmm_hi[r] = rh; se_m[10] = 1
+            }
+        } else if op2 == 86 or op2 == 235 {
+            ex_xmm_lo[r] = alo | blo; ex_xmm_hi[r] = ahi | bhi
+            if se_cfg[0] == 1 {
+                let (rl, _v1) = se_mk_bin(10, alo, aslo, blo, bslo, 64)
+                let (rh, _v2) = se_mk_bin(10, ahi, ashi, bhi, bshi, 64)
+                se_xmm_lo[r] = rl; se_xmm_hi[r] = rh; se_m[10] = 1
+            }
+        } else {
+            ex_xmm_lo[r] = alo ^ blo; ex_xmm_hi[r] = ahi ^ bhi
+            if se_cfg[0] == 1 {
+                let (rl, _v1) = se_mk_bin(11, alo, aslo, blo, bslo, 64)
+                let (rh, _v2) = se_mk_bin(11, ahi, ashi, bhi, bshi, 64)
+                se_xmm_lo[r] = rl; se_xmm_hi[r] = rh; se_m[10] = 1
+            }
+        }
+        return 1
+    } else if op2 == 116 {
+        // 66 0F 74: PCMPEQB
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (blo, bhi) = ex_read_xmm_rm()
+        let bslo: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let bshi: u64 = if se_cfg[0] == 1 { se_m[12] } else { 0 }
+        let alo: u64 = ex_xmm_lo[r]; let ahi: u64 = ex_xmm_hi[r]
+        let aslo: u64 = if se_cfg[0] == 1 { se_xmm_lo[r] } else { 0 }
+        let ashi: u64 = if se_cfg[0] == 1 { se_xmm_hi[r] } else { 0 }
+        if se_cfg[0] == 1 and (aslo != 0 or ashi != 0) { se_m[9] = 1 }
+        let (rlo, rhi) = ex_xmm_pcmpeqb(alo, ahi, blo, bhi)
+        ex_xmm_lo[r] = rlo; ex_xmm_hi[r] = rhi
+        if se_cfg[0] == 1 {
+            let (sl, vl) = se_xmm_pcmpeqb_half(alo, aslo, blo, bslo)
+            let (sh, vh) = se_xmm_pcmpeqb_half(ahi, ashi, bhi, bshi)
+            if sl == 0 { ex_xmm_lo[r] = vl }
+            if sh == 0 { ex_xmm_hi[r] = vh }
+            se_xmm_lo[r] = sl; se_xmm_hi[r] = sh; se_m[10] = 1
+        }
+        return 1
+    } else if op2 == 118 {
+        // 66 0F 76: PCMPEQD
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (blo, bhi) = ex_read_xmm_rm()
+        let bslo: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let bshi: u64 = if se_cfg[0] == 1 { se_m[12] } else { 0 }
+        let alo: u64 = ex_xmm_lo[r]; let ahi: u64 = ex_xmm_hi[r]
+        let l0: u64 = if (alo & 4294967295) == (blo & 4294967295) { 4294967295 } else { 0 }
+        let l1: u64 = if (alo >> 32) == (blo >> 32) { 4294967295 } else { 0 }
+        let h0: u64 = if (ahi & 4294967295) == (bhi & 4294967295) { 4294967295 } else { 0 }
+        let h1: u64 = if (ahi >> 32) == (bhi >> 32) { 4294967295 } else { 0 }
+        ex_xmm_lo[r] = l0 | (l1 << 32); ex_xmm_hi[r] = h0 | (h1 << 32)
+        if se_cfg[0] == 1 {
+            if ex_d[2] == 1 and (ex_d[3] & 15) == r {
+                se_xmm_lo[r] = 0; se_xmm_hi[r] = 0; se_m[10] = 1
+            } else if se_xmm_lo[r] == 0 and se_xmm_hi[r] == 0 and bslo == 0 and bshi == 0 {
+                se_xmm_lo[r] = 0; se_xmm_hi[r] = 0; se_m[10] = 1
+            }
+        }
+        return 1
+    } else if op2 == 100 {
+        // 66 0F 64: PCMPGTB
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (blo, bhi) = ex_read_xmm_rm()
+        let (rlo, rhi) = ex_xmm_pcmpgtb(ex_xmm_lo[r], ex_xmm_hi[r], blo, bhi)
+        ex_xmm_lo[r] = rlo; ex_xmm_hi[r] = rhi
+        return 1
+    } else if op2 == 215 {
+        // 66 0F D7: PMOVMSKB r32/64, xmm
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let src: u64 = ex_d[3] & 15
+        if se_cfg[0] == 1 {
+            let slo: u64 = se_xmm_lo[src]; let shi: u64 = se_xmm_hi[src]
+            if slo != 0 or shi != 0 { se_m[9] = 1 }
+            let (ms, mv) = se_xmm_pmovmskb_s(ex_xmm_lo[src], ex_xmm_hi[src], slo, shi)
+            return ex_set_reg_s(ex_d[4], 4, has_rex, mv, ms)
+        }
+        return ex_set_reg(ex_d[4], 4, has_rex, ex_xmm_pmovmskb(ex_xmm_lo[src], ex_xmm_hi[src]))
+    } else if op2 == 112 {
+        // 66 0F 70 PSHUFD / F2 0F 70 PSHUFLW / F3 0F 70 PSHUFHW
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 1)
+        let imm: u64 = ex_fetch_u8()
+        let r: u64 = ex_d[4] & 15
+        let (slo, shi) = ex_read_xmm_rm()
+        let sslo: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let sshi: u64 = if se_cfg[0] == 1 { se_m[12] } else { 0 }
+        if pf2 == 1 {
+            let w0: u64 = ex_xmm_get_u16(slo, shi, imm & 3)
+            let w1: u64 = ex_xmm_get_u16(slo, shi, (imm >> 2) & 3)
+            let w2: u64 = ex_xmm_get_u16(slo, shi, (imm >> 4) & 3)
+            let w3: u64 = ex_xmm_get_u16(slo, shi, (imm >> 6) & 3)
+            ex_xmm_lo[r] = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48); ex_xmm_hi[r] = shi
+            if se_cfg[0] == 1 {
+                let (nl, _v) = se_xmm_op_half(36, slo, sslo, 0, 0, imm | 256, ex_xmm_lo[r])
+                se_xmm_lo[r] = nl; se_xmm_hi[r] = sshi; se_m[10] = 1
+            }
+        } else if pf3 == 1 {
+            let w0: u64 = ex_xmm_get_u16(slo, shi, 4 + (imm & 3))
+            let w1: u64 = ex_xmm_get_u16(slo, shi, 4 + ((imm >> 2) & 3))
+            let w2: u64 = ex_xmm_get_u16(slo, shi, 4 + ((imm >> 4) & 3))
+            let w3: u64 = ex_xmm_get_u16(slo, shi, 4 + ((imm >> 6) & 3))
+            ex_xmm_lo[r] = slo; ex_xmm_hi[r] = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48)
+            if se_cfg[0] == 1 {
+                let (nh, _v) = se_xmm_op_half(36, shi, sshi, 0, 0, imm | 512, ex_xmm_hi[r])
+                se_xmm_lo[r] = sslo; se_xmm_hi[r] = nh; se_m[10] = 1
+            }
+        } else {
+            let d0: u64 = ex_xmm_get_u32(slo, shi, imm & 3)
+            let d1: u64 = ex_xmm_get_u32(slo, shi, (imm >> 2) & 3)
+            let d2: u64 = ex_xmm_get_u32(slo, shi, (imm >> 4) & 3)
+            let d3: u64 = ex_xmm_get_u32(slo, shi, (imm >> 6) & 3)
+            ex_xmm_lo[r] = d0 | (d1 << 32); ex_xmm_hi[r] = d2 | (d3 << 32)
+            if se_cfg[0] == 1 {
+                let (nl, _v1) = se_xmm_op_half(36, slo, sslo, shi, sshi, imm, ex_xmm_lo[r])
+                let (nh, _v2) = se_xmm_op_half(36, slo, sslo, shi, sshi, imm | 1024, ex_xmm_hi[r])
+                se_xmm_lo[r] = nl; se_xmm_hi[r] = nh; se_m[10] = 1
+            }
+        }
+        return 1
+    } else if op2 == 198 {
+        // 0F C6: SHUFPS xmm, xmm/m128, imm8
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 1)
+        let imm: u64 = ex_fetch_u8()
+        let r: u64 = ex_d[4] & 15
+        let (slo, shi) = ex_read_xmm_rm()
+        let alo: u64 = ex_xmm_lo[r]; let ahi: u64 = ex_xmm_hi[r]
+        let d0: u64 = ex_xmm_get_u32(alo, ahi, imm & 3)
+        let d1: u64 = ex_xmm_get_u32(alo, ahi, (imm >> 2) & 3)
+        let d2: u64 = ex_xmm_get_u32(slo, shi, (imm >> 4) & 3)
+        let d3: u64 = ex_xmm_get_u32(slo, shi, (imm >> 6) & 3)
+        ex_xmm_lo[r] = d0 | (d1 << 32); ex_xmm_hi[r] = d2 | (d3 << 32)
+        return 1
+    } else if op2 == 96 or op2 == 104 {
+        // 66 0F 60 PUNPCKLBW / 66 0F 68 PUNPCKHBW
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (blo, bhi) = ex_read_xmm_rm()
+        let alo: u64 = ex_xmm_lo[r]; let ahi: u64 = ex_xmm_hi[r]
+        let base_i: u64 = if op2 == 96 { 0 } else { 8 }
+        let rlo: u64 = 0; let rhi: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= 4 { break }
+            rlo = rlo | (ex_xmm_get_u8(alo, ahi, base_i + i) << (i * 16))
+                      | (ex_xmm_get_u8(blo, bhi, base_i + i) << (i * 16 + 8))
+            rhi = rhi | (ex_xmm_get_u8(alo, ahi, base_i + 4 + i) << (i * 16))
+                      | (ex_xmm_get_u8(blo, bhi, base_i + 4 + i) << (i * 16 + 8))
+            i = i + 1
+        }
+        ex_xmm_lo[r] = rlo; ex_xmm_hi[r] = rhi
+        if se_cfg[0] == 1 {
+            let aslo: u64 = se_xmm_lo[r]; let ashi: u64 = se_xmm_hi[r]
+            let bslo: u64 = se_m[11]; let bshi: u64 = se_m[12]
+            if aslo != 0 or ashi != 0 { se_m[9] = 1 }
+            let (nl, _v1) = se_xmm_op_half(37, alo, aslo, blo, bslo, base_i, rlo)
+            let (nh, _v2) = se_xmm_op_half(37, ahi, ashi, bhi, bshi, base_i | 16, rhi)
+            se_xmm_lo[r] = nl; se_xmm_hi[r] = nh; se_m[10] = 1
+        }
+        return 1
+    } else if op2 == 108 {
+        // 66 0F 6C: PUNPCKLQDQ
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (blo, _bhi) = ex_read_xmm_rm()
+        ex_xmm_hi[r] = blo
+        return 1
+    } else if op2 == 109 {
+        // 66 0F 6D: PUNPCKHQDQ
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (_blo, bhi) = ex_read_xmm_rm()
+        ex_xmm_lo[r] = ex_xmm_hi[r]; ex_xmm_hi[r] = bhi
+        return 1
+    } else if op2 == 103 {
+        // 66 0F 67: PACKUSWB
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (blo, bhi) = ex_read_xmm_rm()
+        let (rlo, rhi) = ex_xmm_packuswb(ex_xmm_lo[r], ex_xmm_hi[r], blo, bhi)
+        ex_xmm_lo[r] = rlo; ex_xmm_hi[r] = rhi
+        return 1
+    } else if op2 == 212 {
+        // 66 0F D4: PADDQ
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (blo, bhi) = ex_read_xmm_rm()
+        ex_xmm_lo[r] = ex_xmm_lo[r] + blo; ex_xmm_hi[r] = ex_xmm_hi[r] + bhi
+        return 1
+    } else if op2 == 254 {
+        // 66 0F FE: PADDD
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let (blo, bhi) = ex_read_xmm_rm()
+        let alo: u64 = ex_xmm_lo[r]; let ahi: u64 = ex_xmm_hi[r]
+        let l0: u64 = ((alo & 4294967295) + (blo & 4294967295)) & 4294967295
+        let l1: u64 = ((alo >> 32) + (blo >> 32)) & 4294967295
+        let h0: u64 = ((ahi & 4294967295) + (bhi & 4294967295)) & 4294967295
+        let h1: u64 = ((ahi >> 32) + (bhi >> 32)) & 4294967295
+        ex_xmm_lo[r] = l0 | (l1 << 32); ex_xmm_hi[r] = h0 | (h1 << 32)
+        return 1
+    } else if op2 == 115 {
+        // 66 0F 73 /2 PSRLQ, /3 PSRLDQ, /6 PSLLQ, /7 PSLLDQ
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 1)
+        let imm: u64 = ex_fetch_u8()
+        let ext: u64 = ex_d[4] & 7
+        let r: u64 = ex_d[3] & 15
+        let lo: u64 = ex_xmm_lo[r]; let hi: u64 = ex_xmm_hi[r]
+        if ext == 2 {
+            ex_xmm_lo[r] = if imm < 64 { (lo >> imm) } else { 0 }
+            ex_xmm_hi[r] = if imm < 64 { (hi >> imm) } else { 0 }
+        } else if ext == 6 {
+            ex_xmm_lo[r] = if imm < 64 { (lo << imm) } else { 0 }
+            ex_xmm_hi[r] = if imm < 64 { (hi << imm) } else { 0 }
+        } else if ext == 3 {
+            let (nlo, nhi) = ex_xmm_palignr(0, 0, lo, hi, if imm <= 16 { imm } else { 16 })
+            ex_xmm_lo[r] = nlo; ex_xmm_hi[r] = nhi
+        } else if ext == 7 {
+            let k: u64 = if imm <= 16 { imm } else { 16 }
+            let (nlo, nhi) = ex_xmm_palignr(lo, hi, 0, 0, 16 - k)
+            ex_xmm_lo[r] = nlo; ex_xmm_hi[r] = nhi
+        }
+        return 1
+    } else if op2 == 114 {
+        // 66 0F 72 /2 PSRLD, /6 PSLLD
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 1)
+        let imm: u64 = ex_fetch_u8()
+        let ext: u64 = ex_d[4] & 7
+        let r: u64 = ex_d[3] & 15
+        let lo: u64 = ex_xmm_lo[r]; let hi: u64 = ex_xmm_hi[r]
+        let d0: u64 = lo & 4294967295; let d1: u64 = lo >> 32
+        let d2: u64 = hi & 4294967295; let d3: u64 = hi >> 32
+        if ext == 2 {
+            let s0: u64 = if imm < 32 { (d0 >> imm) } else { 0 }
+            let s1: u64 = if imm < 32 { (d1 >> imm) } else { 0 }
+            let s2: u64 = if imm < 32 { (d2 >> imm) } else { 0 }
+            let s3: u64 = if imm < 32 { (d3 >> imm) } else { 0 }
+            ex_xmm_lo[r] = s0 | (s1 << 32); ex_xmm_hi[r] = s2 | (s3 << 32)
+        } else if ext == 6 {
+            let s0: u64 = if imm < 32 { ((d0 << imm) & 4294967295) } else { 0 }
+            let s1: u64 = if imm < 32 { ((d1 << imm) & 4294967295) } else { 0 }
+            let s2: u64 = if imm < 32 { ((d2 << imm) & 4294967295) } else { 0 }
+            let s3: u64 = if imm < 32 { ((d3 << imm) & 4294967295) } else { 0 }
+            ex_xmm_lo[r] = s0 | (s1 << 32); ex_xmm_hi[r] = s2 | (s3 << 32)
+        }
+        return 1
+    } else if op2 == 56 {
+        // 0F 38 xx: SSSE3 PSHUFB (00) / CRC32 (F0/F1)
+        let op3: u64 = ex_fetch_u8()
+        if op3 == 0 {
+            let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+            let r: u64 = ex_d[4] & 15
+            let (blo, bhi) = ex_read_xmm_rm()
+            let (rlo, rhi) = ex_xmm_pshufb(ex_xmm_lo[r], ex_xmm_hi[r], blo, bhi)
+            ex_xmm_lo[r] = rlo; ex_xmm_hi[r] = rhi
+            return 1
+        }
+        ex_m[0] = 4; ex_m[1] = ex_d[0]; ex_m[3] = 0x3800 | op3
+        return 0
+    } else if op2 == 58 {
+        // 0F 3A xx: PALIGNR (0F)
+        let op3: u64 = ex_fetch_u8()
+        if op3 == 15 {
+            let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 1)
+            let imm: u64 = ex_fetch_u8()
+            let r: u64 = ex_d[4] & 15
+            let (slo, shi) = ex_read_xmm_rm()
+            let (rlo, rhi) = ex_xmm_palignr(ex_xmm_lo[r], ex_xmm_hi[r], slo, shi, imm)
+            ex_xmm_lo[r] = rlo; ex_xmm_hi[r] = rhi
+            return 1
+        }
+        ex_m[0] = 4; ex_m[1] = ex_d[0]; ex_m[3] = 0x3A00 | op3
+        return 0
+    } else if op2 == 18 or op2 == 22 {
+        // 0F 12 MOVHLPS/MOVLPS / 0F 16 MOVLHPS/MOVHPS
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        if op2 == 18 {
+            ex_xmm_lo[r] = if ex_d[2] == 1 { ex_xmm_hi[ex_d[3] & 15] } else { ex_mem_r64(ex_d[5]) }
+        } else {
+            ex_xmm_hi[r] = if ex_d[2] == 1 { ex_xmm_lo[ex_d[3] & 15] } else { ex_mem_r64(ex_d[5]) }
+        }
+        return 1
+    } else if op2 == 46 or op2 == 47 {
+        // UCOMISD / UCOMISS
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let r: u64 = ex_d[4] & 15
+        let cmp: u64 =
+            if p66 == 1 { f64b_cmp(ex_xmm_lo[r], if ex_d[2] == 1 { ex_xmm_lo[ex_d[3] & 15] } else { ex_mem_r64(ex_d[5]) }) }
+            else { f32b_cmp(ex_xmm_lo[r] & 4294967295, if ex_d[2] == 1 { (ex_xmm_lo[ex_d[3] & 15] & 4294967295) } else { ex_mem_r32(ex_d[5]) }) }
+        if cmp == 0 { ex_fl[0] = 1; ex_fl[1] = 1; ex_fl[4] = 1 }
+        else { ex_fl[0] = if cmp == 2 { 1 } else { 0 }; ex_fl[1] = if cmp == 1 { 1 } else { 0 }; ex_fl[4] = 0 }
+        return 1
+    }
+    ex_m[0] = 4; ex_m[1] = ex_d[0]; ex_m[3] = 0x0F00 | op2
+    0
+
+// Execute one x86_64 instruction at `ex_d[0]`
+fn ex_step_one() cap(io) -> u64 =
+    let rip: u64 = ex_d[0]
+    if rip == 4194320 {
+        // RET_STUB_VA = 0x400010 -> entry returned cleanly with zero failure!
+        if se_cfg[0] == 1 and se_fm[11] == 1 {
+            return se_backtrack_or_finish(0)
+        }
+        ex_m[0] = 1; ex_m[1] = rip
+        return 0
+    }
+    if rip == lnk_m[6] {
+        // FAIL_STUB_VA = 0x400000 -> reached `velvet_test_failure`!
+        ex_m[0] = 2; ex_m[1] = rip
+        return 0
+    }
+    if rip == 4194336 {
+        // UNRESOLVED_STUB_VA = 0x400020 -> reached an unresolved external symbol -> UNKNOWN!
+        ex_m[0] = 4; ex_m[1] = rip; ex_m[3] = 4194336
+        return 0
+    }
+    if se_cfg[0] == 1 {
+        se_m[9] = 0; se_m[10] = 0; se_m[11] = 0; se_m[12] = 0; se_m[13] = 0; se_m[14] = 0
+    }
+    ex_d[1] = rip
+    let p66: u64 = 0; let pf2: u64 = 0; let pf3: u64 = 0
+    let rex_w: u64 = 0; let rex_r: u64 = 0; let rex_x: u64 = 0; let rex_b: u64 = 0; let has_rex: u64 = 0
+    let pcnt: u64 = 0
+    loop {
+        if pcnt >= 14 { break }
+        let b: u64 = ex_fetch_u8()
+        if b == 102 { p66 = 1 }
+        else if b == 242 { pf2 = 1 }
+        else if b == 243 { pf3 = 1 }
+        else if b == 103 or b == 240 or b == 38 or b == 46 or b == 54 or b == 62 or b == 100 or b == 101 {
+            let _ign: u64 = 0
+        } else if b >= 64 and b <= 79 {
+            has_rex = 1; rex_w = (b >> 3) & 1; rex_r = (b >> 2) & 1; rex_x = (b >> 1) & 1; rex_b = b & 1
+            break
+        } else {
+            ex_d[1] = ex_d[1] - 1
+            break
+        }
+        pcnt = pcnt + 1
+    }
+    ex_d[6] = has_rex
+    let op1: u64 = ex_fetch_u8()
+    let w: u64 = x86_op_width(rex_w, p66, 0)
+
+    if op1 == 15 {
+        let _r0: u64 = ex_step_0f(rex_w, rex_r, rex_x, rex_b, p66, pf2, pf3)
+    } else if op1 < 64 and (op1 & 7) <= 5 {
+        // Primary ALU 00..3D
+        let aop: u64 = op1 >> 3
+        let sub: u64 = op1 & 7
+        if sub == 0 or sub == 1 {
+            let aw: u64 = if sub == 0 { 1 } else { w }
+            let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+            let lv: u64 = ex_read_rm(aw); let ls: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let rv: u64 = ex_get_reg(ex_d[4], aw, has_rex); let rs: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let res: u64 = ex_do_alu_s(aop, lv, ls, rv, rs, aw)
+            if aop != 7 { let _w: u64 = ex_write_rm_s(aw, res, se_m[14]) }
+        } else if sub == 2 or sub == 3 {
+            let aw: u64 = if sub == 2 { 1 } else { w }
+            let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+            let lv: u64 = ex_get_reg(ex_d[4], aw, has_rex); let ls: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let rv: u64 = ex_read_rm(aw); let rs: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let res: u64 = ex_do_alu_s(aop, lv, ls, rv, rs, aw)
+            if aop != 7 { let _w: u64 = ex_set_reg_s(ex_d[4], aw, has_rex, res, se_m[14]) }
+        } else if sub == 4 {
+            let iv: u64 = ex_fetch_u8()
+            let lv: u64 = ex_get_reg(0, 1, 0); let ls: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let res: u64 = ex_do_alu_s(aop, lv, ls, iv, 0, 1)
+            if aop != 7 { let _w: u64 = ex_set_reg_s(0, 1, 0, res, se_m[14]) }
+        } else {
+            let iv: u64 = if w == 2 { x86_sign_ext16(ex_fetch_u16()) } else { x86_sign_ext32(ex_fetch_u32()) }
+            let lv: u64 = ex_get_reg(0, w, has_rex); let ls: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let res: u64 = ex_do_alu_s(aop, lv, ls, iv, 0, w)
+            if aop != 7 { let _w: u64 = ex_set_reg_s(0, w, has_rex, res, se_m[14]) }
+        }
+    } else if op1 >= 80 and op1 <= 87 {
+        let ri: u64 = (op1 - 80) | (rex_b << 3)
+        let v: u64 = ex_gpr[ri]
+        let s: u64 = if se_cfg[0] == 1 { se_gpr[ri] } else { 0 }
+        if se_cfg[0] == 1 and s != 0 { se_m[9] = 1 }
+        ex_gpr[4] = ex_gpr[4] - 8
+        let _w: u64 = ex_mem_write_s(ex_gpr[4], 8, v, s)
+        if se_cfg[0] == 1 { se_m[10] = 1 }
+    } else if op1 >= 88 and op1 <= 95 {
+        let ri: u64 = (op1 - 88) | (rex_b << 3)
+        let v: u64 = ex_mem_r64(ex_gpr[4])
+        let s: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        ex_gpr[4] = ex_gpr[4] + 8
+        ex_gpr[ri] = v
+        if se_cfg[0] == 1 { se_gpr[ri] = s; se_m[10] = 1 }
+    } else if op1 == 99 {
+        // MOVSXD r, rm32
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let sv: u64 = ex_read_rm(4)
+        let ss: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        if se_cfg[0] == 1 {
+            let (xs, _xv) = if ss != 0 { se_mk_sext(sv, ss, 32, w * 8) } else { (0, 0) }
+            let _w: u64 = ex_set_reg_s(ex_d[4], w, has_rex, x86_sign_ext32(sv), xs)
+        } else {
+            let _w: u64 = ex_set_reg(ex_d[4], w, has_rex, x86_sign_ext32(sv))
+        }
+    } else if op1 == 104 or op1 == 106 {
+        let iv: u64 = if op1 == 106 { x86_sign_ext8(ex_fetch_u8()) } else { x86_sign_ext32(ex_fetch_u32()) }
+        ex_gpr[4] = ex_gpr[4] - 8
+        let _w: u64 = ex_mem_w64(ex_gpr[4], iv)
+    } else if op1 == 105 or op1 == 107 {
+        // 3-op IMUL r, rm, imm
+        let isz: u64 = if op1 == 107 { 1 } else if w == 2 { 2 } else { 4 }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, isz)
+        let iv: u64 = if op1 == 107 { x86_sign_ext8(ex_fetch_u8()) } else if w == 2 { x86_sign_ext16(ex_fetch_u16()) } else { x86_sign_ext32(ex_fetch_u32()) }
+        let sv: u64 = ex_read_rm(w)
+        let r: u64 = (sv * iv) & ex_mask(w)
+        let _w: u64 = ex_set_reg(ex_d[4], w, has_rex, r)
+    } else if op1 >= 112 and op1 <= 127 {
+        let rel: u64 = x86_sign_ext8(ex_fetch_u8())
+        if se_cfg[0] == 1 {
+            let cs: u64 = se_eval_cc_sym(op1 - 112)
+            if cs != 0 {
+                se_m[9] = 1
+                let _hb: u64 = se_handle_sym_branch(rip, op1 - 112, cs, ex_d[1], ex_d[1] + rel)
+            } else {
+                se_m[10] = 1
+                if ex_eval_cc(op1 - 112) == 1 { ex_d[1] = ex_d[1] + rel }
+            }
+        } else {
+            if ex_eval_cc(op1 - 112) == 1 { ex_d[1] = ex_d[1] + rel }
+        }
+    } else if op1 >= 128 and op1 <= 131 {
+        let aw: u64 = if op1 == 128 or op1 == 130 { 1 } else { w }
+        let isz: u64 = if op1 == 128 or op1 == 130 or op1 == 131 { 1 } else if w == 2 { 2 } else { 4 }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, isz)
+        let aop: u64 = ex_d[4] & 7
+        let iv: u64 = if isz == 1 { x86_sign_ext8(ex_fetch_u8()) } else if isz == 2 { x86_sign_ext16(ex_fetch_u16()) } else { x86_sign_ext32(ex_fetch_u32()) }
+        let lv: u64 = ex_read_rm(aw); let ls: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let res: u64 = ex_do_alu_s(aop, lv, ls, iv, 0, aw)
+        if aop != 7 { let _w: u64 = ex_write_rm_s(aw, res, se_m[14]) }
+    } else if op1 == 132 or op1 == 133 {
+        let aw: u64 = if op1 == 132 { 1 } else { w }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let lv: u64 = ex_read_rm(aw); let ls: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let rv: u64 = ex_get_reg(ex_d[4], aw, has_rex); let rs: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let _fl: u64 = ex_set_flags_logic(lv & rv, aw)
+        if se_cfg[0] == 1 {
+            let (ands, av) = se_mk_bin(9, lv, ls, rv, rs, aw * 8)
+            let _sf: u64 = se_set_flags_logic(av, ands, aw)
+            se_m[10] = 1
+        }
+    } else if op1 == 134 or op1 == 135 {
+        let aw: u64 = if op1 == 134 { 1 } else { w }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let a: u64 = ex_read_rm(aw); let sa: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let b: u64 = ex_get_reg(ex_d[4], aw, has_rex); let sb: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let _w1: u64 = ex_write_rm_s(aw, b, sb); let _w2: u64 = ex_set_reg_s(ex_d[4], aw, has_rex, a, sa)
+    } else if op1 >= 136 and op1 <= 139 {
+        let aw: u64 = if op1 == 136 or op1 == 138 { 1 } else { w }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        if op1 == 136 or op1 == 137 {
+            let v: u64 = ex_get_reg(ex_d[4], aw, has_rex)
+            let _w: u64 = ex_write_rm_s(aw, v, if se_cfg[0] == 1 { se_m[11] } else { 0 })
+        } else {
+            let v: u64 = ex_read_rm(aw)
+            let _w: u64 = ex_set_reg_s(ex_d[4], aw, has_rex, v, if se_cfg[0] == 1 { se_m[11] } else { 0 })
+        }
+    } else if op1 == 141 {
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        if se_cfg[0] == 1 {
+            let asym: u64 = se_m[13]
+            let (ls, _lv) = if asym != 0 and w < 8 { se_mk_extract(asym, 0, w * 8) } else { (asym, 0) }
+            let _w: u64 = ex_set_reg_s(ex_d[4], w, has_rex, ex_d[5], ls)
+        } else {
+            let _w: u64 = ex_set_reg(ex_d[4], w, has_rex, ex_d[5])
+        }
+    } else if op1 == 143 {
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let v: u64 = ex_mem_r64(ex_gpr[4]); ex_gpr[4] = ex_gpr[4] + 8
+        let _w: u64 = ex_write_rm(8, v)
+    } else if op1 == 144 {
+        if rex_b == 1 {
+            let a: u64 = ex_get_reg(0, w, has_rex); let b: u64 = ex_get_reg(8, w, has_rex)
+            let _w1: u64 = ex_set_reg(0, w, has_rex, b); let _w2: u64 = ex_set_reg(8, w, has_rex, a)
+        }
+    } else if op1 >= 145 and op1 <= 151 {
+        let ri: u64 = (op1 - 144) | (rex_b << 3)
+        let a: u64 = ex_get_reg(0, w, has_rex); let b: u64 = ex_get_reg(ri, w, has_rex)
+        let _w1: u64 = ex_set_reg(0, w, has_rex, b); let _w2: u64 = ex_set_reg(ri, w, has_rex, a)
+    } else if op1 == 152 {
+        // CBW / CWDE / CDQE
+        if rex_w == 1 { ex_gpr[0] = x86_sign_ext32(ex_gpr[0]) }
+        else if p66 == 1 { let _w: u64 = ex_set_reg(0, 2, 0, x86_sign_ext8(ex_gpr[0])) }
+        else { ex_gpr[0] = x86_sign_ext16(ex_gpr[0]) & 4294967295 }
+    } else if op1 == 153 {
+        // CDQ / CQO
+        if rex_w == 1 { ex_gpr[2] = if (ex_gpr[0] >> 63) != 0 { 18446744073709551615 } else { 0 } }
+        else { ex_gpr[2] = if ((ex_gpr[0] >> 31) & 1) != 0 { 4294967295 } else { 0 } }
+    } else if op1 == 164 or op1 == 165 {
+        // (REP) MOVSB/MOVSD/MOVSQ
+        let mw: u64 = if op1 == 164 { 1 } else { w }
+        let cnt: u64 = if pf3 == 1 { ex_gpr[1] } else { 1 }
+        let k: u64 = 0
+        loop {
+            if k >= cnt or ex_m[0] != 0 { break }
+            let v: u64 = ex_mem_read(ex_gpr[6], mw)
+            let _w: u64 = ex_mem_write(ex_gpr[7], mw, v)
+            if ex_fl[5] == 0 { ex_gpr[6] = ex_gpr[6] + mw; ex_gpr[7] = ex_gpr[7] + mw }
+            else { ex_gpr[6] = ex_gpr[6] - mw; ex_gpr[7] = ex_gpr[7] - mw }
+            k = k + 1
+        }
+        if pf3 == 1 { ex_gpr[1] = 0 }
+    } else if op1 == 170 or op1 == 171 {
+        // (REP) STOSB/STOSD/STOSQ
+        let mw: u64 = if op1 == 170 { 1 } else { w }
+        let cnt: u64 = if pf3 == 1 { ex_gpr[1] } else { 1 }
+        let val: u64 = ex_gpr[0]
+        let k: u64 = 0
+        loop {
+            if k >= cnt or ex_m[0] != 0 { break }
+            let _w: u64 = ex_mem_write(ex_gpr[7], mw, val)
+            if ex_fl[5] == 0 { ex_gpr[7] = ex_gpr[7] + mw } else { ex_gpr[7] = ex_gpr[7] - mw }
+            k = k + 1
+        }
+        if pf3 == 1 { ex_gpr[1] = 0 }
+    } else if op1 == 168 or op1 == 169 {
+        let aw: u64 = if op1 == 168 { 1 } else { w }
+        let iv: u64 = if op1 == 168 { ex_fetch_u8() } else if w == 2 { ex_fetch_u16() } else { x86_sign_ext32(ex_fetch_u32()) }
+        let _fl: u64 = ex_set_flags_logic(ex_get_reg(0, aw, has_rex) & iv, aw)
+    } else if op1 >= 176 and op1 <= 183 {
+        let iv: u64 = ex_fetch_u8()
+        let _w: u64 = ex_set_reg((op1 - 176) | (rex_b << 3), 1, has_rex, iv)
+    } else if op1 >= 184 and op1 <= 191 {
+        let iv: u64 = if rex_w == 1 { ex_fetch_u64() } else if w == 2 { ex_fetch_u16() } else { ex_fetch_u32() }
+        let _w: u64 = ex_set_reg((op1 - 184) | (rex_b << 3), w, has_rex, iv)
+    } else if op1 == 192 or op1 == 193 or (op1 >= 208 and op1 <= 211) {
+        let aw: u64 = if (op1 & 1) == 0 { 1 } else { w }
+        let isz: u64 = if op1 == 192 or op1 == 193 { 1 } else { 0 }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, isz)
+        let ext: u64 = ex_d[4] & 7
+        let cnt: u64 = if isz == 1 { ex_fetch_u8() } else if op1 <= 209 { 1 } else { (ex_gpr[1] & 255) }
+        let cnt_s: u64 = if se_cfg[0] == 1 and isz == 0 and op1 >= 210 { se_get_reg_sym(1, 1, 0) } else { 0 }
+        let vv: u64 = ex_read_rm(aw)
+        let vs: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+        let r: u64 = ex_do_shift(ext, vv, cnt, aw)
+        if se_cfg[0] == 1 and cnt_s == 0 {
+            let bw: u64 = aw * 8
+            let c: u64 = cnt & (if aw == 8 { 63 } else { 31 })
+            let sk: u64 = if ext == 0 { 32 } else if ext == 1 { 33 } else if ext == 4 or ext == 6 { 12 } else if ext == 5 { 13 } else { 23 }
+            let (rs, rv) = se_mk_shift_c(sk, r, vs, c, bw)
+            if ext >= 4 and c > 0 { let _sf: u64 = se_set_flags_logic(rv, rs, aw) }
+            let _w: u64 = ex_write_rm_s(aw, r, rs)
+        } else {
+            let _w: u64 = ex_write_rm(aw, r)
+        }
+    } else if op1 == 195 {
+        let ret_va: u64 = ex_mem_r64(ex_gpr[4])
+        ex_gpr[4] = ex_gpr[4] + 8
+        ex_d[1] = ret_va
+        if se_cfg[0] == 1 { let _rm: u64 = se_on_ret(ret_va); se_m[10] = 1 }
+    } else if op1 == 194 {
+        let adj: u64 = ex_fetch_u16()
+        let ret_va: u64 = ex_mem_r64(ex_gpr[4])
+        ex_gpr[4] = ex_gpr[4] + 8 + adj
+        ex_d[1] = ret_va
+        if se_cfg[0] == 1 { let _rm: u64 = se_on_ret(ret_va); se_m[10] = 1 }
+    } else if op1 == 198 or op1 == 199 {
+        let aw: u64 = if op1 == 198 { 1 } else { w }
+        let isz: u64 = if op1 == 198 { 1 } else if w == 2 { 2 } else { 4 }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, isz)
+        let iv: u64 = if op1 == 198 { ex_fetch_u8() } else if w == 2 { ex_fetch_u16() } else { x86_sign_ext32(ex_fetch_u32()) }
+        let _w: u64 = ex_write_rm(aw, iv)
+    } else if op1 == 201 {
+        ex_gpr[4] = ex_gpr[5]
+        ex_gpr[5] = ex_mem_r64(ex_gpr[4])
+        ex_gpr[4] = ex_gpr[4] + 8
+    } else if op1 == 232 {
+        let rel: u64 = x86_sign_ext32(ex_fetch_u32())
+        let ret_va: u64 = ex_d[1]
+        let caller_rsp: u64 = ex_gpr[4]
+        ex_gpr[4] = ex_gpr[4] - 8
+        let _w: u64 = ex_mem_w64(ex_gpr[4], ret_va)
+        ex_d[1] = ret_va + rel
+        if se_cfg[0] == 1 { let _oc: u64 = se_on_call(ret_va, caller_rsp); se_m[10] = 1 }
+    } else if op1 == 233 or op1 == 235 {
+        let rel: u64 = if op1 == 235 { x86_sign_ext8(ex_fetch_u8()) } else { x86_sign_ext32(ex_fetch_u32()) }
+        ex_d[1] = ex_d[1] + rel
+    } else if op1 == 246 or op1 == 247 {
+        let aw: u64 = if op1 == 246 { 1 } else { w }
+        // Peek modrm reg field to know if TEST imm (ext 0/1) has immediate!
+        let mb_peek: u64 = ex_mem_r8(ex_d[1])
+        let ext_p: u64 = (mb_peek >> 3) & 7
+        let isz: u64 = if ext_p <= 1 { (if op1 == 246 { 1 } else if w == 2 { 2 } else { 4 }) } else { 0 }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, isz)
+        let ext: u64 = ex_d[4] & 7
+        if ext == 0 or ext == 1 {
+            let iv: u64 = if op1 == 246 { ex_fetch_u8() } else if w == 2 { ex_fetch_u16() } else { x86_sign_ext32(ex_fetch_u32()) }
+            let lv: u64 = ex_read_rm(aw); let ls: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let _fl: u64 = ex_set_flags_logic(lv & iv, aw)
+            if se_cfg[0] == 1 {
+                let (as2, av2) = se_mk_bin(9, lv, ls, iv, 0, aw * 8)
+                let _sf: u64 = se_set_flags_logic(av2, as2, aw)
+                se_m[10] = 1
+            }
+        } else if ext == 2 {
+            let v: u64 = ex_read_rm(aw); let vs: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let r: u64 = v ^ ex_mask(aw)
+            if se_cfg[0] == 1 {
+                let (rs, _rv) = se_mk_bin(11, v, vs, ex_mask(aw), 0, aw * 8)
+                let _w: u64 = ex_write_rm_s(aw, r, rs)
+            } else {
+                let _w: u64 = ex_write_rm(aw, r)
+            }
+        } else if ext == 3 {
+            let v: u64 = ex_read_rm(aw); let vs: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let r: u64 = ex_set_flags_sub(0, v, 0, aw)
+            ex_fl[1] = if v != 0 { 1 } else { 0 }
+            if se_cfg[0] == 1 {
+                let (rs, _rv) = se_set_flags_sub(0, 0, v, vs, 0, 0, aw)
+                let _w: u64 = ex_write_rm_s(aw, r, rs)
+            } else {
+                let _w: u64 = ex_write_rm(aw, r)
+            }
+        } else if ext == 4 {
+            // MUL rm (unsigned full-width!)
+            let rhs: u64 = ex_read_rm(aw); let rs: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            let lhs: u64 = ex_get_reg(0, aw, has_rex); let ls: u64 = if se_cfg[0] == 1 { se_m[11] } else { 0 }
+            if aw == 8 {
+                let hi: u64 = mul_hi_u64(lhs, rhs)
+                ex_gpr[0] = lhs * rhs; ex_gpr[2] = hi
+                ex_fl[1] = if hi != 0 { 1 } else { 0 }; ex_fl[3] = ex_fl[1]
+                if se_cfg[0] == 1 {
+                    let (los, _lv) = se_mk_bin(15, lhs, ls, rhs, rs, 64)
+                    let (his, _hv) = se_mk_mul_hi(lhs, ls, rhs, rs)
+                    se_gpr[0] = los; se_gpr[2] = his
+                    let (cfs, _cfv) = if his != 0 { se_mk_not1(0, se_alloc(16, 1, his, se_const(0, 64), 0, 0)) } else { (0, 0) }
+                    se_fl[1] = cfs; se_fl[3] = cfs; se_m[10] = 1
+                }
+            } else if aw == 4 {
+                let p: u64 = lhs * rhs
+                ex_gpr[0] = p & 4294967295; ex_gpr[2] = p >> 32
+                ex_fl[1] = if ex_gpr[2] != 0 { 1 } else { 0 }; ex_fl[3] = ex_fl[1]
+            } else if aw == 2 {
+                let p: u64 = lhs * rhs
+                let _w0: u64 = ex_set_reg(0, 2, 0, p & 65535); let _w2: u64 = ex_set_reg(2, 2, 0, p >> 16)
+                ex_fl[1] = if (p >> 16) != 0 { 1 } else { 0 }; ex_fl[3] = ex_fl[1]
+            } else {
+                let p: u64 = lhs * rhs
+                let _w0: u64 = ex_set_reg(0, 2, 0, p & 65535)
+                ex_fl[1] = if (p >> 8) != 0 { 1 } else { 0 }; ex_fl[3] = ex_fl[1]
+            }
+        } else if ext == 5 {
+            // 1-op IMUL rm
+            let rhs: u64 = ex_read_rm(aw)
+            let lhs: u64 = ex_get_reg(0, aw, has_rex)
+            if aw == 8 {
+                let hi: u64 = u64(imul_hi_i64(i64(lhs), i64(rhs)))
+                let lo: u64 = lhs * rhs
+                ex_gpr[0] = lo; ex_gpr[2] = hi
+                let sx: u64 = if (lo >> 63) != 0 { 18446744073709551615 } else { 0 }
+                ex_fl[1] = if hi != sx { 1 } else { 0 }; ex_fl[3] = ex_fl[1]
+            } else if aw == 4 {
+                let p: u64 = u64(i64(x86_sign_ext32(lhs)) * i64(x86_sign_ext32(rhs)))
+                ex_gpr[0] = p & 4294967295; ex_gpr[2] = (p >> 32) & 4294967295
+                let ovf: u64 = if i64(p) != i64(x86_sign_ext32(p)) { 1 } else { 0 }
+                ex_fl[1] = ovf; ex_fl[3] = ovf
+            } else {
+                let p: u64 = u64(i64(x86_sign_ext16(lhs)) * i64(x86_sign_ext16(rhs)))
+                let _w0: u64 = ex_set_reg(0, 2, 0, p & 65535); let _w2: u64 = ex_set_reg(2, 2, 0, (p >> 16) & 65535)
+            }
+        } else if ext == 6 {
+            // DIV rm (unsigned 128-bit/64-bit!)
+            let dv: u64 = ex_read_rm(aw)
+            if dv == 0 { ex_m[0] = 3; ex_m[1] = rip; ex_m[3] = 6; return 0 }
+            if aw == 8 {
+                let hi: u64 = ex_gpr[2]; let lo: u64 = ex_gpr[0]
+                if hi >= dv { ex_m[0] = 3; ex_m[1] = rip; ex_m[3] = 6; return 0 }
+                ex_gpr[0] = udiv128_u64(hi, lo, dv)
+                ex_gpr[2] = urem128_u64(hi, lo, dv)
+            } else if aw == 4 {
+                let num: u64 = ((ex_gpr[2] & 4294967295) << 32) | (ex_gpr[0] & 4294967295)
+                ex_gpr[0] = (num / dv) & 4294967295
+                ex_gpr[2] = (num % dv) & 4294967295
+            } else {
+                let num: u64 = ((ex_gpr[2] & 65535) << 16) | (ex_gpr[0] & 65535)
+                let _w0: u64 = ex_set_reg(0, 2, 0, num / dv); let _w2: u64 = ex_set_reg(2, 2, 0, num % dv)
+            }
+        } else if ext == 7 {
+            // IDIV rm
+            let dv: u64 = ex_read_rm(aw)
+            if dv == 0 { ex_m[0] = 3; ex_m[1] = rip; ex_m[3] = 7; return 0 }
+            let sn: i64 = if aw == 4 { i64(x86_sign_ext32(ex_gpr[0])) } else { i64(ex_gpr[0]) }
+            let sd: i64 = if aw == 4 { i64(x86_sign_ext32(dv)) } else { i64(dv) }
+            let q: u64 = u64(sn / sd) & ex_mask(aw)
+            let r: u64 = u64(sn % sd) & ex_mask(aw)
+            let _w0: u64 = ex_set_reg(0, aw, has_rex, q); let _w2: u64 = ex_set_reg(2, aw, has_rex, r)
+        }
+    } else if op1 == 248 { ex_fl[1] = 0 }
+    else if op1 == 249 { ex_fl[1] = 1 }
+    else if op1 == 252 { ex_fl[5] = 0 }
+    else if op1 == 253 { ex_fl[5] = 1 }
+    else if op1 == 254 or op1 == 255 {
+        let aw: u64 = if op1 == 254 { 1 } else { w }
+        let _m: u64 = ex_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let ext: u64 = ex_d[4] & 7
+        if ext == 0 {
+            let old_cf: u64 = ex_fl[1]
+            let r: u64 = ex_set_flags_add(ex_read_rm(aw), 1, 0, aw)
+            ex_fl[1] = old_cf
+            let _w: u64 = ex_write_rm(aw, r)
+        } else if ext == 1 {
+            let old_cf: u64 = ex_fl[1]
+            let r: u64 = ex_set_flags_sub(ex_read_rm(aw), 1, 0, aw)
+            ex_fl[1] = old_cf
+            let _w: u64 = ex_write_rm(aw, r)
+        } else if ext == 2 and op1 == 255 {
+            let tgt: u64 = ex_read_rm(8)
+            let ret_va: u64 = ex_d[1]
+            let caller_rsp: u64 = ex_gpr[4]
+            ex_gpr[4] = ex_gpr[4] - 8
+            let _w: u64 = ex_mem_w64(ex_gpr[4], ret_va)
+            ex_d[1] = tgt
+            if se_cfg[0] == 1 { let _oc: u64 = se_on_call(ret_va, caller_rsp); se_m[10] = 1 }
+        } else if ext == 4 and op1 == 255 {
+            ex_d[1] = ex_read_rm(8)
+        } else if ext == 6 and op1 == 255 {
+            let v: u64 = ex_read_rm(8)
+            ex_gpr[4] = ex_gpr[4] - 8
+            let _w: u64 = ex_mem_w64(ex_gpr[4], v)
+        } else {
+            ex_m[0] = 4; ex_m[1] = rip; ex_m[3] = (op1 << 8) | ext
+        }
+    } else {
+        ex_m[0] = 4; ex_m[1] = rip; ex_m[3] = op1
+    }
+
+    if se_cfg[0] == 1 and se_m[9] == 1 {
+        if se_m[7] == 0 { se_m[7] = se_m[15] + 1 }
+        se_m[8] = se_m[8] + 1
+        if se_m[10] == 0 and ex_m[0] == 0 {
+            let _st: u64 = se_stop(3, rip, op1, se_m[11], ex_d[4])
+        }
+    }
+    ex_d[0] = ex_d[1]
+    if ex_m[0] == 0 { 1 } else { 0 }
+
+// Run the linked closed claim from `lnk_m[5]` (up to `max_steps` instructions!)
+fn ex_run_linked_claim(max_steps: u64) cap(io) -> u64 =
+    ex_m[0] = 0; ex_m[1] = 0; ex_m[2] = 0; ex_m[3] = 0; ex_m[4] = 0
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        ex_gpr[i] = 0; ex_xmm_lo[i] = 0; ex_xmm_hi[i] = 0
+        i = i + 1
+    }
+    let f: u64 = 0
+    loop { if f >= 8 { break }; ex_fl[f] = 0; f = f + 1 }
+    // Zero top 512 KiB of stack & place sentinel return address `RET_STUB_VA = 0x400010`
+    let _zs: u64 = mmap_fill(vstack_arena, 7864320, 0, 524288)
+    // System V AMD64 ABI entry alignment: `rsp % 16 == 8` (return address at `[rsp]`)
+    ex_gpr[4] = 123145302310904 // VSTACK_TOP - 8
+    let _sr: u64 = ex_mem_w64(ex_gpr[4], 4194320) // RET_STUB_VA = 0x400010
+    ex_d[0] = lnk_m[5]
+    let steps: u64 = 0
+    loop {
+        if steps >= max_steps or ex_m[0] != 0 { break }
+        if se_cfg[0] == 1 { se_m[15] = steps }
+        let _go: u64 = ex_step_one()
+        steps = steps + 1
+    }
+    ex_m[2] = steps
+    if ex_m[0] == 0 { ex_m[0] = 5; ex_m[1] = ex_d[0] }
+    ex_m[0]

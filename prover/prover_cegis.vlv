@@ -1,0 +1,1388 @@
+// ===========================================================================
+// Velvet Stage 26 (Track C): Unified Pure-Velvet CEGIS Engine
+// (`velvet/prover/prover_cegis.vlv`)
+// ===========================================================================
+// One unified pure-Velvet CEGIS engine calling `prover_cdcl.vlv` (`pcd_*`)
+// directly for CDCL/RUP solving, powering:
+//   A. Verified Superoptimization       (`pcg_superopt`, `pcg_verify_equiv`)
+//   B. Sketch / Constant-Hole Synthesis (`pcg_synth_const_hole`)
+//   C. Constant-Time Relational Checks  (`pcg_check_ct`)
+//   D. Counterexample-to-Velvet-Test    (`pcg_emit_test_fn`)
+//
+// Zero external dependencies beyond `std/linux.vlv` memory intrinsics
+// (`ptr_read_u64`, `ptr_write_u8`, `ptr_read_u32`, `ptr_write_u32`).
+// Zero `include` statements here: expects `prover_cdcl.vlv` (`pcd_*`) to be
+// included before this file.
+
+// ---- Expression Opcodes ----
+const PCG_OP_VAR:   u64 = 0
+const PCG_OP_CONST: u64 = 1
+const PCG_OP_ADD:   u64 = 2
+const PCG_OP_SUB:   u64 = 3
+const PCG_OP_MUL:   u64 = 4
+const PCG_OP_AND:   u64 = 5
+const PCG_OP_OR:    u64 = 6
+const PCG_OP_XOR:   u64 = 7
+const PCG_OP_NOT:   u64 = 8
+const PCG_OP_NEG:   u64 = 9
+const PCG_OP_SHL:   u64 = 10
+const PCG_OP_LSHR:  u64 = 11
+const PCG_OP_ASHR:  u64 = 12
+const PCG_OP_EQ:    u64 = 13
+const PCG_OP_NE:    u64 = 14
+const PCG_OP_ULT:   u64 = 15
+const PCG_OP_ULE:   u64 = 16
+const PCG_OP_SLT:   u64 = 17
+const PCG_OP_SLE:   u64 = 18
+const PCG_OP_ITE:   u64 = 19
+
+// ---- Limits & Defaults ----
+const PCG_NONE:          u32 = 0xFFFFFFFF
+const PCG_MAX_NODES:     u64 = 4096
+const PCG_MAX_VARS:      u64 = 8
+const PCG_MAX_ROWS:      u64 = 256
+const PCG_MAX_CANDS:     u64 = 512
+const PCG_MAX_ROUNDS:    u64 = 256
+const PCG_MAX_CONFLICTS:    u64 = 250000
+const PCG_MAX_MS:           i64 = 10000
+const PCG_SO_MAX_CONFLICTS: u64 = 100000
+const PCG_SO_MAX_MS:        i64 = 2500
+const PCG_MASK64:        u64 = 0xFFFFFFFFFFFFFFFF
+const PCG_NVECS:         u64 = 8
+const PCG_INF_COST:      u64 = 0x00000000FFFFFFFF
+
+// ---- Result Status Codes ----
+const PCG_RES_PROVED:    u64 = 0
+const PCG_RES_DISPROVED: u64 = 1
+const PCG_RES_UNKNOWN:   u64 = 2
+
+const PCG_SO_IMPROVED:   u64 = 0
+const PCG_SO_KEPT:       u64 = 1
+const PCG_SO_UNKNOWN:    u64 = 2
+
+const PCG_SYNTH_OK:      u64 = 0
+const PCG_SYNTH_UNSAT:   u64 = 1
+const PCG_SYNTH_UNKNOWN: u64 = 2
+
+// ---- Unified `.bss` Expression Arena & Scratch State (0 B on disk) ----
+state pcg_nd_op:       [u8; 4096]
+state pcg_nd_a:        [u32; 4096]
+state pcg_nd_b:        [u32; 4096]
+state pcg_nd_c:        [u32; 4096]
+state pcg_nd_val:      [u64; 4096]
+state pcg_nd_cnt:      [u64; 1]
+state pcg_ovf:         [u64; 1]
+
+// Lowering memoization (generation-stamped)
+state pcg_low_gen:     [u32; 4096]
+state pcg_low_id:      [u32; 4096]
+state pcg_low_bool:    [u8; 4096]
+state pcg_gen:         [u64; 1]
+
+// Cost & var-mask scratch
+state pcg_seen_gen:    [u32; 4096]
+state pcg_cost_gen:    [u64; 1]
+state pcg_tc_gen:      [u32; 4096]
+state pcg_tc_val:      [u64; 4096]
+state pcg_tc_ctr:      [u64; 1]
+state pcg_var_remap:   [u32; 8]
+state pcg_var_const:   [u64; 8]
+state pcg_var_iscst:   [u8; 8]
+state pcg_eval_tmp:    [u64; 8]
+
+// Last diagnostics & stats
+// pcg_stats: [0]=cegis_rounds, [1]=cands_tried, [2]=cands_filtered, [3]=solver_calls
+state pcg_last_cex:    [u64; 8]
+state pcg_last_rup:    [u64; 1]
+state pcg_stats:       [u64; 4]
+
+// CEGIS concrete example rows (64 * 8)
+state pcg_rows:        [u64; 2048]
+
+// Superopt concrete test vectors (8 * 8) & candidate pool
+state pcg_tvecs:       [u64; 64]
+state pcg_spec_sig:    [u64; 8]
+state pcg_cand_id:     [u32; 512]
+state pcg_cand_cost:   [u64; 512]
+state pcg_cand_cnt:    [u64; 1]
+state pcg_atom_id:     [u32; 32]
+state pcg_atom_cnt:    [u64; 1]
+state pcg_so_deadline: [i64; 1]
+state pcg_so_exhausted: [u64; 1]
+state pcg_so_skip:     [u32; 1]
+state pcg_no_memo:     [u64; 1]
+// Why the last pcg_verify_equiv(_budget) returned PCG_RES_UNKNOWN:
+// [0] = PCG_WHY_*, [1] = exact RUP bytes needed when [0] == PCG_WHY_RUP_CAP.
+state pcg_last_why:    [u64; 2]
+const PCG_WHY_NONE:            u64 = 0
+const PCG_WHY_SOLVER_BUDGET:   u64 = 1   // == PCD_WHY_BUDGET
+const PCG_WHY_SOLVER_CAPACITY: u64 = 2   // == PCD_WHY_CAPACITY
+const PCG_WHY_PROOF_LOG_OVF:   u64 = 3   // == PCD_WHY_PRF_OVF
+const PCG_WHY_RUP_CHECK:       u64 = 4   // == PCD_WHY_RUP_FAIL
+const PCG_WHY_MODEL_CHECK:     u64 = 5   // == PCD_WHY_MODEL
+const PCG_WHY_RUP_CAP:         u64 = 6   // proof fine, caller's rup_cap too small
+const PCG_WHY_RUP_EXPORT:      u64 = 7   // proof not exportable (step > 65535 lits etc.)
+const PCG_WHY_CEX_CHECK:       u64 = 8   // SAT witness failed concrete re-evaluation
+const PCG_WHY_ENCODE:          u64 = 9   // invalid width/expr or lowering setup failed
+fn pcg_last_why_code() cap(io) -> u64 = pcg_last_why[0]
+fn pcg_last_rup_need() cap(io) -> u64 = pcg_last_why[1]
+fn pcg_unknown(why: u64) cap(io) -> u64 =
+    pcg_last_why[0] = why
+    PCG_RES_UNKNOWN
+
+// ===========================================================================
+// 1. Width Helpers & BV Expression IR Builders
+// ===========================================================================
+
+fn pcg_valid_width(w: u64) -> u64 =
+    if w == 8 or w == 16 or w == 32 or w == 64 { 1 } else { 0 }
+
+fn pcg_mask(w: u64) -> u64 =
+    if w >= 64 { PCG_MASK64 } else { (u64(1) << w) - 1 }
+
+fn pcg_is_bool_op(op: u64) -> u64 =
+    if op >= PCG_OP_EQ and op <= PCG_OP_SLE { 1 } else { 0 }
+
+fn pcg_is_unary_op(op: u64) -> u64 =
+    if op == PCG_OP_NOT or op == PCG_OP_NEG { 1 } else { 0 }
+
+fn pcg_is_shift_op(op: u64) -> u64 =
+    if op >= PCG_OP_SHL and op <= PCG_OP_ASHR { 1 } else { 0 }
+
+fn pcg_reset() cap(io) -> u64 =
+    pcg_nd_cnt[0] = 0
+    pcg_ovf[0] = 0
+    pcg_last_rup[0] = 0
+    pcg_last_why[0] = 0
+    pcg_last_why[1] = 0
+    pcg_stats[0] = 0
+    pcg_stats[1] = 0
+    pcg_stats[2] = 0
+    pcg_stats[3] = 0
+    let i: u64 = 0
+    loop {
+        if i >= PCG_MAX_VARS { break }
+        pcg_last_cex[i] = 0
+        pcg_var_remap[i] = u32(i)
+        pcg_var_const[i] = 0
+        pcg_var_iscst[i] = 0
+        i = i + 1
+    }
+    1
+
+fn pcg_stat_rounds() cap(io) -> u64 = pcg_stats[0]
+fn pcg_stat_cands_tried() cap(io) -> u64 = pcg_stats[1]
+fn pcg_stat_cands_filtered() cap(io) -> u64 = pcg_stats[2]
+fn pcg_stat_solver_calls() cap(io) -> u64 = pcg_stats[3]
+fn pcg_last_rup_len() cap(io) -> u64 = pcg_last_rup[0]
+fn pcg_get_last_cex(idx: u64) cap(io) -> u64 =
+    if idx < PCG_MAX_VARS { pcg_last_cex[idx] } else { 0 }
+
+fn pcg_nd_new(op: u64, a: u32, b: u32, c: u32, val: u64) cap(io) -> u32 =
+    let n: u64 = pcg_nd_cnt[0]
+    if n >= PCG_MAX_NODES {
+        pcg_ovf[0] = 1
+        return PCG_NONE
+    }
+    pcg_nd_op[n] = u8(op)
+    pcg_nd_a[n] = a
+    pcg_nd_b[n] = b
+    pcg_nd_c[n] = c
+    pcg_nd_val[n] = val
+    pcg_nd_cnt[0] = n + 1
+    u32(n)
+
+fn pcg_mk_var(idx: u64) cap(io) -> u32 =
+    if idx >= PCG_MAX_VARS {
+        pcg_ovf[0] = 1
+        return PCG_NONE
+    }
+    pcg_nd_new(PCG_OP_VAR, 0, 0, 0, idx)
+
+fn pcg_mk_const(val: u64) cap(io) -> u32 =
+    pcg_nd_new(PCG_OP_CONST, 0, 0, 0, val)
+
+fn pcg_mk_un(op: u64, a: u32) cap(io) -> u32 =
+    if a == PCG_NONE or pcg_is_unary_op(op) == 0 {
+        pcg_ovf[0] = 1
+        return PCG_NONE
+    }
+    pcg_nd_new(op, a, 0, 0, 0)
+
+fn pcg_mk_bin(op: u64, a: u32, b: u32) cap(io) -> u32 =
+    if a == PCG_NONE or b == PCG_NONE or op < PCG_OP_ADD or op > PCG_OP_SLE or pcg_is_unary_op(op) == 1 {
+        pcg_ovf[0] = 1
+        return PCG_NONE
+    }
+    pcg_nd_new(op, a, b, 0, 0)
+
+fn pcg_mk_ite(c: u32, t: u32, e: u32) cap(io) -> u32 =
+    if c == PCG_NONE or t == PCG_NONE or e == PCG_NONE {
+        pcg_ovf[0] = 1
+        return PCG_NONE
+    }
+    pcg_nd_new(PCG_OP_ITE, c, t, e, 0)
+
+fn pcg_node_op(id: u32) cap(io) -> u64 = u64(pcg_nd_op[u64(id)])
+fn pcg_node_a(id: u32) cap(io) -> u32 = pcg_nd_a[u64(id)]
+fn pcg_node_b(id: u32) cap(io) -> u32 = pcg_nd_b[u64(id)]
+fn pcg_node_c(id: u32) cap(io) -> u32 = pcg_nd_c[u64(id)]
+fn pcg_node_val(id: u32) cap(io) -> u64 = pcg_nd_val[u64(id)]
+
+fn pcg_is_const_node(id: u32) cap(io) -> u64 =
+    if id != PCG_NONE and pcg_node_op(id) == PCG_OP_CONST { 1 } else { 0 }
+
+fn pcg_nodes_equal(a: u32, b: u32) cap(io) -> u64 =
+    if a == b { return 1 }
+    if a == PCG_NONE or b == PCG_NONE { return 0 }
+    let opa: u64 = pcg_node_op(a)
+    if opa != pcg_node_op(b) { return 0 }
+    if opa == PCG_OP_VAR or opa == PCG_OP_CONST {
+        if pcg_node_val(a) == pcg_node_val(b) { return 1 }
+        return 0
+    }
+    if pcg_is_unary_op(opa) == 1 {
+        return pcg_nodes_equal(pcg_node_a(a), pcg_node_a(b))
+    }
+    if opa == PCG_OP_ITE {
+        if pcg_nodes_equal(pcg_node_a(a), pcg_node_a(b)) == 0 { return 0 }
+        if pcg_nodes_equal(pcg_node_b(a), pcg_node_b(b)) == 0 { return 0 }
+        return pcg_nodes_equal(pcg_node_c(a), pcg_node_c(b))
+    }
+    if pcg_nodes_equal(pcg_node_a(a), pcg_node_a(b)) == 0 { return 0 }
+    pcg_nodes_equal(pcg_node_b(a), pcg_node_b(b))
+
+fn pcg_is_not_of(x: u32, y: u32) cap(io) -> u64 =
+    if x == PCG_NONE or y == PCG_NONE { return 0 }
+    if pcg_node_op(x) == PCG_OP_NOT and pcg_nodes_equal(pcg_node_a(x), y) == 1 { return 1 }
+    if pcg_node_op(y) == PCG_OP_NOT and pcg_nodes_equal(pcg_node_a(y), x) == 1 { return 1 }
+    0
+
+// Return bitmask of referenced variables (bit i set iff VAR(i) occurs in `id`).
+fn pcg_var_mask(id: u32) cap(io) -> u64 =
+    if id == PCG_NONE or u64(id) >= pcg_nd_cnt[0] { return 0 }
+    let op: u64 = pcg_node_op(id)
+    if op == PCG_OP_VAR {
+        return u64(1) << pcg_node_val(id)
+    }
+    if op == PCG_OP_CONST { return 0 }
+    if pcg_is_unary_op(op) == 1 {
+        return pcg_var_mask(pcg_node_a(id))
+    }
+    if op == PCG_OP_ITE {
+        return pcg_var_mask(pcg_node_a(id)) | pcg_var_mask(pcg_node_b(id)) | pcg_var_mask(pcg_node_c(id))
+    }
+    pcg_var_mask(pcg_node_a(id)) | pcg_var_mask(pcg_node_b(id))
+
+// ===========================================================================
+// 2. Pure Concrete Evaluator & Exact x86-64 Cost Model
+// ===========================================================================
+
+fn pcg_eval_ashr(a: u64, b: u64, w: u64, m: u64) cap(io) -> u64 =
+    if w == 0 or w > 64 { return 0 }
+    let av: u64 = a & m
+    let wm1: u64 = (w - 1) & 63
+    let sa: u64 = (b & wm1) & 63
+    if sa == 0 or sa >= w { return av }
+    let sbit: u64 = (av >> wm1) & 1
+    let shifted: u64 = av >> sa
+    if sbit == 0 { return shifted & m }
+    let shl_amt: u64 = (w - sa) & 63
+    let fill: u64 = (m << shl_amt) & m
+    (shifted | fill) & m
+
+fn pcg_eval_bin(op: u64, a0: u64, b0: u64, w: u64) cap(io) -> u64 =
+    if w == 0 or w > 64 { return 0 }
+    let m: u64 = pcg_mask(w)
+    let a: u64 = a0 & m
+    let b: u64 = b0 & m
+    let wm1: u64 = (w - 1) & 63
+    let sa: u64 = (b & wm1) & 63
+    let sgn: u64 = u64(1) << wm1
+    let wadd: u64.wrap = a + b
+    let wsub: u64.wrap = a - b
+    let wmul: u64.wrap = a * b
+    if op == PCG_OP_ADD { return wadd & m }
+    if op == PCG_OP_SUB { return wsub & m }
+    if op == PCG_OP_MUL { return wmul & m }
+    if op == PCG_OP_AND { return (a & b) & m }
+    if op == PCG_OP_OR  { return (a | b) & m }
+    if op == PCG_OP_XOR { return (a ^ b) & m }
+    if op == PCG_OP_SHL { return (a << sa) & m }
+    if op == PCG_OP_LSHR { return a >> sa }
+    if op == PCG_OP_ASHR { return pcg_eval_ashr(a, b, w, m) }
+    if op == PCG_OP_EQ  { return if a == b { 1 } else { 0 } }
+    if op == PCG_OP_NE  { return if a != b { 1 } else { 0 } }
+    if op == PCG_OP_ULT { return if a < b { 1 } else { 0 } }
+    if op == PCG_OP_ULE { return if a <= b { 1 } else { 0 } }
+    if op == PCG_OP_SLT { return if (a ^ sgn) < (b ^ sgn) { 1 } else { 0 } }
+    if op == PCG_OP_SLE { return if (a ^ sgn) <= (b ^ sgn) { 1 } else { 0 } }
+    0
+
+fn pcg_eval(id: u32, vals_ptr: u64, w: u64) cap(io) -> u64 =
+    if id == PCG_NONE or u64(id) >= pcg_nd_cnt[0] or pcg_valid_width(w) == 0 { return 0 }
+    let m: u64 = pcg_mask(w)
+    let op: u64 = pcg_node_op(id)
+    if op == PCG_OP_VAR {
+        let vi: u64 = pcg_node_val(id)
+        if vi >= PCG_MAX_VARS { return 0 }
+        return ptr_read_u64(vals_ptr + vi * 8) & m
+    }
+    if op == PCG_OP_CONST {
+        return pcg_node_val(id) & m
+    }
+    if op == PCG_OP_NOT {
+        return (pcg_eval(pcg_node_a(id), vals_ptr, w) ^ m) & m
+    }
+    if op == PCG_OP_NEG {
+        return (0 - pcg_eval(pcg_node_a(id), vals_ptr, w)) & m
+    }
+    if op == PCG_OP_ITE {
+        let c: u64 = pcg_eval(pcg_node_a(id), vals_ptr, w)
+        if c != 0 { return pcg_eval(pcg_node_b(id), vals_ptr, w) }
+        return pcg_eval(pcg_node_c(id), vals_ptr, w)
+    }
+    let av: u64 = pcg_eval(pcg_node_a(id), vals_ptr, w)
+    let bv: u64 = pcg_eval(pcg_node_b(id), vals_ptr, w)
+    pcg_eval_bin(op, av, bv, w)
+
+fn pcg_op_cost(op: u64) -> u64 =
+    if op == PCG_OP_VAR or op == PCG_OP_CONST { return 0 }
+    if op == PCG_OP_MUL { return 4 }
+    if op == PCG_OP_ITE { return 2 }
+    1
+
+fn pcg_cost_rec(id: u32, gen: u32) cap(io) -> u64 =
+    if id == PCG_NONE or u64(id) >= pcg_nd_cnt[0] { return 0 }
+    let idx: u64 = u64(id)
+    if pcg_seen_gen[idx] == gen { return 0 }
+    pcg_seen_gen[idx] = gen
+    let op: u64 = pcg_node_op(id)
+    let own: u64 = pcg_op_cost(op)
+    if op == PCG_OP_VAR or op == PCG_OP_CONST { return 0 }
+    if pcg_is_unary_op(op) == 1 {
+        return own + pcg_cost_rec(pcg_node_a(id), gen)
+    }
+    if op == PCG_OP_ITE {
+        let ca: u64 = pcg_cost_rec(pcg_node_a(id), gen)
+        let cb: u64 = pcg_cost_rec(pcg_node_b(id), gen)
+        let cc: u64 = pcg_cost_rec(pcg_node_c(id), gen)
+        return own + ca + cb + cc
+    }
+    let c1: u64 = pcg_cost_rec(pcg_node_a(id), gen)
+    let c2: u64 = pcg_cost_rec(pcg_node_b(id), gen)
+    own + c1 + c2
+
+fn pcg_cost(id: u32) cap(io) -> u64 =
+    let g: u64 = pcg_cost_gen[0] + 1
+    pcg_cost_gen[0] = g
+    if g == 0 {
+        let i: u64 = 0
+        loop {
+            if i >= PCG_MAX_NODES { break }
+            pcg_seen_gen[i] = 0
+            i = i + 1
+        }
+        g = 1
+        pcg_cost_gen[0] = 1
+    }
+    pcg_cost_rec(id, u32(g))
+
+// Exact expanded AST tree cost matching `vcrt_rw_check_rup` (O(N) DAG DP, saturating).
+fn pcg_tc_add_sat(a: u64, b: u64) -> u64 =
+    if a >= PCG_INF_COST or b >= PCG_INF_COST { return PCG_INF_COST }
+    let s: u64 = a + b
+    if s > PCG_INF_COST { PCG_INF_COST } else { s }
+
+fn pcg_tree_cost_rec(id: u32, gen: u32) cap(io) -> u64 =
+    if id == PCG_NONE or u64(id) >= pcg_nd_cnt[0] { return 0 }
+    let idx: u64 = u64(id)
+    if pcg_tc_gen[idx] == gen { return pcg_tc_val[idx] }
+    pcg_tc_gen[idx] = gen
+    pcg_tc_val[idx] = PCG_INF_COST
+    let op: u64 = pcg_node_op(id)
+    let c: u64 = 0
+    if op == PCG_OP_VAR or op == PCG_OP_CONST {
+        c = 0
+    } else if pcg_is_unary_op(op) == 1 {
+        c = pcg_tc_add_sat(pcg_op_cost(op), pcg_tree_cost_rec(pcg_node_a(id), gen))
+    } else if op == PCG_OP_ITE {
+        let ca: u64 = pcg_tree_cost_rec(pcg_node_a(id), gen)
+        let cb: u64 = pcg_tree_cost_rec(pcg_node_b(id), gen)
+        let cc: u64 = pcg_tree_cost_rec(pcg_node_c(id), gen)
+        c = pcg_tc_add_sat(pcg_op_cost(op), pcg_tc_add_sat(ca, pcg_tc_add_sat(cb, cc)))
+    } else {
+        let c1: u64 = pcg_tree_cost_rec(pcg_node_a(id), gen)
+        let c2: u64 = pcg_tree_cost_rec(pcg_node_b(id), gen)
+        c = pcg_tc_add_sat(pcg_op_cost(op), pcg_tc_add_sat(c1, c2))
+    }
+    pcg_tc_val[idx] = c
+    c
+
+fn pcg_tree_cost(id: u32) cap(io) -> u64 =
+    let g: u64 = pcg_tc_ctr[0] + 1
+    if g >= 0xFFFFFFFF {
+        let i: u64 = 0
+        loop {
+            if i >= PCG_MAX_NODES { break }
+            pcg_tc_gen[i] = 0
+            i = i + 1
+        }
+        g = 1
+    }
+    pcg_tc_ctr[0] = g
+    pcg_tree_cost_rec(id, u32(g))
+
+// ===========================================================================
+// 3. Lowering Unified `pcg_` IR onto `prover_cdcl.vlv` (`pcd_*`)
+// ===========================================================================
+
+fn pcg_low_prepare() cap(io) -> u64 =
+    let g: u64 = pcg_gen[0] + 1
+    pcg_gen[0] = g
+    if g == 0 {
+        let i: u64 = 0
+        loop {
+            if i >= PCG_MAX_NODES { break }
+            pcg_low_gen[i] = 0
+            i = i + 1
+        }
+        g = 1
+        pcg_gen[0] = 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= PCG_MAX_VARS { break }
+        pcg_var_remap[j] = u32(j)
+        pcg_var_iscst[j] = 0
+        pcg_var_const[j] = 0
+        j = j + 1
+    }
+    pcd_reset()
+
+fn pcg_be_as_val(be: u32, is_b: u64, w: u64) cap(io) -> u32 =
+    if is_b == 0 { return be }
+    pcd_ite(be, pcd_const(1, w), pcd_const(0, w))
+
+fn pcg_be_as_bool(be: u32, is_b: u64, w: u64) cap(io) -> u32 =
+    if is_b == 1 { return be }
+    pcd_ne(be, pcd_const(0, w))
+
+fn pcg_lower_raw(id: u32, w: u64, gen: u32) cap(io) -> (u32, u64) =
+    if id == PCG_NONE or u64(id) >= pcg_nd_cnt[0] {
+        return (pcd_const(0, w), 0)
+    }
+    let idx: u64 = u64(id)
+    if pcg_no_memo[0] == 0 and pcg_low_gen[idx] == gen {
+        return (pcg_low_id[idx], u64(pcg_low_bool[idx]))
+    }
+    let m: u64 = pcg_mask(w)
+    let op: u64 = pcg_node_op(id)
+    let res: u32 = 0
+    let is_b: u64 = 0
+    if op == PCG_OP_VAR {
+        let vi: u64 = pcg_node_val(id)
+        if pcg_var_iscst[vi] == 1 {
+            res = pcd_const(pcg_var_const[vi] & m, w)
+        } else {
+            res = pcd_var(pcg_var_remap[vi], w)
+        }
+    } else if op == PCG_OP_CONST {
+        res = pcd_const(pcg_node_val(id) & m, w)
+    } else if op == PCG_OP_NOT {
+        let (a0, ab) = pcg_lower_raw(pcg_node_a(id), w, gen)
+        res = pcd_not(pcg_be_as_val(a0, ab, w))
+    } else if op == PCG_OP_NEG {
+        let (a0, ab) = pcg_lower_raw(pcg_node_a(id), w, gen)
+        res = pcd_neg(pcg_be_as_val(a0, ab, w))
+    } else if op == PCG_OP_ITE {
+        let (c0, cb) = pcg_lower_raw(pcg_node_a(id), w, gen)
+        let (t0, tb) = pcg_lower_raw(pcg_node_b(id), w, gen)
+        let (e0, eb) = pcg_lower_raw(pcg_node_c(id), w, gen)
+        let cc: u32 = pcg_be_as_bool(c0, cb, w)
+        if tb == 1 and eb == 1 {
+            res = pcd_ite(cc, t0, e0)
+            is_b = 1
+        } else {
+            res = pcd_ite(cc, pcg_be_as_val(t0, tb, w), pcg_be_as_val(e0, eb, w))
+        }
+    } else {
+        let (a0, ab) = pcg_lower_raw(pcg_node_a(id), w, gen)
+        let (b0, bb) = pcg_lower_raw(pcg_node_b(id), w, gen)
+        let av: u32 = pcg_be_as_val(a0, ab, w)
+        let bv: u32 = pcg_be_as_val(b0, bb, w)
+        // Explicitly mask shifts by (w - 1) to match Velvet / x86-64 semantics.
+        let bsh: u32 = bv
+        if pcg_is_shift_op(op) == 1 {
+            if pcg_is_const_node(pcg_node_b(id)) == 1 {
+                bsh = pcd_const(pcg_node_val(pcg_node_b(id)) & (w - 1), w)
+            } else {
+                bsh = pcd_and(bv, pcd_const(w - 1, w))
+            }
+        }
+        if op == PCG_OP_ADD  { res = pcd_add(av, bv) }
+        else if op == PCG_OP_SUB  { res = pcd_sub(av, bv) }
+        else if op == PCG_OP_MUL  { res = pcd_mul(av, bv) }
+        else if op == PCG_OP_AND  { res = pcd_and(av, bv) }
+        else if op == PCG_OP_OR   { res = pcd_or(av, bv) }
+        else if op == PCG_OP_XOR  { res = pcd_xor(av, bv) }
+        else if op == PCG_OP_SHL  { res = pcd_shl(av, bsh) }
+        else if op == PCG_OP_LSHR { res = pcd_shr(av, bsh) }
+        else if op == PCG_OP_ASHR { res = pcd_sar(av, bsh) }
+        else if op == PCG_OP_EQ   { res = pcd_eq(av, bv); is_b = 1 }
+        else if op == PCG_OP_NE   { res = pcd_ne(av, bv); is_b = 1 }
+        else if op == PCG_OP_ULT  { res = pcd_ult(av, bv); is_b = 1 }
+        else if op == PCG_OP_ULE  { res = pcd_ule(av, bv); is_b = 1 }
+        else if op == PCG_OP_SLT  { res = pcd_slt(av, bv); is_b = 1 }
+        else if op == PCG_OP_SLE  { res = pcd_sle(av, bv); is_b = 1 }
+    }
+    if pcg_no_memo[0] == 0 {
+        pcg_low_gen[idx] = gen
+        pcg_low_id[idx] = res
+        pcg_low_bool[idx] = u8(is_b)
+    }
+    (res, is_b)
+
+fn pcg_lower_val(id: u32, w: u64, gen: u32) cap(io) -> u32 =
+    let (be, is_b) = pcg_lower_raw(id, w, gen)
+    pcg_be_as_val(be, is_b, w)
+
+fn pcg_lower_bool(id: u32, w: u64, gen: u32) cap(io) -> u32 =
+    let (be, is_b) = pcg_lower_raw(id, w, gen)
+    pcg_be_as_bool(be, is_b, w)
+
+fn pcg_export_rup_checked(out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    pcg_last_rup[0] = 0
+    pcg_last_why[1] = 0
+    if pcd_stat_rup_ok() != 1 { pcg_last_why[0] = PCG_WHY_RUP_CHECK; return 0 }
+    let need: u64 = pcd_rup_export_size()
+    if need == 0 { pcg_last_why[0] = PCG_WHY_RUP_EXPORT; return 0 }
+    if out_rup == 0 or need > rup_cap {
+        pcg_last_why[0] = PCG_WHY_RUP_CAP
+        pcg_last_why[1] = need
+        return 0
+    }
+    let rlen: u64 = pcd_export_rup(out_rup, rup_cap)
+    if rlen == 0 { pcg_last_why[0] = PCG_WHY_RUP_EXPORT; return 0 }
+    pcg_last_rup[0] = rlen
+    rlen
+
+// Prove `e1 == e2` across all 2^w assignments with an explicit conflict/time budget.
+// Returns PCG_RES_PROVED (with verified RUP proof), PCG_RES_DISPROVED (with cex),
+// or PCG_RES_UNKNOWN (timeout, overflow, or missing/unverified RUP).
+fn pcg_verify_equiv_budget(e1: u32, e2: u32, w: u64, out_cex: u64,
+                           out_rup: u64, rup_cap: u64,
+                           max_conflicts: u64, max_ms: i64) cap(io) -> u64 =
+    pcg_last_why[0] = PCG_WHY_NONE
+    pcg_last_why[1] = 0
+    if pcg_valid_width(w) == 0 or e1 == PCG_NONE or e2 == PCG_NONE { return pcg_unknown(PCG_WHY_ENCODE) }
+    if pcg_low_prepare() == 0 { return pcg_unknown(PCG_WHY_ENCODE) }
+    let g: u32 = u32(pcg_gen[0])
+    pcg_no_memo[0] = 1
+    let (b1, k1) = pcg_lower_raw(e1, w, g)
+    let (b2, k2) = pcg_lower_raw(e2, w, g)
+    pcg_no_memo[0] = 0
+    let neq: u32 = if k1 == 1 and k2 == 1 {
+        pcd_ne(b1, b2)
+    } else {
+        pcd_ne(pcg_be_as_val(b1, k1, w), pcg_be_as_val(b2, k2, w))
+    }
+    _ = pcd_assert(neq)
+    pcg_stats[3] = pcg_stats[3] + 1
+    let r: u64 = pcd_solve(max_conflicts, max_ms)
+    if r == 1 {
+        let rlen: u64 = pcg_export_rup_checked(out_rup, rup_cap)
+        if rlen == 0 { return PCG_RES_UNKNOWN }
+        return PCG_RES_PROVED
+    }
+    if r == 0 {
+        let m: u64 = pcg_mask(w)
+        let i: u64 = 0
+        loop {
+            if i >= PCG_MAX_VARS { break }
+            let mv: u64 = pcd_model_u64(u32(i)) & m
+            pcg_last_cex[i] = mv
+            pcg_eval_tmp[i] = mv
+            if out_cex != 0 { _ = ptr_write_u64(out_cex + i * 8, mv) }
+            i = i + 1
+        }
+        // Fail-closed concrete verification of the witness.
+        let v1: u64 = pcg_eval(e1, ptr_of(pcg_eval_tmp), w)
+        let v2: u64 = pcg_eval(e2, ptr_of(pcg_eval_tmp), w)
+        if v1 == v2 { return pcg_unknown(PCG_WHY_CEX_CHECK) }
+        return PCG_RES_DISPROVED
+    }
+    pcg_unknown(pcd_stat_why())
+
+fn pcg_verify_equiv(e1: u32, e2: u32, w: u64, out_cex: u64,
+                    out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    pcg_verify_equiv_budget(e1, e2, w, out_cex, out_rup, rup_cap, PCG_MAX_CONFLICTS, PCG_MAX_MS)
+
+// ===========================================================================
+// 4. Capability A: Verified Superoptimizer (Algebraic + Bottom-Up Search)
+// ===========================================================================
+
+fn pcg_pow2_shift(v: u64, w: u64) cap(io) -> (u64, u64) =
+    if v == 0 or (v & (v - 1)) != 0 { return (0, 0) }
+    let k: u64 = 0
+    loop {
+        if k >= w { break }
+        if (u64(1) << k) == v { return (1, k) }
+        k = k + 1
+    }
+    (0, 0)
+
+fn pcg_try_mul_const(x: u32, cv: u64, w: u64) cap(io) -> u32 =
+    let m: u64 = pcg_mask(w)
+    let c: u64 = cv & m
+    if c == 0 { return pcg_mk_const(0) }
+    if c == 1 { return x }
+    if c == m { return pcg_mk_un(PCG_OP_NEG, x) }
+    let (is_p2, k) = pcg_pow2_shift(c, w)
+    if is_p2 == 1 {
+        return pcg_mk_bin(PCG_OP_SHL, x, pcg_mk_const(k))
+    }
+    // Check c == 2^k + 1 (e.g., 3, 5, 9, 17, ...) -> (x << k) + x
+    let (p_add, k_add) = pcg_pow2_shift(c - 1, w)
+    if p_add == 1 and k_add >= 1 {
+        return pcg_mk_bin(PCG_OP_ADD, x, pcg_mk_bin(PCG_OP_SHL, x, pcg_mk_const(k_add)))
+    }
+    // Check c == 2^k - 1 (e.g., 7, 15, ...) -> (x << k) - x
+    let c_inc: u64 = (c + 1) & m
+    let (p_sub, k_sub) = pcg_pow2_shift(c_inc, w)
+    if p_sub == 1 and k_sub >= 2 {
+        return pcg_mk_bin(PCG_OP_SUB, pcg_mk_bin(PCG_OP_SHL, x, pcg_mk_const(k_sub)), x)
+    }
+    // Factor out trailing zeros: c = d * 2^tz with odd d >= 3 -> (x * d) << tz
+    if (c & 1) == 0 {
+        let tz: u64 = 0
+        let d: u64 = c
+        loop {
+            if tz >= w or (d & 1) != 0 { break }
+            d = d >> 1
+            tz = tz + 1
+        }
+        if tz >= 1 and tz < w {
+            let inner: u32 = pcg_try_mul_const(x, d, w)
+            if inner != PCG_NONE {
+                return pcg_mk_bin(PCG_OP_SHL, inner, pcg_mk_const(tz))
+            }
+        }
+    }
+    PCG_NONE
+
+// Match `(a & b) | (c & d)` where `{a,b}` and `{c,d}` share `x` and complement `y`/`~y`.
+fn pcg_try_mux_cancel(l: u32, r: u32) cap(io) -> u32 =
+    if pcg_node_op(l) != PCG_OP_AND or pcg_node_op(r) != PCG_OP_AND { return PCG_NONE }
+    let a: u32 = pcg_node_a(l)
+    let b: u32 = pcg_node_b(l)
+    let c: u32 = pcg_node_a(r)
+    let d: u32 = pcg_node_b(r)
+    if pcg_nodes_equal(a, c) == 1 and pcg_is_not_of(b, d) == 1 { return a }
+    if pcg_nodes_equal(a, d) == 1 and pcg_is_not_of(b, c) == 1 { return a }
+    if pcg_nodes_equal(b, c) == 1 and pcg_is_not_of(a, d) == 1 { return b }
+    if pcg_nodes_equal(b, d) == 1 and pcg_is_not_of(a, c) == 1 { return b }
+    PCG_NONE
+
+fn pcg_simplify(id: u32, w: u64) cap(io) -> u32 =
+    if id == PCG_NONE or u64(id) >= pcg_nd_cnt[0] { return PCG_NONE }
+    let m: u64 = pcg_mask(w)
+    let op: u64 = pcg_node_op(id)
+    if op == PCG_OP_VAR or op == PCG_OP_CONST { return id }
+    if op == PCG_OP_NOT {
+        let a: u32 = pcg_simplify(pcg_node_a(id), w)
+        if pcg_is_const_node(a) == 1 { return pcg_mk_const((pcg_node_val(a) ^ m) & m) }
+        if pcg_node_op(a) == PCG_OP_NOT { return pcg_node_a(a) }
+        return pcg_mk_un(PCG_OP_NOT, a)
+    }
+    if op == PCG_OP_NEG {
+        let a: u32 = pcg_simplify(pcg_node_a(id), w)
+        if pcg_is_const_node(a) == 1 { return pcg_mk_const((0 - pcg_node_val(a)) & m) }
+        if pcg_node_op(a) == PCG_OP_NEG { return pcg_node_a(a) }
+        return pcg_mk_un(PCG_OP_NEG, a)
+    }
+    if op == PCG_OP_ITE {
+        let c: u32 = pcg_simplify(pcg_node_a(id), w)
+        let t: u32 = pcg_simplify(pcg_node_b(id), w)
+        let e: u32 = pcg_simplify(pcg_node_c(id), w)
+        if pcg_is_const_node(c) == 1 {
+            if (pcg_node_val(c) & m) != 0 { return t }
+            return e
+        }
+        if pcg_nodes_equal(t, e) == 1 { return t }
+        return pcg_mk_ite(c, t, e)
+    }
+    let a: u32 = pcg_simplify(pcg_node_a(id), w)
+    let b: u32 = pcg_simplify(pcg_node_b(id), w)
+    let ac: u64 = pcg_is_const_node(a)
+    let bc: u64 = pcg_is_const_node(b)
+    let av: u64 = if ac == 1 { pcg_node_val(a) & m } else { 0 }
+    let bv: u64 = if bc == 1 { pcg_node_val(b) & m } else { 0 }
+    // Constant folding
+    if ac == 1 and bc == 1 {
+        return pcg_mk_const(pcg_eval_bin(op, av, bv, w))
+    }
+    if op == PCG_OP_ADD {
+        if ac == 1 and av == 0 { return b }
+        if bc == 1 and bv == 0 { return a }
+        if pcg_nodes_equal(a, b) == 1 { return pcg_mk_bin(PCG_OP_SHL, a, pcg_mk_const(1)) }
+        if pcg_node_op(a) == PCG_OP_SUB and pcg_nodes_equal(pcg_node_b(a), b) == 1 { return pcg_node_a(a) }
+        if pcg_node_op(b) == PCG_OP_SUB and pcg_nodes_equal(pcg_node_b(b), a) == 1 { return pcg_node_a(b) }
+        return pcg_mk_bin(PCG_OP_ADD, a, b)
+    }
+    if op == PCG_OP_SUB {
+        if bc == 1 and bv == 0 { return a }
+        if ac == 1 and av == 0 { return pcg_mk_un(PCG_OP_NEG, b) }
+        if pcg_nodes_equal(a, b) == 1 { return pcg_mk_const(0) }
+        if pcg_node_op(a) == PCG_OP_ADD {
+            if pcg_nodes_equal(pcg_node_b(a), b) == 1 { return pcg_node_a(a) }
+            if pcg_nodes_equal(pcg_node_a(a), b) == 1 { return pcg_node_b(a) }
+        }
+        return pcg_mk_bin(PCG_OP_SUB, a, b)
+    }
+    if op == PCG_OP_MUL {
+        if bc == 1 {
+            let rm: u32 = pcg_try_mul_const(a, bv, w)
+            if rm != PCG_NONE { return rm }
+        }
+        if ac == 1 {
+            let lm: u32 = pcg_try_mul_const(b, av, w)
+            if lm != PCG_NONE { return lm }
+        }
+        return pcg_mk_bin(PCG_OP_MUL, a, b)
+    }
+    if op == PCG_OP_AND {
+        if (ac == 1 and av == 0) or (bc == 1 and bv == 0) { return pcg_mk_const(0) }
+        if ac == 1 and av == m { return b }
+        if bc == 1 and bv == m { return a }
+        if pcg_nodes_equal(a, b) == 1 { return a }
+        if pcg_is_not_of(a, b) == 1 { return pcg_mk_const(0) }
+        // Absorption: x & (x | y) -> x
+        if pcg_node_op(b) == PCG_OP_OR and (pcg_nodes_equal(pcg_node_a(b), a) == 1 or pcg_nodes_equal(pcg_node_b(b), a) == 1) { return a }
+        if pcg_node_op(a) == PCG_OP_OR and (pcg_nodes_equal(pcg_node_a(a), b) == 1 or pcg_nodes_equal(pcg_node_b(a), b) == 1) { return b }
+        // De Morgan: (~x) & (~y) -> ~(x | y)  (cost 3 -> 2)
+        if pcg_node_op(a) == PCG_OP_NOT and pcg_node_op(b) == PCG_OP_NOT {
+            return pcg_mk_un(PCG_OP_NOT, pcg_mk_bin(PCG_OP_OR, pcg_node_a(a), pcg_node_a(b)))
+        }
+        return pcg_mk_bin(PCG_OP_AND, a, b)
+    }
+    if op == PCG_OP_OR {
+        if (ac == 1 and av == m) or (bc == 1 and bv == m) { return pcg_mk_const(m) }
+        if ac == 1 and av == 0 { return b }
+        if bc == 1 and bv == 0 { return a }
+        if pcg_nodes_equal(a, b) == 1 { return a }
+        if pcg_is_not_of(a, b) == 1 { return pcg_mk_const(m) }
+        // Absorption: x | (x & y) -> x
+        if pcg_node_op(b) == PCG_OP_AND and (pcg_nodes_equal(pcg_node_a(b), a) == 1 or pcg_nodes_equal(pcg_node_b(b), a) == 1) { return a }
+        if pcg_node_op(a) == PCG_OP_AND and (pcg_nodes_equal(pcg_node_a(a), b) == 1 or pcg_nodes_equal(pcg_node_b(a), b) == 1) { return b }
+        // Complement mux: (x & y) | (x & ~y) -> x
+        let mc: u32 = pcg_try_mux_cancel(a, b)
+        if mc != PCG_NONE { return mc }
+        // De Morgan: (~x) | (~y) -> ~(x & y)  (cost 3 -> 2)
+        if pcg_node_op(a) == PCG_OP_NOT and pcg_node_op(b) == PCG_OP_NOT {
+            return pcg_mk_un(PCG_OP_NOT, pcg_mk_bin(PCG_OP_AND, pcg_node_a(a), pcg_node_a(b)))
+        }
+        return pcg_mk_bin(PCG_OP_OR, a, b)
+    }
+    if op == PCG_OP_XOR {
+        if ac == 1 and av == 0 { return b }
+        if bc == 1 and bv == 0 { return a }
+        if ac == 1 and av == m { return pcg_mk_un(PCG_OP_NOT, b) }
+        if bc == 1 and bv == m { return pcg_mk_un(PCG_OP_NOT, a) }
+        if pcg_nodes_equal(a, b) == 1 { return pcg_mk_const(0) }
+        if pcg_is_not_of(a, b) == 1 { return pcg_mk_const(m) }
+        // Cancellation: (x ^ y) ^ y -> x
+        if pcg_node_op(a) == PCG_OP_XOR {
+            if pcg_nodes_equal(pcg_node_b(a), b) == 1 { return pcg_node_a(a) }
+            if pcg_nodes_equal(pcg_node_a(a), b) == 1 { return pcg_node_b(a) }
+        }
+        if pcg_node_op(b) == PCG_OP_XOR {
+            if pcg_nodes_equal(pcg_node_b(b), a) == 1 { return pcg_node_a(b) }
+            if pcg_nodes_equal(pcg_node_a(b), a) == 1 { return pcg_node_b(b) }
+        }
+        return pcg_mk_bin(PCG_OP_XOR, a, b)
+    }
+    if pcg_is_shift_op(op) == 1 {
+        if bc == 1 and (bv & (w - 1)) == 0 { return a }
+        if ac == 1 and av == 0 { return pcg_mk_const(0) }
+        return pcg_mk_bin(op, a, b)
+    }
+    if op == PCG_OP_EQ {
+        if pcg_nodes_equal(a, b) == 1 { return pcg_mk_const(1) }
+        return pcg_mk_bin(PCG_OP_EQ, a, b)
+    }
+    if op == PCG_OP_NE {
+        if pcg_nodes_equal(a, b) == 1 { return pcg_mk_const(0) }
+        return pcg_mk_bin(PCG_OP_NE, a, b)
+    }
+    if op == PCG_OP_ULT or op == PCG_OP_SLT {
+        if pcg_nodes_equal(a, b) == 1 { return pcg_mk_const(0) }
+        return pcg_mk_bin(op, a, b)
+    }
+    if op == PCG_OP_ULE or op == PCG_OP_SLE {
+        if pcg_nodes_equal(a, b) == 1 { return pcg_mk_const(1) }
+        return pcg_mk_bin(op, a, b)
+    }
+    pcg_mk_bin(op, a, b)
+
+fn pcg_init_tvecs(w: u64) cap(io) -> u64 =
+    let m: u64 = pcg_mask(w)
+    // 8 deterministic edge + mixed-bit patterns
+    let p0: u64 = 0
+    let p1: u64 = 1
+    let p2: u64 = 2
+    let p3: u64 = 0x5555555555555555 & m
+    let p4: u64 = 0xAAAAAAAAAAAAAAAA & m
+    let p5: u64 = (u64(1) << (w - 1)) - 1
+    let p6: u64 = u64(1) << (w - 1)
+    let p7: u64 = m
+    let r: u64 = 0
+    loop {
+        if r >= PCG_NVECS { break }
+        let v: u64 = 0
+        loop {
+            if v >= PCG_MAX_VARS { break }
+            let k: u64 = (r + v * 3) & 7
+            let val: u64 = if k == 0 { p0 } else if k == 1 { p1 } else if k == 2 { p2 }
+                           else if k == 3 { p3 } else if k == 4 { p4 } else if k == 5 { p5 }
+                           else if k == 6 { p6 } else { p7 }
+            pcg_tvecs[r * PCG_MAX_VARS + v] = (val ^ (v * 0x13 & m)) & m
+            v = v + 1
+        }
+        r = r + 1
+    }
+    1
+
+fn pcg_matches_spec(cand: u32, w: u64) cap(io) -> u64 =
+    let r: u64 = 0
+    loop {
+        if r >= PCG_NVECS { break }
+        let vp: u64 = ptr_of(pcg_tvecs) + r * PCG_MAX_VARS * 8
+        if pcg_eval(cand, vp, w) != pcg_spec_sig[r] { return 0 }
+        r = r + 1
+    }
+    1
+
+fn pcg_push_cand(id: u32, cost: u64) cap(io) -> u64 =
+    let n: u64 = pcg_cand_cnt[0]
+    if id == PCG_NONE or n >= PCG_MAX_CANDS { return 0 }
+    pcg_cand_id[n] = id
+    pcg_cand_cost[n] = cost
+    pcg_cand_cnt[0] = n + 1
+    1
+
+fn pcg_try_cand(spec: u32, cand: u32, w: u64, orig_cost: u64, max_cost: u64,
+                out_new: u64, out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    if pcg_so_exhausted[0] != 0 { return 0 }
+    if pcg_so_skip[0] != PCG_NONE and pcg_nodes_equal(cand, pcg_so_skip[0]) == 1 { return 0 }
+    let cc: u64 = pcg_tree_cost(cand)
+    if cc >= orig_cost or cc > max_cost { return 0 }
+    if pcg_matches_spec(cand, w) == 0 {
+        pcg_stats[2] = pcg_stats[2] + 1
+        return 0
+    }
+    let rem_ms: i64 = pcg_so_deadline[0] - sys_clock_gettime_ms()
+    if rem_ms <= 0 {
+        pcg_so_exhausted[0] = 1
+        return 0
+    }
+    pcg_stats[1] = pcg_stats[1] + 1
+    let vr: u64 = pcg_verify_equiv_budget(spec, cand, w, 0, out_rup, rup_cap, PCG_SO_MAX_CONFLICTS, rem_ms)
+    if vr == PCG_RES_PROVED {
+        if out_new != 0 { _ = ptr_write_u32(out_new, u64(cand)) }
+        return 1
+    }
+    if vr == PCG_RES_UNKNOWN {
+        pcg_so_skip[0] = cand
+        if sys_clock_gettime_ms() >= pcg_so_deadline[0] {
+            pcg_so_exhausted[0] = 1
+        }
+    }
+    0
+
+// Superoptimize `spec_id` at width `w`.
+// Accepts a candidate ONLY if strictly cheaper than `spec_id`, <= `max_cost`,
+// proved UNSAT equivalent across all 2^w inputs, AND accompanied by a non-empty
+// independently verified RUP proof written into `out_rup[0..rup_cap]`.
+fn pcg_superopt(spec_id: u32, w: u64, max_cost: u64, out_new_id: u64,
+                out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    if spec_id == PCG_NONE or pcg_valid_width(w) == 0 { return PCG_SO_UNKNOWN }
+    let orig_cost: u64 = pcg_tree_cost(spec_id)
+    if orig_cost == 0 {
+        if out_new_id != 0 { _ = ptr_write_u32(out_new_id, u64(spec_id)) }
+        return PCG_SO_KEPT
+    }
+    pcg_so_deadline[0] = sys_clock_gettime_ms() + PCG_SO_MAX_MS
+    pcg_so_exhausted[0] = 0
+    pcg_so_skip[0] = PCG_NONE
+    let m: u64 = pcg_mask(w)
+    _ = pcg_init_tvecs(w)
+    let r: u64 = 0
+    loop {
+        if r >= PCG_NVECS { break }
+        pcg_spec_sig[r] = pcg_eval(spec_id, ptr_of(pcg_tvecs) + r * PCG_MAX_VARS * 8, w)
+        r = r + 1
+    }
+
+    // 1. Canonical algebraic simplification (instant, covers identities/De Morgan/mul-const/cancel)
+    let simp: u32 = pcg_simplify(spec_id, w)
+    if simp != PCG_NONE and pcg_try_cand(spec_id, simp, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 {
+        return PCG_SO_IMPROVED
+    }
+
+    // 2. Small bottom-up AST search over {active vars, {0,1,2,3,7,8,mask}, unary/binary ops}
+    let vmask: u64 = pcg_var_mask(spec_id)
+    let na: u64 = 0
+    let vi: u64 = 0
+    loop {
+        if vi >= PCG_MAX_VARS { break }
+        if ((vmask >> vi) & 1) == 1 and na < 8 {
+            pcg_atom_id[na] = pcg_mk_var(vi)
+            na = na + 1
+        }
+        vi = vi + 1
+    }
+    let n_vars_init: u64 = na
+    let cvals_0: u64 = 0
+    pcg_atom_id[na] = pcg_mk_const(cvals_0); na = na + 1
+    pcg_atom_id[na] = pcg_mk_const(1); na = na + 1
+    pcg_atom_id[na] = pcg_mk_const(2); na = na + 1
+    pcg_atom_id[na] = pcg_mk_const(3); na = na + 1
+    pcg_atom_id[na] = pcg_mk_const(7); na = na + 1
+    pcg_atom_id[na] = pcg_mk_const(8); na = na + 1
+    if m != 255 { pcg_atom_id[na] = pcg_mk_const(255); na = na + 1 }
+    pcg_atom_id[na] = pcg_mk_const(m); na = na + 1
+    pcg_atom_cnt[0] = na
+
+    // Cost-0 candidates (single var or constant)
+    let ai: u64 = 0
+    loop {
+        if ai >= na or pcg_so_exhausted[0] != 0 { break }
+        let atom: u32 = pcg_atom_id[ai]
+        if pcg_try_cand(spec_id, atom, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 {
+            return PCG_SO_IMPROVED
+        }
+        ai = ai + 1
+    }
+
+    // Cost-1 candidates
+    pcg_cand_cnt[0] = 0
+    let saved_nodes: u64 = pcg_nd_cnt[0]
+    let limit_c: u64 = if orig_cost - 1 < max_cost { orig_cost - 1 } else { max_cost }
+    if limit_c >= 1 and pcg_so_exhausted[0] == 0 {
+        let i: u64 = 0
+        loop {
+            if i >= na or pcg_so_exhausted[0] != 0 { break }
+            let a: u32 = pcg_atom_id[i]
+            if pcg_node_op(a) == PCG_OP_VAR {
+                let u0: u32 = pcg_mk_un(PCG_OP_NOT, a)
+                if pcg_try_cand(spec_id, u0, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+                _ = pcg_push_cand(u0, 1)
+                let u1: u32 = pcg_mk_un(PCG_OP_NEG, a)
+                if pcg_try_cand(spec_id, u1, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+                _ = pcg_push_cand(u1, 1)
+            }
+            i = i + 1
+        }
+        // Binary depth-1 candidates (only over active vars + constants)
+        let n_vars_a: u64 = n_vars_init
+        let i1: u64 = 0
+        loop {
+            if i1 >= na or pcg_so_exhausted[0] != 0 { break }
+            let x: u32 = pcg_atom_id[i1]
+            let j1: u64 = 0
+            loop {
+                if j1 >= na or pcg_so_exhausted[0] != 0 { break }
+                let y: u32 = pcg_atom_id[j1]
+                // Skip constant-constant pairs
+                if i1 >= n_vars_a and j1 >= n_vars_a {
+                    j1 = j1 + 1
+                } else {
+                    let op: u64 = PCG_OP_ADD
+                    loop {
+                        if op > PCG_OP_ASHR { break }
+                        if op != PCG_OP_MUL and op != PCG_OP_NOT and op != PCG_OP_NEG {
+                            let c1: u32 = pcg_mk_bin(op, x, y)
+                            if c1 != PCG_NONE {
+                                if pcg_try_cand(spec_id, c1, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+                                _ = pcg_push_cand(c1, 1)
+                            }
+                        }
+                        op = op + 1
+                    }
+                    j1 = j1 + 1
+                }
+            }
+            i1 = i1 + 1
+        }
+    }
+
+    // Cost-2 candidates (combine cost-1 pool with atoms, when orig_cost >= 3)
+    if limit_c >= 2 and pcg_so_exhausted[0] == 0 {
+        let pcnt: u64 = pcg_cand_cnt[0]
+        let pi: u64 = 0
+        loop {
+            if pi >= pcnt or pi >= 64 or pcg_so_exhausted[0] != 0 { break }
+            let p1: u32 = pcg_cand_id[pi]
+            // Unary wrap
+            let u0: u32 = pcg_mk_un(PCG_OP_NOT, p1)
+            if pcg_try_cand(spec_id, u0, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+            let u1: u32 = pcg_mk_un(PCG_OP_NEG, p1)
+            if pcg_try_cand(spec_id, u1, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+            let aj: u64 = 0
+            loop {
+                if aj >= na or pcg_so_exhausted[0] != 0 { break }
+                let atom: u32 = pcg_atom_id[aj]
+                if pcg_node_op(atom) == PCG_OP_VAR {
+                    let b0: u32 = pcg_mk_bin(PCG_OP_ADD, p1, atom)
+                    if pcg_try_cand(spec_id, b0, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+                    let b1: u32 = pcg_mk_bin(PCG_OP_SUB, p1, atom)
+                    if pcg_try_cand(spec_id, b1, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+                    let b2: u32 = pcg_mk_bin(PCG_OP_AND, p1, atom)
+                    if pcg_try_cand(spec_id, b2, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+                    let b3: u32 = pcg_mk_bin(PCG_OP_OR, p1, atom)
+                    if pcg_try_cand(spec_id, b3, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+                    let b4: u32 = pcg_mk_bin(PCG_OP_XOR, p1, atom)
+                    if pcg_try_cand(spec_id, b4, w, orig_cost, max_cost, out_new_id, out_rup, rup_cap) == 1 { return PCG_SO_IMPROVED }
+                }
+                aj = aj + 1
+            }
+            pi = pi + 1
+        }
+    }
+
+    _ = saved_nodes
+    if out_new_id != 0 { _ = ptr_write_u32(out_new_id, u64(spec_id)) }
+    if pcg_so_exhausted[0] != 0 or pcg_so_skip[0] != PCG_NONE { return PCG_SO_UNKNOWN }
+    PCG_SO_KEPT
+
+// ===========================================================================
+// 5. Capability B: CEGIS Sketch / Constant-Hole Synthesis
+// ===========================================================================
+
+fn pcg_synth_propose(spec_id: u32, hole_var: u64, n_rows: u64, w: u64,
+                     out_rup: u64, rup_cap: u64) cap(io) -> (u64, u64) =
+    if pcg_low_prepare() == 0 { return (PCG_SYNTH_UNKNOWN, 0) }
+    let g: u32 = u32(pcg_gen[0])
+    let r: u64 = 0
+    loop {
+        if r >= n_rows { break }
+        // Advance generation per row so each row lowers with fresh concrete input vars
+        // while keeping `hole_var` symbolic!
+        let rg: u64 = pcg_gen[0] + 1
+        pcg_gen[0] = rg
+        let i: u64 = 0
+        loop {
+            if i >= PCG_MAX_VARS { break }
+            if i == hole_var {
+                pcg_var_iscst[i] = 0
+                pcg_var_remap[i] = u32(hole_var)
+            } else {
+                pcg_var_iscst[i] = 1
+                pcg_var_const[i] = pcg_rows[r * PCG_MAX_VARS + i]
+            }
+            i = i + 1
+        }
+        let cond: u32 = pcg_lower_bool(spec_id, w, u32(rg))
+        _ = pcd_assert(cond)
+        r = r + 1
+    }
+    _ = g
+    pcg_stats[3] = pcg_stats[3] + 1
+    let sr: u64 = pcd_solve(PCG_MAX_CONFLICTS, PCG_MAX_MS)
+    if sr == 0 {
+        let cand: u64 = pcd_model_u64(u32(hole_var)) & pcg_mask(w)
+        return (PCG_SYNTH_OK, cand)
+    }
+    if sr == 1 {
+        let rlen: u64 = pcg_export_rup_checked(out_rup, rup_cap)
+        if rlen == 0 { return (PCG_SYNTH_UNKNOWN, 0) }
+        return (PCG_SYNTH_UNSAT, 0)
+    }
+    (PCG_SYNTH_UNKNOWN, 0)
+
+fn pcg_synth_verify_cand(spec_id: u32, hole_var: u64, cand: u64, w: u64,
+                         out_cex_row: u64, out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    if pcg_low_prepare() == 0 { return PCG_RES_UNKNOWN }
+    pcg_var_iscst[hole_var] = 1
+    pcg_var_const[hole_var] = cand & pcg_mask(w)
+    let g: u32 = u32(pcg_gen[0])
+    let ok_b: u32 = pcg_lower_bool(spec_id, w, g)
+    _ = pcd_assert(pcd_not(ok_b))
+    pcg_stats[3] = pcg_stats[3] + 1
+    let sr: u64 = pcd_solve(PCG_MAX_CONFLICTS, PCG_MAX_MS)
+    if sr == 1 {
+        let rlen: u64 = pcg_export_rup_checked(out_rup, rup_cap)
+        if rlen == 0 { return PCG_RES_UNKNOWN }
+        return PCG_RES_PROVED
+    }
+    if sr == 0 {
+        let m: u64 = pcg_mask(w)
+        let i: u64 = 0
+        loop {
+            if i >= PCG_MAX_VARS { break }
+            let mv: u64 = if i == hole_var { cand & m } else { pcd_model_u64(u32(i)) & m }
+            pcg_last_cex[i] = mv
+            if out_cex_row != 0 { _ = ptr_write_u64(out_cex_row + i * 8, mv) }
+            i = i + 1
+        }
+        return PCG_RES_DISPROVED
+    }
+    PCG_RES_UNKNOWN
+
+// True CEGIS loop: synthesize constant `c` for `hole_var_idx` such that
+//   forall x. spec_with_hole(x, c) holds
+// across all 2^w inputs, returning a verified RUP proof on BOTH OK and UNSAT!
+fn pcg_synth_const_hole(spec_with_hole_id: u32, hole_var_idx: u64, n_inp_vars: u64,
+                        w: u64, out_hole_val: u64, out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    if spec_with_hole_id == PCG_NONE or hole_var_idx >= PCG_MAX_VARS or pcg_valid_width(w) == 0 {
+        return PCG_SYNTH_UNKNOWN
+    }
+    _ = n_inp_vars
+    let m: u64 = pcg_mask(w)
+    // Seed row 0 with all zeros (matches standard edge case)
+    let j: u64 = 0
+    loop {
+        if j >= PCG_MAX_VARS { break }
+        pcg_rows[j] = 0
+        j = j + 1
+    }
+    let n_rows: u64 = 1
+    let round: u64 = 0
+    loop {
+        if round >= PCG_MAX_ROUNDS { break }
+        pcg_stats[0] = pcg_stats[0] + 1
+        let (pr, cand) = pcg_synth_propose(spec_with_hole_id, hole_var_idx, n_rows, w, out_rup, rup_cap)
+        if pr == PCG_SYNTH_UNSAT { return PCG_SYNTH_UNSAT }
+        if pr != PCG_SYNTH_OK { return PCG_SYNTH_UNKNOWN }
+        let cex_off: u64 = ptr_of(pcg_rows) + n_rows * PCG_MAX_VARS * 8
+        let vr: u64 = pcg_synth_verify_cand(spec_with_hole_id, hole_var_idx, cand, w, cex_off, out_rup, rup_cap)
+        if vr == PCG_RES_PROVED {
+            if out_hole_val != 0 { _ = ptr_write_u64(out_hole_val, cand & m) }
+            return PCG_SYNTH_OK
+        }
+        if vr == PCG_RES_UNKNOWN { return PCG_SYNTH_UNKNOWN }
+        n_rows = n_rows + 1
+        if n_rows >= PCG_MAX_ROWS { return PCG_SYNTH_UNKNOWN }
+        round = round + 1
+    }
+    PCG_SYNTH_UNKNOWN
+
+// ===========================================================================
+// 6. Capability C: Constant-Time Relational Non-Interference Checker
+// ===========================================================================
+
+// Self-composes `expr(pub, s1)` vs `expr(pub, s2)`:
+//   - Variables with bit set in `sec_mask` are duplicated (`v` vs `8 + v`).
+//   - Public / non-secret variables are shared across both copies.
+// Returns PCG_RES_PROVED (+ RUP proof), PCG_RES_DISPROVED (+ leaking witness
+// `(out_cex1, out_cex2)`), or PCG_RES_UNKNOWN.
+fn pcg_check_ct(expr_id: u32, pub_mask: u64, sec_mask: u64, w: u64,
+                out_cex1: u64, out_cex2: u64, out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    if expr_id == PCG_NONE or pcg_valid_width(w) == 0 { return PCG_RES_UNKNOWN }
+    if (pub_mask & sec_mask) != 0 { return PCG_RES_UNKNOWN }
+    if pcg_low_prepare() == 0 { return PCG_RES_UNKNOWN }
+
+    // Copy 1: original var IDs 0..7
+    let g1: u32 = u32(pcg_gen[0])
+    let i: u64 = 0
+    loop {
+        if i >= PCG_MAX_VARS { break }
+        pcg_var_remap[i] = u32(i)
+        pcg_var_iscst[i] = 0
+        i = i + 1
+    }
+    let (e1, k1) = pcg_lower_raw(expr_id, w, g1)
+
+    // Copy 2: fresh generation, secret vars remapped to 8..15
+    let g2: u64 = pcg_gen[0] + 1
+    pcg_gen[0] = g2
+    i = 0
+    loop {
+        if i >= PCG_MAX_VARS { break }
+        if ((sec_mask >> i) & 1) == 1 {
+            pcg_var_remap[i] = u32(8 + i)
+        } else {
+            pcg_var_remap[i] = u32(i)
+        }
+        i = i + 1
+    }
+    let (e2, k2) = pcg_lower_raw(expr_id, w, u32(g2))
+
+    let diff: u32 = if k1 == 1 and k2 == 1 {
+        pcd_ne(e1, e2)
+    } else {
+        pcd_ne(pcg_be_as_val(e1, k1, w), pcg_be_as_val(e2, k2, w))
+    }
+    _ = pcd_assert(diff)
+    pcg_stats[3] = pcg_stats[3] + 1
+    let sr: u64 = pcd_solve(PCG_MAX_CONFLICTS, PCG_MAX_MS)
+    if sr == 1 {
+        let rlen: u64 = pcg_export_rup_checked(out_rup, rup_cap)
+        if rlen == 0 { return PCG_RES_UNKNOWN }
+        return PCG_RES_PROVED
+    }
+    if sr == 0 {
+        let m: u64 = pcg_mask(w)
+        let w1: [u64; 8]
+        let w2: [u64; 8]
+        i = 0
+        loop {
+            if i >= PCG_MAX_VARS { break }
+            let v1: u64 = pcd_model_u64(u32(i)) & m
+            let v2: u64 = if ((sec_mask >> i) & 1) == 1 {
+                pcd_model_u64(u32(8 + i)) & m
+            } else {
+                v1
+            }
+            w1[i] = v1
+            w2[i] = v2
+            pcg_last_cex[i] = v1
+            if out_cex1 != 0 { _ = ptr_write_u64(out_cex1 + i * 8, v1) }
+            if out_cex2 != 0 { _ = ptr_write_u64(out_cex2 + i * 8, v2) }
+            i = i + 1
+        }
+        // Fail-closed concrete verification of the leak witness.
+        let o1: u64 = pcg_eval(expr_id, ptr_of(w1), w)
+        let o2: u64 = pcg_eval(expr_id, ptr_of(w2), w)
+        if o1 == o2 { return PCG_RES_UNKNOWN }
+        return PCG_RES_DISPROVED
+    }
+    PCG_RES_UNKNOWN
+
+// ===========================================================================
+// 7. Capability D: Counterexample-to-Velvet-Test Emitter
+// ===========================================================================
+
+fn pcg_em_byte(dst: u64, dcap: u64, pos: u64, b: u64) cap(io) -> u64 =
+    if pos >= dcap { return dcap + 1 }
+    _ = ptr_write_u8(dst + pos, b)
+    pos + 1
+
+fn pcg_em_bytes(dst: u64, dcap: u64, pos0: u64, src: u64, len: u64) cap(io) -> u64 =
+    if pos0 + len > dcap { return dcap + 1 }
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        _ = ptr_write_u8(dst + pos0 + i, u64(ptr_read_u8(src + i)))
+        i = i + 1
+    }
+    pos0 + len
+
+fn pcg_em_str(dst: u64, dcap: u64, pos0: u64, s: u64, len: u64) cap(io) -> u64 =
+    pcg_em_bytes(dst, dcap, pos0, s, len)
+
+fn pcg_em_hex(dst: u64, dcap: u64, pos0: u64, v: u64) cap(io) -> u64 =
+    let p: u64 = pcg_em_byte(dst, dcap, pos0, 48) // '0'
+    p = pcg_em_byte(dst, dcap, p, 120)            // 'x'
+    if v == 0 { return pcg_em_byte(dst, dcap, p, 48) }
+    // Find highest non-zero nibble
+    let nib: i64 = 15
+    loop {
+        if nib <= 0 { break }
+        if ((v >> u64(nib * 4)) & 0xF) != 0 { break }
+        nib = nib - 1
+    }
+    loop {
+        if nib < 0 { break }
+        let d: u64 = (v >> u64(nib * 4)) & 0xF
+        let ch: u64 = if d < 10 { 48 + d } else { 55 + d }
+        p = pcg_em_byte(dst, dcap, p, ch)
+        nib = nib - 1
+    }
+    p
+
+fn pcg_em_dec(dst: u64, dcap: u64, pos0: u64, v0: u64) cap(io) -> u64 =
+    if v0 == 0 { return pcg_em_byte(dst, dcap, pos0, 48) }
+    let tmp: [u8; 24]
+    let n: u64 = 0
+    let v: u64 = v0
+    loop {
+        if v == 0 { break }
+        tmp[n] = u8(48 + (v % 10))
+        v = v / 10
+        n = n + 1
+    }
+    let p: u64 = pos0
+    loop {
+        if n == 0 { break }
+        n = n - 1
+        p = pcg_em_byte(dst, dcap, p, u64(tmp[n]))
+    }
+    p
+
+const PCG_STR_HDR_A: [u8; 42] = "// Auto-generated CEGIS test (bit-width = "
+const PCG_STR_HDR_B: [u8; 10] = ")\nfn test_"
+const PCG_STR_HDR_C: [u8; 12] = "() -> u64 =\n"
+const PCG_STR_LET_V: [u8; 9]  = "    let v"
+const PCG_STR_TY_EQ: [u8; 8]  = ": u64 = "
+const PCG_STR_CMT:   [u8; 4]  = " // "
+const PCG_STR_LET_E: [u8; 24] = "    let expected: u64 = "
+const PCG_STR_LET_M: [u8; 20] = "    let mask: u64 = "
+const PCG_STR_IF_HD: [u8; 7]  = "    if "
+const PCG_STR_IF_OK: [u8; 25] = " { expected } else { 0 }\n"
+const PCG_STR_AND_P: [u8; 5]  = " and "
+const PCG_STR_MSKEQ: [u8; 12] = " & mask) == "
+
+// Emits a runnable pure-Velvet unit test snippet:
+//   // Auto-generated CEGIS test (bit-width = W)
+//   fn test_<name>() -> u64 =
+//       let v0: u64 = 0x... // ...
+//       let expected: u64 = 0x... // ...
+//       let mask: u64 = 0x...
+//       if (v0 & mask) == 0x... { expected } else { 0 }
+// Returns bytes written, or 0 if `dst_cap` is insufficient.
+fn pcg_emit_test_fn(name_ptr: u64, name_len: u64, width: u64, n_vars: u64,
+                    cex_vals_ptr: u64, expected_u64: u64,
+                    dst_ptr: u64, dst_cap: u64) cap(io) -> u64 =
+    if dst_ptr == 0 or dst_cap == 0 or pcg_valid_width(width) == 0 { return 0 }
+    let nv: u64 = if n_vars > PCG_MAX_VARS { PCG_MAX_VARS } else { n_vars }
+    let m: u64 = pcg_mask(width)
+    let p: u64 = 0
+
+    p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_HDR_A), 42)
+    p = pcg_em_dec(dst_ptr, dst_cap, p, width)
+    p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_HDR_B), 10)
+    p = pcg_em_bytes(dst_ptr, dst_cap, p, name_ptr, name_len)
+    p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_HDR_C), 12)
+    let i: u64 = 0
+    loop {
+        if i >= nv { break }
+        let vv: u64 = if cex_vals_ptr != 0 { ptr_read_u64(cex_vals_ptr + i * 8) & m } else { 0 }
+        p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_LET_V), 9)
+        p = pcg_em_dec(dst_ptr, dst_cap, p, i)
+        p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_TY_EQ), 8)
+        p = pcg_em_hex(dst_ptr, dst_cap, p, vv)
+        p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_CMT), 4)
+        p = pcg_em_dec(dst_ptr, dst_cap, p, vv)
+        p = pcg_em_byte(dst_ptr, dst_cap, p, 10)
+        i = i + 1
+    }
+    p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_LET_E), 24)
+    p = pcg_em_hex(dst_ptr, dst_cap, p, expected_u64 & m)
+    p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_CMT), 4)
+    p = pcg_em_dec(dst_ptr, dst_cap, p, expected_u64 & m)
+    p = pcg_em_byte(dst_ptr, dst_cap, p, 10)
+    p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_LET_M), 20)
+    p = pcg_em_hex(dst_ptr, dst_cap, p, m)
+    p = pcg_em_byte(dst_ptr, dst_cap, p, 10)
+    p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_IF_HD), 7)
+    if nv == 0 {
+        p = pcg_em_byte(dst_ptr, dst_cap, p, 49) // '1'
+    } else {
+        i = 0
+        loop {
+            if i >= nv { break }
+            if i > 0 { p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_AND_P), 5) }
+            let vv: u64 = if cex_vals_ptr != 0 { ptr_read_u64(cex_vals_ptr + i * 8) & m } else { 0 }
+            p = pcg_em_byte(dst_ptr, dst_cap, p, 40) // '('
+            p = pcg_em_byte(dst_ptr, dst_cap, p, 118) // 'v'
+            p = pcg_em_dec(dst_ptr, dst_cap, p, i)
+            p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_MSKEQ), 12)
+            p = pcg_em_hex(dst_ptr, dst_cap, p, vv)
+            i = i + 1
+        }
+    }
+    p = pcg_em_str(dst_ptr, dst_cap, p, ptr_of(PCG_STR_IF_OK), 25)
+    if p > dst_cap { return 0 }
+    p

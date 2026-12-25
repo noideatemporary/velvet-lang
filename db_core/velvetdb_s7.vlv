@@ -1,0 +1,1111 @@
+// ===========================================================================
+// VelvetDB Stage 7 — 100% Zero-Python Durable NVMe VPAG2 Storage + ClickBench
+// Analytical Engine (`velvetdb_s7.vlv`)
+// ===========================================================================
+// Compiled 100% natively via zero-Python `/home/jan/.local/lib/velvetc/velvetc 1`
+// (ZERO Python, ZERO C, ZERO libc, ZERO `div`/`idiv`, ZERO `(bad)` insns!).
+//
+// Features:
+//   - Exact 4 KB VPAG2 page format (64 B header + 504 x u64 payload = 4096 B)
+//     10,080,000 rows = 20,000 exact pages = 81,920,000 bytes (78.125 MiB)
+//   - Batched 256 KB (64-page) `sys_pwrite_buf` + `sys_fdatasync` durable NVMe writes
+//   - Hardware SSE4.2 `crc32c_u64` checksums + `mmap_verify_sum_page4k` fused
+//     SSE4.2 `crc32q` + 256-bit AVX2 `vpaddq` verified scans
+//   - Multi-core parallel execution via `sys_fork` + `sys_sched_setaffinity_cpu`
+//     + `sys_pipe` (1-core, 4-core, 8-core)
+//   - ClickBench-style CRC32C-verified analytical queries on all 10.08M rows:
+//       Q1: SELECT COUNT(*), SUM(val)                       (1c, 4c, 8c mmap AVX2)
+//       Q2: SELECT COUNT(*), SUM(val), MIN(val), MAX(val)
+//           WHERE val >= lo AND val <= hi                   (8c CRC32C-verified)
+//       Q3: SELECT val & 63 AS b, COUNT(*), SUM(val)
+//           GROUP BY b                                      (8c CRC32C-verified)
+//   - 1-bit payload & 1-bit header corruption audit on page #1000 via
+//     `mmap_verify_sum_page4k` + automatic cleanup of `/tmp/velvetdb_s7.vdb`
+//   - Wall 1 formal proofs (`with Summary` + `law` OOB theorems via `prove-cli`)
+//   - Wall 2 default-deny capability gate (`cap(io)`)
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Immutable `.rodata` Paths & Output Labels
+// ---------------------------------------------------------------------------
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+
+const DB_PATH:    [u8; 21] = "/tmp/velvetdb_s7.vdb\u0000"
+
+const LBL_OK:     [u8; 20] = "VELVETDB_S7_OK rows="
+const LBL_ERR:    [u8; 21] = "VELVETDB_S7_ERR rows="
+const LBL_WR:     [u8; 10] = " write_ms="
+const LBL_Q1_1C:  [u8; 10] = " q1_1c_ms="
+const LBL_Q1_4C:  [u8; 10] = " q1_4c_ms="
+const LBL_Q1_8C:  [u8; 10] = " q1_8c_ms="
+const LBL_Q2:     [u8; 7]  = " q2_ms="
+const LBL_Q3:     [u8; 7]  = " q3_ms="
+const LBL_SUM:    [u8; 5]  = " sum="
+const LBL_CRC:    [u8; 20] = " crc_bitflip_caught="
+
+const LBL_DET:    [u8; 25] = "VELVETDB_S7_DETAIL pages="
+const LBL_Q2C:    [u8; 8]  = " q2_cnt="
+const LBL_Q2S:    [u8; 8]  = " q2_sum="
+const LBL_Q2MN:   [u8; 8]  = " q2_min="
+const LBL_Q2MX:   [u8; 8]  = " q2_max="
+const LBL_Q3C:    [u8; 8]  = " q3_cnt="
+const LBL_Q3S:    [u8; 8]  = " q3_sum="
+const LBL_Q3B0:   [u8; 11] = " q3_b0_cnt="
+
+// ---------------------------------------------------------------------------
+// 1. Global `.bss` Buffers (0 bytes on disk, 64 B cache-line aligned)
+// ---------------------------------------------------------------------------
+
+// 64 contiguous 4 KB VPAG2 pages = 32,768 u64s = 256 KB
+state batch_pages:  [u64; 32768].align(64)
+// 1 x 4 KB page scratch for 1-bit payload & header corruption audit
+state page_tmp:     [u64; 512].align(64)
+// Zero-copy mmap descriptor [ptr, byte_len, 0, 0] and per-page [sum, rows]
+state mmap_meta:    [u64; 4].align(64)
+state out_pair:     [u64; 2].align(64)
+// Aggregator scratch slots:
+//   scan_res[0..3] = [valid, corrupt, sum, rows]
+//   q2_res[0..5]   = [valid, corrupt, count, sum, min, max]
+//   q3_res[0..3]   = [valid, corrupt, total_cnt, total_sum]
+state scan_res:     [u64; 4].align(64)
+state q2_res:       [u64; 6].align(64)
+state q3_res:       [u64; 4].align(64)
+state q3_cnt:       [u64; 64].align(64)
+state q3_sum:       [u64; 64].align(64)
+// Multi-core worker pipes & PIDs (up to 8 pinned workers)
+state tmp_pipe:     [u64; 2].align(64)
+state pipe_r:       [u64; 8].align(64)
+state worker_pids:  [u64; 8].align(64)
+state pipe_q1:      [u64; 4].align(64)
+state pipe_q2:      [u64; 6].align(64)
+state pipe_q3:      [u64; 130].align(64)
+// CLI argv & stdout formatting buffers
+state argv_buf:     [u8; 64].align(64)
+state out_buf:      [u8; 1024].align(64)
+state rev_digits:   [u8; 32].align(64)
+
+// ---------------------------------------------------------------------------
+// 2. Wall 1 Formally Proved Pure Page-Layout, CRC, Shard & Bucket Helpers
+//    (100% Proved via `prove-cli math -` — ALL `forbid` OOB theorems proved!)
+// ---------------------------------------------------------------------------
+
+fn vpag2_slot_base(slot: u32 in 0..=63) with Summary -> u32
+    requires slot <= 63
+    ensures result <= 32256 and result == slot * 512
+=
+    slot * 512
+
+fn vpag2_payload_idx(slot: u32 in 0..=63, row: u32 in 0..=503) with Summary -> u32
+    requires slot <= 63 and row <= 503
+    ensures result >= 8 and result <= 32767
+=
+    let b: u32 = vpag2_slot_base(slot)
+    b + 8 + row
+
+fn vpag2_crc_word_idx(slot: u32 in 0..=63, ci: u32 in 4..=511) with Summary -> u32
+    requires slot <= 63 and ci >= 4 and ci <= 511
+    ensures result >= 4 and result <= 32767
+=
+    let b: u32 = vpag2_slot_base(slot)
+    b + ci
+
+fn vpag2_file_offset(page_id: u64 in 0..=1048575) with Summary -> u64
+    requires page_id <= 1048575
+    ensures result <= 4294963200 and (result & 4095) == 0
+=
+    page_id << 12
+
+fn vpag2_batch_bytes(cnt: u32 in 1..=64) with Summary -> u32
+    requires cnt >= 1 and cnt <= 64
+    ensures result >= 4096 and result <= 262144 and (result & 4095) == 0
+=
+    cnt << 12
+
+fn vpag2_pack_hdr1(page_id: u64 in 0..=0xFFFFFFFF, row_count: u64 in 0..=504) -> u64
+    requires row_count <= 504
+    ensures (result >> 32) <= 504
+=
+    (row_count << 32) | page_id
+
+fn vpag2_unpack_rc(hdr1: u64) with Summary -> u64
+    ensures result <= 504
+=
+    let rc: u64 = hdr1 >> 32
+    if rc <= 504 { rc } else { 0 }
+
+fn vpag2_pages_for_rows(rows: u64 in 1..=100000000) with Summary -> u64
+    requires rows >= 1 and rows <= 100000000
+    ensures result >= 1 and result <= 198413
+=
+    (rows + 503) / 504
+
+fn q3_bucket_id(val: u64) with Summary -> u64
+    ensures result <= 63
+=
+    val & 63
+
+fn crc32c_finalize(acc: u64) with Summary -> u64
+    ensures result <= 0xFFFFFFFF
+=
+    (acc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+fn shard_start_4(num_pages: u64 in 1..=1000000, w: u64 in 0..=3) with Summary -> u64
+    requires num_pages >= 1 and num_pages <= 1000000 and w <= 3
+    ensures result <= num_pages
+=
+    let base: u64 = num_pages >> 2
+    let rem: u64 = num_pages & 3
+    let extra: u64 = if w < rem { w } else { rem }
+    let s: u64 = (w * base) + extra
+    if s <= num_pages { s } else { num_pages }
+
+fn shard_start_8(num_pages: u64 in 1..=1000000, w: u64 in 0..=7) with Summary -> u64
+    requires num_pages >= 1 and num_pages <= 1000000 and w <= 7
+    ensures result <= num_pages
+=
+    let base: u64 = num_pages >> 3
+    let rem: u64 = num_pages & 7
+    let extra: u64 = if w < rem { w } else { rem }
+    let s: u64 = (w * base) + extra
+    if s <= num_pages { s } else { num_pages }
+
+fn vpag2_row_in_range(val: u64, lo: u64, hi: u64) -> u32
+    ensures result <= 1
+=
+    if val >= lo and val <= hi { 1 } else { 0 }
+
+// Wall 1 Formal Proof Obligations (`forbid` OOB & Alignment Theorems)
+
+law slot_base_oob(slot: u32 in 0..=63):
+    not (vpag2_slot_base(slot) > 32256)
+
+law payload_idx_oob(slot: u32 in 0..=63, row: u32 in 0..=503):
+    not (vpag2_payload_idx(slot, row) >= 32768 or vpag2_payload_idx(slot, row) < 8)
+
+law crc_word_idx_oob(slot: u32 in 0..=63, ci: u32 in 4..=511):
+    not (vpag2_crc_word_idx(slot, ci) >= 32768 or vpag2_crc_word_idx(slot, ci) < 4)
+
+law file_offset_oob(page_id: u64 in 0..=1048575):
+    not (vpag2_file_offset(page_id) > 4294963200)
+
+law file_offset_unaligned(page_id: u64 in 0..=1048575):
+    not (((page_id << 12) & 4095) != 0)
+
+law batch_bytes_oob(cnt: u32 in 1..=64):
+    not (vpag2_batch_bytes(cnt) > 262144 or vpag2_batch_bytes(cnt) < 4096)
+
+law hdr1_rc_oob(page_id: u64 in 0..=0xFFFFFFFF, rc: u64 in 0..=504):
+    not ((vpag2_pack_hdr1(page_id, rc) >> 32) > 504)
+
+law unpack_rc_oob(hdr1: u64):
+    not (vpag2_unpack_rc(hdr1) > 504)
+
+law q3_bucket_oob(val: u64):
+    not (q3_bucket_id(val) >= 64)
+
+law crc_final_oob(acc: u64):
+    not (crc32c_finalize(acc) > 0xFFFFFFFF)
+
+law shard4_oob(np: u64 in 1..=1000000, w: u64 in 0..=3):
+    not (shard_start_4(np, w) > np)
+
+law shard8_oob(np: u64 in 1..=1000000, w: u64 in 0..=7):
+    not (shard_start_8(np, w) > np)
+
+law range_pred_oob(v: u64, lo: u64, hi: u64):
+    not (vpag2_row_in_range(v, lo, hi) > 1)
+
+// ---------------------------------------------------------------------------
+// 3. Stage 7 `inline op` Hot Helpers (ZERO `call` overhead!)
+// ---------------------------------------------------------------------------
+
+fn vpag2_magic() with Inline -> u64 =
+    (u64(0x00000032) << 32) | u64(0x47415056)
+
+fn crc4_step(c0: u64, v0: u64, v1: u64, v2: u64, v3: u64) with Inline -> u64 =
+    let c1: u64 = crc32c_u64(c0, v0)
+    let c2: u64 = crc32c_u64(c1, v1)
+    let c3: u64 = crc32c_u64(c2, v2)
+    crc32c_u64(c3, v3)
+
+fn arith_page_sum(base: u64 in 0..=100000000, rc: u64 in 0..=504) with Inline -> u64 =
+    (rc * ((base << 1) + rc + 1)) >> 1
+
+// ---------------------------------------------------------------------------
+// 4. Capability-Gated I/O, Durable VPAG2 Writer & Parallel Scan Engine
+//    (Wall 2 Default-Deny under `./velvetc 0`; Allowed under `./velvetc 1`)
+// ---------------------------------------------------------------------------
+
+// Single-instance monotonic clock helper (keeps binary ultra-compact)
+fn now_ms() cap(io) -> u64 =
+    sys_clock_gettime_ms()
+
+// Parse optional decimal row count from argv[1]; default = 10,080,000 rows (20,000 pages)
+fn parse_argv_rows() cap(io) -> u64 =
+    let alen: i64 = sys_argv_copy(1, argv_buf, 64)
+    let rows: u64 = 10080000
+    if alen > 0 {
+        let acc: u64 = 0
+        let valid_d: u32 = 0
+        let i: u32 = 0
+        let lim: u32 = u32(alen)
+        loop {
+            if i >= lim { break }
+            let ch: u8 = argv_buf[i]
+            if ch >= 48 and ch <= 57 {
+                acc = (acc * 10) + u64(ch - 48)
+                valid_d = 1
+                if acc > 100000000 { valid_d = 0; break }
+            } else {
+                valid_d = 0
+                break
+            }
+            i = i + 1
+        }
+        if valid_d == 1 and acc >= 1 and acc <= 100000000 {
+            rows = acc
+        }
+    }
+    rows
+
+// Append unsigned decimal u64 to out_buf[pos..] using Granlund-Montgomery /10 & %10 (ZERO div!)
+fn fmt_u64_append(pos: u32, val: u64) cap(io) -> u32 =
+    let cur: u64 = val
+    let n: u32 = 0
+    loop {
+        if n >= 20 { break }
+        if n == 0 or cur > 0 {
+            let q: u64 = cur / 10
+            let rem: u64 = cur % 10
+            rev_digits[n] = u8(rem + 48)
+            cur = q
+            n = n + 1
+        } else {
+            break
+        }
+    }
+    let j: u32 = 0
+    loop {
+        if j >= n { break }
+        out_buf[pos + j] = rev_digits[(n - 1) - j]
+        j = j + 1
+    }
+    pos + n
+
+// Exact pread64 helper handling partial reads into batch_pages[0..byte_len)
+fn pread_batch_exact(fd: i64, byte_len: u64, file_off: u64) cap(io) -> u32 =
+    let done: u64 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= byte_len { break }
+        let nr: i64 = sys_pread_buf(fd, batch_pages, done, byte_len - done, file_off + done)
+        if nr <= 0 {
+            ok = 0
+            break
+        }
+        done = done + u64(nr)
+    }
+    ok
+
+// Exact pwrite64 helper handling partial writes from batch_pages[0..byte_len)
+fn pwrite_batch_exact(fd: i64, byte_len: u64, file_off: u64) cap(io) -> u32 =
+    let done: u64 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= byte_len { break }
+        let nw: i64 = sys_pwrite_buf(fd, batch_pages, done, byte_len - done, file_off + done)
+        if nw <= 0 {
+            ok = 0
+            break
+        }
+        done = done + u64(nw)
+    }
+    ok
+
+// Build 1 x 4 KB VPAG2 page in batch_pages[b..b+512) with fused single-pass SSE4.2 CRC32C
+fn vpag2_build_slot(slot: u32, page_id: u64, base_row: u64, rc: u64) cap(io) -> u64 =
+    let b: u32 = slot << 9
+    let psum: u64 = arith_page_sum(base_row, rc)
+    let hdr1: u64 = (rc << 32) | page_id
+    batch_pages[b]     = vpag2_magic()
+    batch_pages[b + 1] = hdr1
+    batch_pages[b + 3] = 1
+    batch_pages[b + 4] = hdr1
+    batch_pages[b + 5] = 1
+    batch_pages[b + 6] = psum
+    batch_pages[b + 7] = 0
+
+    let crc: u64 = crc4_step(0xFFFFFFFF, hdr1, 1, psum, 0)
+    let idx: u32 = b + 8
+    if rc == 504 {
+        // Hot 4-way unrolled full-page builder (126 x 4 = 504 exact rows)
+        let v: u64 = base_row + 1
+        let end_idx: u32 = b + 512
+        loop {
+            if idx >= end_idx { break }
+            let v0: u64 = v
+            let v1: u64 = v + 1
+            let v2: u64 = v + 2
+            let v3: u64 = v + 3
+            batch_pages[idx]     = v0
+            batch_pages[idx + 1] = v1
+            batch_pages[idx + 2] = v2
+            batch_pages[idx + 3] = v3
+            crc = crc4_step(crc, v0, v1, v2, v3)
+            v = v + 4
+            idx = idx + 4
+        }
+    } else {
+        // Partial final page: active rows 0..rc, zero-padded rc..504
+        let r: u64 = 0
+        loop {
+            if r >= 504 { break }
+            let val: u64 = if r < rc { (base_row + r + 1) } else { 0 }
+            batch_pages[idx + u32(r)] = val
+            crc = crc32c_u64(crc, val)
+            r = r + 1
+        }
+    }
+    batch_pages[b + 2] = (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    psum
+
+// Write all pages in 256 KB (64-page) batches + `sys_fdatasync` durable NVMe commit
+fn write_dataset(fd: i64, total_rows: u64, num_pages: u64) cap(io) -> u64 =
+    let tr: i64 = sys_ftruncate(fd, num_pages << 12)
+    let ok: u32 = if tr == 0 { 1 } else { 0 }
+    let p: u64 = 0
+    let written_sum: u64.wrap = 0
+    loop {
+        if p >= num_pages or ok == 0 { break }
+        let rem_p: u64 = num_pages - p
+        let cnt: u32 = if rem_p > 64 { 64 } else { u32(rem_p) }
+        let s: u32 = 0
+        loop {
+            if s >= cnt { break }
+            let pid: u64 = p + u64(s)
+            let base_row: u64 = pid * 504
+            let left: u64 = total_rows - base_row
+            let rc: u64 = if left >= 504 { 504 } else { left }
+            let ps: u64 = vpag2_build_slot(s, pid, base_row, rc)
+            written_sum = written_sum + ps
+            s = s + 1
+        }
+        let bw_ok: u32 = pwrite_batch_exact(fd, u64(cnt) << 12, p << 12)
+        if bw_ok == 0 { ok = 0 }
+        p = p + u64(cnt)
+    }
+    let fs: i64 = sys_fdatasync(fd)
+    if fs != 0 { ok = 0 }
+    if ok == 1 { written_sum } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 5. Q1: Hardware-CRC32C-Verified AVX2 `SUM` over `mmap` (1c / 4c / 8c)
+// ---------------------------------------------------------------------------
+
+// Tight leaf scanner: fused SSE4.2 crc32q + 256-bit AVX2 vpaddq per 4 KB page
+fn scan_q1_range(start_p: u64, end_p: u64) cap(io) -> u64 =
+    let vc: u64 = 0
+    let cc: u64 = 0
+    let sm: u64.wrap = 0
+    let vr: u64 = 0
+    let p: u64 = start_p
+    loop {
+        if p >= end_p { break }
+        let ok_p: i64 = mmap_verify_sum_page4k(mmap_meta, p, out_pair)
+        if ok_p == 1 {
+            vc = vc + 1
+            sm = sm + out_pair[0]
+            vr = vr + out_pair[1]
+        } else {
+            cc = cc + 1
+        }
+        p = p + 1
+    }
+    scan_res[0] = vc
+    scan_res[1] = cc
+    scan_res[2] = sm
+    scan_res[3] = vr
+    vc
+
+// Run Q1 across 1, 4, or 8 pinned cores (`sys_fork` + `sys_sched_setaffinity_cpu` + `sys_pipe`)
+fn run_q1_workers(num_pages: u64, n_workers: u32) cap(io) -> u32 =
+    let ok: u32 = 1
+    if n_workers == 1 {
+        let _v: u64 = scan_q1_range(0, num_pages)
+    } else {
+        let base_c: u64 = if n_workers == 4 { (num_pages >> 2) } else { (num_pages >> 3) }
+        let rem_c: u64 = if n_workers == 4 { (num_pages & 3) } else { (num_pages & 7) }
+        let spawned: u32 = 0
+        let w: u32 = 0
+        loop {
+            if w >= n_workers { break }
+            let prc: i64 = sys_pipe(tmp_pipe)
+            if prc != 0 {
+                ok = 0
+                break
+            }
+            let rfd: i64 = i64(tmp_pipe[0])
+            let wfd: i64 = i64(tmp_pipe[1])
+            let wu: u64 = u64(w)
+            let extra_b: u64 = if wu < rem_c { wu } else { rem_c }
+            let s_start: u64 = (wu * base_c) + extra_b
+            let s_len: u64 = base_c + (if wu < rem_c { 1 } else { 0 })
+            let s_end: u64 = s_start + s_len
+
+            let pid: i64 = sys_fork()
+            if pid < 0 {
+                let _c0: i64 = sys_close(rfd)
+                let _c1: i64 = sys_close(wfd)
+                ok = 0
+                break
+            } else if pid == 0 {
+                let _pin: i64 = sys_sched_setaffinity_cpu(wu)
+                let _cr: i64 = sys_close(rfd)
+                let k: u32 = 0
+                loop {
+                    if k >= w { break }
+                    let _ck: i64 = sys_close(i64(pipe_r[k]))
+                    k = k + 1
+                }
+                let _vc: u64 = scan_q1_range(s_start, s_end)
+                pipe_q1[0] = scan_res[0]
+                pipe_q1[1] = scan_res[1]
+                pipe_q1[2] = scan_res[2]
+                pipe_q1[3] = scan_res[3]
+                let _pw: i64 = sys_write_buf(wfd, pipe_q1, 0, 32)
+                let _cw: i64 = sys_close(wfd)
+                let _ex: i64 = sys_exit(0)
+            } else {
+                let _cw: i64 = sys_close(wfd)
+                pipe_r[w] = u64(rfd)
+                worker_pids[w] = u64(pid)
+                spawned = spawned + 1
+            }
+            w = w + 1
+        }
+
+        let tv: u64 = 0
+        let tc: u64 = 0
+        let ts: u64.wrap = 0
+        let tr: u64 = 0
+        let c: u32 = 0
+        loop {
+            if c >= spawned { break }
+            let rfd_c: i64 = i64(pipe_r[c])
+            let got: u32 = 0
+            loop {
+                if got >= 32 { break }
+                let nr: i64 = sys_read_buf(rfd_c, pipe_q1, got, 32 - got)
+                if nr <= 0 { break }
+                got = got + u32(nr)
+            }
+            let _cr: i64 = sys_close(rfd_c)
+            if got == 32 {
+                tv = tv + pipe_q1[0]
+                tc = tc + pipe_q1[1]
+                ts = ts + pipe_q1[2]
+                tr = tr + pipe_q1[3]
+            } else {
+                ok = 0
+            }
+            c = c + 1
+        }
+        let j: u32 = 0
+        loop {
+            if j >= spawned { break }
+            let _wp: i64 = sys_waitpid(i64(worker_pids[j]))
+            j = j + 1
+        }
+        scan_res[0] = tv
+        scan_res[1] = tc
+        scan_res[2] = ts
+        scan_res[3] = tr
+        if spawned != n_workers { ok = 0 }
+    }
+    ok
+
+// ---------------------------------------------------------------------------
+// 6. Q2: ClickBench Filtered Range Aggregation (100% CRC32C-Verified, 8-Core)
+//    SELECT COUNT(*), SUM(val), MIN(val), MAX(val) WHERE val >= lo AND val <= hi
+// ---------------------------------------------------------------------------
+
+fn scan_q2_range(fd: i64, start_p: u64, end_p: u64, lo: u64, hi: u64) cap(io) -> u64 =
+    let magic: u64 = vpag2_magic()
+    let valid_c: u64 = 0
+    let corrupt_c: u64 = 0
+    let tot_cnt: u64 = 0
+    let tot_sum: u64.wrap = 0
+    let tot_min: u64 = 0xFFFFFFFFFFFFFFFF
+    let tot_max: u64 = 0
+    let p: u64 = start_p
+
+    loop {
+        if p >= end_p { break }
+        let rem_p: u64 = end_p - p
+        let cnt: u32 = if rem_p > 64 { 64 } else { u32(rem_p) }
+        let pr_ok: u32 = pread_batch_exact(fd, u64(cnt) << 12, p << 12)
+        if pr_ok == 0 {
+            corrupt_c = corrupt_c + u64(cnt)
+            break
+        }
+        let s: u32 = 0
+        loop {
+            if s >= cnt { break }
+            let b: u32 = s << 9
+            let w0: u64 = batch_pages[b]
+            let w1: u64 = batch_pages[b + 1]
+            let w2: u64 = batch_pages[b + 2]
+            let w3: u64 = batch_pages[b + 3]
+            let w4: u64 = batch_pages[b + 4]
+            let w5: u64 = batch_pages[b + 5]
+            let rc: u32 = u32(w1 >> 32)
+            if w0 == magic and w1 == w4 and w3 == w5 and rc <= 504 {
+                let w6: u64 = batch_pages[b + 6]
+                let w7: u64 = batch_pages[b + 7]
+                let crc: u64 = crc4_step(0xFFFFFFFF, w4, w5, w6, w7)
+                let p_cnt: u64 = 0
+                let p_sum: u64.wrap = 0
+                let p_min: u64 = 0xFFFFFFFFFFFFFFFF
+                let p_max: u64 = 0
+                let idx: u32 = b + 8
+                let act_end: u32 = idx + rc
+                let pay_end: u32 = b + 512
+                // Single-pass CRC32C + range filter over active payload rows
+                loop {
+                    if idx >= act_end { break }
+                    let v: u64 = batch_pages[idx]
+                    crc = crc32c_u64(crc, v)
+                    if v >= lo and v <= hi {
+                        p_cnt = p_cnt + 1
+                        p_sum = p_sum + v
+                        if v < p_min { p_min = v }
+                        if v > p_max { p_max = v }
+                    }
+                    idx = idx + 1
+                }
+                // Finish CRC32C over any zero-padded tail words on partial final page
+                loop {
+                    if idx >= pay_end { break }
+                    crc = crc32c_u64(crc, batch_pages[idx])
+                    idx = idx + 1
+                }
+                if ((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF) == w2 {
+                    valid_c = valid_c + 1
+                    if p_cnt > 0 {
+                        tot_cnt = tot_cnt + p_cnt
+                        tot_sum = tot_sum + p_sum
+                        if p_min < tot_min { tot_min = p_min }
+                        if p_max > tot_max { tot_max = p_max }
+                    }
+                } else {
+                    corrupt_c = corrupt_c + 1
+                }
+            } else {
+                corrupt_c = corrupt_c + 1
+            }
+            s = s + 1
+        }
+        p = p + u64(cnt)
+    }
+    q2_res[0] = valid_c
+    q2_res[1] = corrupt_c
+    q2_res[2] = tot_cnt
+    q2_res[3] = tot_sum
+    q2_res[4] = tot_min
+    q2_res[5] = tot_max
+    valid_c
+
+fn run_q2_parallel(fd: i64, num_pages: u64, lo: u64, hi: u64) cap(io) -> u32 =
+    let ok: u32 = 1
+    let base_c: u64 = num_pages >> 3
+    let rem_c: u64 = num_pages & 7
+    let spawned: u32 = 0
+    let w: u32 = 0
+    loop {
+        if w >= 8 { break }
+        let prc: i64 = sys_pipe(tmp_pipe)
+        if prc != 0 {
+            ok = 0
+            break
+        }
+        let rfd: i64 = i64(tmp_pipe[0])
+        let wfd: i64 = i64(tmp_pipe[1])
+        let wu: u64 = u64(w)
+        let extra_b: u64 = if wu < rem_c { wu } else { rem_c }
+        let s_start: u64 = (wu * base_c) + extra_b
+        let s_len: u64 = base_c + (if wu < rem_c { 1 } else { 0 })
+        let s_end: u64 = s_start + s_len
+
+        let pid: i64 = sys_fork()
+        if pid < 0 {
+            let _c0: i64 = sys_close(rfd)
+            let _c1: i64 = sys_close(wfd)
+            ok = 0
+            break
+        } else if pid == 0 {
+            let _pin: i64 = sys_sched_setaffinity_cpu(wu)
+            let _cr: i64 = sys_close(rfd)
+            let k: u32 = 0
+            loop {
+                if k >= w { break }
+                let _ck: i64 = sys_close(i64(pipe_r[k]))
+                k = k + 1
+            }
+            let _vc: u64 = scan_q2_range(fd, s_start, s_end, lo, hi)
+            pipe_q2[0] = q2_res[0]
+            pipe_q2[1] = q2_res[1]
+            pipe_q2[2] = q2_res[2]
+            pipe_q2[3] = q2_res[3]
+            pipe_q2[4] = q2_res[4]
+            pipe_q2[5] = q2_res[5]
+            let _pw: i64 = sys_write_buf(wfd, pipe_q2, 0, 48)
+            let _cw: i64 = sys_close(wfd)
+            let _ex: i64 = sys_exit(0)
+        } else {
+            let _cw: i64 = sys_close(wfd)
+            pipe_r[w] = u64(rfd)
+            worker_pids[w] = u64(pid)
+            spawned = spawned + 1
+        }
+        w = w + 1
+    }
+
+    let tv: u64 = 0
+    let tc: u64 = 0
+    let tcnt: u64 = 0
+    let tsum: u64.wrap = 0
+    let tmin: u64 = 0xFFFFFFFFFFFFFFFF
+    let tmax: u64 = 0
+    let c: u32 = 0
+    loop {
+        if c >= spawned { break }
+        let rfd_c: i64 = i64(pipe_r[c])
+        let got: u32 = 0
+        loop {
+            if got >= 48 { break }
+            let nr: i64 = sys_read_buf(rfd_c, pipe_q2, got, 48 - got)
+            if nr <= 0 { break }
+            got = got + u32(nr)
+        }
+        let _cr: i64 = sys_close(rfd_c)
+        if got == 48 {
+            tv = tv + pipe_q2[0]
+            tc = tc + pipe_q2[1]
+            let wc: u64 = pipe_q2[2]
+            if wc > 0 {
+                tcnt = tcnt + wc
+                tsum = tsum + pipe_q2[3]
+                if pipe_q2[4] < tmin { tmin = pipe_q2[4] }
+                if pipe_q2[5] > tmax { tmax = pipe_q2[5] }
+            }
+        } else {
+            ok = 0
+        }
+        c = c + 1
+    }
+    let j: u32 = 0
+    loop {
+        if j >= spawned { break }
+        let _wp: i64 = sys_waitpid(i64(worker_pids[j]))
+        j = j + 1
+    }
+    q2_res[0] = tv
+    q2_res[1] = tc
+    q2_res[2] = tcnt
+    q2_res[3] = tsum
+    q2_res[4] = tmin
+    q2_res[5] = tmax
+    if spawned != 8 { ok = 0 }
+    ok
+
+// ---------------------------------------------------------------------------
+// 7. Q3: ClickBench 64-Bucket `GROUP BY (val & 63)` (100% CRC32C-Verified, 8c)
+//    SELECT val & 63 AS bucket, COUNT(*), SUM(val) GROUP BY bucket
+// ---------------------------------------------------------------------------
+
+fn scan_q3_range(fd: i64, start_p: u64, end_p: u64) cap(io) -> u64 =
+    let z: u32 = 0
+    loop {
+        if z >= 64 { break }
+        q3_cnt[z] = 0
+        q3_sum[z] = 0
+        z = z + 1
+    }
+    let magic: u64 = vpag2_magic()
+    let valid_c: u64 = 0
+    let corrupt_c: u64 = 0
+    let p: u64 = start_p
+
+    loop {
+        if p >= end_p { break }
+        let rem_p: u64 = end_p - p
+        let cnt: u32 = if rem_p > 64 { 64 } else { u32(rem_p) }
+        let pr_ok: u32 = pread_batch_exact(fd, u64(cnt) << 12, p << 12)
+        if pr_ok == 0 {
+            corrupt_c = corrupt_c + u64(cnt)
+            break
+        }
+        let s: u32 = 0
+        loop {
+            if s >= cnt { break }
+            let b: u32 = s << 9
+            let w0: u64 = batch_pages[b]
+            let w1: u64 = batch_pages[b + 1]
+            let w2: u64 = batch_pages[b + 2]
+            let w3: u64 = batch_pages[b + 3]
+            let w4: u64 = batch_pages[b + 4]
+            let w5: u64 = batch_pages[b + 5]
+            let rc: u32 = u32(w1 >> 32)
+            if w0 == magic and w1 == w4 and w3 == w5 and rc <= 504 {
+                let w6: u64 = batch_pages[b + 6]
+                let w7: u64 = batch_pages[b + 7]
+                let crc: u64 = crc4_step(0xFFFFFFFF, w4, w5, w6, w7)
+                // Pass 1 (4-way unrolled hardware SSE4.2 CRC32C, L1-resident!)
+                let idx: u32 = b + 8
+                let pay_end: u32 = b + 512
+                loop {
+                    if idx >= pay_end { break }
+                    crc = crc4_step(crc, batch_pages[idx], batch_pages[idx + 1], batch_pages[idx + 2], batch_pages[idx + 3])
+                    idx = idx + 4
+                }
+                if ((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF) == w2 {
+                    valid_c = valid_c + 1
+                    // Pass 2 (strictly AFTER CRC32C passes -> corrupt pages NEVER touch buckets!)
+                    let d_idx: u32 = b + 8
+                    let act_end: u32 = d_idx + rc
+                    loop {
+                        if d_idx >= act_end { break }
+                        let v: u64 = batch_pages[d_idx]
+                        let bk: u32 = u32(v & 63)
+                        q3_cnt[bk] = q3_cnt[bk] + 1
+                        q3_sum[bk] = q3_sum[bk] + v
+                        d_idx = d_idx + 1
+                    }
+                } else {
+                    corrupt_c = corrupt_c + 1
+                }
+            } else {
+                corrupt_c = corrupt_c + 1
+            }
+            s = s + 1
+        }
+        p = p + u64(cnt)
+    }
+    q3_res[0] = valid_c
+    q3_res[1] = corrupt_c
+    valid_c
+
+fn run_q3_parallel(fd: i64, num_pages: u64) cap(io) -> u32 =
+    let ok: u32 = 1
+    let z0: u32 = 0
+    loop {
+        if z0 >= 64 { break }
+        q3_cnt[z0] = 0
+        q3_sum[z0] = 0
+        z0 = z0 + 1
+    }
+    let base_c: u64 = num_pages >> 3
+    let rem_c: u64 = num_pages & 7
+    let spawned: u32 = 0
+    let w: u32 = 0
+    loop {
+        if w >= 8 { break }
+        let prc: i64 = sys_pipe(tmp_pipe)
+        if prc != 0 {
+            ok = 0
+            break
+        }
+        let rfd: i64 = i64(tmp_pipe[0])
+        let wfd: i64 = i64(tmp_pipe[1])
+        let wu: u64 = u64(w)
+        let extra_b: u64 = if wu < rem_c { wu } else { rem_c }
+        let s_start: u64 = (wu * base_c) + extra_b
+        let s_len: u64 = base_c + (if wu < rem_c { 1 } else { 0 })
+        let s_end: u64 = s_start + s_len
+
+        let pid: i64 = sys_fork()
+        if pid < 0 {
+            let _c0: i64 = sys_close(rfd)
+            let _c1: i64 = sys_close(wfd)
+            ok = 0
+            break
+        } else if pid == 0 {
+            let _pin: i64 = sys_sched_setaffinity_cpu(wu)
+            let _cr: i64 = sys_close(rfd)
+            let k: u32 = 0
+            loop {
+                if k >= w { break }
+                let _ck: i64 = sys_close(i64(pipe_r[k]))
+                k = k + 1
+            }
+            let _vc: u64 = scan_q3_range(fd, s_start, s_end)
+            pipe_q3[0] = q3_res[0]
+            pipe_q3[1] = q3_res[1]
+            let b: u32 = 0
+            loop {
+                if b >= 64 { break }
+                pipe_q3[2 + b] = q3_cnt[b]
+                pipe_q3[66 + b] = q3_sum[b]
+                b = b + 1
+            }
+            let sent: u32 = 0
+            loop {
+                if sent >= 1040 { break }
+                let nw: i64 = sys_write_buf(wfd, pipe_q3, sent, 1040 - sent)
+                if nw <= 0 { break }
+                sent = sent + u32(nw)
+            }
+            let _cw: i64 = sys_close(wfd)
+            let _ex: i64 = sys_exit(0)
+        } else {
+            let _cw: i64 = sys_close(wfd)
+            pipe_r[w] = u64(rfd)
+            worker_pids[w] = u64(pid)
+            spawned = spawned + 1
+        }
+        w = w + 1
+    }
+
+    let tv: u64 = 0
+    let tc: u64 = 0
+    let c: u32 = 0
+    loop {
+        if c >= spawned { break }
+        let rfd_c: i64 = i64(pipe_r[c])
+        let got: u32 = 0
+        loop {
+            if got >= 1040 { break }
+            let nr: i64 = sys_read_buf(rfd_c, pipe_q3, got, 1040 - got)
+            if nr <= 0 { break }
+            got = got + u32(nr)
+        }
+        let _cr: i64 = sys_close(rfd_c)
+        if got == 1040 {
+            tv = tv + pipe_q3[0]
+            tc = tc + pipe_q3[1]
+            let b: u32 = 0
+            loop {
+                if b >= 64 { break }
+                q3_cnt[b] = q3_cnt[b] + pipe_q3[2 + b]
+                q3_sum[b] = q3_sum[b] + pipe_q3[66 + b]
+                b = b + 1
+            }
+        } else {
+            ok = 0
+        }
+        c = c + 1
+    }
+    let j: u32 = 0
+    loop {
+        if j >= spawned { break }
+        let _wp: i64 = sys_waitpid(i64(worker_pids[j]))
+        j = j + 1
+    }
+    let tot_cnt: u64 = 0
+    let tot_sum: u64.wrap = 0
+    let bi: u32 = 0
+    loop {
+        if bi >= 64 { break }
+        tot_cnt = tot_cnt + q3_cnt[bi]
+        tot_sum = tot_sum + q3_sum[bi]
+        bi = bi + 1
+    }
+    q3_res[0] = tv
+    q3_res[1] = tc
+    q3_res[2] = tot_cnt
+    q3_res[3] = tot_sum
+    if spawned != 8 { ok = 0 }
+    ok
+
+// ---------------------------------------------------------------------------
+// 8. Integrity Audit: 1-Bit Payload Flip + 1-Bit Header Flip on Page #1000
+// ---------------------------------------------------------------------------
+
+fn audit_bitflips(fd: i64, num_pages: u64) cap(io) -> u32 =
+    let audit_p: u64 = if num_pages > 1000 { 1000 } else { 0 }
+    let p_off: u64 = audit_p << 12
+    let pre_rc: i64 = mmap_verify_sum_page4k(mmap_meta, audit_p, out_pair)
+    let nr: i64 = sys_pread_buf(fd, page_tmp, 0, 4096, p_off)
+    let caught: u32 = 0
+    if pre_rc == 1 and nr == 4096 {
+        // Test A: Flip 1 single bit in payload word[10] (byte offset 80)
+        let orig_pay: u64 = page_tmp[10]
+        page_tmp[10] = orig_pay ^ 1
+        let pw1: i64 = sys_pwrite_buf(fd, page_tmp, 80, 8, p_off + 80)
+        let rc_pay: i64 = mmap_verify_sum_page4k(mmap_meta, audit_p, out_pair)
+        let pay_zero: u64 = out_pair[0]
+        // Restore payload word[10]
+        page_tmp[10] = orig_pay
+        let pw2: i64 = sys_pwrite_buf(fd, page_tmp, 80, 8, p_off + 80)
+        let rc_res1: i64 = mmap_verify_sum_page4k(mmap_meta, audit_p, out_pair)
+
+        // Test B: Flip 1 single bit in header word[6] (page_sum, byte offset 48, CRC32C-covered!)
+        let orig_hdr: u64 = page_tmp[6]
+        page_tmp[6] = orig_hdr ^ 1
+        let pw3: i64 = sys_pwrite_buf(fd, page_tmp, 48, 8, p_off + 48)
+        let rc_hdr: i64 = mmap_verify_sum_page4k(mmap_meta, audit_p, out_pair)
+        let hdr_zero: u64 = out_pair[0]
+        // Restore header word[6]
+        page_tmp[6] = orig_hdr
+        let pw4: i64 = sys_pwrite_buf(fd, page_tmp, 48, 8, p_off + 48)
+        let rc_res2: i64 = mmap_verify_sum_page4k(mmap_meta, audit_p, out_pair)
+
+        if pw1 == 8 and pw2 == 8 and pw3 == 8 and pw4 == 8
+            and rc_pay == 0 and pay_zero == 0 and rc_res1 == 1
+            and rc_hdr == 0 and hdr_zero == 0 and rc_res2 == 1
+        {
+            caught = 1
+        }
+    }
+    caught
+
+// Clean up `/tmp/velvetdb_s7.vdb` with a direct unlink(2): no fork/exec of an
+// external `/bin/rm` whose failure (or absence) was reported as success
+fn cleanup_db_file() cap(io) -> u32 =
+    let rc: i64 = sys_unlink(DB_PATH)
+    if rc == 0 { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 9. Main End-to-End VelvetDB Stage 7 Analytical Benchmark & Verification
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    let total_rows: u64 = parse_argv_rows()
+    let num_pages: u64 = vpag2_pages_for_rows(total_rows)
+    let map_bytes: u64 = num_pages << 12
+    let expected_sum: u64 = (total_rows * (total_rows + 1)) >> 1
+
+    // Range predicate for Q2: ~50% selectivity [1 + N/4 .. 3*N/4]
+    let q2_lo: u64 = if total_rows >= 4 { (1 + (total_rows >> 2)) } else { 1 }
+    let q2_hi: u64 = if total_rows >= 4 { ((total_rows * 3) >> 2) } else { total_rows }
+    let exp_q2_cnt: u64 = (q2_hi - q2_lo) + 1
+    let exp_q2_sum: u64 = (exp_q2_cnt * (q2_lo + q2_hi)) >> 1
+
+    let ok: u32 = 1
+    let write_ms: u64 = 0
+    let q1_1c_ms: u64 = 0
+    let q1_4c_ms: u64 = 0
+    let q1_8c_ms: u64 = 0
+    let q2_ms: u64 = 0
+    let q3_ms: u64 = 0
+    let final_sum: u64 = 0
+    let crc_caught: u32 = 0
+
+    // 1. Batched 256 KB NVMe Write + fdatasync
+    let t0: u64 = now_ms()
+    let fd: i64 = sys_open_file(DB_PATH, 578, 420)
+    if fd < 0 {
+        ok = 0
+    } else {
+        let wsum: u64 = write_dataset(fd, total_rows, num_pages)
+        let t1: u64 = now_ms()
+        write_ms = if t1 >= t0 { (t1 - t0) } else { 0 }
+        if wsum != expected_sum { ok = 0 }
+
+        // 2. Zero-copy mmap for Q1 (1c, 4c, 8c) + Bitflip Audit
+        let map_ptr: u64 = u64(sys_mmap_ro_file(fd, map_bytes))
+        if map_ptr >= 0xFFFFFFFFFFFFF000 {
+            ok = 0
+        } else {
+            mmap_meta[0] = map_ptr
+            mmap_meta[1] = map_bytes
+
+            // Q1 (1-core): Fused SSE4.2 CRC32C + 256-bit AVX2 SUM
+            let tq1_0: u64 = now_ms()
+            let r1: u32 = run_q1_workers(num_pages, 1)
+            let tq1_1: u64 = now_ms()
+            q1_1c_ms = if tq1_1 >= tq1_0 { (tq1_1 - tq1_0) } else { 0 }
+            if r1 != 1 or scan_res[0] != num_pages or scan_res[1] != 0 or scan_res[2] != expected_sum or scan_res[3] != total_rows {
+                ok = 0
+            }
+
+            // Q1 (4-core pinned parallel)
+            let tq4_0: u64 = now_ms()
+            let r4: u32 = run_q1_workers(num_pages, 4)
+            let tq4_1: u64 = now_ms()
+            q1_4c_ms = if tq4_1 >= tq4_0 { (tq4_1 - tq4_0) } else { 0 }
+            if r4 != 1 or scan_res[0] != num_pages or scan_res[1] != 0 or scan_res[2] != expected_sum or scan_res[3] != total_rows {
+                ok = 0
+            }
+
+            // Q1 (8-core pinned parallel)
+            let tq8_0: u64 = now_ms()
+            let r8: u32 = run_q1_workers(num_pages, 8)
+            let tq8_1: u64 = now_ms()
+            q1_8c_ms = if tq8_1 >= tq8_0 { (tq8_1 - tq8_0) } else { 0 }
+            final_sum = scan_res[2]
+            if r8 != 1 or scan_res[0] != num_pages or scan_res[1] != 0 or scan_res[2] != expected_sum or scan_res[3] != total_rows {
+                ok = 0
+            }
+
+            // Q2 (8-core CRC32C-verified filtered COUNT/SUM/MIN/MAX)
+            let tq2_0: u64 = now_ms()
+            let r2: u32 = run_q2_parallel(fd, num_pages, q2_lo, q2_hi)
+            let tq2_1: u64 = now_ms()
+            q2_ms = if tq2_1 >= tq2_0 { (tq2_1 - tq2_0) } else { 0 }
+            if r2 != 1 or q2_res[0] != num_pages or q2_res[1] != 0
+                or q2_res[2] != exp_q2_cnt or q2_res[3] != exp_q2_sum
+                or q2_res[4] != q2_lo or q2_res[5] != q2_hi
+            {
+                ok = 0
+            }
+
+            // Q3 (8-core CRC32C-verified 64-bucket GROUP BY)
+            let tq3_0: u64 = now_ms()
+            let r3: u32 = run_q3_parallel(fd, num_pages)
+            let tq3_1: u64 = now_ms()
+            q3_ms = if tq3_1 >= tq3_0 { (tq3_1 - tq3_0) } else { 0 }
+            if r3 != 1 or q3_res[0] != num_pages or q3_res[1] != 0
+                or q3_res[2] != total_rows or q3_res[3] != expected_sum
+            {
+                ok = 0
+            }
+
+            // Integrity Audit: 1-bit payload flip + 1-bit header flip on page #1000
+            crc_caught = audit_bitflips(fd, num_pages)
+            if crc_caught != 1 { ok = 0 }
+
+            let um: i64 = sys_munmap(map_ptr, map_bytes)
+            if um != 0 { ok = 0 }
+        }
+        let _cl: i64 = sys_close(fd)
+        let _rm: u32 = cleanup_db_file()
+    }
+
+    // Format primary machine-readable line:
+    // VELVETDB_S7_OK rows=... write_ms=... q1_1c_ms=... q1_4c_ms=... q1_8c_ms=... q2_ms=... q3_ms=... sum=... crc_bitflip_caught=1
+    let p: u32 = 0
+    if ok == 1 {
+        out_buf.copy_from(p, LBL_OK, 0, 20)
+        p = p + 20
+    } else {
+        out_buf.copy_from(p, LBL_ERR, 0, 21)
+        p = p + 21
+    }
+    p = fmt_u64_append(p, total_rows)
+    out_buf.copy_from(p, LBL_WR, 0, 10);    p = p + 10; p = fmt_u64_append(p, write_ms)
+    out_buf.copy_from(p, LBL_Q1_1C, 0, 10); p = p + 10; p = fmt_u64_append(p, q1_1c_ms)
+    out_buf.copy_from(p, LBL_Q1_4C, 0, 10); p = p + 10; p = fmt_u64_append(p, q1_4c_ms)
+    out_buf.copy_from(p, LBL_Q1_8C, 0, 10); p = p + 10; p = fmt_u64_append(p, q1_8c_ms)
+    out_buf.copy_from(p, LBL_Q2, 0, 7);     p = p + 7;  p = fmt_u64_append(p, q2_ms)
+    out_buf.copy_from(p, LBL_Q3, 0, 7);     p = p + 7;  p = fmt_u64_append(p, q3_ms)
+    out_buf.copy_from(p, LBL_SUM, 0, 5);    p = p + 5;  p = fmt_u64_append(p, final_sum)
+    out_buf.copy_from(p, LBL_CRC, 0, 20);   p = p + 20; p = fmt_u64_append(p, u64(crc_caught))
+    out_buf[p] = 10; p = p + 1
+
+    // Detail line for Q2 & Q3 exact aggregate auditability
+    out_buf.copy_from(p, LBL_DET, 0, 25);   p = p + 25; p = fmt_u64_append(p, num_pages)
+    out_buf.copy_from(p, LBL_Q2C, 0, 8);    p = p + 8;  p = fmt_u64_append(p, q2_res[2])
+    out_buf.copy_from(p, LBL_Q2S, 0, 8);    p = p + 8;  p = fmt_u64_append(p, q2_res[3])
+    out_buf.copy_from(p, LBL_Q2MN, 0, 8);   p = p + 8;  p = fmt_u64_append(p, q2_res[4])
+    out_buf.copy_from(p, LBL_Q2MX, 0, 8);   p = p + 8;  p = fmt_u64_append(p, q2_res[5])
+    out_buf.copy_from(p, LBL_Q3C, 0, 8);    p = p + 8;  p = fmt_u64_append(p, q3_res[2])
+    out_buf.copy_from(p, LBL_Q3S, 0, 8);    p = p + 8;  p = fmt_u64_append(p, q3_res[3])
+    out_buf.copy_from(p, LBL_Q3B0, 0, 11);  p = p + 11; p = fmt_u64_append(p, q3_cnt[0])
+    out_buf[p] = 10; p = p + 1
+
+    let _w: i64 = sys_write_buf(1, out_buf, 0, p)
+    if ok == 1 { 0 } else { 1 }

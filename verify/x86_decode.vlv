@@ -1,0 +1,1070 @@
+// ===========================================================================
+// Velvet Phase 3A: Law-Verified Pure-Velvet x86_64 Instruction Decoder
+// (`velvet/prover/prover_x86_dec.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Decodes real Linux x86_64 machine code (REX, ModRM, SIB, RIP-relative,
+// GPR ALU, shifts, branches, calls/rets, SSE2 scalar f64, bitops, endbr64)
+// directly from `elf_file_arena` with Wall-1 proved bounds invariants!
+// ===========================================================================
+
+enum X86Op {
+    Invalid = 0,
+    Nop = 1,
+    Mov = 2,
+    Movzx = 3,
+    Movsx = 4,
+    Movsxd = 5,
+    Lea = 6,
+    Push = 7,
+    Pop = 8,
+    Xchg = 9,
+    Add = 10,
+    Sub = 11,
+    Adc = 12,
+    Sbb = 13,
+    And = 14,
+    Or = 15,
+    Xor = 16,
+    Cmp = 17,
+    Test = 18,
+    Neg = 19,
+    Not = 20,
+    Inc = 21,
+    Dec = 22,
+    Imul = 23,
+    Mul = 24,
+    Idiv = 25,
+    Div = 26,
+    Cdq = 27,
+    Cqo = 28,
+    Shl = 29,
+    Shr = 30,
+    Sar = 31,
+    Rol = 32,
+    Ror = 33,
+    Bswap = 34,
+    Popcnt = 35,
+    Tzcnt = 36,
+    Lzcnt = 37,
+    Jmp = 38,
+    Jcc = 39,
+    Call = 40,
+    Ret = 41,
+    Leave = 42,
+    Syscall = 43,
+    Ud2 = 44,
+    Int3 = 45,
+    Endbr64 = 46,
+    Setcc = 47,
+    Cmovcc = 48,
+    Movsd = 49,
+    Addsd = 50,
+    Subsd = 51,
+    Mulsd = 52,
+    Divsd = 53,
+    Sqrtsd = 54,
+    Ucomisd = 55,
+    Xorpd = 56,
+    Andpd = 57,
+    Cvtsi2sd = 58,
+    Cvttsd2si = 59,
+    Movq = 60,
+    Movaps = 61,
+    Stos = 62,
+    Movs = 63,
+    Cdqe = 64,
+    Bt = 65,
+    Cmpxchg = 66,
+    Xadd = 67,
+    Rdtsc = 68,
+    Crc32 = 69,
+    Cvtss2sd = 70,
+    Pxor = 71,
+    Shld = 72
+}
+
+enum X86Kind {
+    None = 0,
+    Reg = 1,
+    Xmm = 2,
+    Imm = 3,
+    Mem = 4,
+    Rel = 5
+}
+
+// Decoded instruction stored in `dec_arena` (112 bytes per instruction)
+struct X86Insn {
+    vaddr: u64,
+    len: u64,
+    op: u64,
+    cc: u64,
+    width: u64,
+    dst_kind: u64,
+    dst_reg: u64,
+    src_kind: u64,
+    src_reg: u64,
+    imm: u64,
+    mem_base: u64,
+    mem_idx: u64,
+    mem_scale: u64,
+    mem_disp: u64
+}
+
+// Decoded instruction scratch arena & current decoded instruction buffer
+state dec_arena: [u64; 4]
+state dec_cur: [u64; 16]
+
+// ---------------------------------------------------------------------------
+// Wall-1 Verified Pure x86_64 Bit-Field & Bounds Helpers (Stage 8D/8E Laws!)
+// ---------------------------------------------------------------------------
+
+modifier SoundX86Len() {
+    ensures result <= 15
+    law bounded_by_rem(raw: u64, rem: u64):
+        proceed(raw, rem) <= rem
+    law zero_rem_is_zero(raw: u64, rem: u64)
+        requires rem == 0
+        : proceed(raw, rem) == 0
+    witness reaches_valid(raw: u64, rem: u64):
+        proceed(raw, rem) >= 1 and proceed(raw, rem) <= 15
+    witness reaches_zero(raw: u64, rem: u64):
+        proceed(raw, rem) == 0
+}
+
+fn x86_clamp_len(raw_len: u64, rem: u64) with SoundX86Len -> u64 =
+    let lim: u64 = if rem < 15 { rem } else { 15 }
+    if raw_len <= lim { raw_len } else { lim }
+
+law x86_len_never_exceeds_15(r: u64, m: u64):
+    not (x86_clamp_len(r, m) > 15)
+
+fn x86_modrm_mod(b: u64) with BoundedU64(0, 3) -> u64 = (b >> 6) & 3
+fn x86_modrm_reg(b: u64, rex_r: u64 in 0..1) with BoundedU64(0, 15) -> u64 =
+    ((b >> 3) & 7) | (rex_r << 3)
+fn x86_modrm_rm(b: u64, rex_b: u64 in 0..1) with BoundedU64(0, 15) -> u64 =
+    (b & 7) | (rex_b << 3)
+
+fn x86_sib_scale(b: u64) -> u64
+    ensures result == 1 or result == 2 or result == 4 or result == 8
+=
+    let s: u64 = (b >> 6) & 3
+    if s == 0 { 1 }
+    else if s == 1 { 2 }
+    else if s == 2 { 4 }
+    else { 8 }
+
+fn x86_sign_ext8(b: u64) -> u64 =
+    let v: u64 = b & 255
+    if v >= 128 { v | 18446744073709551360 } else { v }
+
+fn x86_sign_ext16(w: u64) -> u64 =
+    let v: u64 = w & 65535
+    if v >= 32768 { v | 18446744073709486080 } else { v }
+
+fn x86_sign_ext32(d: u64) -> u64 =
+    let v: u64 = d & 4294967295
+    if v >= 2147483648 { v | 18446744069414584320 } else { v }
+
+fn x86_alu_op_from_idx(idx: u64) -> u64
+    ensures result >= 10 and result <= 17
+=
+    let k: u64 = idx & 7
+    if k == 0 { X86Op.Add }
+    else if k == 1 { X86Op.Or }
+    else if k == 2 { X86Op.Adc }
+    else if k == 3 { X86Op.Sbb }
+    else if k == 4 { X86Op.And }
+    else if k == 5 { X86Op.Sub }
+    else if k == 6 { X86Op.Xor }
+    else { X86Op.Cmp }
+
+fn x86_shift_op_from_idx(idx: u64) -> u64 =
+    let k: u64 = idx & 7
+    if k == 0 { X86Op.Rol }
+    else if k == 1 { X86Op.Ror }
+    else if k == 4 or k == 6 { X86Op.Shl }
+    else if k == 5 { X86Op.Shr }
+    else if k == 7 { X86Op.Sar }
+    else { X86Op.Invalid }
+
+fn x86_op_width(rex_w: u64, p66: u64, is_byte: u64) -> u64
+    ensures result == 1 or result == 2 or result == 4 or result == 8
+=
+    if is_byte == 1 { 1 }
+    else if rex_w == 1 { 8 }
+    else if p66 == 1 { 2 }
+    else { 4 }
+
+// ---------------------------------------------------------------------------
+// Bounded Fetch Helpers (Max 15 bytes per instruction, zero OOB possible)
+// ---------------------------------------------------------------------------
+
+// Decoder state:
+//   d_st[0] = base file offset
+//   d_st[1] = max_len (min(avail, 15))
+//   d_st[2] = cursor pos (0..15)
+//   d_st[3] = trunc_err (1 if ran out of bytes)
+//   d_st[4] = modrm_rm_kind (X86Kind.Reg/Xmm/Mem)
+//   d_st[5] = modrm_rm_reg
+//   d_st[6] = modrm_reg_field
+//   d_st[7] = mem_base (0..15, 16=RIP, 17=NONE)
+//   d_st[8] = mem_idx  (0..15, 17=NONE)
+//   d_st[9] = mem_scale (1,2,4,8)
+//   d_st[10] = mem_disp (sign-extended u64)
+state d_st: [u64; 16]
+
+fn dec_init_arena() cap(io) -> u64 =
+    if dec_arena[0] == 0 {
+        let p: u64 = sys_mmap_anon_rw(4194304) // ~37k instructions
+        dec_arena[0] = p; dec_arena[1] = 4194304
+        if p != 0 { 1 } else { 0 }
+    } else {
+        1
+    }
+
+fn dec_peek_u8() cap(io) -> u64 =
+    let p: u64 = d_st[2]
+    if p < d_st[1] { elf_u8(d_st[0] + p) } else { 0 }
+
+fn dec_read_u8() cap(io) -> u64 =
+    let p: u64 = d_st[2]
+    if p < d_st[1] {
+        let v: u64 = elf_u8(d_st[0] + p)
+        d_st[2] = p + 1
+        v
+    } else {
+        d_st[3] = 1
+        0
+    }
+
+fn dec_read_u16() cap(io) -> u64 =
+    let b0: u64 = dec_read_u8()
+    let b1: u64 = dec_read_u8()
+    b0 | (b1 << 8)
+
+fn dec_read_u32() cap(io) -> u64 =
+    let b0: u64 = dec_read_u8()
+    let b1: u64 = dec_read_u8()
+    let b2: u64 = dec_read_u8()
+    let b3: u64 = dec_read_u8()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+fn dec_read_u64() cap(io) -> u64 =
+    let lo: u64 = dec_read_u32()
+    let hi: u64 = dec_read_u32()
+    lo | (hi << 32)
+
+// Parse ModRM + optional SIB + disp8/disp32 into d_st[4..10]
+fn dec_parse_modrm(rex_r: u64, rex_x: u64, rex_b: u64, rm_is_xmm: u64) cap(io) -> u64 =
+    let mbyte: u64 = dec_read_u8()
+    if d_st[3] == 1 { return 0 }
+    let modv: u64 = x86_modrm_mod(mbyte)
+    let regf: u64 = x86_modrm_reg(mbyte, if rex_r != 0 { 1 } else { 0 })
+    let rm_lo: u64 = mbyte & 7
+    let rmf: u64 = x86_modrm_rm(mbyte, if rex_b != 0 { 1 } else { 0 })
+    d_st[6] = regf
+    d_st[7] = 17
+    d_st[8] = 17
+    d_st[9] = 1
+    d_st[10] = 0
+
+    if modv == 3 {
+        d_st[4] = if rm_is_xmm == 1 { X86Kind.Xmm } else { X86Kind.Reg }
+        d_st[5] = rmf
+        return 1
+    }
+
+    d_st[4] = X86Kind.Mem
+    d_st[5] = 0
+
+    if rm_lo == 4 {
+        // SIB byte follows
+        let sib: u64 = dec_read_u8()
+        if d_st[3] == 1 { return 0 }
+        let sc: u64 = x86_sib_scale(sib)
+        let idx_lo: u64 = (sib >> 3) & 7
+        let idx: u64 = idx_lo | ((if rex_x != 0 { 1 } else { 0 }) << 3)
+        let base_lo: u64 = sib & 7
+        let base: u64 = base_lo | ((if rex_b != 0 { 1 } else { 0 }) << 3)
+        d_st[9] = sc
+        // idx == 4 (rsp) means no index register
+        if idx != 4 { d_st[8] = idx }
+        if modv == 0 and base_lo == 5 {
+            // disp32 with no base
+            d_st[7] = 17
+            d_st[10] = x86_sign_ext32(dec_read_u32())
+        } else {
+            d_st[7] = base
+            if modv == 1 { d_st[10] = x86_sign_ext8(dec_read_u8()) }
+            else if modv == 2 { d_st[10] = x86_sign_ext32(dec_read_u32()) }
+        }
+    } else if modv == 0 and rm_lo == 5 {
+        // RIP-relative addressing: [rip + disp32]
+        d_st[7] = 16
+        d_st[10] = x86_sign_ext32(dec_read_u32())
+    } else {
+        d_st[7] = rmf
+        if modv == 1 { d_st[10] = x86_sign_ext8(dec_read_u8()) }
+        else if modv == 2 { d_st[10] = x86_sign_ext32(dec_read_u32()) }
+    }
+    if d_st[3] == 0 { 1 } else { 0 }
+
+fn dec_set_dst_rm() cap(io) -> u64 =
+    dec_cur[5] = d_st[4]; dec_cur[6] = d_st[5]
+    dec_cur[10] = d_st[7]; dec_cur[11] = d_st[8]; dec_cur[12] = d_st[9]; dec_cur[13] = d_st[10]
+    1
+
+fn dec_set_src_rm() cap(io) -> u64 =
+    dec_cur[7] = d_st[4]; dec_cur[8] = d_st[5]
+    dec_cur[10] = d_st[7]; dec_cur[11] = d_st[8]; dec_cur[12] = d_st[9]; dec_cur[13] = d_st[10]
+    1
+
+// Store `dec_cur` into `dec_arena` slot `slot`
+fn dec_store_slot(slot: u64) cap(io) -> u64 =
+    X86Insn.set(dec_arena, slot, vaddr, dec_cur[0])
+    X86Insn.set(dec_arena, slot, len, dec_cur[1])
+    X86Insn.set(dec_arena, slot, op, dec_cur[2])
+    X86Insn.set(dec_arena, slot, cc, dec_cur[3])
+    X86Insn.set(dec_arena, slot, width, dec_cur[4])
+    X86Insn.set(dec_arena, slot, dst_kind, dec_cur[5])
+    X86Insn.set(dec_arena, slot, dst_reg, dec_cur[6])
+    X86Insn.set(dec_arena, slot, src_kind, dec_cur[7])
+    X86Insn.set(dec_arena, slot, src_reg, dec_cur[8])
+    X86Insn.set(dec_arena, slot, imm, dec_cur[9])
+    X86Insn.set(dec_arena, slot, mem_base, dec_cur[10])
+    X86Insn.set(dec_arena, slot, mem_idx, dec_cur[11])
+    X86Insn.set(dec_arena, slot, mem_scale, dec_cur[12])
+    X86Insn.set(dec_arena, slot, mem_disp, dec_cur[13])
+    1
+
+// ---------------------------------------------------------------------------
+// Main x86_64 Single-Instruction Decoder (`x86_decode_at(va, file_off, avail)`)
+// Populates `dec_cur[0..13]` and returns decoded length `1..15` (0 on avail==0)
+// ---------------------------------------------------------------------------
+
+fn x86_decode_0f(va: u64, rex_w: u64, rex_r: u64, rex_x: u64, rex_b: u64, p66: u64, pf2: u64, pf3: u64) cap(io) -> u64 =
+    let op2: u64 = dec_read_u8()
+    if d_st[3] == 1 { return 0 }
+    let w: u64 = x86_op_width(rex_w, p66, 0)
+
+    if op2 == 5 {
+        // 0F 05: syscall
+        dec_cur[2] = X86Op.Syscall; dec_cur[4] = 8
+        return 1
+    } else if op2 == 11 {
+        // 0F 0B: ud2
+        dec_cur[2] = X86Op.Ud2; dec_cur[4] = 8
+        return 1
+    } else if op2 == 30 {
+        // F3 0F 1E FA: endbr64 (or 0F 1E /r nop)
+        let b2: u64 = dec_read_u8()
+        if pf3 == 1 and b2 == 250 {
+            dec_cur[2] = X86Op.Endbr64; dec_cur[4] = 8
+            return 1
+        }
+        dec_cur[2] = X86Op.Nop; dec_cur[4] = 8
+        return 1
+    } else if op2 == 31 {
+        // 0F 1F /0: multi-byte NOP
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Nop; dec_cur[4] = w
+        return 1
+    } else if op2 >= 128 and op2 <= 143 {
+        // 0F 80..8F: Jcc rel32
+        let rel: u64 = x86_sign_ext32(dec_read_u32())
+        dec_cur[2] = X86Op.Jcc
+        dec_cur[3] = op2 - 128
+        dec_cur[4] = 8
+        dec_cur[5] = X86Kind.Rel
+        dec_cur[9] = va + d_st[2] + rel
+        return 1
+    } else if op2 >= 144 and op2 <= 159 {
+        // 0F 90..9F: SETcc rm8
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Setcc
+        dec_cur[3] = op2 - 144
+        dec_cur[4] = 1
+        let _d: u64 = dec_set_dst_rm()
+        return 1
+    } else if op2 >= 64 and op2 <= 79 {
+        // 0F 40..4F: CMOVcc r, rm
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Cmovcc
+        dec_cur[3] = op2 - 64
+        dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 175 {
+        // 0F AF: IMUL r, rm
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Imul; dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 182 or op2 == 183 {
+        // 0F B6 (movzx r, rm8) / 0F B7 (movzx r, rm16)
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Movzx
+        dec_cur[4] = if op2 == 182 { 1 } else { 2 }
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 190 or op2 == 191 {
+        // 0F BE (movsx r, rm8) / 0F BF (movsx r, rm16)
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Movsx
+        dec_cur[4] = if op2 == 190 { 1 } else { 2 }
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 184 and pf3 == 1 {
+        // F3 0F B8: POPCNT r, rm
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Popcnt; dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 188 {
+        // (F3) 0F BC: TZCNT / BSF r, rm
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Tzcnt; dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 189 {
+        // (F3) 0F BD: LZCNT / BSR r, rm
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Lzcnt; dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 >= 200 and op2 <= 207 {
+        // 0F C8..CF: BSWAP r32/r64
+        dec_cur[2] = X86Op.Bswap; dec_cur[4] = if rex_w == 1 { 8 } else { 4 }
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = (op2 - 200) | (rex_b << 3)
+        return 1
+    } else if op2 == 16 or op2 == 17 {
+        // F2/F3 0F 10/11: MOVSD (w=8) / MOVSS (w=4) / MOVUPS (w=16)
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 1)
+        dec_cur[2] = X86Op.Movsd; dec_cur[4] = if pf3 == 1 { 4 } else { 8 }
+        if op2 == 16 {
+            dec_cur[5] = X86Kind.Xmm; dec_cur[6] = d_st[6]
+            let _s: u64 = dec_set_src_rm()
+        } else {
+            let _d: u64 = dec_set_dst_rm()
+            dec_cur[7] = X86Kind.Xmm; dec_cur[8] = d_st[6]
+        }
+        return 1
+    } else if op2 == 40 or op2 == 41 or op2 == 111 or op2 == 127 {
+        // (66/F3) 0F 28/29/6F/7F: MOVAPS/MOVAPD/MOVDQA/MOVDQU
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 1)
+        dec_cur[2] = X86Op.Movaps; dec_cur[4] = 8
+        if op2 == 40 or op2 == 111 {
+            dec_cur[5] = X86Kind.Xmm; dec_cur[6] = d_st[6]
+            let _s: u64 = dec_set_src_rm()
+        } else {
+            let _d: u64 = dec_set_dst_rm()
+            dec_cur[7] = X86Kind.Xmm; dec_cur[8] = d_st[6]
+        }
+        return 1
+    } else if op2 == 42 {
+        // F2/F3 0F 2A: CVTSI2SD / CVTSI2SS xmm, r/m
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Cvtsi2sd; dec_cur[4] = if pf3 == 1 { 4 } else if rex_w == 1 { 8 } else { 4 }
+        dec_cur[5] = X86Kind.Xmm; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 44 {
+        // F2/F3 0F 2C: CVTTSD2SI / CVTTSS2SI r, xmm/m
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 1)
+        dec_cur[2] = X86Op.Cvttsd2si; dec_cur[4] = if rex_w == 1 { 8 } else { 4 }
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 46 or op2 == 47 {
+        // 66 0F 2E/2F: UCOMISD (w=8); 0F 2E/2F: UCOMISS (w=4)
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 1)
+        dec_cur[2] = X86Op.Ucomisd; dec_cur[4] = if p66 == 1 { 8 } else { 4 }
+        dec_cur[5] = X86Kind.Xmm; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 49 {
+        // 0F 31: RDTSC
+        dec_cur[2] = X86Op.Rdtsc; dec_cur[4] = 8
+        return 1
+    } else if op2 == 56 {
+        // 0F 38 xx (e.g., F2 0F 38 F0/F1 CRC32 r, rm)
+        let op3: u64 = dec_read_u8()
+        if d_st[3] == 1 { return 0 }
+        if pf2 == 1 and (op3 == 240 or op3 == 241) {
+            let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+            dec_cur[2] = X86Op.Crc32; dec_cur[4] = if op3 == 240 { 1 } else { w }
+            dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+            let _s: u64 = dec_set_src_rm()
+            return 1
+        }
+        return 0
+    } else if op2 == 81 or op2 == 84 or op2 == 87 or op2 == 88 or op2 == 89 or op2 == 92 or op2 == 94 {
+        // SSE/SSE2 scalar f64 (w=8) & f32 (w=4): 51=sqrt, 54=andp, 57=xorp, 58=add, 59=mul, 5C=sub, 5E=div
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 1)
+        dec_cur[2] = if op2 == 81 { X86Op.Sqrtsd }
+                     else if op2 == 84 { X86Op.Andpd }
+                     else if op2 == 87 { X86Op.Xorpd }
+                     else if op2 == 88 { X86Op.Addsd }
+                     else if op2 == 89 { X86Op.Mulsd }
+                     else if op2 == 92 { X86Op.Subsd }
+                     else { X86Op.Divsd }
+        dec_cur[4] = if pf3 == 1 { 4 } else if pf2 == 1 or p66 == 1 { 8 } else { 4 }
+        dec_cur[5] = X86Kind.Xmm; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 90 {
+        // F3/F2 0F 5A: CVTSS2SD / CVTSD2SS
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 1)
+        dec_cur[2] = X86Op.Cvtss2sd; dec_cur[4] = if pf2 == 1 { 4 } else { 8 }
+        dec_cur[5] = X86Kind.Xmm; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 163 or op2 == 171 or op2 == 179 or op2 == 187 {
+        // 0F A3/AB/B3/BB: BT/BTS/BTR/BTC rm, r
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Bt; dec_cur[4] = w
+        dec_cur[3] = if op2 == 163 { 0 } else { 1 }
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Reg; dec_cur[8] = d_st[6]
+        return 1
+    } else if op2 == 186 {
+        // 0F BA /4..7: BT/BTS/BTR/BTC rm, imm8
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Bt; dec_cur[4] = w
+        dec_cur[3] = if (d_st[6] & 7) == 4 { 0 } else { 1 }
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Imm; dec_cur[9] = dec_read_u8()
+        return 1
+    } else if op2 == 164 or op2 == 165 or op2 == 172 or op2 == 173 {
+        // 0F A4/A5/AC/AD: SHLD/SHRD rm, r, imm8/cl
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Shld; dec_cur[4] = w
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Reg; dec_cur[8] = d_st[6]
+        if op2 == 164 or op2 == 172 { dec_cur[9] = dec_read_u8() }
+        return 1
+    } else if op2 == 176 or op2 == 177 {
+        // 0F B0/B1: CMPXCHG rm, r
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Cmpxchg; dec_cur[4] = if op2 == 176 { 1 } else { w }
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Reg; dec_cur[8] = d_st[6]
+        return 1
+    } else if op2 == 192 or op2 == 193 {
+        // 0F C0/C1: XADD rm, r
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Xadd; dec_cur[4] = if op2 == 192 { 1 } else { w }
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Reg; dec_cur[8] = d_st[6]
+        return 1
+    } else if op2 == 219 or op2 == 235 or op2 == 239 {
+        // 66 0F DB/EB/EF: PAND/POR/PXOR xmm, xmm/m128
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 1)
+        dec_cur[2] = X86Op.Pxor; dec_cur[4] = 8
+        dec_cur[3] = if op2 == 239 { 1 } else { 0 }
+        dec_cur[5] = X86Kind.Xmm; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 110 {
+        // 66 REX.W 0F 6E: MOVQ xmm, r/m64
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Movq; dec_cur[4] = if rex_w == 1 { 8 } else { 4 }
+        dec_cur[5] = X86Kind.Xmm; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        return 1
+    } else if op2 == 126 {
+        // 66 REX.W 0F 7E: MOVQ r/m64, xmm  (or F3 0F 7E: MOVQ xmm, xmm/m64)
+        if pf3 == 1 {
+            let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 1)
+            dec_cur[2] = X86Op.Movq; dec_cur[4] = 8
+            dec_cur[5] = X86Kind.Xmm; dec_cur[6] = d_st[6]
+            let _s: u64 = dec_set_src_rm()
+        } else {
+            let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+            dec_cur[2] = X86Op.Movq; dec_cur[4] = if rex_w == 1 { 8 } else { 4 }
+            let _d: u64 = dec_set_dst_rm()
+            dec_cur[7] = X86Kind.Xmm; dec_cur[8] = d_st[6]
+        }
+        return 1
+    } else if op2 == 214 {
+        // 66 0F D6: MOVQ xmm/m64, xmm
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 1)
+        dec_cur[2] = X86Op.Movq; dec_cur[4] = 8
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Xmm; dec_cur[8] = d_st[6]
+        return 1
+    }
+    0
+
+fn x86_decode_at(va: u64, file_off: u64, avail: u64) cap(io) -> u64 =
+    dec_cur[0] = va; dec_cur[1] = 0; dec_cur[2] = X86Op.Invalid; dec_cur[3] = 0
+    dec_cur[4] = 8; dec_cur[5] = X86Kind.None; dec_cur[6] = 0
+    dec_cur[7] = X86Kind.None; dec_cur[8] = 0; dec_cur[9] = 0
+    dec_cur[10] = 17; dec_cur[11] = 17; dec_cur[12] = 1; dec_cur[13] = 0
+    if avail == 0 { return 0 }
+
+    let lim: u64 = x86_clamp_len(15, avail)
+    d_st[0] = file_off
+    d_st[1] = lim
+    d_st[2] = 0
+    d_st[3] = 0
+
+    // Parse legacy prefixes & REX (at most 14 prefix bytes)
+    let p66: u64 = 0
+    let pf2: u64 = 0
+    let pf3: u64 = 0
+    let pseg: u64 = 0
+    let rex_w: u64 = 0
+    let rex_r: u64 = 0
+    let rex_x: u64 = 0
+    let rex_b: u64 = 0
+    let pcnt: u64 = 0
+    loop {
+        if pcnt >= 14 or d_st[2] >= d_st[1] { break }
+        let b: u64 = dec_peek_u8()
+        if b == 102 { p66 = 1; d_st[2] = d_st[2] + 1 }
+        else if b == 242 { pf2 = 1; d_st[2] = d_st[2] + 1 }
+        else if b == 243 { pf3 = 1; d_st[2] = d_st[2] + 1 }
+        else if b == 100 or b == 101 { pseg = 1; d_st[2] = d_st[2] + 1 }
+        else if b == 103 or b == 240 or b == 38 or b == 46 or b == 54 or b == 62 {
+            d_st[2] = d_st[2] + 1
+        } else if b >= 64 and b <= 79 {
+            // REX prefix: 0100 WRXB
+            rex_w = (b >> 3) & 1
+            rex_r = (b >> 2) & 1
+            rex_x = (b >> 1) & 1
+            rex_b = b & 1
+            d_st[2] = d_st[2] + 1
+            break
+        } else {
+            break
+        }
+        pcnt = pcnt + 1
+    }
+
+    let op1: u64 = dec_read_u8()
+    if d_st[3] == 1 {
+        dec_cur[1] = x86_clamp_len(1, avail)
+        return dec_cur[1]
+    }
+    let w: u64 = x86_op_width(rex_w, p66, 0)
+    let ok: u64 = 0
+
+    if op1 == 15 {
+        // Two-byte 0x0F escape
+        ok = x86_decode_0f(va, rex_w, rex_r, rex_x, rex_b, p66, pf2, pf3)
+    } else if op1 < 64 and (op1 & 7) <= 5 {
+        // Primary ALU opcodes 0x00..0x3D (ADD, OR, ADC, SBB, AND, SUB, XOR, CMP)
+        let aop: u64 = x86_alu_op_from_idx(op1 >> 3)
+        let subk: u64 = op1 & 7
+        dec_cur[2] = aop
+        if subk == 0 or subk == 1 {
+            // ALU rm, r
+            let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+            dec_cur[4] = if subk == 0 { 1 } else { w }
+            let _d: u64 = dec_set_dst_rm()
+            dec_cur[7] = X86Kind.Reg; dec_cur[8] = d_st[6]
+            ok = 1
+        } else if subk == 2 or subk == 3 {
+            // ALU r, rm
+            let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+            dec_cur[4] = if subk == 2 { 1 } else { w }
+            dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+            let _s: u64 = dec_set_src_rm()
+            ok = 1
+        } else if subk == 4 {
+            // ALU al, imm8
+            dec_cur[4] = 1; dec_cur[5] = X86Kind.Reg; dec_cur[6] = 0
+            dec_cur[7] = X86Kind.Imm; dec_cur[9] = x86_sign_ext8(dec_read_u8())
+            ok = 1
+        } else {
+            // ALU rax/eax/ax, imm16/32
+            dec_cur[4] = w; dec_cur[5] = X86Kind.Reg; dec_cur[6] = 0
+            dec_cur[7] = X86Kind.Imm
+            dec_cur[9] = if w == 2 { x86_sign_ext16(dec_read_u16()) } else { x86_sign_ext32(dec_read_u32()) }
+            ok = 1
+        }
+    } else if op1 >= 80 and op1 <= 87 {
+        // 50..57: PUSH r64
+        dec_cur[2] = X86Op.Push; dec_cur[4] = 8
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = (op1 - 80) | (rex_b << 3)
+        ok = 1
+    } else if op1 >= 88 and op1 <= 95 {
+        // 58..5F: POP r64
+        dec_cur[2] = X86Op.Pop; dec_cur[4] = 8
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = (op1 - 88) | (rex_b << 3)
+        ok = 1
+    } else if op1 == 99 {
+        // 63: MOVSXD r, rm32
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Movsxd; dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        ok = 1
+    } else if op1 == 104 or op1 == 106 {
+        // 68: PUSH imm32 / 6A: PUSH imm8
+        dec_cur[2] = X86Op.Push; dec_cur[4] = 8
+        dec_cur[5] = X86Kind.Imm
+        dec_cur[9] = if op1 == 106 { x86_sign_ext8(dec_read_u8()) } else { x86_sign_ext32(dec_read_u32()) }
+        ok = 1
+    } else if op1 == 105 or op1 == 107 {
+        // 69: IMUL r, rm, imm32 / 6B: IMUL r, rm, imm8
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Imul; dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        dec_cur[9] = if op1 == 107 { x86_sign_ext8(dec_read_u8()) } else { x86_sign_ext32(dec_read_u32()) }
+        // Mark 3-operand imul with cc=1 so lifter knows to multiply src * imm
+        dec_cur[3] = 1
+        ok = 1
+    } else if op1 >= 112 and op1 <= 127 {
+        // 70..7F: Jcc rel8
+        let rel: u64 = x86_sign_ext8(dec_read_u8())
+        dec_cur[2] = X86Op.Jcc; dec_cur[3] = op1 - 112; dec_cur[4] = 8
+        dec_cur[5] = X86Kind.Rel; dec_cur[9] = va + d_st[2] + rel
+        ok = 1
+    } else if op1 >= 128 and op1 <= 131 {
+        // 80..83: Grp1 ALU rm, imm
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = x86_alu_op_from_idx(d_st[6] & 7)
+        dec_cur[4] = if op1 == 128 or op1 == 130 { 1 } else { w }
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Imm
+        dec_cur[9] = if op1 == 128 or op1 == 130 or op1 == 131 { x86_sign_ext8(dec_read_u8()) }
+                     else if w == 2 { x86_sign_ext16(dec_read_u16()) }
+                     else { x86_sign_ext32(dec_read_u32()) }
+        ok = 1
+    } else if op1 == 132 or op1 == 133 {
+        // 84/85: TEST rm, r
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Test; dec_cur[4] = if op1 == 132 { 1 } else { w }
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Reg; dec_cur[8] = d_st[6]
+        ok = 1
+    } else if op1 == 134 or op1 == 135 {
+        // 86/87: XCHG rm, r
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Xchg; dec_cur[4] = if op1 == 134 { 1 } else { w }
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Reg; dec_cur[8] = d_st[6]
+        ok = 1
+    } else if op1 >= 136 and op1 <= 139 {
+        // 88/89: MOV rm, r; 8A/8B: MOV r, rm
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Mov
+        dec_cur[4] = if op1 == 136 or op1 == 138 { 1 } else { w }
+        if op1 == 136 or op1 == 137 {
+            let _d: u64 = dec_set_dst_rm()
+            dec_cur[7] = X86Kind.Reg; dec_cur[8] = d_st[6]
+        } else {
+            dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+            let _s: u64 = dec_set_src_rm()
+        }
+        ok = 1
+    } else if op1 == 141 {
+        // 8D: LEA r, m
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Lea; dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = d_st[6]
+        let _s: u64 = dec_set_src_rm()
+        ok = 1
+    } else if op1 == 143 {
+        // 8F /0: POP rm64
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Pop; dec_cur[4] = 8
+        let _d: u64 = dec_set_dst_rm()
+        ok = 1
+    } else if op1 == 144 {
+        // 90: NOP (or XCHG rax, r8 with rex_b=1)
+        if rex_b == 0 {
+            dec_cur[2] = X86Op.Nop; dec_cur[4] = 8
+        } else {
+            dec_cur[2] = X86Op.Xchg; dec_cur[4] = w
+            dec_cur[5] = X86Kind.Reg; dec_cur[6] = 0
+            dec_cur[7] = X86Kind.Reg; dec_cur[8] = 8
+        }
+        ok = 1
+    } else if op1 >= 145 and op1 <= 151 {
+        // 91..97: XCHG rax, r
+        dec_cur[2] = X86Op.Xchg; dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = 0
+        dec_cur[7] = X86Kind.Reg; dec_cur[8] = (op1 - 144) | (rex_b << 3)
+        ok = 1
+    } else if op1 == 152 {
+        // 98: CBW / CWDE / CDQE
+        dec_cur[2] = X86Op.Cdqe; dec_cur[4] = w
+        ok = 1
+    } else if op1 == 153 {
+        // 99: CDQ / CQO
+        dec_cur[2] = if rex_w == 1 { X86Op.Cqo } else { X86Op.Cdq }
+        dec_cur[4] = if rex_w == 1 { 8 } else { 4 }
+        ok = 1
+    } else if op1 == 164 or op1 == 165 {
+        // (F3) A4/A5: (REP) MOVSB / MOVSD / MOVSQ
+        dec_cur[2] = X86Op.Movs; dec_cur[3] = pf3
+        dec_cur[4] = if op1 == 164 { 1 } else { w }
+        ok = 1
+    } else if op1 == 170 or op1 == 171 {
+        // (F3) AA/AB: (REP) STOSB / STOSD / STOSQ
+        dec_cur[2] = X86Op.Stos; dec_cur[3] = pf3
+        dec_cur[4] = if op1 == 170 { 1 } else { w }
+        ok = 1
+    } else if op1 == 168 or op1 == 169 {
+        // A8/A9: TEST al/rax, imm
+        dec_cur[2] = X86Op.Test
+        dec_cur[4] = if op1 == 168 { 1 } else { w }
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = 0
+        dec_cur[7] = X86Kind.Imm
+        dec_cur[9] = if op1 == 168 { dec_read_u8() }
+                     else if w == 2 { dec_read_u16() }
+                     else { x86_sign_ext32(dec_read_u32()) }
+        ok = 1
+    } else if op1 >= 176 and op1 <= 183 {
+        // B0..B7: MOV r8, imm8
+        dec_cur[2] = X86Op.Mov; dec_cur[4] = 1
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = (op1 - 176) | (rex_b << 3)
+        dec_cur[7] = X86Kind.Imm; dec_cur[9] = dec_read_u8()
+        ok = 1
+    } else if op1 >= 184 and op1 <= 191 {
+        // B8..BF: MOV r16/32/64, imm16/32/64
+        dec_cur[2] = X86Op.Mov; dec_cur[4] = w
+        dec_cur[5] = X86Kind.Reg; dec_cur[6] = (op1 - 184) | (rex_b << 3)
+        dec_cur[7] = X86Kind.Imm
+        dec_cur[9] = if rex_w == 1 { dec_read_u64() }
+                     else if w == 2 { dec_read_u16() }
+                     else { dec_read_u32() }
+        ok = 1
+    } else if op1 == 192 or op1 == 193 or (op1 >= 208 and op1 <= 211) {
+        // C0/C1 (shift rm, imm8), D0/D1 (shift rm, 1), D2/D3 (shift rm, cl)
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = x86_shift_op_from_idx(d_st[6] & 7)
+        dec_cur[4] = if (op1 & 1) == 0 { 1 } else { w }
+        let _d: u64 = dec_set_dst_rm()
+        if op1 == 192 or op1 == 193 {
+            dec_cur[7] = X86Kind.Imm; dec_cur[9] = dec_read_u8() & 63
+        } else if op1 == 208 or op1 == 209 {
+            dec_cur[7] = X86Kind.Imm; dec_cur[9] = 1
+        } else {
+            dec_cur[7] = X86Kind.Reg; dec_cur[8] = 1 // RCX / CL
+        }
+        ok = 1
+    } else if op1 == 195 {
+        // C3: RET
+        dec_cur[2] = X86Op.Ret; dec_cur[4] = 8
+        ok = 1
+    } else if op1 == 194 {
+        // C2 imm16: RET imm16
+        dec_cur[2] = X86Op.Ret; dec_cur[4] = 8; dec_cur[9] = dec_read_u16()
+        ok = 1
+    } else if op1 == 198 or op1 == 199 {
+        // C6/C7 /0: MOV rm, imm
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        dec_cur[2] = X86Op.Mov
+        dec_cur[4] = if op1 == 198 { 1 } else { w }
+        let _d: u64 = dec_set_dst_rm()
+        dec_cur[7] = X86Kind.Imm
+        dec_cur[9] = if op1 == 198 { dec_read_u8() }
+                     else if w == 2 { dec_read_u16() }
+                     else { x86_sign_ext32(dec_read_u32()) }
+        ok = 1
+    } else if op1 == 201 {
+        // C9: LEAVE
+        dec_cur[2] = X86Op.Leave; dec_cur[4] = 8
+        ok = 1
+    } else if op1 == 204 {
+        // CC: INT3
+        dec_cur[2] = X86Op.Int3; dec_cur[4] = 8
+        ok = 1
+    } else if op1 == 232 {
+        // E8: CALL rel32
+        let rel: u64 = x86_sign_ext32(dec_read_u32())
+        dec_cur[2] = X86Op.Call; dec_cur[4] = 8
+        dec_cur[5] = X86Kind.Rel; dec_cur[9] = va + d_st[2] + rel
+        ok = 1
+    } else if op1 == 233 or op1 == 235 {
+        // E9: JMP rel32 / EB: JMP rel8
+        let rel: u64 = if op1 == 235 { x86_sign_ext8(dec_read_u8()) } else { x86_sign_ext32(dec_read_u32()) }
+        dec_cur[2] = X86Op.Jmp; dec_cur[4] = 8
+        dec_cur[5] = X86Kind.Rel; dec_cur[9] = va + d_st[2] + rel
+        ok = 1
+    } else if op1 == 244 {
+        // F4: HLT
+        dec_cur[2] = X86Op.Ret; dec_cur[4] = 8
+        ok = 1
+    } else if op1 == 246 or op1 == 247 {
+        // F6/F7: Grp3 (/0,/1 TEST imm, /2 NOT, /3 NEG, /4 MUL, /5 IMUL, /6 DIV, /7 IDIV)
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let ext: u64 = d_st[6] & 7
+        dec_cur[4] = if op1 == 246 { 1 } else { w }
+        let _d: u64 = dec_set_dst_rm()
+        if ext == 0 or ext == 1 {
+            dec_cur[2] = X86Op.Test
+            dec_cur[7] = X86Kind.Imm
+            dec_cur[9] = if op1 == 246 { dec_read_u8() }
+                         else if w == 2 { dec_read_u16() }
+                         else { x86_sign_ext32(dec_read_u32()) }
+            ok = 1
+        } else if ext == 2 { dec_cur[2] = X86Op.Not; ok = 1 }
+        else if ext == 3 { dec_cur[2] = X86Op.Neg; ok = 1 }
+        else if ext == 4 { dec_cur[2] = X86Op.Mul; ok = 1 }
+        else if ext == 5 { dec_cur[2] = X86Op.Imul; ok = 1 }
+        else if ext == 6 { dec_cur[2] = X86Op.Div; ok = 1 }
+        else if ext == 7 { dec_cur[2] = X86Op.Idiv; ok = 1 }
+    } else if op1 == 248 or op1 == 249 or op1 == 252 or op1 == 253 or op1 == 155 {
+        // F8/F9 (CLC/STC), FC/FD (CLD/STD), 9B (WAIT)
+        dec_cur[2] = X86Op.Nop; dec_cur[4] = 8
+        ok = 1
+    } else if op1 == 254 or op1 == 255 {
+        // FE/FF: Grp4/5 (/0 INC, /1 DEC, /2 CALL rm64, /4 JMP rm64, /6 PUSH rm64)
+        let _m: u64 = dec_parse_modrm(rex_r, rex_x, rex_b, 0)
+        let ext: u64 = d_st[6] & 7
+        dec_cur[4] = if op1 == 254 { 1 } else { w }
+        let _d: u64 = dec_set_dst_rm()
+        if ext == 0 { dec_cur[2] = X86Op.Inc; ok = 1 }
+        else if ext == 1 { dec_cur[2] = X86Op.Dec; ok = 1 }
+        else if ext == 2 and op1 == 255 { dec_cur[2] = X86Op.Call; dec_cur[4] = 8; ok = 1 }
+        else if ext == 4 and op1 == 255 { dec_cur[2] = X86Op.Jmp; dec_cur[4] = 8; ok = 1 }
+        else if ext == 6 and op1 == 255 { dec_cur[2] = X86Op.Push; dec_cur[4] = 8; ok = 1 }
+    }
+
+    if ok == 1 and pseg == 1 and (dec_cur[5] == X86Kind.Mem or dec_cur[7] == X86Kind.Mem) {
+        // Tag FS/GS TLS segment memory operand with canonical `mem_base = 18`!
+        dec_cur[10] = 18
+    }
+
+    if ok == 0 or d_st[3] == 1 {
+        dec_cur[2] = X86Op.Invalid
+        let flen: u64 = if d_st[2] >= 1 { x86_clamp_len(d_st[2], avail) } else { 1 }
+        dec_cur[1] = flen
+        flen
+    } else {
+        let ilen: u64 = x86_clamp_len(d_st[2], avail)
+        dec_cur[1] = if ilen >= 1 { ilen } else { 1 }
+        dec_cur[1]
+    }
+
+// ---------------------------------------------------------------------------
+// Human-Readable x86_64 Disassembler Formatter (for `--disasm` & diagnostics)
+// ---------------------------------------------------------------------------
+
+const GPR_NAMES: [u8; 48] = "raxrcxrdxrbxrsprbprsirdir8 r9 r10r11r12r13r14r15"
+const CC_NAMES:  [u8; 32] = "o nob aee nebea s nsp npl geleg "
+
+fn out_gpr_name(reg: u64) cap(io) -> u64 =
+    let r: u64 = reg & 15
+    let o: u64 = r * 3
+    let _0: u64 = out_byte(u64(GPR_NAMES[o]))
+    let _1: u64 = out_byte(u64(GPR_NAMES[o + 1]))
+    let c2: u64 = u64(GPR_NAMES[o + 2])
+    if c2 != 32 { let _2: u64 = out_byte(c2) }
+    1
+
+fn out_xmm_name(reg: u64) cap(io) -> u64 =
+    let _0: u64 = out_byte(120); let _1: u64 = out_byte(109); let _2: u64 = out_byte(109)
+    out_u64(reg & 15)
+
+fn out_cc_name(cc: u64) cap(io) -> u64 =
+    let c: u64 = cc & 15
+    let o: u64 = c * 2
+    let c0: u64 = u64(CC_NAMES[o])
+    let c1: u64 = u64(CC_NAMES[o + 1])
+    if c0 != 32 { let _0: u64 = out_byte(c0) }
+    if c1 != 32 { let _1: u64 = out_byte(c1) }
+    1
+
+fn out_x86_op_name(opk: u64, cc: u64) cap(io) -> u64 =
+    if opk == X86Op.Mov { let _0: u64 = out_byte(109); let _1: u64 = out_byte(111); out_byte(118) }
+    else if opk == X86Op.Movzx { let _0: u64 = out_byte(109); let _1: u64 = out_byte(111); let _2: u64 = out_byte(118); let _3: u64 = out_byte(122); out_byte(120) }
+    else if opk == X86Op.Movsx or opk == X86Op.Movsxd { let _0: u64 = out_byte(109); let _1: u64 = out_byte(111); let _2: u64 = out_byte(118); let _3: u64 = out_byte(115); out_byte(120) }
+    else if opk == X86Op.Lea { let _0: u64 = out_byte(108); let _1: u64 = out_byte(101); out_byte(97) }
+    else if opk == X86Op.Push { let _0: u64 = out_byte(112); let _1: u64 = out_byte(117); let _2: u64 = out_byte(115); out_byte(104) }
+    else if opk == X86Op.Pop { let _0: u64 = out_byte(112); let _1: u64 = out_byte(111); out_byte(112) }
+    else if opk == X86Op.Add { let _0: u64 = out_byte(97); let _1: u64 = out_byte(100); out_byte(100) }
+    else if opk == X86Op.Sub { let _0: u64 = out_byte(115); let _1: u64 = out_byte(117); out_byte(98) }
+    else if opk == X86Op.And { let _0: u64 = out_byte(97); let _1: u64 = out_byte(110); out_byte(100) }
+    else if opk == X86Op.Or { let _0: u64 = out_byte(111); out_byte(114) }
+    else if opk == X86Op.Xor { let _0: u64 = out_byte(120); let _1: u64 = out_byte(111); out_byte(114) }
+    else if opk == X86Op.Cmp { let _0: u64 = out_byte(99); let _1: u64 = out_byte(109); out_byte(112) }
+    else if opk == X86Op.Test { let _0: u64 = out_byte(116); let _1: u64 = out_byte(101); let _2: u64 = out_byte(115); out_byte(116) }
+    else if opk == X86Op.Imul { let _0: u64 = out_byte(105); let _1: u64 = out_byte(109); let _2: u64 = out_byte(117); out_byte(108) }
+    else if opk == X86Op.Mul { let _0: u64 = out_byte(109); let _1: u64 = out_byte(117); out_byte(108) }
+    else if opk == X86Op.Div { let _0: u64 = out_byte(100); let _1: u64 = out_byte(105); out_byte(118) }
+    else if opk == X86Op.Idiv { let _0: u64 = out_byte(105); let _1: u64 = out_byte(100); let _2: u64 = out_byte(105); out_byte(118) }
+    else if opk == X86Op.Shl { let _0: u64 = out_byte(115); let _1: u64 = out_byte(104); out_byte(108) }
+    else if opk == X86Op.Shr { let _0: u64 = out_byte(115); let _1: u64 = out_byte(104); out_byte(114) }
+    else if opk == X86Op.Sar { let _0: u64 = out_byte(115); let _1: u64 = out_byte(97); out_byte(114) }
+    else if opk == X86Op.Jmp { let _0: u64 = out_byte(106); let _1: u64 = out_byte(109); out_byte(112) }
+    else if opk == X86Op.Jcc { let _0: u64 = out_byte(106); out_cc_name(cc) }
+    else if opk == X86Op.Call { let _0: u64 = out_byte(99); let _1: u64 = out_byte(97); let _2: u64 = out_byte(108); out_byte(108) }
+    else if opk == X86Op.Ret { let _0: u64 = out_byte(114); let _1: u64 = out_byte(101); out_byte(116) }
+    else if opk == X86Op.Nop { let _0: u64 = out_byte(110); let _1: u64 = out_byte(111); out_byte(112) }
+    else if opk == X86Op.Syscall { let _0: u64 = out_byte(115); let _1: u64 = out_byte(121); let _2: u64 = out_byte(115); out_byte(99) }
+    else if opk == X86Op.Endbr64 { let _0: u64 = out_byte(101); let _1: u64 = out_byte(110); let _2: u64 = out_byte(100); out_byte(98) }
+    else if opk == X86Op.Ud2 { let _0: u64 = out_byte(117); let _1: u64 = out_byte(100); out_byte(50) }
+    else if opk == X86Op.Setcc { let _0: u64 = out_byte(115); let _1: u64 = out_byte(101); let _2: u64 = out_byte(116); out_cc_name(cc) }
+    else if opk == X86Op.Cmovcc { let _0: u64 = out_byte(99); let _1: u64 = out_byte(109); let _2: u64 = out_byte(111); let _3: u64 = out_byte(118); out_cc_name(cc) }
+    else if opk == X86Op.Addsd { let _0: u64 = out_byte(97); let _1: u64 = out_byte(100); let _2: u64 = out_byte(100); let _3: u64 = out_byte(115); out_byte(100) }
+    else if opk == X86Op.Subsd { let _0: u64 = out_byte(115); let _1: u64 = out_byte(117); let _2: u64 = out_byte(98); let _3: u64 = out_byte(115); out_byte(100) }
+    else if opk == X86Op.Mulsd { let _0: u64 = out_byte(109); let _1: u64 = out_byte(117); let _2: u64 = out_byte(108); let _3: u64 = out_byte(115); out_byte(100) }
+    else if opk == X86Op.Divsd { let _0: u64 = out_byte(100); let _1: u64 = out_byte(105); let _2: u64 = out_byte(118); let _3: u64 = out_byte(115); out_byte(100) }
+    else if opk == X86Op.Sqrtsd { let _0: u64 = out_byte(115); let _1: u64 = out_byte(113); let _2: u64 = out_byte(114); let _3: u64 = out_byte(116); let _4: u64 = out_byte(115); out_byte(100) }
+    else if opk == X86Op.Movsd { let _0: u64 = out_byte(109); let _1: u64 = out_byte(111); let _2: u64 = out_byte(118); let _3: u64 = out_byte(115); out_byte(100) }
+    else if opk == X86Op.Movq { let _0: u64 = out_byte(109); let _1: u64 = out_byte(111); let _2: u64 = out_byte(118); out_byte(113) }
+    else if opk == X86Op.Ucomisd { let _0: u64 = out_byte(117); let _1: u64 = out_byte(99); let _2: u64 = out_byte(111); let _3: u64 = out_byte(109); out_byte(105) }
+    else { let _0: u64 = out_byte(111); let _1: u64 = out_byte(112); out_u64(opk) }
+
+fn out_x86_operand(kind: u64, reg: u64, imm: u64, mb: u64, mi: u64, ms: u64, md: u64) cap(io) -> u64 =
+    if kind == X86Kind.Reg { out_gpr_name(reg) }
+    else if kind == X86Kind.Xmm { out_xmm_name(reg) }
+    else if kind == X86Kind.Imm or kind == X86Kind.Rel {
+        let _0: u64 = out_byte(48); let _1: u64 = out_byte(120)
+        elf_emit_hex_u64(imm)
+    } else if kind == X86Kind.Mem {
+        let _lb: u64 = out_byte(91)
+        let has: u64 = 0
+        if mb < 16 { let _g: u64 = out_gpr_name(mb); has = 1 }
+        else if mb == 16 { let _r: u64 = out_byte(114); let _i: u64 = out_byte(105); let _p: u64 = out_byte(112); has = 1 }
+        if mi < 16 {
+            if has == 1 { let _pl: u64 = out_byte(43) }
+            let _g: u64 = out_gpr_name(mi)
+            if ms > 1 { let _st: u64 = out_byte(42); let _sc: u64 = out_u64(ms) }
+            has = 1
+        }
+        if md != 0 or has == 0 {
+            if md >= 9223372036854775808 {
+                let _mi: u64 = out_byte(45); let _0: u64 = out_byte(48); let _1: u64 = out_byte(120)
+                let _h: u64 = elf_emit_hex_u64(0 - md)
+            } else {
+                if has == 1 { let _pl: u64 = out_byte(43) }
+                let _0: u64 = out_byte(48); let _1: u64 = out_byte(120)
+                let _h: u64 = elf_emit_hex_u64(md)
+            }
+        }
+        out_byte(93)
+    } else { 0 }
+
+fn out_x86_cur_line() cap(io) -> u64 =
+    let _0: u64 = out_byte(48); let _1: u64 = out_byte(120)
+    let _va: u64 = elf_emit_hex_u64(dec_cur[0])
+    let _c: u64 = out_byte(58); let _sp: u64 = out_byte(32)
+    let _op: u64 = out_x86_op_name(dec_cur[2], dec_cur[3])
+    if dec_cur[5] != X86Kind.None {
+        let _s1: u64 = out_byte(32)
+        let _o1: u64 = out_x86_operand(dec_cur[5], dec_cur[6], dec_cur[9], dec_cur[10], dec_cur[11], dec_cur[12], dec_cur[13])
+    }
+    if dec_cur[7] != X86Kind.None {
+        let _cm: u64 = out_byte(44); let _s2: u64 = out_byte(32)
+        let _o2: u64 = out_x86_operand(dec_cur[7], dec_cur[8], dec_cur[9], dec_cur[10], dec_cur[11], dec_cur[12], dec_cur[13])
+    }
+    if dec_cur[2] == X86Op.Imul and dec_cur[3] == 1 {
+        let _cm2: u64 = out_byte(44); let _s3: u64 = out_byte(32)
+        let _o3: u64 = out_x86_operand(X86Kind.Imm, 0, dec_cur[9], 17, 17, 1, 0)
+    }
+    out_byte(10)

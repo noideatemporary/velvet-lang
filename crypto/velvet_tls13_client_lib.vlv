@@ -1,0 +1,2020 @@
+// ===========================================================================
+// Pure-Velvet, Zero-OpenSSL, Zero-Libc RFC 8446 TLS 1.3 Client + HTTPS/1.1 Library
+// (`velvet_tls13_client_lib.vlv`)
+// ===========================================================================
+// !! SECURITY: NO SERVER AUTHENTICATION. The server Certificate (0x0b) and
+// !! CertificateVerify (0x0f) messages are hashed into the transcript but never
+// !! validated (no chain/trust anchor, no hostname check, no signature check).
+// !! An on-path attacker can complete the handshake with its own key share, so
+// !! the channel is encrypted but NOT authenticated. Do not send credentials
+// !! (`Authorization:`) or trust responses over it until CertificateVerify
+// !! signature verification + a trust anchor / SPKI pin are implemented.
+// ===========================================================================
+// Designed for direct `include` by pure-Velvet web apps (`adoptuj`,
+// `kmspraha`, `konvokace`) and by the standalone CLI `velvet_tls13_client.vlv`.
+//
+// Features:
+//   - Wall 1 (`velvet_tls13_client_guardrails.vlv`): proved guardrail laws
+//     (record length <= 16384, ciphertext bounds, 2^48 seq cap, SNI bound,
+//      MAC-verify decision law, HTTP status bounds). NOTE: pure helpers called
+//     from `cap(io)` code do not get call-site range checks; callers here are
+//     audited by hand.
+//   - Crypto: SHA-256 (one-shot + streaming transcript), HMAC-SHA256,
+//     HKDF-Extract/Expand-Label, X25519 (5x51-bit + `mul_hi_u64`), AES-128-GCM
+//     (AES-NI + branchless GF(2^128) GHASH). Only the tag / Finished / X25519
+//     zero checks (`tlsc_ct_*`) still carry `.secret` types: Wall 2 rejects
+//     any store of a `.secret` value to memory, so the buffer-writing
+//     primitives were ported without `.secret`. Wall 2 also drops taint for
+//     assignments inside `if`/`loop`/`for`, so all CT code here (branch-free
+//     on key material by construction) is manually audited, not compiler-proved.
+//   - RFC 8446 TLS 1.3 Client (`TLS_AES_128_GCM_SHA256` 0x1301 + X25519 + SNI
+//     + ALPN `http/1.1`), handling coalesced & fragmented server handshake
+//     flights, `ChangeCipherSpec`, post-handshake `NewSessionTicket`, and
+//     `close_notify` cleanly.
+//   - High-level `https_request(...)` supporting GET/POST, `Authorization:`,
+//     JSON bodies, `Content-Length`, and `Transfer-Encoding: chunked` decoding.
+// ===========================================================================
+
+include "std/linux.vlv"
+
+include "velvet_tls13_client_guardrails.vlv"
+
+// ---------------------------------------------------------------------------
+// 1. Constant-Time Bitwise Primitives (manually audited; see header)
+// ---------------------------------------------------------------------------
+
+// Branchless unsigned 64-bit addition carry bit (returns 0 or 1)
+fn tlsc_ct_add_carry(a: u64, b: u64, s: u64) with Inline -> u64 =
+    let ns: u64.wrap = s ^ 0xFFFFFFFFFFFFFFFF
+    ((a & b) | ((a | b) & ns)) >> 63
+
+// Branchless 32-bit right rotation
+fn tlsc_rotr32_ct(x: u32, n: u32 in 1..=31) with Inline -> u32 =
+    let x32: u32.wrap = x & 0xFFFFFFFF
+    let r: u32.wrap = ((x32 >> n) | (x32 << (32 - n))) & 0xFFFFFFFF
+    r
+
+// Constant-time 32-byte compare: tlsc_sha_out[0..32] == tlsc_pub[pub_off..pub_off+32]
+fn tlsc_ct_eq_sha_pub(pub_off: u32) -> u64 =
+    let diff: u64.wrap.secret = 0
+    for i in 0..32 max 32 {
+        let a: u64.secret = u64(tlsc_sha_out[i])
+        let b: u64.secret = u64(tlsc_pub[pub_off + i])
+        diff = diff | (a ^ b)
+    }
+    let nz: u64.wrap.secret = (diff | (0 - diff)) >> 63
+    declassify_ct(1 - nz)
+
+// Constant-time 16-byte GCM tag compare: tlsc_gcm_tag[0..16] == tlsc_rec_rx[rec_off..rec_off+16]
+fn tlsc_ct_eq_gcm_tag(rec_off: u32) -> u64 =
+    let diff: u64.wrap.secret = 0
+    for i in 0..16 max 16 {
+        let a: u64.secret = u64(tlsc_gcm_tag[i])
+        let b: u64.secret = u64(tlsc_rec_rx[rec_off + i])
+        diff = diff | (a ^ b)
+    }
+    let nz: u64.wrap.secret = (diff | (0 - diff)) >> 63
+    declassify_ct(1 - nz)
+
+// Constant-time check that X25519 shared secret tlsc_x_out[0..32] is NOT all-zero (returns 1 if non-zero)
+fn tlsc_ct_xout_nonzero() -> u64 =
+    let acc: u64.wrap.secret = 0
+    for i in 0..32 max 32 {
+        let b: u64.secret = u64(tlsc_x_out[i])
+        acc = acc | b
+    }
+    declassify_ct((acc | (0 - acc)) >> 63)
+
+// ---------------------------------------------------------------------------
+// 2. Pure-Velvet `.secret` SHA-256 (One-Shot + Streaming Transcript), HMAC & HKDF
+// ---------------------------------------------------------------------------
+
+fn tlsc_sha256_init_tables() -> u32 =
+    for i in 0..64 max 64 {
+        let o: u32 = i * 4
+        let v: u32.wrap = (u32(TLSC_SHA256_K_BE[o]) << 24) | (u32(TLSC_SHA256_K_BE[o + 1]) << 16) | (u32(TLSC_SHA256_K_BE[o + 2]) << 8) | u32(TLSC_SHA256_K_BE[o + 3])
+        tlsc_sha_k[i] = v
+    }
+    0
+
+// Compress one 64-byte block at tlsc_sha_in[blk_off..blk_off+64] into tlsc_sha_st[0..7]
+fn tlsc_sha256_compress(blk_off: u32) -> u32 =
+    for i in 0..16 max 16 {
+        let o: u32 = blk_off + (i * 4)
+        let wv: u32.wrap = (u32(tlsc_sha_in[o]) << 24) | (u32(tlsc_sha_in[o + 1]) << 16) | (u32(tlsc_sha_in[o + 2]) << 8) | u32(tlsc_sha_in[o + 3])
+        tlsc_sha_w[i] = wv
+    }
+    for i in 16..64 max 48 {
+        let w15: u32.wrap = tlsc_sha_w[i - 15] & 0xFFFFFFFF
+        let w2:  u32.wrap = tlsc_sha_w[i - 2] & 0xFFFFFFFF
+        let s0:  u32.wrap = (tlsc_rotr32_ct(w15, 7) ^ tlsc_rotr32_ct(w15, 18) ^ (w15 >> 3)) & 0xFFFFFFFF
+        let s1:  u32.wrap = (tlsc_rotr32_ct(w2, 17) ^ tlsc_rotr32_ct(w2, 19) ^ (w2 >> 10)) & 0xFFFFFFFF
+        let nw:  u32.wrap = (tlsc_sha_w[i - 16] + s0 + tlsc_sha_w[i - 7] + s1) & 0xFFFFFFFF
+        tlsc_sha_w[i] = nw
+    }
+    let a: u32.wrap = tlsc_sha_st[0] & 0xFFFFFFFF
+    let b: u32.wrap = tlsc_sha_st[1] & 0xFFFFFFFF
+    let c: u32.wrap = tlsc_sha_st[2] & 0xFFFFFFFF
+    let d: u32.wrap = tlsc_sha_st[3] & 0xFFFFFFFF
+    let e: u32.wrap = tlsc_sha_st[4] & 0xFFFFFFFF
+    let f: u32.wrap = tlsc_sha_st[5] & 0xFFFFFFFF
+    let g: u32.wrap = tlsc_sha_st[6] & 0xFFFFFFFF
+    let h: u32.wrap = tlsc_sha_st[7] & 0xFFFFFFFF
+
+    for i in 0..64 max 64 {
+        let S1:  u32.wrap = (tlsc_rotr32_ct(e, 6) ^ tlsc_rotr32_ct(e, 11) ^ tlsc_rotr32_ct(e, 25)) & 0xFFFFFFFF
+        let ch:  u32.wrap = ((e & f) ^ ((e ^ 0xFFFFFFFF) & g)) & 0xFFFFFFFF
+        let t1:  u32.wrap = (h + S1 + ch + tlsc_sha_k[i] + tlsc_sha_w[i]) & 0xFFFFFFFF
+        let S0:  u32.wrap = (tlsc_rotr32_ct(a, 2) ^ tlsc_rotr32_ct(a, 13) ^ tlsc_rotr32_ct(a, 22)) & 0xFFFFFFFF
+        let maj: u32.wrap = ((a & b) ^ (a & c) ^ (b & c)) & 0xFFFFFFFF
+        let t2:  u32.wrap = (S0 + maj) & 0xFFFFFFFF
+        h = g
+        g = f
+        f = e
+        e = (d + t1) & 0xFFFFFFFF
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) & 0xFFFFFFFF
+    }
+
+    tlsc_sha_st[0] = (tlsc_sha_st[0] + a) & 0xFFFFFFFF
+    tlsc_sha_st[1] = (tlsc_sha_st[1] + b) & 0xFFFFFFFF
+    tlsc_sha_st[2] = (tlsc_sha_st[2] + c) & 0xFFFFFFFF
+    tlsc_sha_st[3] = (tlsc_sha_st[3] + d) & 0xFFFFFFFF
+    tlsc_sha_st[4] = (tlsc_sha_st[4] + e) & 0xFFFFFFFF
+    tlsc_sha_st[5] = (tlsc_sha_st[5] + f) & 0xFFFFFFFF
+    tlsc_sha_st[6] = (tlsc_sha_st[6] + g) & 0xFFFFFFFF
+    tlsc_sha_st[7] = (tlsc_sha_st[7] + h) & 0xFFFFFFFF
+    0
+
+// One-shot SHA-256 on tlsc_sha_in[0..msg_len] (msg_len <= 440) -> tlsc_sha_out[0..32]
+fn tlsc_sha256_run(msg_len: u32) cap(io) -> u32 =
+    for i in 0..8 max 8 {
+        let o: u32 = i * 4
+        let iv: u32.wrap = (u32(TLSC_SHA256_IV_BE[o]) << 24) | (u32(TLSC_SHA256_IV_BE[o + 1]) << 16) | (u32(TLSC_SHA256_IV_BE[o + 2]) << 8) | u32(TLSC_SHA256_IV_BE[o + 3])
+        tlsc_sha_st[i] = iv
+    }
+    let mlen: u32 = if msg_len <= 440 { msg_len } else { 440 }
+    tlsc_sha_in[mlen] = 0x80
+    let pad_pos: u32 = mlen + 1
+    let rem: u32 = pad_pos % 64
+    let zcnt: u32 = if rem <= 56 { 56 - rem } else { 120 - rem }
+    let k: u32 = 0
+    loop {
+        if k >= zcnt { break }
+        tlsc_sha_in[pad_pos + k] = 0
+        k = k + 1
+    }
+    let len_off: u32 = pad_pos + zcnt
+    let bit_len: u64 = u64(mlen) << 3
+    for j in 0..8 max 8 {
+        let sh: u64 = u64((7 - j) * 8)
+        tlsc_sha_in[len_off + j] = u8((bit_len >> sh) & 255)
+    }
+    let total: u32 = len_off + 8
+    let off: u32 = 0
+    loop {
+        if off >= total { break }
+        let _c: u32 = tlsc_sha256_compress(off)
+        off = off + 64
+    }
+    for i in 0..8 max 8 {
+        let v: u32 = tlsc_sha_st[i]
+        let o: u32 = i * 4
+        tlsc_sha_out[o]     = u8((v >> 24) & 255)
+        tlsc_sha_out[o + 1] = u8((v >> 16) & 255)
+        tlsc_sha_out[o + 2] = u8((v >> 8) & 255)
+        tlsc_sha_out[o + 3] = u8(v & 255)
+    }
+    0
+
+// Streaming Transcript SHA-256 (O(1) memory, arbitrary cert chain size!)
+fn tlsc_tr_init() -> u32 =
+    for i in 0..8 max 8 {
+        let o: u32 = i * 4
+        let iv: u32.wrap = (u32(TLSC_SHA256_IV_BE[o]) << 24) | (u32(TLSC_SHA256_IV_BE[o + 1]) << 16) | (u32(TLSC_SHA256_IV_BE[o + 2]) << 8) | u32(TLSC_SHA256_IV_BE[o + 3])
+        tlsc_tr_st[i] = iv
+    }
+    tlsc_tr_cnt[0] = 0
+    tlsc_tr_cnt[1] = 0
+    0
+
+fn tlsc_tr_push_byte(b: u8) -> u32 =
+    let bl: u32 = u32(tlsc_tr_cnt[0])
+    tlsc_tr_blk[bl] = b
+    bl = bl + 1
+    tlsc_tr_cnt[1] = tlsc_tr_cnt[1] + 1
+    if bl == 64 {
+        for i in 0..8 max 8 { tlsc_sha_st[i] = tlsc_tr_st[i] }
+        tlsc_sha_in.copy_from(0, tlsc_tr_blk, 0, 64)
+        let _c: u32 = tlsc_sha256_compress(0)
+        for i in 0..8 max 8 { tlsc_tr_st[i] = tlsc_sha_st[i] }
+        bl = 0
+    }
+    tlsc_tr_cnt[0] = u64(bl)
+    0
+
+// Feed bytes from sel (0=tlsc_rec_tx, 1=tlsc_rec_rx, 2=tlsc_plain) into streaming transcript
+fn tlsc_tr_update(sel: u32, off: u32, len: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= len { break }
+        let b: u8 =
+            if sel == 0 { tlsc_rec_tx[off + i] }
+            else if sel == 1 { tlsc_rec_rx[off + i] }
+            else { tlsc_plain[off + i] }
+        let _p: u32 = tlsc_tr_push_byte(b)
+        i = i + 1
+    }
+    0
+
+// Non-destructive snapshot of streaming transcript digest -> tlsc_sha_out[0..32]
+fn tlsc_tr_digest() cap(io) -> u32 =
+    for i in 0..8 max 8 { tlsc_sha_st[i] = tlsc_tr_st[i] }
+    let rem: u32 = u32(tlsc_tr_cnt[0])
+    let tot_bytes: u64 = tlsc_tr_cnt[1]
+    if rem > 0 {
+        tlsc_sha_in.copy_from(0, tlsc_tr_blk, 0, rem)
+    }
+    tlsc_sha_in[rem] = 0x80
+    let pad_pos: u32 = rem + 1
+    let zcnt: u32 = if pad_pos <= 56 { 56 - pad_pos } else { 120 - pad_pos }
+    let k: u32 = 0
+    loop {
+        if k >= zcnt { break }
+        tlsc_sha_in[pad_pos + k] = 0
+        k = k + 1
+    }
+    let len_off: u32 = pad_pos + zcnt
+    let bit_len: u64 = tot_bytes << 3
+    for j in 0..8 max 8 {
+        let sh: u64 = u64((7 - j) * 8)
+        tlsc_sha_in[len_off + j] = u8((bit_len >> sh) & 255)
+    }
+    let total: u32 = len_off + 8
+    let _c0: u32 = tlsc_sha256_compress(0)
+    if total == 128 {
+        let _c1: u32 = tlsc_sha256_compress(64)
+    }
+    for i in 0..8 max 8 {
+        let v: u32 = tlsc_sha_st[i]
+        let o: u32 = i * 4
+        tlsc_sha_out[o]     = u8((v >> 24) & 255)
+        tlsc_sha_out[o + 1] = u8((v >> 16) & 255)
+        tlsc_sha_out[o + 2] = u8((v >> 8) & 255)
+        tlsc_sha_out[o + 3] = u8(v & 255)
+    }
+    0
+
+// HMAC-SHA256 using tlsc_hmac_k[0..klen] (klen <= 64) and tlsc_hmac_m[0..mlen] (mlen <= 256) -> tlsc_sha_out[0..32]
+fn tlsc_hmac_sha256(klen: u32, mlen: u32) cap(io) -> u32 =
+    let kl: u32 = if klen <= 64 { klen } else { 64 }
+    let ml: u32 = if mlen <= 256 { mlen } else { 256 }
+    for i in 0..64 max 64 {
+        let kb: u8 = if i < kl { tlsc_hmac_k[i] } else { 0 }
+        tlsc_sha_in[i] = kb ^ 0x36
+    }
+    tlsc_sha_in.copy_from(64, tlsc_hmac_m, 0, ml)
+    let _r1: u32 = tlsc_sha256_run(64 + ml)
+    for i in 0..64 max 64 {
+        let kb: u8 = if i < kl { tlsc_hmac_k[i] } else { 0 }
+        tlsc_sha_in[i] = kb ^ 0x5c
+    }
+    tlsc_sha_in.copy_from(64, tlsc_sha_out, 0, 32)
+    let _r2: u32 = tlsc_sha256_run(96)
+    0
+
+// HKDF-Extract(salt_off, ikm_off, dst_off in tlsc_keys; 999 = 32 zero bytes)
+fn tlsc_hkdf_extract(salt_off: u32, ikm_off: u32, dst_off: u32) cap(io) -> u32 =
+    if salt_off == 999 {
+        tlsc_hmac_k.fill(0, 32, 0)
+    } else {
+        tlsc_hmac_k.copy_from(0, tlsc_keys, salt_off, 32)
+    }
+    if ikm_off == 999 {
+        tlsc_hmac_m.fill(0, 32, 0)
+    } else {
+        tlsc_hmac_m.copy_from(0, tlsc_keys, ikm_off, 32)
+    }
+    let _h: u32 = tlsc_hmac_sha256(32, 32)
+    tlsc_keys.copy_from(dst_off, tlsc_sha_out, 0, 32)
+    0
+
+// HKDF-Expand-Label(sec_off in tlsc_keys, lbl_id 0..7, ctx_src: 0=empty, 1=tlsc_sha_out, 2=tlsc_pub+160(SHA256("")), 3=tlsc_keys+480(saved th), out_len <= 32, dst_off in tlsc_keys)
+fn tlsc_hkdf_expand_label(sec_off: u32, lbl_id: u32, ctx_src: u32, out_len: u32, dst_off: u32) cap(io) -> u32 =
+    let lid: u32 = if lbl_id < 8 { lbl_id } else { 0 }
+    let loff: u32 = u32(TLSC_HKDF_LOFF[lid])
+    let llen: u32 = u32(TLSC_HKDF_LLEN[lid])
+    let ctx_len: u32 = if ctx_src == 0 { 0 } else { 32 }
+    tlsc_hmac_m[0] = u8((out_len >> 8) & 255)
+    tlsc_hmac_m[1] = u8(out_len & 255)
+    tlsc_hmac_m[2] = u8(6 + llen)
+    tlsc_hmac_m.copy_from(3, TLSC_HKDF_PFX, 0, 6)
+    tlsc_hmac_m.copy_from(9, TLSC_HKDF_LBL, loff, llen)
+    let p: u32 = 9 + llen
+    tlsc_hmac_m[p] = u8(ctx_len)
+    p = p + 1
+    if ctx_src == 1 {
+        tlsc_hmac_m.copy_from(p, tlsc_sha_out, 0, 32)
+    } else if ctx_src == 2 {
+        tlsc_hmac_m.copy_from(p, tlsc_pub, 160, 32)
+    } else if ctx_src == 3 {
+        tlsc_hmac_m.copy_from(p, tlsc_keys, 480, 32)
+    }
+    p = p + ctx_len
+    tlsc_hmac_m[p] = 1
+    p = p + 1
+    tlsc_hmac_k.copy_from(0, tlsc_keys, sec_off, 32)
+    let _h: u32 = tlsc_hmac_sha256(32, p)
+    tlsc_keys.copy_from(dst_off, tlsc_sha_out, 0, out_len)
+    0
+
+// ---------------------------------------------------------------------------
+// 3. Pure-Velvet `.secret` X25519 (RFC 7748, 5x51-bit Limbs + `mul_hi_u64`)
+// ---------------------------------------------------------------------------
+
+fn tlsc_fe_copy(dst: u32, src: u32) -> u32 =
+    let db: u32 = dst * 5
+    let sb: u32 = src * 5
+    for i in 0..5 max 5 { tlsc_fe[db + i] = tlsc_fe[sb + i] }
+    0
+
+fn tlsc_fe_zero(dst: u32) -> u32 =
+    let db: u32 = dst * 5
+    for i in 0..5 max 5 { tlsc_fe[db + i] = 0 }
+    0
+
+fn tlsc_fe_one(dst: u32) -> u32 =
+    let _z: u32 = tlsc_fe_zero(dst)
+    tlsc_fe[dst * 5] = 1
+    0
+
+fn tlsc_fe_carry(slot: u32) -> u32 =
+    let b: u32 = slot * 5
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    let r0: u64.wrap = tlsc_fe[b]
+    let r1: u64.wrap = tlsc_fe[b + 1]
+    let r2: u64.wrap = tlsc_fe[b + 2]
+    let r3: u64.wrap = tlsc_fe[b + 3]
+    let r4: u64.wrap = tlsc_fe[b + 4]
+    let c: u64.wrap = r0 >> 51
+    r0 = r0 & mask51; r1 = r1 + c
+    c = r1 >> 51; r1 = r1 & mask51; r2 = r2 + c
+    c = r2 >> 51; r2 = r2 & mask51; r3 = r3 + c
+    c = r3 >> 51; r3 = r3 & mask51; r4 = r4 + c
+    c = r4 >> 51; r4 = r4 & mask51; r0 = r0 + (c * 19)
+    c = r0 >> 51; r0 = r0 & mask51; r1 = r1 + c
+    tlsc_fe[b]     = r0
+    tlsc_fe[b + 1] = r1
+    tlsc_fe[b + 2] = r2
+    tlsc_fe[b + 3] = r3
+    tlsc_fe[b + 4] = r4
+    0
+
+fn tlsc_fe_add(dst: u32, a: u32, b: u32) -> u32 =
+    let db: u32 = dst * 5
+    let ab: u32 = a * 5
+    let bb: u32 = b * 5
+    for i in 0..5 max 5 {
+        let av: u64.wrap = tlsc_fe[ab + i]
+        let bv: u64.wrap = tlsc_fe[bb + i]
+        tlsc_fe[db + i] = av + bv
+    }
+    tlsc_fe_carry(dst)
+
+fn tlsc_fe_sub(dst: u32, a: u32, b: u32) -> u32 =
+    let db: u32 = dst * 5
+    let ab: u32 = a * 5
+    let bb: u32 = b * 5
+    let r0: u64.wrap = (tlsc_fe[ab]     + 0x1FFFFFFFFFFFB4) - tlsc_fe[bb]
+    let r1: u64.wrap = (tlsc_fe[ab + 1] + 0x1FFFFFFFFFFFFC) - tlsc_fe[bb + 1]
+    let r2: u64.wrap = (tlsc_fe[ab + 2] + 0x1FFFFFFFFFFFFC) - tlsc_fe[bb + 2]
+    let r3: u64.wrap = (tlsc_fe[ab + 3] + 0x1FFFFFFFFFFFFC) - tlsc_fe[bb + 3]
+    let r4: u64.wrap = (tlsc_fe[ab + 4] + 0x1FFFFFFFFFFFFC) - tlsc_fe[bb + 4]
+    tlsc_fe[db]     = r0
+    tlsc_fe[db + 1] = r1
+    tlsc_fe[db + 2] = r2
+    tlsc_fe[db + 3] = r3
+    tlsc_fe[db + 4] = r4
+    tlsc_fe_carry(dst)
+
+fn tlsc_fe_cswap(a: u32, b: u32, swap: u64) -> u32 =
+    let ab: u32 = a * 5
+    let bb: u32 = b * 5
+    let mask: u64.wrap = 0 - (swap & 1)
+    for i in 0..5 max 5 {
+        let va: u64.wrap = tlsc_fe[ab + i]
+        let vb: u64.wrap = tlsc_fe[bb + i]
+        let d:  u64.wrap = mask & (va ^ vb)
+        tlsc_fe[ab + i] = va ^ d
+        tlsc_fe[bb + i] = vb ^ d
+    }
+    0
+
+fn tlsc_fe_mul(dst: u32, a: u32, b: u32) -> u32 =
+    let ab: u32 = a * 5
+    let bb: u32 = b * 5
+    let db: u32 = dst * 5
+    let a0: u64.wrap = tlsc_fe[ab]
+    let a1: u64.wrap = tlsc_fe[ab + 1]
+    let a2: u64.wrap = tlsc_fe[ab + 2]
+    let a3: u64.wrap = tlsc_fe[ab + 3]
+    let a4: u64.wrap = tlsc_fe[ab + 4]
+    let b0: u64.wrap = tlsc_fe[bb]
+    let b1: u64.wrap = tlsc_fe[bb + 1]
+    let b2: u64.wrap = tlsc_fe[bb + 2]
+    let b3: u64.wrap = tlsc_fe[bb + 3]
+    let b4: u64.wrap = tlsc_fe[bb + 4]
+    let b1_19: u64.wrap = b1 * 19
+    let b2_19: u64.wrap = b2 * 19
+    let b3_19: u64.wrap = b3 * 19
+    let b4_19: u64.wrap = b4 * 19
+
+    let t0l: u64.wrap = a0 * b0
+    let t0h: u64.wrap = mul_hi_u64(a0, b0)
+    let pl: u64.wrap = a1 * b4_19; let ph: u64.wrap = mul_hi_u64(a1, b4_19)
+    let nl: u64.wrap = t0l + pl; t0h = t0h + ph + tlsc_ct_add_carry(t0l, pl, nl); t0l = nl
+    pl = a2 * b3_19; ph = mul_hi_u64(a2, b3_19)
+    nl = t0l + pl; t0h = t0h + ph + tlsc_ct_add_carry(t0l, pl, nl); t0l = nl
+    pl = a3 * b2_19; ph = mul_hi_u64(a3, b2_19)
+    nl = t0l + pl; t0h = t0h + ph + tlsc_ct_add_carry(t0l, pl, nl); t0l = nl
+    pl = a4 * b1_19; ph = mul_hi_u64(a4, b1_19)
+    nl = t0l + pl; t0h = t0h + ph + tlsc_ct_add_carry(t0l, pl, nl); t0l = nl
+
+    let t1l: u64.wrap = a0 * b1
+    let t1h: u64.wrap = mul_hi_u64(a0, b1)
+    pl = a1 * b0; ph = mul_hi_u64(a1, b0)
+    nl = t1l + pl; t1h = t1h + ph + tlsc_ct_add_carry(t1l, pl, nl); t1l = nl
+    pl = a2 * b4_19; ph = mul_hi_u64(a2, b4_19)
+    nl = t1l + pl; t1h = t1h + ph + tlsc_ct_add_carry(t1l, pl, nl); t1l = nl
+    pl = a3 * b3_19; ph = mul_hi_u64(a3, b3_19)
+    nl = t1l + pl; t1h = t1h + ph + tlsc_ct_add_carry(t1l, pl, nl); t1l = nl
+    pl = a4 * b2_19; ph = mul_hi_u64(a4, b2_19)
+    nl = t1l + pl; t1h = t1h + ph + tlsc_ct_add_carry(t1l, pl, nl); t1l = nl
+
+    let t2l: u64.wrap = a0 * b2
+    let t2h: u64.wrap = mul_hi_u64(a0, b2)
+    pl = a1 * b1; ph = mul_hi_u64(a1, b1)
+    nl = t2l + pl; t2h = t2h + ph + tlsc_ct_add_carry(t2l, pl, nl); t2l = nl
+    pl = a2 * b0; ph = mul_hi_u64(a2, b0)
+    nl = t2l + pl; t2h = t2h + ph + tlsc_ct_add_carry(t2l, pl, nl); t2l = nl
+    pl = a3 * b4_19; ph = mul_hi_u64(a3, b4_19)
+    nl = t2l + pl; t2h = t2h + ph + tlsc_ct_add_carry(t2l, pl, nl); t2l = nl
+    pl = a4 * b3_19; ph = mul_hi_u64(a4, b3_19)
+    nl = t2l + pl; t2h = t2h + ph + tlsc_ct_add_carry(t2l, pl, nl); t2l = nl
+
+    let t3l: u64.wrap = a0 * b3
+    let t3h: u64.wrap = mul_hi_u64(a0, b3)
+    pl = a1 * b2; ph = mul_hi_u64(a1, b2)
+    nl = t3l + pl; t3h = t3h + ph + tlsc_ct_add_carry(t3l, pl, nl); t3l = nl
+    pl = a2 * b1; ph = mul_hi_u64(a2, b1)
+    nl = t3l + pl; t3h = t3h + ph + tlsc_ct_add_carry(t3l, pl, nl); t3l = nl
+    pl = a3 * b0; ph = mul_hi_u64(a3, b0)
+    nl = t3l + pl; t3h = t3h + ph + tlsc_ct_add_carry(t3l, pl, nl); t3l = nl
+    pl = a4 * b4_19; ph = mul_hi_u64(a4, b4_19)
+    nl = t3l + pl; t3h = t3h + ph + tlsc_ct_add_carry(t3l, pl, nl); t3l = nl
+
+    let t4l: u64.wrap = a0 * b4
+    let t4h: u64.wrap = mul_hi_u64(a0, b4)
+    pl = a1 * b3; ph = mul_hi_u64(a1, b3)
+    nl = t4l + pl; t4h = t4h + ph + tlsc_ct_add_carry(t4l, pl, nl); t4l = nl
+    pl = a2 * b2; ph = mul_hi_u64(a2, b2)
+    nl = t4l + pl; t4h = t4h + ph + tlsc_ct_add_carry(t4l, pl, nl); t4l = nl
+    pl = a3 * b1; ph = mul_hi_u64(a3, b1)
+    nl = t4l + pl; t4h = t4h + ph + tlsc_ct_add_carry(t4l, pl, nl); t4l = nl
+    pl = a4 * b0; ph = mul_hi_u64(a4, b0)
+    nl = t4l + pl; t4h = t4h + ph + tlsc_ct_add_carry(t4l, pl, nl); t4l = nl
+
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    let r0: u64.wrap = t0l & mask51
+    let c0: u64.wrap = (t0l >> 51) | (t0h << 13)
+    nl = t1l + c0; t1h = t1h + tlsc_ct_add_carry(t1l, c0, nl); t1l = nl
+    let r1: u64.wrap = t1l & mask51
+    let c1: u64.wrap = (t1l >> 51) | (t1h << 13)
+    nl = t2l + c1; t2h = t2h + tlsc_ct_add_carry(t2l, c1, nl); t2l = nl
+    let r2: u64.wrap = t2l & mask51
+    let c2: u64.wrap = (t2l >> 51) | (t2h << 13)
+    nl = t3l + c2; t3h = t3h + tlsc_ct_add_carry(t3l, c2, nl); t3l = nl
+    let r3: u64.wrap = t3l & mask51
+    let c3: u64.wrap = (t3l >> 51) | (t3h << 13)
+    nl = t4l + c3; t4h = t4h + tlsc_ct_add_carry(t4l, c3, nl); t4l = nl
+    let r4: u64.wrap = t4l & mask51
+    let c4: u64.wrap = (t4l >> 51) | (t4h << 13)
+    r0 = r0 + (c4 * 19)
+    let c5: u64.wrap = r0 >> 51
+    r0 = r0 & mask51
+    r1 = r1 + c5
+    tlsc_fe[db]     = r0
+    tlsc_fe[db + 1] = r1
+    tlsc_fe[db + 2] = r2
+    tlsc_fe[db + 3] = r3
+    tlsc_fe[db + 4] = r4
+    0
+
+fn tlsc_fe_sq(dst: u32, a: u32) -> u32 =
+    tlsc_fe_mul(dst, a, a)
+
+fn tlsc_fe_mul121665(dst: u32, a: u32) -> u32 =
+    let ab: u32 = a * 5
+    let db: u32 = dst * 5
+    let k: u64 = 121665
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    let c: u64.wrap = 0
+    for i in 0..5 max 5 {
+        let v:  u64.wrap = tlsc_fe[ab + i]
+        let pl: u64.wrap = v * k
+        let ph: u64.wrap = mul_hi_u64(v, k)
+        let nl: u64.wrap = pl + c
+        let nh: u64.wrap = ph + tlsc_ct_add_carry(pl, c, nl)
+        tlsc_fe[db + i] = nl & mask51
+        c = (nl >> 51) | (nh << 13)
+    }
+    tlsc_fe[db] = tlsc_fe[db] + (c * 19)
+    tlsc_fe_carry(dst)
+
+fn tlsc_fe_sq_n(dst: u32, n: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        let _s: u32 = tlsc_fe_sq(dst, dst)
+        i = i + 1
+    }
+    0
+
+fn tlsc_fe_inv(dst: u32, z: u32) cap(io) -> u32 =
+    let _0: u32 = tlsc_fe_sq(10, z)
+    let _1: u32 = tlsc_fe_sq(11, 10)
+    let _2: u32 = tlsc_fe_sq(11, 11)
+    let _3: u32 = tlsc_fe_mul(11, 11, z)
+    let _4: u32 = tlsc_fe_mul(10, 11, 10)
+    let _5: u32 = tlsc_fe_sq(12, 10)
+    let _6: u32 = tlsc_fe_mul(11, 12, 11)
+    let _7: u32 = tlsc_fe_copy(12, 11)
+    let _8: u32 = tlsc_fe_sq_n(12, 5)
+    let _9: u32 = tlsc_fe_mul(11, 12, 11)
+    let _a: u32 = tlsc_fe_copy(12, 11)
+    let _b: u32 = tlsc_fe_sq_n(12, 10)
+    let _c: u32 = tlsc_fe_mul(12, 12, 11)
+    let _d: u32 = tlsc_fe_copy(13, 12)
+    let _e: u32 = tlsc_fe_sq_n(13, 20)
+    let _f: u32 = tlsc_fe_mul(13, 13, 12)
+    let _g: u32 = tlsc_fe_sq_n(13, 10)
+    let _h: u32 = tlsc_fe_mul(11, 13, 11)
+    let _i: u32 = tlsc_fe_copy(12, 11)
+    let _j: u32 = tlsc_fe_sq_n(12, 50)
+    let _k: u32 = tlsc_fe_mul(12, 12, 11)
+    let _l: u32 = tlsc_fe_copy(13, 12)
+    let _m: u32 = tlsc_fe_sq_n(13, 100)
+    let _n: u32 = tlsc_fe_mul(13, 13, 12)
+    let _o: u32 = tlsc_fe_sq_n(13, 50)
+    let _p: u32 = tlsc_fe_mul(13, 13, 11)
+    let _q: u32 = tlsc_fe_sq_n(13, 5)
+    tlsc_fe_mul(dst, 13, 10)
+
+fn tlsc_fe_from_u_bytes(dst: u32) -> u32 =
+    let db: u32 = dst * 5
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    let w0: u64 = 0; let w1: u64 = 0; let w2: u64 = 0; let w3: u64 = 0
+    for i in 0..8 max 8 {
+        let sh: u64 = u64(i * 8)
+        w0 = w0 | (u64(tlsc_x_u[i]) << sh)
+        w1 = w1 | (u64(tlsc_x_u[8 + i]) << sh)
+        w2 = w2 | (u64(tlsc_x_u[16 + i]) << sh)
+        let b3: u8 = if i == 7 { (tlsc_x_u[24 + i] & 127) } else { tlsc_x_u[24 + i] }
+        w3 = w3 | (u64(b3) << sh)
+    }
+    tlsc_fe[db]     = w0 & mask51
+    tlsc_fe[db + 1] = ((w0 >> 51) | (w1 << 13)) & mask51
+    tlsc_fe[db + 2] = ((w1 >> 38) | (w2 << 26)) & mask51
+    tlsc_fe[db + 3] = ((w2 >> 25) | (w3 << 39)) & mask51
+    tlsc_fe[db + 4] = (w3 >> 12) & mask51
+    0
+
+fn tlsc_fe_to_out_bytes(src: u32) -> u32 =
+    let _c1: u32 = tlsc_fe_carry(src)
+    let _c2: u32 = tlsc_fe_carry(src)
+    let sb: u32 = src * 5
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    let r0: u64.wrap = tlsc_fe[sb]
+    let r1: u64.wrap = tlsc_fe[sb + 1]
+    let r2: u64.wrap = tlsc_fe[sb + 2]
+    let r3: u64.wrap = tlsc_fe[sb + 3]
+    let r4: u64.wrap = tlsc_fe[sb + 4]
+    let q: u64.wrap = (r0 + 19) >> 51
+    q = (r1 + q) >> 51
+    q = (r2 + q) >> 51
+    q = (r3 + q) >> 51
+    q = (r4 + q) >> 51
+    r0 = r0 + (19 * q)
+    let cc: u64.wrap = r0 >> 51; r0 = r0 & mask51; r1 = r1 + cc
+    cc = r1 >> 51; r1 = r1 & mask51; r2 = r2 + cc
+    cc = r2 >> 51; r2 = r2 & mask51; r3 = r3 + cc
+    cc = r3 >> 51; r3 = r3 & mask51; r4 = r4 + cc
+    r4 = r4 & mask51
+
+    let w0: u64.wrap = r0 | (r1 << 51)
+    let w1: u64.wrap = (r1 >> 13) | (r2 << 38)
+    let w2: u64.wrap = (r2 >> 26) | (r3 << 25)
+    let w3: u64.wrap = (r3 >> 39) | (r4 << 12)
+    for i in 0..8 max 8 {
+        let sh: u64 = u64(i * 8)
+        tlsc_x_out[i]      = u8((w0 >> sh) & 255)
+        tlsc_x_out[8 + i]  = u8((w1 >> sh) & 255)
+        tlsc_x_out[16 + i] = u8((w2 >> sh) & 255)
+        tlsc_x_out[24 + i] = u8((w3 >> sh) & 255)
+    }
+    0
+
+// RFC 7748 X25519 scalar multiplication: tlsc_x_out = X25519(tlsc_x_scalar, tlsc_x_u)
+fn tlsc_x25519_scalarmult() cap(io) -> u32 =
+    tlsc_x_scalar[0]  = tlsc_x_scalar[0] & 248
+    tlsc_x_scalar[31] = (tlsc_x_scalar[31] & 127) | 64
+    let _u: u32 = tlsc_fe_from_u_bytes(0)
+    let _1: u32 = tlsc_fe_one(1)
+    let _2: u32 = tlsc_fe_zero(2)
+    let _3: u32 = tlsc_fe_copy(3, 0)
+    let _4: u32 = tlsc_fe_one(4)
+
+    let swap: u64.wrap = 0
+    let t: u32 = 255
+    loop {
+        if t == 0 { break }
+        t = t - 1
+        let byte_i: u32 = t >> 3
+        let bit_i:  u32 = t & 7
+        let sb: u64 = u64(tlsc_x_scalar[byte_i])
+        let kt: u64.wrap = (sb >> u64(bit_i)) & 1
+        swap = swap ^ kt
+        let _s1: u32 = tlsc_fe_cswap(1, 3, swap)
+        let _s2: u32 = tlsc_fe_cswap(2, 4, swap)
+        swap = kt
+
+        let _a0: u32 = tlsc_fe_add(5, 1, 2)
+        let _a1: u32 = tlsc_fe_sq(6, 5)
+        let _a2: u32 = tlsc_fe_sub(7, 1, 2)
+        let _a3: u32 = tlsc_fe_sq(8, 7)
+        let _a4: u32 = tlsc_fe_sub(9, 6, 8)
+        let _a5: u32 = tlsc_fe_add(10, 3, 4)
+        let _a6: u32 = tlsc_fe_sub(11, 3, 4)
+        let _a7: u32 = tlsc_fe_mul(12, 11, 5)
+        let _a8: u32 = tlsc_fe_mul(13, 10, 7)
+        let _a9: u32 = tlsc_fe_add(3, 12, 13)
+        let _aa: u32 = tlsc_fe_sq(3, 3)
+        let _ab: u32 = tlsc_fe_sub(4, 12, 13)
+        let _ac: u32 = tlsc_fe_sq(4, 4)
+        let _ad: u32 = tlsc_fe_mul(4, 4, 0)
+        let _ae: u32 = tlsc_fe_mul(1, 6, 8)
+        let _af: u32 = tlsc_fe_mul121665(10, 9)
+        let _ag: u32 = tlsc_fe_add(10, 6, 10)
+        let _ah: u32 = tlsc_fe_mul(2, 9, 10)
+    }
+    let _f1: u32 = tlsc_fe_cswap(1, 3, swap)
+    let _f2: u32 = tlsc_fe_cswap(2, 4, swap)
+    let _iv: u32 = tlsc_fe_inv(14, 2)
+    let _rs: u32 = tlsc_fe_mul(1, 1, 14)
+    tlsc_fe_to_out_bytes(1)
+
+// ---------------------------------------------------------------------------
+// 4. Pure-Velvet Hardware AES-NI + Constant-Time `.secret` AES-128-GCM
+// ---------------------------------------------------------------------------
+
+// Constant-time GF(2^8) multiply mod x^8+x^4+x^3+x+1 (FIPS 197 §4.2): 8 masked
+// shift-and-add steps, no secret-dependent branch or memory index.
+fn tlsc_gf8_mul(a: u32.secret, b: u32.secret) with Inline -> u32.secret =
+    let p: u32.wrap.secret = 0
+    let x: u32.wrap.secret = a & 255
+    let y: u32.wrap.secret = b & 255
+    for i in 0..8 max 8 {
+        let m: u32.wrap.secret = 0 - (y & 1)
+        p = p ^ (x & m)
+        let hm: u32.wrap.secret = 0 - ((x >> 7) & 1)
+        x = ((x << 1) & 255) ^ (0x1B & hm)
+        y = y >> 1
+    }
+    p & 255
+
+// Constant-time AES S-box (FIPS 197 §5.1.1): inverse x^254 in GF(2^8) + affine map.
+// Replaces the secret-indexed `TLSC_AES_SBOX[key_byte]` lookup in the key schedule
+// (cache-timing leak of the traffic key on every record). Branch-free and
+// table-free by construction; the `.secret` types document intent, but Wall 2
+// does not track taint through the `for` loop in gf8_mul (checker gap).
+fn tlsc_aes_sbox_ct(v: u32.secret) -> u32.secret =
+    let x:   u32.secret = v & 255
+    let x2:  u32.secret = tlsc_gf8_mul(x, x)
+    let x4:  u32.secret = tlsc_gf8_mul(x2, x2)
+    let x8:  u32.secret = tlsc_gf8_mul(x4, x4)
+    let x16: u32.secret = tlsc_gf8_mul(x8, x8)
+    let x32: u32.secret = tlsc_gf8_mul(x16, x16)
+    let x64: u32.secret = tlsc_gf8_mul(x32, x32)
+    let x128: u32.secret = tlsc_gf8_mul(x64, x64)
+    let t6:  u32.secret = tlsc_gf8_mul(x2, x4)
+    let t14: u32.secret = tlsc_gf8_mul(t6, x8)
+    let t30: u32.secret = tlsc_gf8_mul(t14, x16)
+    let t62: u32.secret = tlsc_gf8_mul(t30, x32)
+    let t126: u32.secret = tlsc_gf8_mul(t62, x64)
+    let inv: u32.secret = tlsc_gf8_mul(t126, x128)
+    let r1: u32.secret = ((inv << 1) | (inv >> 7)) & 255
+    let r2: u32.secret = ((inv << 2) | (inv >> 6)) & 255
+    let r3: u32.secret = ((inv << 3) | (inv >> 5)) & 255
+    let r4: u32.secret = ((inv << 4) | (inv >> 4)) & 255
+    let out: u32.secret = inv ^ r1 ^ r2 ^ r3 ^ r4 ^ 0x63
+    out
+
+fn tlsc_aes128_expand_rk() -> u32 =
+    for r in 1..11 max 10 {
+        let off:  u32 = tlsc_aes_rk_off(r)
+        let prev: u32 = off - 16
+        let last: u32 = off - 4
+        let t0: u8.secret = u8(tlsc_aes_sbox_ct(u32(tlsc_aes_rk[last + 1]))) ^ TLSC_AES_RCON[r - 1]
+        let t1: u8.secret = u8(tlsc_aes_sbox_ct(u32(tlsc_aes_rk[last + 2])))
+        let t2: u8.secret = u8(tlsc_aes_sbox_ct(u32(tlsc_aes_rk[last + 3])))
+        let t3: u8.secret = u8(tlsc_aes_sbox_ct(u32(tlsc_aes_rk[last])))
+        tlsc_aes_rk[off]     = tlsc_aes_rk[prev]     ^ t0
+        tlsc_aes_rk[off + 1] = tlsc_aes_rk[prev + 1] ^ t1
+        tlsc_aes_rk[off + 2] = tlsc_aes_rk[prev + 2] ^ t2
+        tlsc_aes_rk[off + 3] = tlsc_aes_rk[prev + 3] ^ t3
+        for j in 4..16 max 12 {
+            tlsc_aes_rk[off + j] = tlsc_aes_rk[prev + j] ^ tlsc_aes_rk[off + j - 4]
+        }
+    }
+    0
+
+fn tlsc_load_be64_aes(off: u32) -> u64 =
+    let v: u64 = 0
+    for i in 0..8 max 8 {
+        v = (v << 8) | u64(tlsc_aes_blk[off + i])
+    }
+    v
+
+// Branchless GF(2^128) multiply (NIST SP 800-38D §6.3, .secret-safe)
+fn tlsc_ghash_mul_ct() -> u32 =
+    let x_hi: u64.wrap = tlsc_gcm_st[2]
+    let x_lo: u64.wrap = tlsc_gcm_st[3]
+    let v_hi: u64.wrap = tlsc_gcm_st[0]
+    let v_lo: u64.wrap = tlsc_gcm_st[1]
+    let z_hi: u64.wrap = 0
+    let z_lo: u64.wrap = 0
+
+    for i in 0..64 max 64 {
+        let bit:   u64.wrap = (x_hi >> u64(63 - i)) & 1
+        let mask:  u64.wrap = 0 - bit
+        z_hi = z_hi ^ (v_hi & mask)
+        z_lo = z_lo ^ (v_lo & mask)
+        let lsb:   u64.wrap = v_lo & 1
+        let rmask: u64.wrap = 0 - lsb
+        v_lo = (v_lo >> 1) | ((v_hi & 1) << 63)
+        v_hi = (v_hi >> 1) ^ (0xE100000000000000 & rmask)
+    }
+    for i in 0..64 max 64 {
+        let bit:   u64.wrap = (x_lo >> u64(63 - i)) & 1
+        let mask:  u64.wrap = 0 - bit
+        z_hi = z_hi ^ (v_hi & mask)
+        z_lo = z_lo ^ (v_lo & mask)
+        let lsb:   u64.wrap = v_lo & 1
+        let rmask: u64.wrap = 0 - lsb
+        v_lo = (v_lo >> 1) | ((v_hi & 1) << 63)
+        v_hi = (v_hi >> 1) ^ (0xE100000000000000 & rmask)
+    }
+    tlsc_gcm_st[2] = z_hi
+    tlsc_gcm_st[3] = z_lo
+    0
+
+fn tlsc_ghash_update_blk() -> u32 =
+    let bh: u64.wrap = tlsc_load_be64_aes(0)
+    let bl: u64.wrap = tlsc_load_be64_aes(8)
+    tlsc_gcm_st[2] = tlsc_gcm_st[2] ^ bh
+    tlsc_gcm_st[3] = tlsc_gcm_st[3] ^ bl
+    tlsc_ghash_mul_ct()
+
+// RFC 8446 §5.3 per-record nonce: iv[0..12] XOR (0x00000000 || be64(seq))
+fn tlsc_gcm_set_nonce(iv_off: u32, seq: u64) -> u32 =
+    tlsc_gcm_j0.copy_from(0, tlsc_keys, iv_off, 12)
+    for i in 0..8 max 8 {
+        let sh: u64 = u64((7 - i) * 8)
+        let sb: u8 = u8((seq >> sh) & 255)
+        tlsc_gcm_j0[4 + i] = tlsc_gcm_j0[4 + i] ^ sb
+    }
+    0
+
+fn tlsc_gcm_init_state() -> u32 =
+    let _e: u32 = tlsc_aes128_expand_rk()
+    tlsc_aes_blk.fill(0, 16, 0)
+    let _h: u64 = aes128_enc_block(tlsc_aes_rk, 0, tlsc_aes_blk, 0)
+    tlsc_gcm_st[0] = tlsc_load_be64_aes(0)
+    tlsc_gcm_st[1] = tlsc_load_be64_aes(8)
+    tlsc_gcm_st[2] = 0
+    tlsc_gcm_st[3] = 0
+    tlsc_gcm_j0[12] = 0; tlsc_gcm_j0[13] = 0; tlsc_gcm_j0[14] = 0; tlsc_gcm_j0[15] = 1
+    0
+
+fn tlsc_gcm_feed_aad(aad_len: u32) cap(io) -> u32 =
+    let pos: u32 = 0
+    loop {
+        if pos >= aad_len { break }
+        tlsc_aes_blk.fill(0, 16, 0)
+        let take: u32 = if aad_len - pos >= 16 { 16 } else { aad_len - pos }
+        tlsc_aes_blk.copy_from(0, tlsc_gcm_aad, pos, take)
+        let _u: u32 = tlsc_ghash_update_blk()
+        pos = pos + 16
+    }
+    0
+
+fn tlsc_gcm_finish_tag(aad_len: u32, ct_len: u32) -> u32 =
+    let abits: u64 = u64(aad_len) << 3
+    let cbits: u64 = u64(ct_len) << 3
+    tlsc_gcm_st[2] = tlsc_gcm_st[2] ^ abits
+    tlsc_gcm_st[3] = tlsc_gcm_st[3] ^ cbits
+    let _m: u32 = tlsc_ghash_mul_ct()
+    tlsc_aes_blk.copy_from(0, tlsc_gcm_j0, 0, 16)
+    let _e: u64 = aes128_enc_block(tlsc_aes_rk, 0, tlsc_aes_blk, 0)
+    let th: u64.wrap = tlsc_gcm_st[2] ^ tlsc_load_be64_aes(0)
+    let tl: u64.wrap = tlsc_gcm_st[3] ^ tlsc_load_be64_aes(8)
+    for i in 0..8 max 8 {
+        let sh: u64 = u64((7 - i) * 8)
+        tlsc_gcm_tag[i]     = u8((th >> sh) & 255)
+        tlsc_gcm_tag[8 + i] = u8((tl >> sh) & 255)
+    }
+    0
+
+// AES-128-GCM Encrypt (mode=0) or Decrypt (mode=1) in-place on tlsc_plain[0..data_len]
+fn tlsc_aes128_gcm_crypt(mode: u32, aad_len: u32, data_len: u32) cap(io) -> u32 =
+    let _i: u32 = tlsc_gcm_init_state()
+    let _a: u32 = tlsc_gcm_feed_aad(aad_len)
+    let ctr: u32 = 2
+    let pos: u32 = 0
+    loop {
+        if pos >= data_len { break }
+        let take: u32 = if data_len - pos >= 16 { 16 } else { data_len - pos }
+        if mode == 1 {
+            tlsc_aes_blk.fill(0, 16, 0)
+            tlsc_aes_blk.copy_from(0, tlsc_plain, pos, take)
+            let _g1: u32 = tlsc_ghash_update_blk()
+        }
+        tlsc_aes_blk.copy_from(0, tlsc_gcm_j0, 0, 12)
+        tlsc_aes_blk[12] = u8((ctr >> 24) & 255)
+        tlsc_aes_blk[13] = u8((ctr >> 16) & 255)
+        tlsc_aes_blk[14] = u8((ctr >> 8) & 255)
+        tlsc_aes_blk[15] = u8(ctr & 255)
+        let _ec: u64 = aes128_enc_block(tlsc_aes_rk, 0, tlsc_aes_blk, 0)
+        let k: u32 = 0
+        loop {
+            if k >= take { break }
+            tlsc_plain[pos + k] = tlsc_plain[pos + k] ^ tlsc_aes_blk[k]
+            k = k + 1
+        }
+        if mode == 0 {
+            tlsc_aes_blk.fill(0, 16, 0)
+            tlsc_aes_blk.copy_from(0, tlsc_plain, pos, take)
+            let _g0: u32 = tlsc_ghash_update_blk()
+        }
+        ctr = ctr + 1
+        pos = pos + 16
+    }
+    tlsc_gcm_finish_tag(aad_len, data_len)
+
+// ---------------------------------------------------------------------------
+// 5. Initialization & Crypto Self-Test Suite
+// ---------------------------------------------------------------------------
+
+fn tls13_client_init() cap(io) -> u32 =
+    if tlsc_meta[8] == 0 {
+        let _kt: u32 = tlsc_sha256_init_tables()
+        let _s0: u32 = tlsc_sha256_run(0)
+        tlsc_pub.copy_from(160, tlsc_sha_out, 0, 32)
+        tlsc_meta[8] = 1
+    }
+    1
+
+fn tls13_client_selftest() cap(io) -> u32 =
+    let _in: u32 = tls13_client_init()
+    let ok: u32 = 1
+
+    // 1. One-shot & Streaming SHA-256("abc") and SHA-256("")
+    tlsc_sha_in.copy_from(0, TLSC_TV_ABC, 0, 3)
+    let _s1: u32 = tlsc_sha256_run(3)
+    for i in 0..32 max 32 {
+        if tlsc_sha_out[i] != TLSC_TV_SHA_ABC[i] { ok = 0 }
+    }
+    let _t0: u32 = tlsc_tr_init()
+    let _td0: u32 = tlsc_tr_digest()
+    for i in 0..32 max 32 {
+        if tlsc_sha_out[i] != tlsc_pub[160 + i] { ok = 0 }
+    }
+    let _tb0: u32 = tlsc_tr_push_byte(97)
+    let _tb1: u32 = tlsc_tr_push_byte(98)
+    let _tb2: u32 = tlsc_tr_push_byte(99)
+    let _td1: u32 = tlsc_tr_digest()
+    for i in 0..32 max 32 {
+        if tlsc_sha_out[i] != TLSC_TV_SHA_ABC[i] { ok = 0 }
+    }
+
+    // 2. RFC 8448 HKDF early_secret -> derived
+    let _k1: u32 = tlsc_hkdf_extract(999, 999, 0)
+    let _k2: u32 = tlsc_hkdf_expand_label(0, 0, 2, 32, 32)
+    for i in 0..32 max 32 {
+        if tlsc_keys[32 + i] != TLSC_TV_HKDF_DERIVED[i] { ok = 0 }
+    }
+
+    // 3. RFC 7748 X25519 scalar multiplication vector
+    tlsc_x_scalar.copy_from(0, TLSC_TV_X_K, 0, 32)
+    tlsc_x_u.copy_from(0, TLSC_TV_X_U, 0, 32)
+    let _x1: u32 = tlsc_x25519_scalarmult()
+    for i in 0..32 max 32 {
+        if tlsc_x_out[i] != TLSC_TV_X_EXP[i] { ok = 0 }
+    }
+
+    // 4a. Constant-time S-box == FIPS 197 S-box table for all 256 inputs
+    let sbox_diff: u32.wrap.secret = 0
+    for sx in 0..256 max 256 {
+        sbox_diff = sbox_diff | (tlsc_aes_sbox_ct(sx) ^ u32(TLSC_AES_SBOX[sx]))
+    }
+    if declassify_ct((sbox_diff | (0 - sbox_diff)) >> 31) != 0 { ok = 0 }
+
+    // 4. NIST SP 800-38D AES-128-GCM TC3 (encrypt + decrypt roundtrip) & TC4 (20B AAD)
+    tlsc_aes_rk.copy_from(0, TLSC_TV_GCM_K, 0, 16)
+    tlsc_gcm_j0.copy_from(0, TLSC_TV_GCM_IV, 0, 12)
+    tlsc_plain.copy_from(0, TLSC_TV_GCM_PT3, 0, 64)
+    let _g3: u32 = tlsc_aes128_gcm_crypt(0, 0, 64)
+    for i in 0..64 max 64 {
+        if tlsc_plain[i] != TLSC_TV_GCM_CT3[i] { ok = 0 }
+    }
+    for i in 0..16 max 16 {
+        if tlsc_gcm_tag[i] != TLSC_TV_GCM_TAG3[i] { ok = 0 }
+    }
+    let _g3d: u32 = tlsc_aes128_gcm_crypt(1, 0, 64)
+    for i in 0..64 max 64 {
+        if tlsc_plain[i] != TLSC_TV_GCM_PT3[i] { ok = 0 }
+    }
+    tlsc_aes_rk.copy_from(0, TLSC_TV_GCM_K, 0, 16)
+    tlsc_gcm_j0.copy_from(0, TLSC_TV_GCM_IV, 0, 12)
+    tlsc_gcm_aad.copy_from(0, TLSC_TV_GCM_AAD4, 0, 20)
+    tlsc_plain.copy_from(0, TLSC_TV_GCM_PT3, 0, 60)
+    let _g4: u32 = tlsc_aes128_gcm_crypt(0, 20, 60)
+    for i in 0..60 max 60 {
+        if tlsc_plain[i] != TLSC_TV_GCM_CT3[i] { ok = 0 }
+    }
+    for i in 0..16 max 16 {
+        if tlsc_gcm_tag[i] != TLSC_TV_GCM_TAG4[i] { ok = 0 }
+    }
+    ok
+
+// ---------------------------------------------------------------------------
+// 6. Socket Exact I/O & Big-Endian Helpers
+// ---------------------------------------------------------------------------
+
+// Read exact `need` bytes into tlsc_rec_rx[off..off+need].
+// Returns: 1 = ok, 0 = clean EOF before any byte read, -1 = partial EOF / error.
+fn tlsc_read_exact_rx(fd: i64, off: u32, need: u32) cap(io) -> i64 =
+    let got: u32 = 0
+    let res: i64 = 1
+    loop {
+        if got >= need { break }
+        let n: i64 = sys_read_buf(fd, tlsc_rec_rx, off + got, need - got)
+        if n > 0 {
+            got = got + u32(n)
+        } else if n == -4 {
+            // EINTR: retry
+        } else if n == 0 and got == 0 {
+            res = 0
+            break
+        } else {
+            res = -1
+            break
+        }
+    }
+    res
+
+// Write all `len` bytes from tlsc_rec_tx[off..off+len]. Returns 1 if ok, 0 on error.
+fn tlsc_write_all_tx(fd: i64, off: u32, len: u32) cap(io) -> u32 =
+    let sent: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if sent >= len { break }
+        let n: i64 = sys_write_buf(fd, tlsc_rec_tx, off + sent, len - sent)
+        if n > 0 {
+            sent = sent + u32(n)
+        } else if n == -4 {
+            // EINTR: retry
+        } else {
+            ok = 0
+            break
+        }
+    }
+    ok
+
+fn tlsc_read_be16_rx(p: u32 in 0..=16894) -> u32 =
+    (u32(tlsc_rec_rx[p]) << 8) | u32(tlsc_rec_rx[p + 1])
+
+fn tlsc_read_be24_rx(p: u32 in 0..=16893) -> u32 =
+    (u32(tlsc_rec_rx[p]) << 16) | (u32(tlsc_rec_rx[p + 1]) << 8) | u32(tlsc_rec_rx[p + 2])
+
+// ---------------------------------------------------------------------------
+// 7. RFC 8446 TLS 1.3 Client Handshake (TLS_AES_128_GCM_SHA256 + X25519)
+// ---------------------------------------------------------------------------
+
+// Perform full RFC 8446 TLS 1.3 client handshake on connected TCP socket `fd`.
+// SNI hostname must be placed in `tlsc_sni[0..sni_len]` (sni_len == 0 omits SNI).
+// Returns 0 on success, negative error code on failure.
+fn tls13_client_handshake(fd: i64, sni_len_in: u32) cap(io) -> i64 =
+    let _in: u32 = tls13_client_init()
+    tlsc_meta[4] = 0
+    tlsc_meta[5] = 0
+    tlsc_meta[6] = 0
+    tlsc_meta[7] = 0
+    tlsc_meta[9] = 0
+    tlsc_meta[10] = 0
+    tlsc_meta[11] = 0
+
+    let sni_len: u32 = tlsc_clamp_sni_len(sni_len_in)
+    let err: i64 = 0
+
+    // 1. Generate ephemeral randoms: client_random (32B), session_id (32B), X25519 privkey (32B)
+    if sys_getrandom(tlsc_pub, 0, 64) != 64 {
+        err = -10
+    } else if sys_getrandom(tlsc_x_priv, 0, 32) != 32 {
+        err = -10
+    } else {
+        // Compute client ephemeral X25519 public key -> tlsc_pub[64..96]
+        tlsc_x_scalar.copy_from(0, tlsc_x_priv, 0, 32)
+        tlsc_x_u.fill(0, 32, 0)
+        tlsc_x_u[0] = 9
+        let _xp: u32 = tlsc_x25519_scalarmult()
+        tlsc_pub.copy_from(64, tlsc_x_out, 0, 32)
+    }
+
+    // 2. Build & send RFC 8446 ClientHello (record header + handshake message)
+    if err == 0 {
+        let _ti: u32 = tlsc_tr_init()
+        let sni_ext_tot: u32 = if sni_len > 0 { 4 + tlsc_sni_ext_len(sni_len) } else { 0 }
+        // Extensions: [SNI] + fixed(54B) + key_share(42B)
+        let exts_len: u32 = sni_ext_tot + 54 + 42
+        // Body: ver(2) + rand(32) + sid(1+32) + cs(2+2) + comp(1+1) + exts(2+exts_len)
+        let ch_body_len: u32 = 2 + 32 + 33 + 4 + 2 + 2 + exts_len
+        let ch_hs_len: u32 = 4 + ch_body_len
+
+        // Outer record header (TLS 1.0 legacy record version 0x0301 for ClientHello)
+        tlsc_rec_tx[0] = 0x16
+        tlsc_rec_tx[1] = 0x03
+        tlsc_rec_tx[2] = 0x01
+        tlsc_rec_tx[3] = u8((ch_hs_len >> 8) & 255)
+        tlsc_rec_tx[4] = u8(ch_hs_len & 255)
+        let p: u32 = 5
+
+        // Handshake header: ClientHello (0x01)
+        tlsc_rec_tx[p]     = 0x01
+        tlsc_rec_tx[p + 1] = u8((ch_body_len >> 16) & 255)
+        tlsc_rec_tx[p + 2] = u8((ch_body_len >> 8) & 255)
+        tlsc_rec_tx[p + 3] = u8(ch_body_len & 255)
+        p = p + 4
+
+        // legacy_version = 0x0303 (TLS 1.2)
+        tlsc_rec_tx[p] = 0x03; tlsc_rec_tx[p + 1] = 0x03; p = p + 2
+        // random (32B)
+        tlsc_rec_tx.copy_from(p, tlsc_pub, 0, 32); p = p + 32
+        // legacy_session_id (32B)
+        tlsc_rec_tx[p] = 32; p = p + 1
+        tlsc_rec_tx.copy_from(p, tlsc_pub, 32, 32); p = p + 32
+        // cipher_suites: TLS_AES_128_GCM_SHA256 (0x1301)
+        tlsc_rec_tx[p] = 0x00; tlsc_rec_tx[p + 1] = 0x02
+        tlsc_rec_tx[p + 2] = 0x13; tlsc_rec_tx[p + 3] = 0x01
+        p = p + 4
+        // legacy_compression_methods: [0x00]
+        tlsc_rec_tx[p] = 0x01; tlsc_rec_tx[p + 1] = 0x00; p = p + 2
+        // extensions length
+        tlsc_rec_tx[p] = u8((exts_len >> 8) & 255)
+        tlsc_rec_tx[p + 1] = u8(exts_len & 255)
+        p = p + 2
+
+        // Extension: server_name (SNI 0x0000)
+        if sni_len > 0 {
+            let sni_el: u32 = tlsc_sni_ext_len(sni_len)
+            let sni_ll: u32 = sni_len + 3
+            tlsc_rec_tx[p]     = 0x00; tlsc_rec_tx[p + 1] = 0x00
+            tlsc_rec_tx[p + 2] = u8((sni_el >> 8) & 255)
+            tlsc_rec_tx[p + 3] = u8(sni_el & 255)
+            tlsc_rec_tx[p + 4] = u8((sni_ll >> 8) & 255)
+            tlsc_rec_tx[p + 5] = u8(sni_ll & 255)
+            tlsc_rec_tx[p + 6] = 0x00
+            tlsc_rec_tx[p + 7] = u8((sni_len >> 8) & 255)
+            tlsc_rec_tx[p + 8] = u8(sni_len & 255)
+            p = p + 9
+            tlsc_rec_tx.copy_from(p, tlsc_sni, 0, sni_len)
+            p = p + sni_len
+        }
+
+        // Extensions: supported_groups, signature_algorithms, supported_versions, psk_modes, alpn
+        tlsc_rec_tx.copy_from(p, TLSC_CH_FIXED_EXTS, 0, 54)
+        p = p + 54
+
+        // Extension: key_share (0x0033, x25519 = 0x001d, 32B pubkey)
+        tlsc_rec_tx[p]     = 0x00; tlsc_rec_tx[p + 1] = 0x33
+        tlsc_rec_tx[p + 2] = 0x00; tlsc_rec_tx[p + 3] = 0x26
+        tlsc_rec_tx[p + 4] = 0x00; tlsc_rec_tx[p + 5] = 0x24
+        tlsc_rec_tx[p + 6] = 0x00; tlsc_rec_tx[p + 7] = 0x1d
+        tlsc_rec_tx[p + 8] = 0x00; tlsc_rec_tx[p + 9] = 0x20
+        p = p + 10
+        tlsc_rec_tx.copy_from(p, tlsc_pub, 64, 32)
+        p = p + 32
+
+        // Hash ClientHello handshake message into streaming transcript
+        let _tc: u32 = tlsc_tr_update(0, 5, ch_hs_len)
+
+        if tlsc_write_all_tx(fd, 0, p) == 0 {
+            err = -11
+        }
+    }
+
+    // 3. Read & Parse ServerHello (skip optional CCS 0x14)
+    if err == 0 {
+        let got_sh: u32 = 0
+        let tries: u32 = 0
+        loop {
+            if got_sh == 1 or err != 0 or tries >= 4 { break }
+            tries = tries + 1
+            if tlsc_read_exact_rx(fd, 0, 5) != 1 {
+                err = -12
+            } else {
+                let rtype: u8 = tlsc_rec_rx[0]
+                let rlen: u32 = tlsc_read_be16_rx(3)
+                if rlen > 16640 {
+                    err = -13
+                } else if rlen > 0 and tlsc_read_exact_rx(fd, 5, rlen) != 1 {
+                    err = -12
+                } else if rtype == 0x14 {
+                    // ChangeCipherSpec: ignore
+                } else if rtype == 0x15 {
+                    if rlen >= 2 { tlsc_meta[10] = u64(tlsc_rec_rx[6]) }
+                    err = -14
+                } else if rtype != 0x16 {
+                    err = -15
+                } else if rlen < 42 or tlsc_rec_rx[5] != 0x02 {
+                    err = -16
+                } else {
+                    let sh_blen: u32 = tlsc_read_be24_rx(6)
+                    if 4 + sh_blen > rlen {
+                        err = -16
+                    } else {
+                        // Hash ServerHello handshake message into streaming transcript
+                        let _ts: u32 = tlsc_tr_update(1, 5, 4 + sh_blen)
+
+                        let sp: u32 = 9
+                        let sh_end: u32 = 9 + sh_blen
+                        if sp + 35 > sh_end {
+                            err = -17
+                        } else {
+                            // Check ServerHello.random is NOT HelloRetryRequest sentinel
+                            let is_hrr: u32 = 1
+                            for i in 0..32 max 32 {
+                                if tlsc_rec_rx[sp + 2 + i] != TLSC_HRR_MAGIC[i] { is_hrr = 0 }
+                            }
+                            if is_hrr == 1 {
+                                err = -18
+                            } else {
+                                sp = sp + 34
+                                let sid_l: u32 = u32(tlsc_rec_rx[sp])
+                                sp = sp + 1
+                                if sid_l > 32 or sp + sid_l + 5 > sh_end {
+                                    err = -17
+                                } else {
+                                    sp = sp + sid_l
+                                    // Cipher suite MUST be TLS_AES_128_GCM_SHA256 (0x1301) & compression == 0
+                                    if tlsc_rec_rx[sp] != 0x13 or tlsc_rec_rx[sp + 1] != 0x01 or tlsc_rec_rx[sp + 2] != 0x00 {
+                                        err = -19
+                                    } else {
+                                        sp = sp + 3
+                                        let ex_len: u32 = tlsc_read_be16_rx(sp)
+                                        sp = sp + 2
+                                        let ex_end: u32 = if sp + ex_len <= sh_end { sp + ex_len } else { sh_end }
+                                        let has_v13: u32 = 0
+                                        let has_ks: u32 = 0
+                                        loop {
+                                            if sp + 4 > ex_end { break }
+                                            let et: u32 = tlsc_read_be16_rx(sp)
+                                            let el: u32 = tlsc_read_be16_rx(sp + 2)
+                                            sp = sp + 4
+                                            if sp + el > ex_end { break }
+                                            if et == 0x002b and el == 2 {
+                                                if tlsc_rec_rx[sp] == 0x03 and tlsc_rec_rx[sp + 1] == 0x04 {
+                                                    has_v13 = 1
+                                                }
+                                            } else if et == 0x0033 and el == 36 {
+                                                let grp: u32 = tlsc_read_be16_rx(sp)
+                                                let kl:  u32 = tlsc_read_be16_rx(sp + 2)
+                                                if grp == 0x001d and kl == 32 {
+                                                    tlsc_pub.copy_from(96, tlsc_rec_rx, sp + 4, 32)
+                                                    has_ks = 1
+                                                }
+                                            }
+                                            sp = sp + el
+                                        }
+                                        if has_v13 != 1 or has_ks != 1 {
+                                            err = -20
+                                        } else {
+                                            got_sh = 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if err == 0 and got_sh == 0 { err = -16 }
+    }
+
+    // 4. Compute .secret X25519 shared secret & derive Handshake Traffic Keys
+    if err == 0 {
+        tlsc_x_scalar.copy_from(0, tlsc_x_priv, 0, 32)
+        tlsc_x_u.copy_from(0, tlsc_pub, 96, 32)
+        let _xs: u32 = tlsc_x25519_scalarmult()
+        if tlsc_ct_xout_nonzero() != 1 {
+            err = -21
+        } else {
+            tlsc_keys.copy_from(64, tlsc_x_out, 0, 32)
+
+            // RFC 8446 §7.1 Key Schedule: early -> derived -> handshake -> c_hs/s_hs keys & fin keys
+            let _k0: u32 = tlsc_hkdf_extract(999, 999, 0)
+            let _k1: u32 = tlsc_hkdf_expand_label(0, 0, 2, 32, 32)
+            let _k2: u32 = tlsc_hkdf_extract(32, 64, 96)
+            let _th0: u32 = tlsc_tr_digest()
+            tlsc_keys.copy_from(480, tlsc_sha_out, 0, 32)
+
+            let _k3: u32 = tlsc_hkdf_expand_label(96, 1, 3, 32, 128)  // c_hs_traffic
+            let _k4: u32 = tlsc_hkdf_expand_label(96, 2, 3, 32, 160)  // s_hs_traffic
+            let _k5: u32 = tlsc_hkdf_expand_label(160, 5, 0, 16, 192) // s_hs_key
+            let _k6: u32 = tlsc_hkdf_expand_label(160, 6, 0, 12, 208) // s_hs_iv
+            let _k7: u32 = tlsc_hkdf_expand_label(128, 5, 0, 16, 224) // c_hs_key
+            let _k8: u32 = tlsc_hkdf_expand_label(128, 6, 0, 12, 240) // c_hs_iv
+            let _k9: u32 = tlsc_hkdf_expand_label(160, 7, 0, 32, 256) // s_fin_key
+            let _ka: u32 = tlsc_hkdf_expand_label(128, 7, 0, 32, 288) // c_fin_key
+        }
+    }
+
+    // 5. Read & Decrypt Server Encrypted Handshake Flight (EE, Cert, CV, Finished)
+    if err == 0 {
+        let s_hs_seq: u64 = 0
+        let seen_ee: u32 = 0
+        let seen_cert: u32 = 0
+        let seen_cv: u32 = 0
+        let sfin_ok: u32 = 0
+        let hm_hdr_got: u32 = 0
+        let hm_type: u8 = 0
+        let hm_body_rem: u32 = 0
+        let hm_fin_got: u32 = 0
+        let recs: u32 = 0
+
+        loop {
+            if sfin_ok == 1 or err != 0 or recs >= 64 { break }
+            recs = recs + 1
+            if tlsc_read_exact_rx(fd, 0, 5) != 1 {
+                err = -22
+            } else {
+                let rt: u8 = tlsc_rec_rx[0]
+                let rl: u32 = tlsc_read_be16_rx(3)
+                if rl > 16640 {
+                    err = -23
+                } else if rl > 0 and tlsc_read_exact_rx(fd, 5, rl) != 1 {
+                    err = -22
+                } else if rt == 0x14 {
+                    // ChangeCipherSpec: ignore per RFC 8446 §5
+                } else if rt == 0x15 {
+                    if rl >= 2 { tlsc_meta[10] = u64(tlsc_rec_rx[6]) }
+                    err = -24
+                } else if rt != 0x17 {
+                    err = -25
+                } else if tlsc_cipher_rec_ok(rl) != 1 or tlsc_seq_can_send(s_hs_seq) != 1 {
+                    err = -25
+                } else {
+                    let cl: u32 = rl - 16
+                    tlsc_gcm_aad.copy_from(0, tlsc_rec_rx, 0, 5)
+                    tlsc_plain.copy_from(0, tlsc_rec_rx, 5, cl)
+                    tlsc_aes_rk.copy_from(0, tlsc_keys, 192, 16)
+                    let _nn: u32 = tlsc_gcm_set_nonce(208, s_hs_seq)
+                    s_hs_seq = s_hs_seq + 1
+                    let _de: u32 = tlsc_aes128_gcm_crypt(1, 5, cl)
+
+                    if tlsc_ct_eq_gcm_tag(5 + cl) != 1 {
+                        err = -26
+                    } else {
+                        // Strip trailing zero padding bytes to locate inner content type
+                        let il: u32 = cl
+                        loop {
+                            if il == 0 { break }
+                            if tlsc_plain[il - 1] != 0 { break }
+                            il = il - 1
+                        }
+                        if il == 0 {
+                            err = -27
+                        } else {
+                            let inner_ct: u8 = tlsc_plain[il - 1]
+                            let plen: u32 = il - 1
+                            if inner_ct == 0x15 {
+                                if plen >= 2 { tlsc_meta[10] = u64(tlsc_plain[1]) }
+                                err = -24
+                            } else if inner_ct != 0x16 {
+                                err = -27
+                            } else {
+                                // Streaming handshake message parser (handles coalesced & fragmented messages!)
+                                let pos: u32 = 0
+                                loop {
+                                    if pos >= plen or sfin_ok == 1 or err != 0 { break }
+                                    if hm_hdr_got < 4 {
+                                        let hb: u8 = tlsc_plain[pos]
+                                        tlsc_pub[192 + hm_hdr_got] = hb
+                                        hm_hdr_got = hm_hdr_got + 1
+                                        pos = pos + 1
+                                        if hm_hdr_got == 4 {
+                                            hm_type = tlsc_pub[192]
+                                            hm_body_rem = (u32(tlsc_pub[193]) << 16) | (u32(tlsc_pub[194]) << 8) | u32(tlsc_pub[195])
+                                            if hm_type == 0x14 {
+                                                if hm_body_rem != 32 {
+                                                    err = -28
+                                                } else {
+                                                    // Snapshot Hash(CH..CV) BEFORE hashing Server Finished!
+                                                    let _tb: u32 = tlsc_tr_digest()
+                                                    tlsc_keys.copy_from(480, tlsc_sha_out, 0, 32)
+                                                    hm_fin_got = 0
+                                                }
+                                            }
+                                            if err == 0 {
+                                                for hbi in 0..4 max 4 {
+                                                    let _ph: u32 = tlsc_tr_push_byte(tlsc_pub[192 + hbi])
+                                                }
+                                                if hm_body_rem == 0 {
+                                                    if hm_type == 0x08 { seen_ee = 1 }
+                                                    hm_hdr_got = 0
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let avail: u32 = plen - pos
+                                        let take: u32 = if avail < hm_body_rem { avail } else { hm_body_rem }
+                                        let _tu: u32 = tlsc_tr_update(2, pos, take)
+                                        if hm_type == 0x14 {
+                                            tlsc_pub.copy_from(128 + hm_fin_got, tlsc_plain, pos, take)
+                                            hm_fin_got = hm_fin_got + take
+                                        }
+                                        pos = pos + take
+                                        hm_body_rem = hm_body_rem - take
+                                        if hm_body_rem == 0 {
+                                            if hm_type == 0x08 {
+                                                seen_ee = 1
+                                            } else if hm_type == 0x0b {
+                                                seen_cert = 1
+                                            } else if hm_type == 0x0f {
+                                                seen_cv = 1
+                                            } else if hm_type == 0x14 {
+                                                // Constant-time Server Finished HMAC-SHA256 verification!
+                                                tlsc_hmac_k.copy_from(0, tlsc_keys, 256, 32)
+                                                tlsc_hmac_m.copy_from(0, tlsc_keys, 480, 32)
+                                                let _sf: u32 = tlsc_hmac_sha256(32, 32)
+                                                if tlsc_ct_eq_sha_pub(128) != 1 {
+                                                    err = -29
+                                                } else {
+                                                    // Snapshot Hash(CH..SFin) into tlsc_keys[480..512]
+                                                    let _ta: u32 = tlsc_tr_digest()
+                                                    tlsc_keys.copy_from(480, tlsc_sha_out, 0, 32)
+                                                    sfin_ok = 1
+                                                }
+                                            }
+                                            hm_hdr_got = 0
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if err == 0 and (sfin_ok != 1 or seen_ee != 1 or seen_cert != 1 or seen_cv != 1) {
+            err = -28
+        }
+    }
+
+    // 6. Derive Application Traffic Keys & Send CCS + Encrypted Client Finished
+    if err == 0 {
+        // Master Secret & Application Traffic Keys (RFC 8446 §7.1)
+        let _a0: u32 = tlsc_hkdf_expand_label(96, 0, 2, 32, 320)
+        let _a1: u32 = tlsc_hkdf_extract(320, 999, 320)
+        let _a2: u32 = tlsc_hkdf_expand_label(320, 3, 3, 32, 352) // c_ap_traffic
+        let _a3: u32 = tlsc_hkdf_expand_label(320, 4, 3, 32, 384) // s_ap_traffic
+        let _a4: u32 = tlsc_hkdf_expand_label(352, 5, 0, 16, 416) // c_ap_key
+        let _a5: u32 = tlsc_hkdf_expand_label(352, 6, 0, 12, 432) // c_ap_iv
+        let _a6: u32 = tlsc_hkdf_expand_label(384, 5, 0, 16, 448) // s_ap_key
+        let _a7: u32 = tlsc_hkdf_expand_label(384, 6, 0, 12, 464) // s_ap_iv
+
+        // Compute Client Finished verify_data = HMAC-SHA256(c_fin_key, Hash(CH..SFin))
+        tlsc_hmac_k.copy_from(0, tlsc_keys, 288, 32)
+        tlsc_hmac_m.copy_from(0, tlsc_keys, 480, 32)
+        let _cf: u32 = tlsc_hmac_sha256(32, 32)
+
+        // Plaintext = Finished(36B) || inner_ct(0x16) = 37 bytes
+        tlsc_plain[0] = 0x14; tlsc_plain[1] = 0; tlsc_plain[2] = 0; tlsc_plain[3] = 32
+        tlsc_plain.copy_from(4, tlsc_sha_out, 0, 32)
+        tlsc_plain[36] = 0x16
+
+        // Encrypt Client Finished with (c_hs_key, c_hs_iv, seq=0)
+        tlsc_gcm_aad[0] = 0x17; tlsc_gcm_aad[1] = 0x03; tlsc_gcm_aad[2] = 0x03
+        tlsc_gcm_aad[3] = 0x00; tlsc_gcm_aad[4] = 53
+        tlsc_aes_rk.copy_from(0, tlsc_keys, 224, 16)
+        let _cn: u32 = tlsc_gcm_set_nonce(240, 0)
+        let _ce: u32 = tlsc_aes128_gcm_crypt(0, 5, 37)
+
+        // Wire flight: CCS (6B) || TLSCiphertext (5 + 37 + 16 = 58B) = 64B
+        tlsc_rec_tx.copy_from(0, TLSC_CCS_REC, 0, 6)
+        tlsc_rec_tx.copy_from(6, tlsc_gcm_aad, 0, 5)
+        tlsc_rec_tx.copy_from(11, tlsc_plain, 0, 37)
+        tlsc_rec_tx.copy_from(48, tlsc_gcm_tag, 0, 16)
+        if tlsc_write_all_tx(fd, 0, 64) == 0 {
+            err = -30
+        } else {
+            // Reset application record sequence numbers to 0
+            tlsc_meta[4] = 0
+            tlsc_meta[5] = 0
+            tlsc_meta[6] = 0
+            tlsc_meta[7] = 0
+            tlsc_meta[9] = 1
+        }
+    }
+
+    if err != 0 { tlsc_meta[11] = u64(0 - err) }
+    err
+
+// ---------------------------------------------------------------------------
+// 8. TLS 1.3 Encrypted Application Data TX / RX & Close-Notify
+// ---------------------------------------------------------------------------
+
+// Encrypt & send `tlsc_app_tx[0..len]` as TLS 1.3 Application Data record(s) (<= 16383B each).
+// Returns total plaintext bytes sent (>= 0) or negative error code.
+fn tls13_client_send_app(fd: i64, len: u32) cap(io) -> i64 =
+    if tlsc_meta[9] != 1 {
+        -40
+    } else {
+        let pos: u32 = 0
+        let err: i64 = 0
+        loop {
+            if pos >= len or err != 0 { break }
+            let seq: u64 = tlsc_meta[4]
+            if tlsc_seq_can_send(seq) != 1 {
+                err = -41
+            } else {
+                let rem: u32 = len - pos
+                let chunk: u32 = if rem > 16383 { 16383 } else { rem }
+                let inner_len: u32 = chunk + 1
+                let ct_len: u32 = inner_len + 16
+                let wire_len: u32 = tlsc_rec_wire_len(inner_len)
+
+                tlsc_plain.copy_from(0, tlsc_app_tx, pos, chunk)
+                tlsc_plain[chunk] = 0x17
+                tlsc_gcm_aad[0] = 0x17; tlsc_gcm_aad[1] = 0x03; tlsc_gcm_aad[2] = 0x03
+                tlsc_gcm_aad[3] = u8((ct_len >> 8) & 255)
+                tlsc_gcm_aad[4] = u8(ct_len & 255)
+
+                tlsc_aes_rk.copy_from(0, tlsc_keys, 416, 16)
+                let _nn: u32 = tlsc_gcm_set_nonce(432, seq)
+                tlsc_meta[4] = seq + 1
+                let _en: u32 = tlsc_aes128_gcm_crypt(0, 5, inner_len)
+
+                tlsc_rec_tx.copy_from(0, tlsc_gcm_aad, 0, 5)
+                tlsc_rec_tx.copy_from(5, tlsc_plain, 0, inner_len)
+                tlsc_rec_tx.copy_from(5 + inner_len, tlsc_gcm_tag, 0, 16)
+                if tlsc_write_all_tx(fd, 0, wire_len) == 0 {
+                    err = -42
+                } else {
+                    pos = pos + chunk
+                }
+            }
+        }
+        if err != 0 { err } else { i64(pos) }
+    }
+
+// Receive & decrypt up to `max_len` bytes of TLS 1.3 Application Data into `tlsc_app_rx[0..n]`.
+// Gracefully skips post-handshake `NewSessionTicket` (0x16) and `ChangeCipherSpec` (0x14).
+// Returns: >0 bytes decrypted, 0 on clean EOF / close_notify, <0 on error.
+fn tls13_client_recv_app(fd: i64, max_len_in: u32) cap(io) -> i64 =
+    let max_len: u32 = if max_len_in > 16896 { 16896 } else { max_len_in }
+    if tlsc_meta[9] != 1 {
+        -50
+    } else if max_len == 0 {
+        0
+    } else {
+        // First drain any stashed decrypted bytes from a prior larger record
+        let spos: u32 = u32(tlsc_meta[6])
+        let slen: u32 = u32(tlsc_meta[7])
+        if spos < slen {
+            let avail: u32 = slen - spos
+            let take: u32 = if avail < max_len { avail } else { max_len }
+            tlsc_app_rx.copy_from(0, tlsc_rx_stash, spos, take)
+            spos = spos + take
+            if spos >= slen {
+                tlsc_meta[6] = 0; tlsc_meta[7] = 0
+            } else {
+                tlsc_meta[6] = u64(spos)
+            }
+            i64(take)
+        } else {
+            let out_n: i64 = -59
+            let done: u32 = 0
+            let skips: u32 = 0
+            loop {
+                if done == 1 or skips >= 64 { break }
+                let hr: i64 = tlsc_read_exact_rx(fd, 0, 5)
+                if hr == 0 {
+                    // Transport EOF WITHOUT close_notify (RFC 8446 §6.1): possibly truncated,
+                    // the caller must prove completeness from its own framing.
+                    out_n = -49
+                    done = 1
+                } else if hr < 0 {
+                    out_n = -51
+                    done = 1
+                } else {
+                    let rt: u8 = tlsc_rec_rx[0]
+                    let rl: u32 = tlsc_read_be16_rx(3)
+                    if rl > 16640 {
+                        out_n = -52
+                        done = 1
+                    } else if rl > 0 and tlsc_read_exact_rx(fd, 5, rl) != 1 {
+                        out_n = -51
+                        done = 1
+                    } else if rt == 0x14 {
+                        // RFC 8446 §5: CCS after the peer's Finished -> unexpected_message
+                        out_n = -54
+                        done = 1
+                    } else if rt == 0x15 {
+                        // Plaintext alert after the handshake is unauthenticated: an injected
+                        // close_notify must NOT be accepted as a clean end of stream.
+                        if rl >= 2 { tlsc_meta[10] = u64(tlsc_rec_rx[6]) }
+                        out_n = -53
+                        done = 1
+                    } else if rt != 0x17 {
+                        out_n = -54
+                        done = 1
+                    } else {
+                        let seq: u64 = tlsc_meta[5]
+                        if tlsc_cipher_rec_ok(rl) != 1 or tlsc_seq_can_send(seq) != 1 {
+                            out_n = -54
+                            done = 1
+                        } else {
+                            let cl: u32 = rl - 16
+                            tlsc_gcm_aad.copy_from(0, tlsc_rec_rx, 0, 5)
+                            tlsc_plain.copy_from(0, tlsc_rec_rx, 5, cl)
+                            tlsc_aes_rk.copy_from(0, tlsc_keys, 448, 16)
+                            let _nn: u32 = tlsc_gcm_set_nonce(464, seq)
+                            tlsc_meta[5] = seq + 1
+                            let _de: u32 = tlsc_aes128_gcm_crypt(1, 5, cl)
+
+                            if tlsc_ct_eq_gcm_tag(5 + cl) != 1 {
+                                out_n = -55
+                                done = 1
+                            } else {
+                                let il: u32 = cl
+                                loop {
+                                    if il == 0 { break }
+                                    if tlsc_plain[il - 1] != 0 { break }
+                                    il = il - 1
+                                }
+                                if il == 0 {
+                                    out_n = -56
+                                    done = 1
+                                } else {
+                                    let inner_ct: u8 = tlsc_plain[il - 1]
+                                    let plen: u32 = il - 1
+                                    if inner_ct == 0x16 {
+                                        // Post-handshake message (e.g. NewSessionTicket): gracefully skip!
+                                        skips = skips + 1
+                                    } else if inner_ct == 0x15 {
+                                        if plen >= 2 { tlsc_meta[10] = u64(tlsc_plain[1]) }
+                                        if plen >= 2 and tlsc_plain[1] == 0 { out_n = 0 } else { out_n = -57 }
+                                        done = 1
+                                    } else if inner_ct == 0x17 {
+                                        if plen == 0 {
+                                            skips = skips + 1
+                                        } else {
+                                            let take: u32 = if plen < max_len { plen } else { max_len }
+                                            tlsc_app_rx.copy_from(0, tlsc_plain, 0, take)
+                                            if plen > take {
+                                                let rem: u32 = plen - take
+                                                tlsc_rx_stash.copy_from(0, tlsc_plain, take, rem)
+                                                tlsc_meta[6] = 0
+                                                tlsc_meta[7] = u64(rem)
+                                            }
+                                            out_n = i64(take)
+                                            done = 1
+                                        }
+                                    } else {
+                                        out_n = -58
+                                        done = 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out_n
+        }
+    }
+
+// Send encrypted TLS 1.3 close_notify alert (warning=1, close_notify=0)
+fn tls13_client_close_notify(fd: i64) cap(io) -> i64 =
+    if tlsc_meta[9] != 1 {
+        0
+    } else {
+        let seq: u64 = tlsc_meta[4]
+        if tlsc_seq_can_send(seq) != 1 {
+            -41
+        } else {
+            tlsc_plain[0] = 0x01; tlsc_plain[1] = 0x00; tlsc_plain[2] = 0x15
+            tlsc_gcm_aad[0] = 0x17; tlsc_gcm_aad[1] = 0x03; tlsc_gcm_aad[2] = 0x03
+            tlsc_gcm_aad[3] = 0x00; tlsc_gcm_aad[4] = 19
+            tlsc_aes_rk.copy_from(0, tlsc_keys, 416, 16)
+            let _nn: u32 = tlsc_gcm_set_nonce(432, seq)
+            tlsc_meta[4] = seq + 1
+            let _en: u32 = tlsc_aes128_gcm_crypt(0, 5, 3)
+            tlsc_rec_tx.copy_from(0, tlsc_gcm_aad, 0, 5)
+            tlsc_rec_tx.copy_from(5, tlsc_plain, 0, 3)
+            tlsc_rec_tx.copy_from(8, tlsc_gcm_tag, 0, 16)
+            let _w: u32 = tlsc_write_all_tx(fd, 0, 24)
+            tlsc_meta[9] = 0
+            0
+        }
+    }
+
+// ---------------------------------------------------------------------------
+// 9. High-Level HTTPS/1.1 Request Helper (`https_request`) + IPv4 Parser
+// ---------------------------------------------------------------------------
+
+// Parse dotted-quad IPv4 in `tlsc_arg_tmp[0..len]` -> host-order u32 (or -1 on error)
+fn tlsc_parse_ipv4_arg(len: u32) cap(io) -> i64 =
+    let pos: u32 = 0
+    let octs: u32 = 0
+    let ip: u64 = 0
+    let ok: u32 = 1
+    loop {
+        if octs >= 4 or ok == 0 { break }
+        let v: u32 = 0
+        let digs: u32 = 0
+        loop {
+            if pos >= len { break }
+            let ch: u8 = tlsc_arg_tmp[pos]
+            if ch >= 48 and ch <= 57 {
+                v = (v * 10) + u32(ch - 48)
+                digs = digs + 1
+                pos = pos + 1
+                if v > 255 { ok = 0; break }
+            } else {
+                break
+            }
+        }
+        if digs == 0 or ok == 0 {
+            ok = 0
+        } else {
+            ip = (ip << 8) | u64(v)
+            octs = octs + 1
+            if octs < 4 {
+                if pos >= len or tlsc_arg_tmp[pos] != 46 { ok = 0 } else { pos = pos + 1 }
+            }
+        }
+    }
+    if ok == 1 and octs == 4 and pos == len { i64(ip) } else { -1 }
+
+fn tlsc_fmt_u64_aptx(pos: u32, val: u64) -> u32 =
+    let cur: u64 = val
+    let n: u32 = 0
+    for k in 0..20 max 20 {
+        if k == 0 or cur > 0 {
+            tlsc_num_tmp[n] = u8((cur % 10) + 48)
+            cur = cur / 10
+            n = n + 1
+        }
+    }
+    let nd: u32 = if n == 0 { 1 } else { n }
+    for j in 0..20 max 20 {
+        if j < nd {
+            tlsc_app_tx[pos + j] = tlsc_num_tmp[(nd - 1) - j]
+        }
+    }
+    pos + nd
+
+// pat_id: 0 = "transfer-encoding:" (18), 1 = "chunked" (7), 2 = "content-length:" (15)
+fn tlsc_ci_match_resp(off: u32, pat_id: u32) -> u32 =
+    let plen: u32 = if pat_id == 0 { 18 } else if pat_id == 1 { 7 } else { 15 }
+    let eq: u32 = 1
+    for i in 0..18 max 18 {
+        if i < plen {
+            let b: u8 = tlsc_http_resp[off + i]
+            let nb: u8 = if b >= 65 and b <= 90 { b + 32 } else { b }
+            let w: u8 = if pat_id == 0 { TLSC_PAT_TE[i] } else if pat_id == 1 { TLSC_PAT_CHUNKED[i] } else { TLSC_PAT_CL[i] }
+            if nb != w { eq = 0 }
+        }
+    }
+    eq
+
+// Parse HTTP/1.1 response in tlsc_http_resp[0..tot_len]:
+//   tlsc_meta[0] = status_code, tlsc_meta[1] = tot_len,
+//   tlsc_meta[2] = hdr_end, tlsc_meta[3] = decoded body len in tlsc_resp_body[0..],
+//   tlsc_meta[12] = framing: 0 = close-delimited, 1 = complete (Content-Length met /
+//                   terminal chunk seen), 2 = incomplete or malformed
+fn tlsc_parse_http_resp(tot_len: u32) cap(io) -> i64 =
+    tlsc_meta[0] = 0
+    tlsc_meta[1] = u64(tot_len)
+    tlsc_meta[2] = 0
+    tlsc_meta[3] = 0
+    if tot_len < 12 {
+        -60
+    } else {
+        // Parse status code after first space: "HTTP/1.x 200 ..."
+        let sp: u32 = 0
+        loop {
+            if sp >= tot_len or sp >= 16 or tlsc_http_resp[sp] == 32 { break }
+            sp = sp + 1
+        }
+        let code: u32 = 0
+        if sp + 4 <= tot_len and tlsc_http_resp[sp] == 32 {
+            let d0: u8 = tlsc_http_resp[sp + 1]
+            let d1: u8 = tlsc_http_resp[sp + 2]
+            let d2: u8 = tlsc_http_resp[sp + 3]
+            if d0 >= 48 and d0 <= 57 and d1 >= 48 and d1 <= 57 and d2 >= 48 and d2 <= 57 {
+                code = (u32(d0 - 48) * 100) + (u32(d1 - 48) * 10) + u32(d2 - 48)
+            }
+        }
+        if tlsc_http_status_valid(code) != 1 {
+            -61
+        } else {
+            tlsc_meta[0] = u64(code)
+            // Find "\r\n\r\n" header terminator
+            let hdr_end: u32 = tot_len
+            let p: u32 = 0
+            loop {
+                if p + 3 >= tot_len { break }
+                if tlsc_http_resp[p] == 13 and tlsc_http_resp[p + 1] == 10 and tlsc_http_resp[p + 2] == 13 and tlsc_http_resp[p + 3] == 10 {
+                    hdr_end = p
+                    break
+                }
+                p = p + 1
+            }
+            tlsc_meta[2] = u64(hdr_end)
+            tlsc_meta[12] = 2
+            if hdr_end + 4 <= tot_len {
+                // Header names are matched only at the start of a header line.
+                let is_chunked: u32 = 0
+                let has_cl: u32 = 0
+                let cl_bad: u32 = 0
+                let cl: u32 = 0
+                let hp: u32 = 1
+                loop {
+                    if hp >= hdr_end { break }
+                    if tlsc_http_resp[hp - 1] == 10 {
+                        if hp + 18 <= hdr_end and tlsc_ci_match_resp(hp, 0) == 1 {
+                            let vp: u32 = hp + 18
+                            loop {
+                                if vp + 7 > hdr_end or tlsc_http_resp[vp] == 13 or tlsc_http_resp[vp] == 10 { break }
+                                if tlsc_ci_match_resp(vp, 1) == 1 { is_chunked = 1; break }
+                                vp = vp + 1
+                            }
+                        } else if hp + 15 <= hdr_end and tlsc_ci_match_resp(hp, 2) == 1 {
+                            let vp: u32 = hp + 15
+                            loop {
+                                if vp >= hdr_end or (tlsc_http_resp[vp] != 32 and tlsc_http_resp[vp] != 9) { break }
+                                vp = vp + 1
+                            }
+                            let v: u32 = 0
+                            let nd: u32 = 0
+                            loop {
+                                if vp >= hdr_end { break }
+                                let c: u8 = tlsc_http_resp[vp]
+                                if c < 48 or c > 57 { break }
+                                if v > 100000000 { cl_bad = 1 } else { v = (v * 10) + u32(c - 48) }
+                                nd = nd + 1
+                                vp = vp + 1
+                            }
+                            if nd == 0 or (has_cl == 1 and v != cl) { cl_bad = 1 }
+                            has_cl = 1
+                            cl = v
+                        }
+                    }
+                    hp = hp + 1
+                }
+                let bstart: u32 = hdr_end + 4
+                let raw_blen: u32 = tot_len - bstart
+                if is_chunked == 1 {
+                    // Complete only if every chunk is fully present (with its CRLF) and the
+                    // terminating 0-size chunk was seen.
+                    let cp: u32 = bstart
+                    let out_p: u32 = 0
+                    let term: u32 = 0
+                    let short: u32 = 0
+                    loop {
+                        if cp >= tot_len or term == 1 or short == 1 { break }
+                        let csz: u32 = 0
+                        let digs: u32 = 0
+                        loop {
+                            if cp >= tot_len or digs >= 8 { break }
+                            let hv: u8 = tlsc_hex_val(tlsc_http_resp[cp])
+                            if hv < 16 {
+                                csz = (csz << 4) | u32(hv)
+                                digs = digs + 1
+                                cp = cp + 1
+                            } else { break }
+                        }
+                        if digs >= 8 and cp < tot_len and tlsc_hex_val(tlsc_http_resp[cp]) < 16 { short = 1 }
+                        // Skip the rest of the chunk-size line (chunk extensions ignored)
+                        let eol: u32 = 0
+                        loop {
+                            if cp >= tot_len { break }
+                            let c: u8 = tlsc_http_resp[cp]
+                            cp = cp + 1
+                            if c == 10 { eol = 1; break }
+                        }
+                        if short == 1 or digs == 0 or eol == 0 {
+                            short = 1
+                        } else if csz == 0 {
+                            term = 1
+                        } else {
+                            let avail: u32 = if cp < tot_len { tot_len - cp } else { 0 }
+                            if csz > avail or out_p + csz > 65536 {
+                                short = 1
+                            } else {
+                                tlsc_resp_body.copy_from(out_p, tlsc_http_resp, cp, csz)
+                                out_p = out_p + csz
+                                cp = cp + csz
+                                if cp + 2 <= tot_len and tlsc_http_resp[cp] == 13 and tlsc_http_resp[cp + 1] == 10 {
+                                    cp = cp + 2
+                                } else {
+                                    short = 1
+                                }
+                            }
+                        }
+                    }
+                    tlsc_meta[3] = u64(out_p)
+                    tlsc_meta[12] = if term == 1 and short == 0 { 1 } else { 2 }
+                } else if has_cl == 1 {
+                    if cl_bad == 1 or cl > raw_blen or cl > 65536 {
+                        tlsc_meta[3] = 0
+                        tlsc_meta[12] = 2
+                    } else {
+                        if cl > 0 { tlsc_resp_body.copy_from(0, tlsc_http_resp, bstart, cl) }
+                        tlsc_meta[3] = u64(cl)
+                        tlsc_meta[12] = 1
+                    }
+                } else {
+                    let take: u32 = if raw_blen <= 65536 { raw_blen } else { 65536 }
+                    if take > 0 {
+                        tlsc_resp_body.copy_from(0, tlsc_http_resp, bstart, take)
+                    }
+                    tlsc_meta[3] = u64(take)
+                    tlsc_meta[12] = 0
+                }
+            }
+            i64(code)
+        }
+    }
+
+// 1 if any request-line / header field byte is a CTL (< 0x20 or 0x7F) or the method /
+// Host contains a space: such bytes would inject headers or smuggle a second request.
+fn tlsc_req_fields_bad(host_len: u32, method_len: u32, path_len: u32, auth_len: u32) cap(io) -> u32 =
+    let bad: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= host_len { break }
+        let c: u8 = tlsc_sni[i]
+        if c <= 32 or c == 127 { bad = 1 }
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= method_len { break }
+        let c: u8 = tlsc_method[i]
+        if c <= 32 or c == 127 { bad = 1 }
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= path_len { break }
+        let c: u8 = tlsc_path[i]
+        if c <= 32 or c == 127 { bad = 1 }
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= auth_len { break }
+        let c: u8 = tlsc_auth[i]
+        if c < 32 or c == 127 { bad = 1 }
+        i = i + 1
+    }
+    bad
+
+// Perform complete HTTPS/1.1 request over pure-Velvet RFC 8446 TLS 1.3:
+//   Inputs placed in buffers before call:
+//     tlsc_sni[0..host_len]      - SNI / Host header
+//     tlsc_method[0..method_len] - e.g. "GET" or "POST"
+//     tlsc_path[0..path_len]     - e.g. "/health" or "/emails"
+//     tlsc_auth[0..auth_len]     - optional Authorization header value (0 = omit)
+//     tlsc_req_body[0..body_len] - optional JSON request body (0 = omit)
+//   Outputs:
+//     tlsc_http_resp[0..tlsc_meta[1]] - full raw HTTP response (headers + body)
+//     tlsc_resp_body[0..tlsc_meta[3]] - extracted & de-chunked response body
+//     tlsc_meta[0] & return value     - HTTP status code (100..599), or <0 on error
+fn https_request(ip_u32: u32, port: u16, host_len_in: u32, method_len_in: u32, path_len_in: u32, auth_len_in: u32, body_len_in: u32) cap(io) -> i64 =
+    let host_len: u32 = tlsc_clamp_sni_len(host_len_in)
+    let method_len: u32 = if method_len_in > 16 { 16 } else { method_len_in }
+    let path_len: u32 = if path_len_in > 512 { 512 } else { path_len_in }
+    let auth_len: u32 = if auth_len_in > 512 { 512 } else { auth_len_in }
+    let body_len: u32 = if body_len_in > 32768 { 32768 } else { body_len_in }
+
+    let fd: i64 = sys_socket(2, 1, 0)
+    if fd < 0 {
+        -1
+    } else {
+        let _nd: i64 = sys_setsockopt_nodelay(fd)
+        // Set 15-second SO_RCVTIMEO (opt=20) & SO_SNDTIMEO (opt=21)
+        tlsc_tv[0] = 15; tlsc_tv[1] = 0
+        let _tr: i64 = sys_setsockopt_buf(fd, 1, 20, tlsc_tv, 0, 16)
+        tlsc_tv[0] = 15; tlsc_tv[1] = 0
+        let _ts: i64 = sys_setsockopt_buf(fd, 1, 21, tlsc_tv, 0, 16)
+
+        let res: i64 = 0
+        if host_len == 0 or method_len == 0 or path_len == 0 or tlsc_req_fields_bad(host_len, method_len, path_len, auth_len) != 0 {
+            res = -64
+        } else if sys_connect_ipv4(fd, ip_u32, port) != 0 {
+            res = -2
+        } else {
+            let hs: i64 = tls13_client_handshake(fd, host_len)
+            if hs != 0 {
+                res = hs
+            } else {
+                // Format HTTP/1.1 request in tlsc_app_tx[0..]
+                let p: u32 = 0
+                tlsc_app_tx.copy_from(p, tlsc_method, 0, method_len); p = p + method_len
+                tlsc_app_tx[p] = 32; p = p + 1
+                tlsc_app_tx.copy_from(p, tlsc_path, 0, path_len); p = p + path_len
+                tlsc_app_tx.copy_from(p, TLSC_H_SP_HTTP11, 0, 17); p = p + 17
+                tlsc_app_tx.copy_from(p, tlsc_sni, 0, host_len); p = p + host_len
+                tlsc_app_tx.copy_from(p, TLSC_H_UA_ACCEPT, 0, 45); p = p + 45
+
+                if auth_len > 0 {
+                    tlsc_app_tx.copy_from(p, TLSC_H_AUTH_PFX, 0, 15); p = p + 15
+                    tlsc_app_tx.copy_from(p, tlsc_auth, 0, auth_len); p = p + auth_len
+                    tlsc_app_tx.copy_from(p, TLSC_H_CRLF, 0, 2); p = p + 2
+                }
+
+                let is_post: u32 = if method_len == 4 and tlsc_method[0] == 80 and tlsc_method[1] == 79 { 1 } else { 0 }
+                if body_len > 0 or is_post == 1 {
+                    tlsc_app_tx.copy_from(p, TLSC_H_CT_JSON, 0, 32); p = p + 32
+                    tlsc_app_tx.copy_from(p, TLSC_H_CL_PFX, 0, 16); p = p + 16
+                    p = tlsc_fmt_u64_aptx(p, u64(body_len))
+                    tlsc_app_tx.copy_from(p, TLSC_H_CRLF, 0, 2); p = p + 2
+                }
+                tlsc_app_tx.copy_from(p, TLSC_H_CONN_CLOSE, 0, 21); p = p + 21
+                if body_len > 0 {
+                    tlsc_app_tx.copy_from(p, tlsc_req_body, 0, body_len); p = p + body_len
+                }
+
+                let sw: i64 = tls13_client_send_app(fd, p)
+                if sw < 0 {
+                    res = sw
+                } else {
+                    // Read full encrypted HTTP response into tlsc_http_resp[0..tot]
+                    let tot: u32 = 0
+                    let rerr: i64 = 0
+                    let closed: u32 = 0
+                    let full: u32 = 0
+                    loop {
+                        if tot >= 65536 { full = 1; break }
+                        let rem: u32 = 65536 - tot
+                        let want: u32 = if rem > 16384 { 16384 } else { rem }
+                        let nr: i64 = tls13_client_recv_app(fd, want)
+                        if nr > 0 {
+                            tlsc_http_resp.copy_from(tot, tlsc_app_rx, 0, u32(nr))
+                            tot = tot + u32(nr)
+                        } else if nr == 0 {
+                            closed = 1
+                            break
+                        } else if nr == -49 {
+                            break
+                        } else {
+                            // Integrity / protocol failure: never return the partial response.
+                            rerr = nr
+                            break
+                        }
+                    }
+                    let _cn: i64 = tls13_client_close_notify(fd)
+                    if rerr < 0 {
+                        res = rerr
+                    } else {
+                        res = tlsc_parse_http_resp(tot)
+                        if res >= 100 {
+                            // tlsc_meta[12]: 0 = close-delimited, 1 = framing complete, 2 = incomplete
+                            let fr: u64 = tlsc_meta[12]
+                            if fr == 2 or (fr == 0 and (closed == 0 or full == 1)) { res = -63 }
+                        }
+                    }
+                }
+            }
+        }
+        let _cl: i64 = sys_close(fd)
+        res
+    }

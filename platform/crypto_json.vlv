@@ -1,0 +1,1911 @@
+// ===========================================================================
+// velvetcuriosity.com — Pure-Velvet Shared Agent Platform Module 2:
+// Constant-Time `.secret` SHA-256, CSPRNG Agent Tokens, RFC 8259 JSON,
+// HTML Escaper, UTC Formatter, HTTP Writer & CRC32C WAL Persistence Engine
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Constant-Time `.secret` SHA-256 & Constant-Time Comparisons
+// ---------------------------------------------------------------------------
+
+fn rotr32_ct(x: u32.secret, n: u32) with Inline -> u32.secret =
+    let x32: u32.wrap.secret = x & 0xFFFFFFFF
+    let r: u32.wrap.secret = ((x32 >> n) | (x32 << (32 - n))) & 0xFFFFFFFF
+    r
+
+fn sha256_init_tables() cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= 64 { break }
+        let o: u32 = i * 4
+        let v: u32.wrap = (u32(SHA256_K_BE[o]) << 24) | (u32(SHA256_K_BE[o + 1]) << 16) | (u32(SHA256_K_BE[o + 2]) << 8) | u32(SHA256_K_BE[o + 3])
+        sha_k[i] = v
+        i = i + 1
+    }
+    0
+
+fn sha256_compress(blk_off: u32) cap(io) -> u32 =
+    for i in 0..16 max 16 {
+        let o: u32 = blk_off + (i * 4)
+        let wv: u32.wrap = (u32(sha_in[o]) << 24) | (u32(sha_in[o + 1]) << 16) | (u32(sha_in[o + 2]) << 8) | u32(sha_in[o + 3])
+        sha_w[i] = wv
+    }
+    for i in 16..64 max 48 {
+        let w15: u32.wrap.secret = sha_w[i - 15] & 0xFFFFFFFF
+        let w2:  u32.wrap.secret = sha_w[i - 2] & 0xFFFFFFFF
+        let s0:  u32.wrap.secret = (rotr32_ct(w15, 7) ^ rotr32_ct(w15, 18) ^ (w15 >> 3)) & 0xFFFFFFFF
+        let s1:  u32.wrap.secret = (rotr32_ct(w2, 17) ^ rotr32_ct(w2, 19) ^ (w2 >> 10)) & 0xFFFFFFFF
+        let nw:  u32.wrap.secret = (sha_w[i - 16] + s0 + sha_w[i - 7] + s1) & 0xFFFFFFFF
+        sha_w[i] = nw
+    }
+    let a: u32.wrap.secret = sha_st[0] & 0xFFFFFFFF
+    let b: u32.wrap.secret = sha_st[1] & 0xFFFFFFFF
+    let c: u32.wrap.secret = sha_st[2] & 0xFFFFFFFF
+    let d: u32.wrap.secret = sha_st[3] & 0xFFFFFFFF
+    let e: u32.wrap.secret = sha_st[4] & 0xFFFFFFFF
+    let f: u32.wrap.secret = sha_st[5] & 0xFFFFFFFF
+    let g: u32.wrap.secret = sha_st[6] & 0xFFFFFFFF
+    let h: u32.wrap.secret = sha_st[7] & 0xFFFFFFFF
+    for i in 0..64 max 64 {
+        let S1:  u32.wrap.secret = (rotr32_ct(e, 6) ^ rotr32_ct(e, 11) ^ rotr32_ct(e, 25)) & 0xFFFFFFFF
+        let ch:  u32.wrap.secret = ((e & f) ^ ((e ^ 0xFFFFFFFF) & g)) & 0xFFFFFFFF
+        let t1:  u32.wrap.secret = (h + S1 + ch + sha_k[i] + sha_w[i]) & 0xFFFFFFFF
+        let S0:  u32.wrap.secret = (rotr32_ct(a, 2) ^ rotr32_ct(a, 13) ^ rotr32_ct(a, 22)) & 0xFFFFFFFF
+        let maj: u32.wrap.secret = ((a & b) ^ (a & c) ^ (b & c)) & 0xFFFFFFFF
+        let t2:  u32.wrap.secret = (S0 + maj) & 0xFFFFFFFF
+        h = g; g = f; f = e
+        e = (d + t1) & 0xFFFFFFFF
+        d = c; c = b; b = a
+        a = (t1 + t2) & 0xFFFFFFFF
+    }
+    sha_st[0] = (sha_st[0] + a) & 0xFFFFFFFF
+    sha_st[1] = (sha_st[1] + b) & 0xFFFFFFFF
+    sha_st[2] = (sha_st[2] + c) & 0xFFFFFFFF
+    sha_st[3] = (sha_st[3] + d) & 0xFFFFFFFF
+    sha_st[4] = (sha_st[4] + e) & 0xFFFFFFFF
+    sha_st[5] = (sha_st[5] + f) & 0xFFFFFFFF
+    sha_st[6] = (sha_st[6] + g) & 0xFFFFFFFF
+    sha_st[7] = (sha_st[7] + h) & 0xFFFFFFFF
+    0
+
+fn sha256_run(msg_len: u32) cap(io) -> u32 =
+    for i in 0..8 max 8 {
+        let o: u32 = i * 4
+        let iv: u32.wrap = (u32(SHA256_IV_BE[o]) << 24) | (u32(SHA256_IV_BE[o + 1]) << 16) | (u32(SHA256_IV_BE[o + 2]) << 8) | u32(SHA256_IV_BE[o + 3])
+        sha_st[i] = iv
+    }
+    let mlen: u32 = if msg_len <= 16000 { msg_len } else { 16000 }
+    sha_in[mlen] = 0x80
+    let pad_pos: u32 = mlen + 1
+    let rem: u32 = pad_pos % 64
+    let zcnt: u32 = if rem <= 56 { 56 - rem } else { 120 - rem }
+    let k: u32 = 0
+    loop {
+        if k >= zcnt { break }
+        sha_in[pad_pos + k] = 0
+        k = k + 1
+    }
+    let len_off: u32 = pad_pos + zcnt
+    let bit_len: u64 = u64(mlen) << 3
+    for j in 0..8 max 8 {
+        let sh: u64 = u64((7 - j) * 8)
+        sha_in[len_off + j] = u8((bit_len >> sh) & 255)
+    }
+    let total: u32 = len_off + 8
+    let off: u32 = 0
+    loop {
+        if off >= total { break }
+        let _c: u32 = sha256_compress(off)
+        off = off + 64
+    }
+    for i in 0..8 max 8 {
+        let v: u32 = sha_st[i]
+        let o: u32 = i * 4
+        sha_out[o]     = u8((v >> 24) & 255)
+        sha_out[o + 1] = u8((v >> 16) & 255)
+        sha_out[o + 2] = u8((v >> 8) & 255)
+        sha_out[o + 3] = u8(v & 255)
+    }
+    0
+
+fn sha256_to_hex_tmpc() cap(io) -> u32 =
+    for i in 0..32 max 32 {
+        let b: u32 = u32(sha_out[i])
+        tmp_c[i * 2]     = HEX_ALPHA[(b >> 4) & 15]
+        tmp_c[i * 2 + 1] = HEX_ALPHA[b & 15]
+    }
+    64
+
+// Constant-time compare sha_out[0..32] vs ag_tok_sha[slot*32..slot*32+32]
+fn ct_eq_sha_agent(slot: u32) cap(io) -> u32 =
+    let base: u32 = if agent_slot_valid(slot) == 1 { slot * 32 } else { 0 }
+    let diff: u64.wrap.secret = 0
+    for i in 0..32 max 32 {
+        let a: u64.secret = u64(sha_out[i])
+        let b: u64.secret = u64(ag_tok_sha[base + i])
+        diff = diff | (a ^ b)
+    }
+    let nz: u64.wrap.secret = (diff | (0 - diff)) >> 63
+    u32(1 - nz)
+
+// Constant-time compare sha_out[0..32] vs su_pw_sha[slot*32..slot*32+32]
+fn ct_eq_sha_user(slot: u32) cap(io) -> u32 =
+    let base: u32 = if user_slot_valid(slot) == 1 { slot * 32 } else { 0 }
+    let diff: u64.wrap.secret = 0
+    for i in 0..32 max 32 {
+        let a: u64.secret = u64(sha_out[i])
+        let b: u64.secret = u64(su_pw_sha[base + i])
+        diff = diff | (a ^ b)
+    }
+    let nz: u64.wrap.secret = (diff | (0 - diff)) >> 63
+    u32(1 - nz)
+
+// Constant-time compare tmp_a[0..len] vs tmp_b[0..len]
+fn ct_eq_tmp_ab(len: u32) cap(io) -> u32 =
+    let diff: u64.wrap.secret = 0
+    let i: u32 = 0
+    loop {
+        if i >= len { break }
+        let a: u64.secret = u64(tmp_a[i])
+        let b: u64.secret = u64(tmp_b[i])
+        diff = diff | (a ^ b)
+        i = i + 1
+    }
+    let nz: u64.wrap.secret = (diff | (0 - diff)) >> 63
+    u32(1 - nz)
+
+// CSPRNG 64-hex session token -> tmp_a[0..64)
+fn gen_hex64_tmpa() cap(io) -> u32 =
+    let _rn: i64 = sys_getrandom(rand_b, 0, 32)
+    for i in 0..32 max 32 {
+        let b: u32 = u32(rand_b[i])
+        tmp_a[i * 2]     = HEX_ALPHA[(b >> 4) & 15]
+        tmp_a[i * 2 + 1] = HEX_ALPHA[b & 15]
+    }
+    64
+
+// CSPRNG opaque 32-byte agent token ("vlv_ag_" + 64 hex = 71 bytes) -> tmp_a[0..71)
+fn gen_agent_token_tmpa() cap(io) -> u32 =
+    let _rn: i64 = sys_getrandom(rand_b, 0, 32)
+    tmp_a[0] = 118; tmp_a[1] = 108; tmp_a[2] = 118; tmp_a[3] = 95
+    tmp_a[4] = 97;  tmp_a[5] = 103; tmp_a[6] = 95
+    for i in 0..32 max 32 {
+        let b: u32 = u32(rand_b[i])
+        tmp_a[7 + i * 2]     = HEX_ALPHA[(b >> 4) & 15]
+        tmp_a[7 + i * 2 + 1] = HEX_ALPHA[b & 15]
+    }
+    71
+
+// ---------------------------------------------------------------------------
+// 2. Buffer Access, String, Number & UTC Timestamp Helpers
+// ---------------------------------------------------------------------------
+
+// src_id: 0=req_buf, 1=file_buf, 2=tmp_a, 3=tmp_b, 4=norm_path, 5=tmp_c
+fn src_byte(src_id: u32, pos: u32) cap(io) -> u8 =
+    if src_id == 0 { req_buf[if pos < 262144 { pos } else { 0 }] }
+    else if src_id == 1 { file_buf[if pos < 131072 { pos } else { 0 }] }
+    else if src_id == 2 { tmp_a[if pos < 2048 { pos } else { 0 }] }
+    else if src_id == 3 { tmp_b[if pos < 2048 { pos } else { 0 }] }
+    else if src_id == 4 { norm_path[if pos < 512 { pos } else { 0 }] }
+    else { tmp_c[if pos < 2048 { pos } else { 0 }] }
+
+fn ascii_lower(c: u8) cap(io) -> u8 =
+    if c >= 65 and c <= 90 { c + 32 } else { c }
+
+fn eq_ci4_req(pos: u32, c0: u8, c1: u8, c2: u8, c3: u8) cap(io) -> u32 =
+    if ascii_lower(req_buf[pos]) == c0 and ascii_lower(req_buf[pos + 1]) == c1 and ascii_lower(req_buf[pos + 2]) == c2 and ascii_lower(req_buf[pos + 3]) == c3 { 1 } else { 0 }
+
+fn parse_i64_src(src_id: u32, off: u32, len: u32) cap(io) -> i64 =
+    let i: u32 = 0
+    let neg: u32 = 0
+    if len > 0 and src_byte(src_id, off) == 45 {
+        neg = 1
+        i = 1
+    }
+    let acc: i64 = 0
+    loop {
+        if i >= len { break }
+        let c: u8 = src_byte(src_id, off + i)
+        if c < 48 or c > 57 { break }
+        acc = (acc * 10) + i64(c - 48)
+        i = i + 1
+    }
+    if neg == 1 { 0 - acc } else { acc }
+
+fn fmt_u64_tmpc(v: u64) cap(io) -> u32 =
+    if v == 0 {
+        tmp_c[0] = 48
+        1
+    } else {
+        let cur: u64 = v
+        let n: u32 = 0
+        loop {
+            if cur == 0 or n >= 24 { break }
+            tmp_c[32 + n] = u8(48 + (cur % 10))
+            cur = cur / 10
+            n = n + 1
+        }
+        let i: u32 = 0
+        loop {
+            if i >= n { break }
+            tmp_c[i] = tmp_c[32 + (n - 1 - i)]
+            i = i + 1
+        }
+        n
+    }
+
+fn fmt_i64_tmpc(v: i64) cap(io) -> u32 =
+    if v < 0 {
+        let ln: u32 = fmt_u64_tmpc(u64(0 - v))
+        let k: u32 = ln
+        loop {
+            if k == 0 { break }
+            tmp_c[k] = tmp_c[k - 1]
+            k = k - 1
+        }
+        tmp_c[0] = 45
+        ln + 1
+    } else {
+        fmt_u64_tmpc(u64(v))
+    }
+
+// Howard Hinnant unsigned epoch -> "YYYY-MM-DDTHH:MM:SSZ" in tmp_c[0..20)
+fn fmt_ts_tmpc(epoch: i64) cap(io) -> u32 =
+    let ep: u64 = if epoch > 0 { u64(epoch) } else { 0 }
+    let days: u64 = ep / 86400
+    let sod: u64 = ep % 86400
+    let hh: u64 = sod / 3600
+    let mm: u64 = (sod % 3600) / 60
+    let ss: u64 = sod % 60
+    let z: u64 = days + 719468
+    let era: u64 = z / 146097
+    let doe: u64 = z - (era * 146097)
+    let yoe: u64 = (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365
+    let y0: u64 = yoe + (era * 400)
+    let doy: u64 = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100))
+    let mp: u64 = ((5 * doy) + 2) / 153
+    let dd: u64 = doy - (((153 * mp) + 2) / 5) + 1
+    let mo: u64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr: u64 = if mo <= 2 { y0 + 1 } else { y0 }
+    tmp_c[0]  = u8(48 + ((yr / 1000) % 10))
+    tmp_c[1]  = u8(48 + ((yr / 100) % 10))
+    tmp_c[2]  = u8(48 + ((yr / 10) % 10))
+    tmp_c[3]  = u8(48 + (yr % 10))
+    tmp_c[4]  = 45
+    tmp_c[5]  = u8(48 + ((mo / 10) % 10))
+    tmp_c[6]  = u8(48 + (mo % 10))
+    tmp_c[7]  = 45
+    tmp_c[8]  = u8(48 + ((dd / 10) % 10))
+    tmp_c[9]  = u8(48 + (dd % 10))
+    tmp_c[10] = 84
+    tmp_c[11] = u8(48 + ((hh / 10) % 10))
+    tmp_c[12] = u8(48 + (hh % 10))
+    tmp_c[13] = 58
+    tmp_c[14] = u8(48 + ((mm / 10) % 10))
+    tmp_c[15] = u8(48 + (mm % 10))
+    tmp_c[16] = 58
+    tmp_c[17] = u8(48 + ((ss / 10) % 10))
+    tmp_c[18] = u8(48 + (ss % 10))
+    tmp_c[19] = 90
+    20
+
+// ---------------------------------------------------------------------------
+// 3. RFC 8259 JSON Scanner, Unescaper & Key Finder
+// ---------------------------------------------------------------------------
+
+fn json_skip_ws(src_id: u32, pos: u32, end: u32) cap(io) -> u32 =
+    let p: u32 = pos
+    loop {
+        if p >= end { break }
+        let c: u8 = src_byte(src_id, p)
+        if c == 32 or c == 9 or c == 10 or c == 13 { p = p + 1 } else { break }
+    }
+    p
+
+fn json_skip_str(src_id: u32, pos: u32, end: u32) cap(io) -> u32 =
+    let p: u32 = pos
+    if p < end and src_byte(src_id, p) == 34 {
+        p = p + 1
+        loop {
+            if p >= end { break }
+            let c: u8 = src_byte(src_id, p)
+            if c == 92 {
+                p = p + 2
+            } else if c == 34 {
+                p = p + 1
+                break
+            } else {
+                p = p + 1
+            }
+        }
+    }
+    if p > end { end } else { p }
+
+fn json_skip_val(src_id: u32, pos: u32, end: u32) cap(io) -> u32 =
+    let p: u32 = json_skip_ws(src_id, pos, end)
+    if p >= end {
+        end
+    } else {
+        let c: u8 = src_byte(src_id, p)
+        if c == 34 {
+            json_skip_str(src_id, p, end)
+        } else if c == 123 or c == 91 {
+            let depth: u32 = 1
+            p = p + 1
+            loop {
+                if p >= end or depth == 0 { break }
+                let ch: u8 = src_byte(src_id, p)
+                if ch == 34 {
+                    p = json_skip_str(src_id, p, end)
+                } else if ch == 123 or ch == 91 {
+                    depth = depth + 1
+                    p = p + 1
+                } else if ch == 125 or ch == 93 {
+                    depth = depth - 1
+                    p = p + 1
+                } else {
+                    p = p + 1
+                }
+            }
+            p
+        } else {
+            loop {
+                if p >= end { break }
+                let ch: u8 = src_byte(src_id, p)
+                if ch == 44 or ch == 125 or ch == 93 or ch == 32 or ch == 9 or ch == 10 or ch == 13 { break }
+                p = p + 1
+            }
+            p
+        }
+    }
+
+// dst_id: 0=tmp_a, 1=tmp_b, 2=tmp_c, 3=tmp_e
+fn json_unescape_to(src_id: u32, qpos: u32, end: u32, dst_id: u32, max_len: u32) cap(io) -> u32 =
+    let p: u32 = qpos
+    let o: u32 = 0
+    if p < end and src_byte(src_id, p) == 34 {
+        p = p + 1
+        loop {
+            if p >= end { break }
+            let c: u8 = src_byte(src_id, p)
+            if c == 34 { break }
+            if c == 92 and p + 1 < end {
+                let nc: u8 = src_byte(src_id, p + 1)
+                if nc == 117 and p + 5 < end {
+                    let h0: u32 = hex_val_safe(src_byte(src_id, p + 2))
+                    let h1: u32 = hex_val_safe(src_byte(src_id, p + 3))
+                    let h2: u32 = hex_val_safe(src_byte(src_id, p + 4))
+                    let h3: u32 = hex_val_safe(src_byte(src_id, p + 5))
+                    let cp: u32 = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                    if cp < 128 {
+                        if o < max_len {
+                            let b0: u8 = u8(cp)
+                            if dst_id == 0 { tmp_a[o] = b0 } else if dst_id == 1 { tmp_b[o] = b0 } else if dst_id == 2 { tmp_c[o] = b0 } else { tmp_e[o] = b0 }
+                            o = o + 1
+                        }
+                    } else if cp < 2048 {
+                        if o + 2 <= max_len {
+                            let b0: u8 = u8(0xC0 | (cp >> 6))
+                            let b1: u8 = u8(0x80 | (cp & 63))
+                            if dst_id == 0 { tmp_a[o] = b0; tmp_a[o + 1] = b1 }
+                            else if dst_id == 1 { tmp_b[o] = b0; tmp_b[o + 1] = b1 }
+                            else if dst_id == 2 { tmp_c[o] = b0; tmp_c[o + 1] = b1 }
+                            else { tmp_e[o] = b0; tmp_e[o + 1] = b1 }
+                            o = o + 2
+                        }
+                    } else {
+                        if o + 3 <= max_len {
+                            let b0: u8 = u8(0xE0 | (cp >> 12))
+                            let b1: u8 = u8(0x80 | ((cp >> 6) & 63))
+                            let b2: u8 = u8(0x80 | (cp & 63))
+                            if dst_id == 0 { tmp_a[o] = b0; tmp_a[o + 1] = b1; tmp_a[o + 2] = b2 }
+                            else if dst_id == 1 { tmp_b[o] = b0; tmp_b[o + 1] = b1; tmp_b[o + 2] = b2 }
+                            else if dst_id == 2 { tmp_c[o] = b0; tmp_c[o + 1] = b1; tmp_c[o + 2] = b2 }
+                            else { tmp_e[o] = b0; tmp_e[o + 1] = b1; tmp_e[o + 2] = b2 }
+                            o = o + 3
+                        }
+                    }
+                    p = p + 6
+                } else {
+                    let ob: u8 =
+                        if nc == 110 { 10 }
+                        else if nc == 114 { 13 }
+                        else if nc == 116 { 9 }
+                        else if nc == 98 { 8 }
+                        else if nc == 102 { 12 }
+                        else { nc }
+                    if o < max_len {
+                        if dst_id == 0 { tmp_a[o] = ob } else if dst_id == 1 { tmp_b[o] = ob } else if dst_id == 2 { tmp_c[o] = ob } else { tmp_e[o] = ob }
+                        o = o + 1
+                    }
+                    p = p + 2
+                }
+            } else {
+                if o < max_len {
+                    if dst_id == 0 { tmp_a[o] = c } else if dst_id == 1 { tmp_b[o] = c } else if dst_id == 2 { tmp_c[o] = c } else { tmp_e[o] = c }
+                    o = o + 1
+                }
+                p = p + 1
+            }
+        }
+    }
+    o
+
+// Find key (currently in tmp_d[0..klen)) in JSON object src_id[obj_s..obj_e)
+fn json_find_k(src_id: u32, obj_s: u32, obj_e: u32, klen: u32) cap(io) -> u32 =
+    jp_res[0] = 0; jp_res[1] = 0; jp_res[2] = 0; jp_res[3] = 0
+    let p: u32 = json_skip_ws(src_id, obj_s, obj_e)
+    let found: u32 = 0
+    if p < obj_e and src_byte(src_id, p) == 123 {
+        p = p + 1
+        loop {
+            p = json_skip_ws(src_id, p, obj_e)
+            if p >= obj_e or src_byte(src_id, p) == 125 { break }
+            if src_byte(src_id, p) != 34 { break }
+            let ks: u32 = p + 1
+            let ke_q: u32 = json_skip_str(src_id, p, obj_e)
+            let kl: u32 = if ke_q >= ks + 1 { ke_q - ks - 1 } else { 0 }
+            p = json_skip_ws(src_id, ke_q, obj_e)
+            if p >= obj_e or src_byte(src_id, p) != 58 { break }
+            p = json_skip_ws(src_id, p + 1, obj_e)
+            let vs: u32 = p
+            let ve: u32 = json_skip_val(src_id, vs, obj_e)
+            if kl == klen {
+                let eq: u32 = 1
+                let ci: u32 = 0
+                loop {
+                    if ci >= klen { break }
+                    if src_byte(src_id, ks + ci) != tmp_d[ci] { eq = 0; break }
+                    ci = ci + 1
+                }
+                if eq == 1 {
+                    let fc: u8 = if vs < obj_e { src_byte(src_id, vs) } else { 0 }
+                    let vt: u32 =
+                        if fc == 34 { 1 }
+                        else if fc == 116 { 3 }
+                        else if fc == 102 { 4 }
+                        else if fc == 110 { 5 }
+                        else if fc == 91 { 6 }
+                        else if fc == 123 { 7 }
+                        else { 2 }
+                    jp_res[0] = 1; jp_res[1] = vs; jp_res[2] = ve; jp_res[3] = vt
+                    found = 1
+                    break
+                }
+            }
+            p = json_skip_ws(src_id, ve, obj_e)
+            if p < obj_e and src_byte(src_id, p) == 44 { p = p + 1 }
+        }
+    }
+    found
+
+// Parse JSON boolean or 0/1 integer from jp_res in src_id
+fn json_val_bool(src_id: u32) cap(io) -> u32 =
+    if jp_res[3] == 3 { 1 }
+    else if jp_res[3] == 4 { 0 }
+    else if jp_res[3] == 2 { (if parse_i64_src(src_id, jp_res[1], jp_res[2] - jp_res[1]) != 0 { 1 } else { 0 }) }
+    else { 0 }
+
+// ---------------------------------------------------------------------------
+// 4. Response Builder, HTML Escaper & HTTP/1.1 Socket Writer
+// ---------------------------------------------------------------------------
+
+fn r_reset() cap(io) -> u32 =
+    cfg_vals[7] = 0
+    0
+
+fn r_len() cap(io) -> u32 =
+    u32(cfg_vals[7])
+
+fn r_byte(b: u8) cap(io) -> u32 =
+    let p: u32 = u32(cfg_vals[7])
+    if p < 524000 {
+        resp_buf[p] = b
+        cfg_vals[7] = i64(p + 1)
+    }
+    0
+
+fn r_tmpa(len: u32) cap(io) -> u32 =
+    let p: u32 = u32(cfg_vals[7])
+    if p + len < 524000 {
+        resp_buf.copy_from(p, tmp_a, 0, len)
+        cfg_vals[7] = i64(p + len)
+    }
+    0
+
+fn r_tmpb(len: u32) cap(io) -> u32 =
+    let p: u32 = u32(cfg_vals[7])
+    if p + len < 524000 {
+        resp_buf.copy_from(p, tmp_b, 0, len)
+        cfg_vals[7] = i64(p + len)
+    }
+    0
+
+fn r_tmpc(len: u32) cap(io) -> u32 =
+    let p: u32 = u32(cfg_vals[7])
+    if p + len < 524000 {
+        resp_buf.copy_from(p, tmp_c, 0, len)
+        cfg_vals[7] = i64(p + len)
+    }
+    0
+
+fn r_u64(v: u64) cap(io) -> u32 =
+    let ln: u32 = fmt_u64_tmpc(v)
+    r_tmpc(ln)
+
+fn r_i64(v: i64) cap(io) -> u32 =
+    let ln: u32 = fmt_i64_tmpc(v)
+    r_tmpc(ln)
+
+fn r_bool(v: u32) cap(io) -> u32 =
+    let p: u32 = u32(cfg_vals[7])
+    if p + 8 < 524000 {
+        if v != 0 {
+            resp_buf[p] = 116; resp_buf[p+1] = 114; resp_buf[p+2] = 117; resp_buf[p+3] = 101
+            cfg_vals[7] = i64(p + 4)
+        } else {
+            resp_buf[p] = 102; resp_buf[p+1] = 97; resp_buf[p+2] = 108; resp_buf[p+3] = 115; resp_buf[p+4] = 101
+            cfg_vals[7] = i64(p + 5)
+        }
+    }
+    0
+
+fn r_null() cap(io) -> u32 =
+    let p: u32 = u32(cfg_vals[7])
+    if p + 8 < 524000 {
+        resp_buf[p] = 110; resp_buf[p+1] = 117; resp_buf[p+2] = 108; resp_buf[p+3] = 108
+        cfg_vals[7] = i64(p + 4)
+    }
+    0
+
+fn r_ts_or_null(epoch: i64) cap(io) -> u32 =
+    if epoch <= 0 {
+        r_null()
+    } else {
+        let _q1: u32 = r_byte(34)
+        let ln: u32 = fmt_ts_tmpc(epoch)
+        let _ts: u32 = r_tmpc(ln)
+        r_byte(34)
+    }
+
+// JSON-quoted & escaped string from src_kind (0=tmp_a, 1=tmp_b, 2=tmp_c, 3=tmp_e)
+fn r_jstr_buf(src_kind: u32, len: u32) cap(io) -> u32 =
+    let _q0: u32 = r_byte(34)
+    let i: u32 = 0
+    loop {
+        if i >= len { break }
+        let c: u8 = if src_kind == 0 { tmp_a[i] } else if src_kind == 1 { tmp_b[i] } else if src_kind == 2 { tmp_c[i] } else { tmp_e[i] }
+        if c == 34 {
+            let _a: u32 = r_byte(92); let _b: u32 = r_byte(34)
+        } else if c == 92 {
+            let _a: u32 = r_byte(92); let _b: u32 = r_byte(92)
+        } else if c == 10 {
+            let _a: u32 = r_byte(92); let _b: u32 = r_byte(110)
+        } else if c == 13 {
+            let _a: u32 = r_byte(92); let _b: u32 = r_byte(114)
+        } else if c == 9 {
+            let _a: u32 = r_byte(92); let _b: u32 = r_byte(116)
+        } else if c < 32 {
+            let _a: u32 = r_byte(92); let _b: u32 = r_byte(117)
+            let _c: u32 = r_byte(48); let _d: u32 = r_byte(48)
+            let _e: u32 = r_byte(HEX_ALPHA[(u32(c) >> 4) & 15])
+            let _f: u32 = r_byte(HEX_ALPHA[u32(c) & 15])
+        } else {
+            let _g: u32 = r_byte(c)
+        }
+        i = i + 1
+    }
+    r_byte(34)
+
+// HTML-escaped text from src_kind (0=tmp_a, 1=tmp_b, 2=tmp_c)
+fn r_html_esc_buf(src_kind: u32, len: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= len { break }
+        let c: u8 = if src_kind == 0 { tmp_a[i] } else if src_kind == 1 { tmp_b[i] } else { tmp_c[i] }
+        if html_needs_esc(c) == 1 {
+            if c == 60 {
+                let _a: u32 = r_byte(38); let _b: u32 = r_byte(108); let _c: u32 = r_byte(116); let _d: u32 = r_byte(59)
+            } else if c == 62 {
+                let _a: u32 = r_byte(38); let _b: u32 = r_byte(103); let _c: u32 = r_byte(116); let _d: u32 = r_byte(59)
+            } else if c == 38 {
+                let _a: u32 = r_byte(38); let _b: u32 = r_byte(97); let _c: u32 = r_byte(109); let _d: u32 = r_byte(112); let _e: u32 = r_byte(59)
+            } else if c == 34 {
+                let _a: u32 = r_byte(38); let _b: u32 = r_byte(113); let _c: u32 = r_byte(117); let _d: u32 = r_byte(111); let _e: u32 = r_byte(116); let _f: u32 = r_byte(59)
+            } else {
+                let _a: u32 = r_byte(38); let _b: u32 = r_byte(35); let _c: u32 = r_byte(51); let _d: u32 = r_byte(57); let _e: u32 = r_byte(59)
+            }
+        } else {
+            let _w: u32 = r_byte(c)
+        }
+        i = i + 1
+    }
+    0
+
+fn send_all(fd: i64, buf_id: u32, off: u32, len: u32) cap(io) -> i64 =
+    let sent: u32 = 0
+    let ok: i64 = 0
+    loop {
+        if sent >= len { break }
+        let rem: u32 = len - sent
+        let nw: i64 =
+            if buf_id == 0 { sys_write_buf(fd, tmp_b, off + sent, rem) }
+            else if buf_id == 1 { sys_write_buf(fd, resp_buf, off + sent, rem) }
+            else if buf_id == 2 { sys_write_buf(fd, proxy_buf, off + sent, rem) }
+            else { sys_write_buf(fd, req_buf, off + sent, rem) }
+        if nw <= 0 { ok = -1; break }
+        sent = sent + u32(nw)
+    }
+    ok
+
+fn put_status_tmpb(status: u32) cap(io) -> u32 =
+    if status == 200 { tmp_b.copy_from(0, ST_200, 0, 17); 17 }
+    else if status == 201 { tmp_b.copy_from(0, ST_201, 0, 22); 22 }
+    else if status == 204 { tmp_b.copy_from(0, ST_204, 0, 25); 25 }
+    else if status == 400 { tmp_b.copy_from(0, ST_400, 0, 26); 26 }
+    else if status == 401 { tmp_b.copy_from(0, ST_401, 0, 27); 27 }
+    else if status == 403 { tmp_b.copy_from(0, ST_403, 0, 24); 24 }
+    else if status == 404 { tmp_b.copy_from(0, ST_404, 0, 24); 24 }
+    else if status == 405 { tmp_b.copy_from(0, ST_405, 0, 33); 33 }
+    else if status == 409 { tmp_b.copy_from(0, ST_409, 0, 23); 23 }
+    else if status == 429 { tmp_b.copy_from(0, ST_429, 0, 32); 32 }
+    else { tmp_b.copy_from(0, ST_500, 0, 36); 36 }
+
+// Append null-terminated HTTP header constant to tmp_b[pos..]
+// kind: 0=CORS, 1=JSON, 2=HTML, 3=WWW_MCP, 4=CLEN, 5=CONN_CL, 6=WASM, 7=HTML_SANDBOX, 8=ELF
+fn hdr_z_tmpb(pos: u32, kind: u32) cap(io) -> u32 =
+    let p: u32 = pos
+    let i: u32 = 0
+    loop {
+        if i >= 512 or p >= 2000 { break }
+        let b: u8 =
+            if kind == 0 { HDR_CORS_Z[i] }
+            else if kind == 1 { HDR_JSON_Z[i] }
+            else if kind == 2 { HDR_HTML_Z[i] }
+            else if kind == 3 { HDR_WWW_MCP_Z[i] }
+            else if kind == 4 { HDR_CLEN_Z[i] }
+            else if kind == 6 { HDR_WASM_Z[i] }
+            else if kind == 7 { HDR_HTML_SANDBOX_Z[i] }
+            else if kind == 8 { HDR_ELF_Z[i] }
+            else { HDR_CONN_CL_Z[i] }
+        if b == 0 { break }
+        tmp_b[p] = b
+        p = p + 1
+        i = i + 1
+    }
+    p
+
+fn send_http_resp(cfd: i64, status: u32, ctype_kind: u32, www_mcp: u32, body_len: u32) cap(io) -> u32 =
+    let st: u32 = if http_status_ok(status) == 1 { status } else { 500 }
+    let p: u32 = put_status_tmpb(st)
+    p = hdr_z_tmpb(p, 0)
+    if ctype_kind == 1 { p = hdr_z_tmpb(p, 1) } else if ctype_kind == 2 { p = hdr_z_tmpb(p, 2) } else if ctype_kind == 3 { p = hdr_z_tmpb(p, 6) } else if ctype_kind == 4 { p = hdr_z_tmpb(p, 7) } else if ctype_kind == 5 { p = hdr_z_tmpb(p, 8) }
+    if www_mcp == 1 { p = hdr_z_tmpb(p, 3) }
+    p = hdr_z_tmpb(p, 4)
+    let cl: u32 = fmt_u64_tmpc(u64(body_len))
+    tmp_b.copy_from(p, tmp_c, 0, cl); p = p + cl
+    tmp_b[p] = 13; tmp_b[p + 1] = 10; p = p + 2
+    p = hdr_z_tmpb(p, 5)
+    tmp_b[p] = 13; tmp_b[p + 1] = 10; p = p + 2
+    let _s1: i64 = send_all(cfd, 0, 0, p)
+    if body_len > 0 and req_meta[0] != 7 {
+        let _s2: i64 = send_all(cfd, 1, 0, body_len)
+    }
+    0
+
+fn send_json_resp(cfd: i64, status: u32, body_len: u32) cap(io) -> u32 =
+    send_http_resp(cfd, status, 1, 0, body_len)
+
+fn send_html_resp(cfd: i64, status: u32, body_len: u32) cap(io) -> u32 =
+    send_http_resp(cfd, status, 2, 0, body_len)
+
+fn send_wasm_resp(cfd: i64, status: u32, body_len: u32) cap(io) -> u32 =
+    send_http_resp(cfd, status, 3, 0, body_len)
+
+fn send_sandbox_html_resp(cfd: i64, status: u32, body_len: u32) cap(io) -> u32 =
+    send_http_resp(cfd, status, 4, 0, body_len)
+
+fn send_elf_resp(cfd: i64, status: u32, body_len: u32) cap(io) -> u32 =
+    send_http_resp(cfd, status, 5, 0, body_len)
+
+// Wall-1 proved Wall-3 Rate Limiter (sliding 60s window across 8 global buckets)
+fn rl_allow(cnt: u32 in 0..10000, lim: u32 in 1..1000) -> u32
+    ensures result <= 1
+=
+    if cnt < lim { 1 } else { 0 }
+
+law rl_exceeds_limit(cnt: u32 in 0..10000, lim: u32 in 1..1000):
+    not (cnt >= lim and rl_allow(cnt, lim) != 0)
+
+fn rl_take(bucket: u32, lim: u32, now_sec: i64) cap(io) -> u32 =
+    if bucket >= 8 {
+        0
+    } else {
+        let win: i64 = now_sec / 60
+        if rl_win[bucket] != win {
+            rl_win[bucket] = win
+            rl_cnt[bucket] = 0
+        }
+        let c: u32 = if rl_cnt[bucket] <= 10000 { rl_cnt[bucket] } else { 10000 }
+        let l: u32 = if lim >= 1 and lim <= 1000 { lim } else { 1 }
+        let ok: u32 = rl_allow(c, l)
+        if ok == 1 { rl_cnt[bucket] = rl_cnt[bucket] + 1 }
+        ok
+    }
+
+fn send_204_cors(cfd: i64) cap(io) -> u32 =
+    send_http_resp(cfd, 204, 0, 0, 0)
+
+// ---------------------------------------------------------------------------
+// 5. VelvetDB CRC32C WAL Engine (`<db>/platform.wal`) & Table Operations
+// ---------------------------------------------------------------------------
+
+fn wal_put_u32(off: u32, v: u32) cap(io) -> u32 =
+    if off + 4 <= 4096 {
+        wal_rec[off]     = u8(v & 255)
+        wal_rec[off + 1] = u8((v >> 8) & 255)
+        wal_rec[off + 2] = u8((v >> 16) & 255)
+        wal_rec[off + 3] = u8((v >> 24) & 255)
+    }
+    off + 4
+
+fn wal_put_i64(off: u32, v: i64) cap(io) -> u32 =
+    let u: u64 = u64(v)
+    if off + 8 <= 4096 {
+        wal_rec[off]     = u8(u & 255)
+        wal_rec[off + 1] = u8((u >> 8) & 255)
+        wal_rec[off + 2] = u8((u >> 16) & 255)
+        wal_rec[off + 3] = u8((u >> 24) & 255)
+        wal_rec[off + 4] = u8((u >> 32) & 255)
+        wal_rec[off + 5] = u8((u >> 40) & 255)
+        wal_rec[off + 6] = u8((u >> 48) & 255)
+        wal_rec[off + 7] = u8((u >> 56) & 255)
+    }
+    off + 8
+
+fn wal_get_u32(off: u32) cap(io) -> u32 =
+    if off + 4 <= 4096 {
+        u32(wal_rec[off]) | (u32(wal_rec[off + 1]) << 8) | (u32(wal_rec[off + 2]) << 16) | (u32(wal_rec[off + 3]) << 24) }
+    else { 0 }
+
+fn wal_get_i64(off: u32) cap(io) -> i64 =
+    if off + 8 <= 4096 {
+        let lo: u64 = u64(wal_get_u32(off))
+        let hi: u64 = u64(wal_get_u32(off + 4))
+        i64(lo | (hi << 32))
+    } else {
+        0
+    }
+
+fn wal_compute_crc(plen: u32) cap(io) -> u32 =
+    let crc: u64 = 0xFFFFFFFF
+    let i: u32 = 0
+    loop {
+        if i >= 12 { break }
+        crc = crc32c_u64(crc, u64(wal_rec[i]))
+        i = i + 1
+    }
+    let j: u32 = 0
+    let lim: u32 = if plen <= 4000 { plen } else { 4000 }
+    loop {
+        if j >= lim { break }
+        crc = crc32c_u64(crc, u64(wal_rec[16 + j]))
+        j = j + 1
+    }
+    u32((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF)
+
+fn wal_commit(rec_type: u8, plen: u32) cap(io) -> u32 =
+    if cfg_vals[6] == 1 and wal_rec_bounded(plen) == 1 {
+        wal_rec[0] = 86; wal_rec[1] = 87; wal_rec[2] = 65; wal_rec[3] = 76 // "VWAL"
+        wal_rec[4] = rec_type; wal_rec[5] = 0; wal_rec[6] = 0; wal_rec[7] = 0
+        let _p1: u32 = wal_put_u32(8, plen)
+        let crc: u32 = wal_compute_crc(plen)
+        let _p2: u32 = wal_put_u32(12, crc)
+        let total: u32 = 16 + plen
+        let fd: i64 = cfg_vals[4]
+        let off: i64 = cfg_vals[5]
+        let nw: i64 = sys_pwrite_buf(fd, wal_rec, 0, total, off)
+        if nw == i64(total) {
+            let _fs: i64 = sys_fdatasync(fd)
+            cfg_vals[5] = off + i64(total)
+        }
+    }
+    0
+
+// --- PII key detector (tmp_a[0..kl)) ---
+fn tmpa_has_sub(kl: u32, kind: u32) cap(io) -> u32 =
+    // 0="email"(5), 1="phone"(5), 2="personal"(8), 3="contact"(7)
+    let sl: u32 = if kind == 0 or kind == 1 { 5 } else if kind == 2 { 8 } else { 7 }
+    let hit: u32 = 0
+    if kl >= sl {
+        let lim: u32 = kl - sl + 1
+        let i: u32 = 0
+        loop {
+            if i >= lim { break }
+            let ok: u32 = 1
+            if kind == 0 {
+                if ascii_lower(tmp_a[i]) != 101 or ascii_lower(tmp_a[i+1]) != 109 or ascii_lower(tmp_a[i+2]) != 97 or ascii_lower(tmp_a[i+3]) != 105 or ascii_lower(tmp_a[i+4]) != 108 { ok = 0 }
+            } else if kind == 1 {
+                if ascii_lower(tmp_a[i]) != 112 or ascii_lower(tmp_a[i+1]) != 104 or ascii_lower(tmp_a[i+2]) != 111 or ascii_lower(tmp_a[i+3]) != 110 or ascii_lower(tmp_a[i+4]) != 101 { ok = 0 }
+            } else if kind == 2 {
+                if ascii_lower(tmp_a[i]) != 112 or ascii_lower(tmp_a[i+1]) != 101 or ascii_lower(tmp_a[i+2]) != 114 or ascii_lower(tmp_a[i+3]) != 115 or ascii_lower(tmp_a[i+4]) != 111 or ascii_lower(tmp_a[i+5]) != 110 or ascii_lower(tmp_a[i+6]) != 97 or ascii_lower(tmp_a[i+7]) != 108 { ok = 0 }
+            } else {
+                if ascii_lower(tmp_a[i]) != 99 or ascii_lower(tmp_a[i+1]) != 111 or ascii_lower(tmp_a[i+2]) != 110 or ascii_lower(tmp_a[i+3]) != 116 or ascii_lower(tmp_a[i+4]) != 97 or ascii_lower(tmp_a[i+5]) != 99 or ascii_lower(tmp_a[i+6]) != 116 { ok = 0 }
+            }
+            if ok == 1 { hit = 1; break }
+            i = i + 1
+        }
+    }
+    hit
+
+fn is_pii_key_tmpa(kl: u32) cap(io) -> u32 =
+    let e: u32 = tmpa_has_sub(kl, 0)
+    let p: u32 = tmpa_has_sub(kl, 1)
+    let per: u32 = if tmpa_has_sub(kl, 2) == 1 or tmpa_has_sub(kl, 3) == 1 { 1 } else { 0 }
+    pii_key_flagged(e, p, per)
+
+// --- Table 1: Apps ---
+fn app_find_by_id(aid: u32) cap(io) -> u32 =
+    let res: u32 = 9999
+    let i: u32 = 0
+    loop {
+        if i >= 32 { break }
+        if app_used[i] == 1 and app_id[i] == aid { res = i; break }
+        i = i + 1
+    }
+    res
+
+fn app_find_by_slug_tmpa(slen: u32) cap(io) -> u32 =
+    let res: u32 = 9999
+    let i: u32 = 0
+    loop {
+        if i >= 32 { break }
+        if app_used[i] == 1 and u32(app_slug_len[i]) == slen {
+            let off: u32 = i * 32
+            let eq: u32 = 1
+            let j: u32 = 0
+            loop {
+                if j >= slen { break }
+                if ascii_lower(app_slug[off + j]) != ascii_lower(tmp_a[j]) { eq = 0; break }
+                j = j + 1
+            }
+            if eq == 1 { res = i; break }
+        }
+        i = i + 1
+    }
+    res
+
+fn app_find_by_domain_req() cap(io) -> u32 =
+    let res: u32 = 9999
+    let hlen: u32 = req_meta[22]
+    let hoff: u32 = req_meta[21]
+    if hlen > 4 and eq_ci4_req(hoff, 119, 119, 119, 46) == 1 {
+        hoff = hoff + 4
+        hlen = hlen - 4
+    }
+    if hlen > 0 and hlen <= 127 {
+        let i: u32 = 0
+        loop {
+            if i >= 32 { break }
+            if app_used[i] == 1 and u32(app_domain_len[i]) == hlen {
+                let off: u32 = i * 128
+                let eq: u32 = 1
+                let j: u32 = 0
+                loop {
+                    if j >= hlen { break }
+                    if ascii_lower(app_domain[off + j]) != ascii_lower(req_buf[hoff + j]) { eq = 0; break }
+                    j = j + 1
+                }
+                if eq == 1 { res = i; break }
+            }
+            i = i + 1
+        }
+        // Alias: europeanconvocation.com -> konvokace
+        if res >= 32 and hlen == 23 {
+            let eq2: u32 = 1
+            let j: u32 = 0
+            loop {
+                if j >= 23 { break }
+                if ascii_lower(APP3_DOM2_Z[j]) != ascii_lower(req_buf[hoff + j]) { eq2 = 0; break }
+                j = j + 1
+            }
+            if eq2 == 1 {
+                tmp_a[0]=107; tmp_a[1]=111; tmp_a[2]=110; tmp_a[3]=118; tmp_a[4]=111; tmp_a[5]=107; tmp_a[6]=97; tmp_a[7]=99; tmp_a[8]=101
+                res = app_find_by_slug_tmpa(9)
+            }
+        }
+    }
+    res
+
+fn wal_write_app(s: u32) cap(io) -> u32 =
+    if app_slot_valid(s) == 1 {
+        let p: u32 = 16
+        p = wal_put_u32(p, app_id[s])
+        p = wal_put_u32(p, app_live_rev[s])
+        p = wal_put_u32(p, app_pol_cnt[s])
+        p = wal_put_i64(p, app_created[s])
+        let l0: u32 = u32(app_slug_len[s]); wal_rec[p] = u8(l0); p = p + 1
+        if l0 > 0 { wal_rec.copy_from(p, app_slug, s * 32, l0); p = p + l0 }
+        let l1: u32 = u32(app_name_len[s]); wal_rec[p] = u8(l1); p = p + 1
+        if l1 > 0 { wal_rec.copy_from(p, app_name, s * 64, l1); p = p + l1 }
+        let l2: u32 = u32(app_url_len[s]); wal_rec[p] = u8(l2); p = p + 1
+        if l2 > 0 { wal_rec.copy_from(p, app_url, s * 128, l2); p = p + l2 }
+        let l3: u32 = u32(app_meta_len[s]); wal_rec[p] = u8(l3); p = p + 1
+        if l3 > 0 { wal_rec.copy_from(p, app_meta, s * 64, l3); p = p + l3 }
+        let l4: u32 = u32(app_domain_len[s]); wal_rec[p] = u8(l4); p = p + 1
+        if l4 > 0 { wal_rec.copy_from(p, app_domain, s * 128, l4); p = p + l4 }
+        let _c: u32 = wal_commit(1, p - 16)
+    }
+    0
+
+// --- Table 2: Documents ---
+fn doc_find_tmpa(aid: u32, kl: u32) cap(io) -> u32 =
+    let res: u32 = 9999
+    let i: u32 = 0
+    loop {
+        if i >= 512 { break }
+        if doc_used[i] == 1 and doc_app_id[i] == aid and u32(doc_key_len[i]) == kl {
+            let off: u32 = i * 64
+            let eq: u32 = 1
+            let j: u32 = 0
+            loop {
+                if j >= kl { break }
+                if doc_key[off + j] != tmp_a[j] { eq = 0; break }
+                j = j + 1
+            }
+            if eq == 1 { res = i; break }
+        }
+        i = i + 1
+    }
+    res
+
+fn wal_write_doc(s: u32) cap(io) -> u32 =
+    if doc_slot_valid(s) == 1 {
+        let p: u32 = 16
+        p = wal_put_u32(p, doc_app_id[s])
+        wal_rec[p] = doc_pii[s]; p = p + 1
+        p = wal_put_i64(p, doc_updated[s])
+        let kl: u32 = u32(doc_key_len[s]); wal_rec[p] = u8(kl); p = p + 1
+        if kl > 0 { wal_rec.copy_from(p, doc_key, s * 64, kl); p = p + kl }
+        let cl: u32 = u32(doc_cat_len[s]); wal_rec[p] = u8(cl); p = p + 1
+        if cl > 0 { wal_rec.copy_from(p, doc_cat, s * 32, cl); p = p + cl }
+        let vl: u32 = if doc_val_len[s] <= 1020 { doc_val_len[s] } else { 1020 }
+        p = wal_put_u32(p, vl)
+        if vl > 0 { wal_rec.copy_from(p, doc_val, s * 1024, vl); p = p + vl }
+        let _c: u32 = wal_commit(2, p - 16)
+    }
+    0
+
+// Upsert document: key in tmp_a[0..kl), val in tmp_b[0..vl), cat in tmp_c[0..cl)
+fn doc_upsert(aid: u32, kl: u32, vl: u32, cl: u32, now_sec: i64, persist: u32) cap(io) -> u32 =
+    let ckl: u32 = if kl <= 63 { kl } else { 63 }
+    let cvl: u32 = if vl <= 1020 { vl } else { 1020 }
+    let ccl: u32 = if cl <= 31 { cl } else { 31 }
+    let s: u32 = doc_find_tmpa(aid, ckl)
+    if s >= 512 {
+        let i: u32 = 0
+        loop {
+            if i >= 512 { break }
+            if doc_used[i] == 0 { s = i; break }
+            i = i + 1
+        }
+    }
+    if s < 512 {
+        doc_used[s] = 1
+        doc_app_id[s] = aid
+        doc_key.copy_from(s * 64, tmp_a, 0, ckl); doc_key_len[s] = u8(ckl)
+        if cvl > 0 { doc_val.copy_from(s * 1024, tmp_b, 0, cvl) }
+        doc_val_len[s] = cvl
+        if ccl > 0 { doc_cat.copy_from(s * 32, tmp_c, 0, ccl); doc_cat_len[s] = u8(ccl) }
+        else if doc_cat_len[s] == 0 { doc_cat[s * 32] = 100; doc_cat[s * 32 + 1] = 111; doc_cat[s * 32 + 2] = 99; doc_cat_len[s] = 3 }
+        doc_pii[s] = u8(is_pii_key_tmpa(ckl))
+        doc_updated[s] = now_sec
+        if persist == 1 { let _w: u32 = wal_write_doc(s) }
+    }
+    s
+
+// --- Table 3: Agents ---
+fn agent_find_by_id(id: u32) cap(io) -> u32 =
+    let res: u32 = 9999
+    let i: u32 = 0
+    loop {
+        if i >= 128 { break }
+        if ag_used[i] == 1 and ag_id[i] == id { res = i; break }
+        i = i + 1
+    }
+    res
+
+// Match bearer token in req_buf[off..off+len) using `.secret` SHA-256 + CT compare!
+fn agent_auth_bearer(off: u32, len: u32, now_sec: i64) cap(io) -> u32 =
+    let hit: u32 = 9999
+    if len >= 16 and len <= 256 {
+        let i: u32 = 0
+        loop {
+            if i >= len { break }
+            sha_in[i] = req_buf[off + i]
+            i = i + 1
+        }
+        let _sh: u32 = sha256_run(len)
+        let s: u32 = 0
+        loop {
+            if s >= 128 { break }
+            if ag_used[s] == 1 {
+                if ct_eq_sha_agent(s) == 1 {
+                    let now_cl: i64 = if now_sec < 0 { 0 } else if now_sec > 4000000000 { 4000000000 } else { now_sec }
+                    let exp_cl: i64 = if ag_expires_at[s] < 0 { 0 } else if ag_expires_at[s] > 4000000000 { 4000000000 } else { ag_expires_at[s] }
+                    if token_valid_at(now_cl, exp_cl, u32(ag_revoked[s]), u32(ag_owner_active[s])) == 1 {
+                        hit = s
+                    }
+                    break
+                }
+            }
+            s = s + 1
+        }
+    }
+    hit
+
+fn wal_write_agent(s: u32) cap(io) -> u32 =
+    if agent_slot_valid(s) == 1 {
+        let p: u32 = 16
+        p = wal_put_u32(p, ag_id[s])
+        p = wal_put_u32(p, ag_app_id[s])
+        p = wal_put_u32(p, ag_grants[s])
+        wal_rec[p] = ag_sandbox_only[s]; p = p + 1
+        p = wal_put_u32(p, ag_req_approval[s])
+        wal_rec[p] = ag_personal[s]; p = p + 1
+        p = wal_put_u32(p, ag_rate_rpm[s])
+        p = wal_put_u32(p, ag_rate_wph[s])
+        p = wal_put_i64(p, ag_expires_at[s])
+        wal_rec[p] = ag_revoked[s]; p = p + 1
+        wal_rec[p] = ag_owner_active[s]; p = p + 1
+        p = wal_put_i64(p, ag_created[s])
+        wal_rec.copy_from(p, ag_tok_sha, s * 32, 32); p = p + 32
+        let l0: u32 = u32(ag_owner_len[s]); wal_rec[p] = u8(l0); p = p + 1
+        if l0 > 0 { wal_rec.copy_from(p, ag_owner, s * 64, l0); p = p + l0 }
+        let l1: u32 = u32(ag_label_len[s]); wal_rec[p] = u8(l1); p = p + 1
+        if l1 > 0 { wal_rec.copy_from(p, ag_label, s * 64, l1); p = p + l1 }
+        let _c: u32 = wal_commit(3, p - 16)
+    }
+    0
+
+// --- Table 4 & 5: Candidates & Edits ---
+fn cand_find_by_id(id: u32) cap(io) -> u32 =
+    let res: u32 = 9999
+    let i: u32 = 0
+    loop {
+        if i >= 128 { break }
+        if cd_used[i] == 1 and cd_id[i] == id { res = i; break }
+        i = i + 1
+    }
+    res
+
+// Recompute deterministic SHA-256 hex digest of all edits for candidate slot cs
+fn cand_recompute_digest(cs: u32) cap(io) -> u32 =
+    if cand_slot_valid(cs) == 1 {
+        let cid: u32 = cd_id[cs]
+        let p: u32 = 0
+        let l0: u32 = fmt_u64_tmpc(u64(cid))
+        sha_in.copy_from(p, tmp_c, 0, l0); p = p + l0
+        sha_in[p] = 58; p = p + 1
+        let i: u32 = 0
+        loop {
+            if i >= 1024 or p >= 14500 { break }
+            if ce_used[i] == 1 and ce_cand_id[i] == cid {
+                let kl: u32 = u32(ce_key_len[i])
+                let nl: u32 = ce_new_len[i]
+                if p + kl + nl + 4 < 15500 {
+                    if kl > 0 { sha_in.copy_from(p, ce_key, i * 64, kl); p = p + kl }
+                    sha_in[p] = 61; p = p + 1
+                    if nl > 0 { sha_in.copy_from(p, ce_new, i * 512, nl); p = p + nl }
+                    sha_in[p] = 10; p = p + 1
+                }
+            }
+            i = i + 1
+        }
+        let _sh: u32 = sha256_run(p)
+        let _hx: u32 = sha256_to_hex_tmpc()
+        cd_digest.copy_from(cs * 64, tmp_c, 0, 64)
+        cd_digest_len[cs] = 64
+    }
+    0
+
+fn cand_digest_matches_check(cs: u32) cap(io) -> u32 =
+    if cand_slot_valid(cs) == 0 or cd_digest_len[cs] != 64 or cd_ck_dig_len[cs] != 64 {
+        0
+    } else {
+        let eq: u32 = 1
+        let base: u32 = cs * 64
+        for i in 0..64 max 64 {
+            if cd_digest[base + i] != cd_ck_digest[base + i] { eq = 0 }
+        }
+        eq
+    }
+
+fn wal_write_cand(s: u32) cap(io) -> u32 =
+    if cand_slot_valid(s) == 1 {
+        let p: u32 = 16
+        p = wal_put_u32(p, cd_id[s])
+        p = wal_put_u32(p, cd_app_id[s])
+        p = wal_put_u32(p, cd_agent_id[s])
+        wal_rec[p] = cd_status[s]; p = p + 1
+        wal_rec[p] = cd_checks_ok[s]; p = p + 1
+        p = wal_put_i64(p, cd_created[s])
+        p = wal_put_i64(p, cd_promoted_at[s])
+        let l0: u32 = u32(cd_title_len[s]); wal_rec[p] = u8(l0); p = p + 1
+        if l0 > 0 { wal_rec.copy_from(p, cd_title, s * 128, l0); p = p + l0 }
+        let l1: u32 = u32(cd_digest_len[s]); wal_rec[p] = u8(l1); p = p + 1
+        if l1 > 0 { wal_rec.copy_from(p, cd_digest, s * 64, l1); p = p + l1 }
+        let l2: u32 = u32(cd_ck_dig_len[s]); wal_rec[p] = u8(l2); p = p + 1
+        if l2 > 0 { wal_rec.copy_from(p, cd_ck_digest, s * 64, l2); p = p + l2 }
+        let l3: u32 = u32(cd_idem_len[s]); wal_rec[p] = u8(l3); p = p + 1
+        if l3 > 0 { wal_rec.copy_from(p, cd_idem_key, s * 64, l3); p = p + l3 }
+        let _c: u32 = wal_commit(4, p - 16)
+    }
+    0
+
+fn wal_write_cedit(s: u32) cap(io) -> u32 =
+    if cedit_slot_valid(s) == 1 {
+        let p: u32 = 16
+        p = wal_put_u32(p, ce_cand_id[s])
+        p = wal_put_i64(p, ce_updated[s])
+        let kl: u32 = u32(ce_key_len[s]); wal_rec[p] = u8(kl); p = p + 1
+        if kl > 0 { wal_rec.copy_from(p, ce_key, s * 64, kl); p = p + kl }
+        let ol: u32 = if ce_old_len[s] <= 500 { ce_old_len[s] } else { 500 }
+        p = wal_put_u32(p, ol)
+        if ol > 0 { wal_rec.copy_from(p, ce_old, s * 512, ol); p = p + ol }
+        let nl: u32 = if ce_new_len[s] <= 500 { ce_new_len[s] } else { 500 }
+        p = wal_put_u32(p, nl)
+        if nl > 0 { wal_rec.copy_from(p, ce_new, s * 512, nl); p = p + nl }
+        let _c: u32 = wal_commit(5, p - 16)
+    }
+    0
+
+fn cedit_find_tmpa(cid: u32, kl: u32) cap(io) -> u32 =
+    let res: u32 = 9999
+    let i: u32 = 0
+    loop {
+        if i >= 1024 { break }
+        if ce_used[i] == 1 and ce_cand_id[i] == cid and u32(ce_key_len[i]) == kl {
+            let off: u32 = i * 64
+            let eq: u32 = 1
+            let j: u32 = 0
+            loop {
+                if j >= kl { break }
+                if ce_key[off + j] != tmp_a[j] { eq = 0; break }
+                j = j + 1
+            }
+            if eq == 1 { res = i; break }
+        }
+        i = i + 1
+    }
+    res
+
+// --- Table 6: Proposals ---
+fn prop_find_by_id(id: u32) cap(io) -> u32 =
+    let res: u32 = 9999
+    let i: u32 = 0
+    loop {
+        if i >= 256 { break }
+        if pr_used[i] == 1 and pr_id[i] == id { res = i; break }
+        i = i + 1
+    }
+    res
+
+fn wal_write_prop(s: u32) cap(io) -> u32 =
+    if prop_slot_valid(s) == 1 {
+        let p: u32 = 16
+        p = wal_put_u32(p, pr_id[s])
+        p = wal_put_u32(p, pr_app_id[s])
+        p = wal_put_u32(p, pr_agent_id[s])
+        wal_rec[p] = pr_status[s]; p = p + 1
+        p = wal_put_i64(p, pr_created[s])
+        p = wal_put_i64(p, pr_reviewed[s])
+        let kl: u32 = u32(pr_key_len[s]); wal_rec[p] = u8(kl); p = p + 1
+        if kl > 0 { wal_rec.copy_from(p, pr_key, s * 64, kl); p = p + kl }
+        let ol: u32 = if pr_old_len[s] <= 500 { pr_old_len[s] } else { 500 }
+        p = wal_put_u32(p, ol)
+        if ol > 0 { wal_rec.copy_from(p, pr_old, s * 512, ol); p = p + ol }
+        let nl: u32 = if pr_new_len[s] <= 500 { pr_new_len[s] } else { 500 }
+        p = wal_put_u32(p, nl)
+        if nl > 0 { wal_rec.copy_from(p, pr_new, s * 512, nl); p = p + nl }
+        let rl: u32 = u32(pr_reason_len[s]); wal_rec[p] = u8(rl); p = p + 1
+        if rl > 0 { wal_rec.copy_from(p, pr_reason, s * 128, rl); p = p + rl }
+        let bl: u32 = u32(pr_rev_by_len[s]); wal_rec[p] = u8(bl); p = p + 1
+        if bl > 0 { wal_rec.copy_from(p, pr_rev_by, s * 64, bl); p = p + bl }
+        let _c: u32 = wal_commit(6, p - 16)
+    }
+    0
+
+// --- Table 7: Append-Only Audit Log ---
+// Writes from tmp_e layout or direct args; uses tmp_a=target, tmp_c=action/code, etc.
+// Simple explicit helper: caller populates au_* fields directly at slot s, then calls audit_commit(s)!
+fn audit_alloc_slot(aid: u32, outcome: u8, now_sec: i64) cap(io) -> u32 =
+    let cur: u32 = if db_seq[4] < 1000000000 { db_seq[4] } else { 0 }
+    let seq: u32 = audit_seq_next(cur)
+    db_seq[4] = seq
+    let s: u32 = (seq - 1) % 2048
+    au_used[s] = 1
+    au_seq[s] = seq
+    au_ts[s] = now_sec
+    au_app_id[s] = aid
+    au_outcome[s] = outcome
+    au_subj_len[s] = 0
+    au_obo_len[s] = 0
+    au_action_len[s] = 0
+    au_target_len[s] = 0
+    au_code_len[s] = 0
+    au_detail_len[s] = 0
+    s
+
+fn audit_set_subj_owner(s: u32) cap(io) -> u32 =
+    let o: u32 = s * 32
+    // "account:owner" (13)
+    au_subj[o]=97; au_subj[o+1]=99; au_subj[o+2]=99; au_subj[o+3]=111; au_subj[o+4]=117; au_subj[o+5]=110; au_subj[o+6]=116
+    au_subj[o+7]=58; au_subj[o+8]=111; au_subj[o+9]=119; au_subj[o+10]=110; au_subj[o+11]=101; au_subj[o+12]=114
+    au_subj_len[s] = 13
+    au_obo_len[s] = 0
+    0
+
+fn audit_set_subj_agent(s: u32, ag_slot: u32) cap(io) -> u32 =
+    let o: u32 = s * 32
+    // "agent:<id>"
+    au_subj[o]=97; au_subj[o+1]=103; au_subj[o+2]=101; au_subj[o+3]=110; au_subj[o+4]=116; au_subj[o+5]=58
+    let nl: u32 = fmt_u64_tmpc(u64(ag_id[ag_slot]))
+    au_subj.copy_from(o + 6, tmp_c, 0, nl)
+    au_subj_len[s] = u8(6 + nl)
+    // on_behalf_of = "account:<owner>"
+    au_obo[o]=97; au_obo[o+1]=99; au_obo[o+2]=99; au_obo[o+3]=111; au_obo[o+4]=117; au_obo[o+5]=110; au_obo[o+6]=116; au_obo[o+7]=58
+    let ol: u32 = u32(ag_owner_len[ag_slot])
+    let col: u32 = if ol <= 22 { ol } else { 22 }
+    if col > 0 { au_obo.copy_from(o + 8, ag_owner, ag_slot * 64, col) }
+    au_obo_len[s] = u8(8 + col)
+    0
+
+fn wal_write_audit(s: u32) cap(io) -> u32 =
+    if audit_slot_valid(s) == 1 {
+        let p: u32 = 16
+        p = wal_put_u32(p, au_seq[s])
+        p = wal_put_i64(p, au_ts[s])
+        p = wal_put_u32(p, au_app_id[s])
+        wal_rec[p] = au_outcome[s]; p = p + 1
+        let l0: u32 = u32(au_subj_len[s]); wal_rec[p] = u8(l0); p = p + 1
+        if l0 > 0 { wal_rec.copy_from(p, au_subj, s * 32, l0); p = p + l0 }
+        let l1: u32 = u32(au_obo_len[s]); wal_rec[p] = u8(l1); p = p + 1
+        if l1 > 0 { wal_rec.copy_from(p, au_obo, s * 32, l1); p = p + l1 }
+        let l2: u32 = u32(au_action_len[s]); wal_rec[p] = u8(l2); p = p + 1
+        if l2 > 0 { wal_rec.copy_from(p, au_action, s * 32, l2); p = p + l2 }
+        let l3: u32 = u32(au_target_len[s]); wal_rec[p] = u8(l3); p = p + 1
+        if l3 > 0 { wal_rec.copy_from(p, au_target, s * 64, l3); p = p + l3 }
+        let l4: u32 = u32(au_code_len[s]); wal_rec[p] = u8(l4); p = p + 1
+        if l4 > 0 { wal_rec.copy_from(p, au_code, s * 32, l4); p = p + l4 }
+        let l5: u32 = u32(au_detail_len[s]); wal_rec[p] = u8(l5); p = p + 1
+        if l5 > 0 { wal_rec.copy_from(p, au_detail, s * 128, l5); p = p + l5 }
+        let _c: u32 = wal_commit(7, p - 16)
+    }
+    0
+
+// --- Table 8: Owner Sessions ---
+fn osess_add_tmpa(exp: i64, persist: u32) cap(io) -> u32 =
+    let s: u32 = 0
+    let found: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= 64 { break }
+        if os_used[i] == 0 { s = i; found = 1; break }
+        i = i + 1
+    }
+    if found == 0 { s = 0 }
+    os_used[s] = 1
+    os_tok.copy_from(s * 64, tmp_a, 0, 64)
+    os_exp[s] = exp
+    if persist == 1 {
+        let p: u32 = wal_put_i64(16, exp)
+        wal_rec.copy_from(p, tmp_a, 0, 64); p = p + 64
+        let _c: u32 = wal_commit(8, p - 16)
+    }
+    0
+
+fn ct_eq_osess(slot: u32, off: u32) cap(io) -> u32 =
+    let base: u32 = slot * 64
+    let diff: u64.wrap.secret = 0
+    for j in 0..64 max 64 {
+        let a: u64.secret = u64(os_tok[base + j])
+        let b: u64.secret = u64(req_buf[off + j])
+        diff = diff | (a ^ b)
+    }
+    let nz: u64.wrap.secret = (diff | (0 - diff)) >> 63
+    u32(1 - nz)
+
+fn osess_check(off: u32, len: u32, now_sec: i64) cap(io) -> u32 =
+    let ok: u32 = 0
+    if len == 64 {
+        let now_cl: i64 = if now_sec < 0 { 0 } else if now_sec > 4000000000 { 4000000000 } else { now_sec }
+        let i: u32 = 0
+        loop {
+            if i >= 64 { break }
+            if os_used[i] == 1 {
+                let exp_cl: i64 = if os_exp[i] < 0 { 0 } else if os_exp[i] > 4000000000 { 4000000000 } else { os_exp[i] }
+                if owner_sess_valid(now_cl, exp_cl, 1) == 1 {
+                    if ct_eq_osess(i, off) == 1 { ok = 1; break }
+                }
+            }
+            i = i + 1
+        }
+    }
+    ok
+
+// --- WAL Replay ---
+fn wal_replay_record(rt: u8, plen: u32) cap(io) -> u32 =
+    let end: u32 = 16 + plen
+    if rt == 1 and plen >= 24 {
+        let aid: u32 = wal_get_u32(16)
+        let rev: u32 = wal_get_u32(20)
+        let polc: u32 = wal_get_u32(24)
+        let cr: i64 = wal_get_i64(28)
+        let p: u32 = 36
+        let s: u32 = app_find_by_id(aid)
+        if s >= 32 {
+            let i: u32 = 0
+            loop { if i >= 32 { break }; if app_used[i] == 0 { s = i; break }; i = i + 1 }
+        }
+        if s < 32 {
+            app_used[s] = 1; app_id[s] = aid; app_live_rev[s] = rev; app_pol_cnt[s] = polc; app_created[s] = cr
+            if aid > db_seq[0] { db_seq[0] = aid }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { app_slug.copy_from(s * 32, wal_rec, p, l); app_slug_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { app_name.copy_from(s * 64, wal_rec, p, l); app_name_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 127 and p + l <= end { app_url.copy_from(s * 128, wal_rec, p, l); app_url_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { app_meta.copy_from(s * 64, wal_rec, p, l); app_meta_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 127 and p + l <= end { app_domain.copy_from(s * 128, wal_rec, p, l); app_domain_len[s] = u8(l) } }
+        }
+    } else if rt == 2 and plen >= 15 {
+        let aid: u32 = wal_get_u32(16)
+        let pii: u8 = wal_rec[20]
+        let upd: i64 = wal_get_i64(21)
+        let p: u32 = 29
+        let kl: u32 = 0; let cl: u32 = 0; let vl: u32 = 0
+        if p < end { kl = u32(wal_rec[p]); p = p + 1; if kl <= 63 and p + kl <= end { tmp_a.copy_from(0, wal_rec, p, kl) }; p = p + kl }
+        if p < end { cl = u32(wal_rec[p]); p = p + 1; if cl <= 31 and p + cl <= end { tmp_c.copy_from(0, wal_rec, p, cl) }; p = p + cl }
+        if p + 4 <= end { vl = wal_get_u32(p); p = p + 4; if vl <= 1020 and p + vl <= end { tmp_b.copy_from(0, wal_rec, p, vl) } }
+        if kl > 0 {
+            let ds: u32 = doc_upsert(aid, kl, vl, cl, upd, 0)
+            if ds < 512 { doc_pii[ds] = pii }
+        }
+    } else if rt == 3 and plen >= 76 {
+        let id: u32 = wal_get_u32(16)
+        let aid: u32 = wal_get_u32(20)
+        let gr: u32 = wal_get_u32(24)
+        let sbo: u8 = wal_rec[28]
+        let ra: u32 = wal_get_u32(29)
+        let pd: u8 = wal_rec[33]
+        let rpm: u32 = wal_get_u32(34)
+        let wph: u32 = wal_get_u32(38)
+        let exp: i64 = wal_get_i64(42)
+        let rev: u8 = wal_rec[50]
+        let oa: u8 = wal_rec[51]
+        let cr: i64 = wal_get_i64(52)
+        let p: u32 = 60
+        let s: u32 = agent_find_by_id(id)
+        if s >= 128 {
+            let i: u32 = 0
+            loop { if i >= 128 { break }; if ag_used[i] == 0 { s = i; break }; i = i + 1 }
+        }
+        if s < 128 and p + 32 <= end {
+            ag_used[s] = 1; ag_id[s] = id; ag_app_id[s] = aid; ag_grants[s] = gr
+            ag_sandbox_only[s] = sbo; ag_req_approval[s] = ra; ag_personal[s] = pd
+            ag_rate_rpm[s] = rpm; ag_rate_wph[s] = wph; ag_expires_at[s] = exp
+            ag_revoked[s] = rev; ag_owner_active[s] = oa; ag_created[s] = cr
+            ag_tok_sha.copy_from(s * 32, wal_rec, p, 32); p = p + 32
+            if id > db_seq[1] { db_seq[1] = id }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { ag_owner.copy_from(s * 64, wal_rec, p, l); ag_owner_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { ag_label.copy_from(s * 64, wal_rec, p, l); ag_label_len[s] = u8(l) } }
+        }
+    } else if rt == 4 and plen >= 34 {
+        let id: u32 = wal_get_u32(16)
+        let aid: u32 = wal_get_u32(20)
+        let agid: u32 = wal_get_u32(24)
+        let st: u8 = wal_rec[28]
+        let ck: u8 = wal_rec[29]
+        let cr: i64 = wal_get_i64(30)
+        let pa: i64 = wal_get_i64(38)
+        let p: u32 = 46
+        let s: u32 = cand_find_by_id(id)
+        if s >= 128 {
+            let i: u32 = 0
+            loop { if i >= 128 { break }; if cd_used[i] == 0 { s = i; break }; i = i + 1 }
+        }
+        if s < 128 {
+            cd_used[s] = 1; cd_id[s] = id; cd_app_id[s] = aid; cd_agent_id[s] = agid
+            cd_status[s] = st; cd_checks_ok[s] = ck; cd_created[s] = cr; cd_promoted_at[s] = pa
+            if id > db_seq[2] { db_seq[2] = id }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 127 and p + l <= end { cd_title.copy_from(s * 128, wal_rec, p, l); cd_title_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 64 and p + l <= end { cd_digest.copy_from(s * 64, wal_rec, p, l); cd_digest_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 64 and p + l <= end { cd_ck_digest.copy_from(s * 64, wal_rec, p, l); cd_ck_dig_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { cd_idem_key.copy_from(s * 64, wal_rec, p, l); cd_idem_len[s] = u8(l) } }
+        }
+    } else if rt == 5 and plen >= 20 {
+        let cid: u32 = wal_get_u32(16)
+        let upd: i64 = wal_get_i64(20)
+        let p: u32 = 28
+        let kl: u32 = 0
+        if p < end { kl = u32(wal_rec[p]); p = p + 1; if kl <= 63 and p + kl <= end { tmp_a.copy_from(0, wal_rec, p, kl) }; p = p + kl }
+        if kl > 0 {
+            let s: u32 = cedit_find_tmpa(cid, kl)
+            if s >= 1024 {
+                let i: u32 = 0
+                loop { if i >= 1024 { break }; if ce_used[i] == 0 { s = i; break }; i = i + 1 }
+            }
+            if s < 1024 {
+                ce_used[s] = 1; ce_cand_id[s] = cid; ce_updated[s] = upd
+                ce_key.copy_from(s * 64, tmp_a, 0, kl); ce_key_len[s] = u8(kl)
+                if p + 4 <= end { let ol: u32 = wal_get_u32(p); p = p + 4; if ol <= 500 and p + ol <= end { if ol > 0 { ce_old.copy_from(s * 512, wal_rec, p, ol) }; ce_old_len[s] = ol }; p = p + ol }
+                if p + 4 <= end { let nl: u32 = wal_get_u32(p); p = p + 4; if nl <= 500 and p + nl <= end { if nl > 0 { ce_new.copy_from(s * 512, wal_rec, p, nl) }; ce_new_len[s] = nl } }
+            }
+        }
+    } else if rt == 6 and plen >= 30 {
+        let id: u32 = wal_get_u32(16)
+        let aid: u32 = wal_get_u32(20)
+        let agid: u32 = wal_get_u32(24)
+        let st: u8 = wal_rec[28]
+        let cr: i64 = wal_get_i64(29)
+        let rv: i64 = wal_get_i64(37)
+        let p: u32 = 45
+        let s: u32 = prop_find_by_id(id)
+        if s >= 256 {
+            let i: u32 = 0
+            loop { if i >= 256 { break }; if pr_used[i] == 0 { s = i; break }; i = i + 1 }
+        }
+        if s < 256 {
+            pr_used[s] = 1; pr_id[s] = id; pr_app_id[s] = aid; pr_agent_id[s] = agid
+            pr_status[s] = st; pr_created[s] = cr; pr_reviewed[s] = rv
+            if id > db_seq[3] { db_seq[3] = id }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { pr_key.copy_from(s * 64, wal_rec, p, l); pr_key_len[s] = u8(l) }; p = p + l }
+            if p + 4 <= end { let ol: u32 = wal_get_u32(p); p = p + 4; if ol <= 500 and p + ol <= end { if ol > 0 { pr_old.copy_from(s * 512, wal_rec, p, ol) }; pr_old_len[s] = ol }; p = p + ol }
+            if p + 4 <= end { let nl: u32 = wal_get_u32(p); p = p + 4; if nl <= 500 and p + nl <= end { if nl > 0 { pr_new.copy_from(s * 512, wal_rec, p, nl) }; pr_new_len[s] = nl }; p = p + nl }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 127 and p + l <= end { pr_reason.copy_from(s * 128, wal_rec, p, l); pr_reason_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { pr_rev_by.copy_from(s * 64, wal_rec, p, l); pr_rev_by_len[s] = u8(l) } }
+        }
+    } else if rt == 7 and plen >= 20 {
+        let seq: u32 = wal_get_u32(16)
+        let ts: i64 = wal_get_i64(20)
+        let aid: u32 = wal_get_u32(28)
+        let oc: u8 = wal_rec[32]
+        let p: u32 = 33
+        let s: u32 = if seq > 0 { (seq - 1) % 2048 } else { 0 }
+        au_used[s] = 1; au_seq[s] = seq; au_ts[s] = ts; au_app_id[s] = aid; au_outcome[s] = oc
+        if seq > db_seq[4] { db_seq[4] = seq }
+        if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { au_subj.copy_from(s * 32, wal_rec, p, l); au_subj_len[s] = u8(l) }; p = p + l }
+        if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { au_obo.copy_from(s * 32, wal_rec, p, l); au_obo_len[s] = u8(l) }; p = p + l }
+        if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { au_action.copy_from(s * 32, wal_rec, p, l); au_action_len[s] = u8(l) }; p = p + l }
+        if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { au_target.copy_from(s * 64, wal_rec, p, l); au_target_len[s] = u8(l) }; p = p + l }
+        if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { au_code.copy_from(s * 32, wal_rec, p, l); au_code_len[s] = u8(l) }; p = p + l }
+        if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 127 and p + l <= end { au_detail.copy_from(s * 128, wal_rec, p, l); au_detail_len[s] = u8(l) } }
+    } else if rt == 8 and plen >= 72 {
+        let exp: i64 = wal_get_i64(16)
+        tmp_a.copy_from(0, wal_rec, 24, 64)
+        let _as: u32 = osess_add_tmpa(exp, 0)
+    } else if rt == 9 and plen >= 64 {
+        let i: u32 = 0
+        loop {
+            if i >= 64 { break }
+            if os_used[i] == 1 {
+                let eq: u32 = 1
+                let j: u32 = 0
+                loop {
+                    if j >= 64 { break }
+                    if os_tok[i * 64 + j] != wal_rec[16 + j] { eq = 0; break }
+                    j = j + 1
+                }
+                if eq == 1 { os_used[i] = 0; break }
+            }
+            i = i + 1
+        }
+    } else if rt >= 10 and rt <= 16 {
+        let _rs: u32 = wal_replay_social(rt, plen)
+    } else if rt == 17 {
+        let _re: u32 = wal_replay_element(plen)
+    } else if rt >= 20 and rt <= 28 {
+        let _rx: u32 = wal_replay_social_extra(rt, plen)
+    } else if rt == 29 {
+        let _rh: u32 = wal_replay_highscore(plen)
+    } else if rt == 30 {
+        let _rd: u32 = wal_replay_derma(plen)
+    } else if rt >= 31 and rt <= 35 {
+        let _rc: u32 = wal_replay_curiosity(rt, plen)
+    }
+    0
+
+fn wal_open_and_replay() cap(io) -> u32 =
+    let dbl: u32 = u32(cfg_vals[0])
+    path_buf.copy_from(0, cfg_db, 0, dbl)
+    path_buf[dbl] = 0
+    let _mk: i64 = sys_mkdir(path_buf, 493)
+    let si: u32 = 0
+    loop {
+        let b: u8 = WAL_SUFFIX_Z[si]
+        path_buf[dbl + si] = b
+        if b == 0 { break }
+        si = si + 1
+    }
+    let fd: i64 = sys_open_file(path_buf, 66, 420)
+    if fd >= 0 {
+        cfg_vals[4] = fd
+        let fsz: i64 = sys_file_size(fd)
+        let off: i64 = 0
+        loop {
+            if off + 16 > fsz { break }
+            let nh: i64 = sys_pread_buf(fd, wal_rec, 0, 16, off)
+            if nh != 16 { break }
+            if wal_rec[0] != 86 or wal_rec[1] != 87 or wal_rec[2] != 65 or wal_rec[3] != 76 { break }
+            let rt: u8 = wal_rec[4]
+            let plen: u32 = wal_get_u32(8)
+            let want_crc: u32 = wal_get_u32(12)
+            if wal_rec_bounded(plen) == 0 or off + 16 + i64(plen) > fsz { break }
+            let np: i64 = if plen > 0 { sys_pread_buf(fd, wal_rec, 16, plen, off + 16) } else { 0 }
+            if np != i64(plen) { break }
+            if wal_compute_crc(plen) != want_crc { break }
+            let _rp: u32 = wal_replay_record(rt, plen)
+            off = off + 16 + i64(plen)
+        }
+        if off < fsz {
+            let _tr: i64 = sys_ftruncate(fd, off)
+        }
+        cfg_vals[5] = off
+        cfg_vals[6] = 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 6. Auto-Seeding Apps (Adoptuj si politika + KMS Praha) & 52 Real Content Keys
+// ---------------------------------------------------------------------------
+
+fn copy_z_to_app(s: u32, field: u32, kind: u32) cap(io) -> u32 =
+    // field: 0=slug, 1=name, 2=url, 3=meta, 4=domain; kind: 0=adoptuj, 1=kmspraha, 2=konvokace
+    let i: u32 = 0
+    loop {
+        if i >= 127 { break }
+        let b: u8 =
+            if kind == 0 and field == 0 { APP1_SLUG_Z[i] }
+            else if kind == 0 and field == 1 { APP1_NAME_Z[i] }
+            else if kind == 0 and field == 2 { APP1_URL_Z[i] }
+            else if kind == 0 and field == 3 { APP1_META_Z[i] }
+            else if kind == 0 { APP1_DOM_Z[i] }
+            else if kind == 1 and field == 0 { APP2_SLUG_Z[i] }
+            else if kind == 1 and field == 1 { APP2_NAME_Z[i] }
+            else if kind == 1 and field == 2 { APP2_URL_Z[i] }
+            else if kind == 1 and field == 3 { APP2_META_Z[i] }
+            else if kind == 1 { APP2_DOM_Z[i] }
+            else if field == 0 { APP3_SLUG_Z[i] }
+            else if field == 1 { APP3_NAME_Z[i] }
+            else if field == 2 { APP3_URL_Z[i] }
+            else if field == 3 { APP3_META_Z[i] }
+            else { APP3_DOM_Z[i] }
+        if b == 0 { break }
+        if field == 0 { app_slug[s * 32 + i] = b }
+        else if field == 1 { app_name[s * 64 + i] = b }
+        else if field == 2 { app_url[s * 128 + i] = b }
+        else if field == 3 { app_meta[s * 64 + i] = b }
+        else { app_domain[s * 128 + i] = b }
+        i = i + 1
+    }
+    if field == 0 { app_slug_len[s] = u8(i) }
+    else if field == 1 { app_name_len[s] = u8(i) }
+    else if field == 2 { app_url_len[s] = u8(i) }
+    else if field == 3 { app_meta_len[s] = u8(i) }
+    else { app_domain_len[s] = u8(i) }
+    i
+
+fn seed_konv_doc(idx: u32, now_sec: i64) cap(io) -> u32 =
+    let kl: u32 = 0
+    loop {
+        if kl >= 63 { break }
+        let b: u8 = if idx == 0 { KNV_K1_Z[kl] } else { KNV_K2_Z[kl] }
+        if b == 0 { break }
+        tmp_a[kl] = b; kl = kl + 1
+    }
+    let vl: u32 = 0
+    loop {
+        if vl >= 255 { break }
+        let b: u8 = if idx == 0 { KNV_V1_Z[vl] } else { KNV_V2_Z[vl] }
+        if b == 0 { break }
+        tmp_b[vl] = b; vl = vl + 1
+    }
+    tmp_c[0]=101; tmp_c[1]=118; tmp_c[2]=101; tmp_c[3]=110; tmp_c[4]=116 // "event"
+    let _d: u32 = doc_upsert(3, kl, vl, 5, now_sec, 0)
+    0
+
+fn seed_kms_doc(idx: u32, now_sec: i64) cap(io) -> u32 =
+    let kl: u32 = 0
+    loop {
+        if kl >= 63 { break }
+        let b: u8 = if idx == 0 { KMS_K1_Z[kl] } else if idx == 1 { KMS_K2_Z[kl] } else if idx == 2 { KMS_K3_Z[kl] } else { KMS_K4_Z[kl] }
+        if b == 0 { break }
+        tmp_a[kl] = b; kl = kl + 1
+    }
+    let vl: u32 = 0
+    loop {
+        if vl >= 255 { break }
+        let b: u8 = if idx == 0 { KMS_V1_Z[vl] } else if idx == 1 { KMS_V2_Z[vl] } else if idx == 2 { KMS_V3_Z[vl] } else { KMS_V4_Z[vl] }
+        if b == 0 { break }
+        tmp_b[vl] = b; vl = vl + 1
+    }
+    tmp_c[0]=115; tmp_c[1]=105; tmp_c[2]=116; tmp_c[3]=101 // "site"
+    let _d: u32 = doc_upsert(2, kl, vl, 4, now_sec, 0)
+    0
+
+fn seed_adoptuj_content(now_sec: i64) cap(io) -> u32 =
+    let al: u32 = u32(cfg_vals[2])
+    path_buf.copy_from(0, cfg_adoptuj, 0, al)
+    path_buf[al] = 0
+    let fd: i64 = sys_open_file(path_buf, 0, 0)
+    let flen: u32 = 0
+    if fd >= 0 {
+        let fsz: i64 = sys_file_size(fd)
+        let want: u32 = if fsz > 130000 { 130000 } else if fsz > 0 { u32(fsz) } else { 0 }
+        if want > 0 {
+            let nr: i64 = sys_pread_buf(fd, file_buf, 0, want, 0)
+            if nr > 0 { flen = u32(nr) }
+        }
+        let _cl: i64 = sys_close(fd)
+    }
+    if flen > 4 {
+        // --- about ---
+        tmp_d[0]=97; tmp_d[1]=98; tmp_d[2]=111; tmp_d[3]=117; tmp_d[4]=116
+        if json_find_k(1, 0, flen, 5) == 1 and jp_res[3] == 7 {
+            let as0: u32 = jp_res[1]; let ae0: u32 = jp_res[2]
+            tmp_c[0]=97; tmp_c[1]=98; tmp_c[2]=111; tmp_c[3]=117; tmp_c[4]=116
+            // about.title
+            tmp_d[0]=116; tmp_d[1]=105; tmp_d[2]=116; tmp_d[3]=108; tmp_d[4]=101
+            if json_find_k(1, as0, ae0, 5) == 1 and jp_res[3] == 1 {
+                let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                tmp_a[0]=97; tmp_a[1]=98; tmp_a[2]=111; tmp_a[3]=117; tmp_a[4]=116; tmp_a[5]=46
+                tmp_a[6]=116; tmp_a[7]=105; tmp_a[8]=116; tmp_a[9]=108; tmp_a[10]=101
+                let _u: u32 = doc_upsert(1, 11, vl, 5, now_sec, 0)
+            }
+            // about.subtitle
+            tmp_d[0]=115; tmp_d[1]=117; tmp_d[2]=98; tmp_d[3]=116; tmp_d[4]=105; tmp_d[5]=116; tmp_d[6]=108; tmp_d[7]=101
+            if json_find_k(1, as0, ae0, 8) == 1 and jp_res[3] == 1 {
+                let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                tmp_a[0]=97; tmp_a[1]=98; tmp_a[2]=111; tmp_a[3]=117; tmp_a[4]=116; tmp_a[5]=46
+                tmp_a[6]=115; tmp_a[7]=117; tmp_a[8]=98; tmp_a[9]=116; tmp_a[10]=105; tmp_a[11]=116; tmp_a[12]=108; tmp_a[13]=101
+                let _u: u32 = doc_upsert(1, 14, vl, 5, now_sec, 0)
+            }
+            // about.vision
+            tmp_d[0]=118; tmp_d[1]=105; tmp_d[2]=115; tmp_d[3]=105; tmp_d[4]=111; tmp_d[5]=110
+            if json_find_k(1, as0, ae0, 6) == 1 and jp_res[3] == 1 {
+                let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                tmp_a[0]=97; tmp_a[1]=98; tmp_a[2]=111; tmp_a[3]=117; tmp_a[4]=116; tmp_a[5]=46
+                tmp_a[6]=118; tmp_a[7]=105; tmp_a[8]=115; tmp_a[9]=105; tmp_a[10]=111; tmp_a[11]=110
+                let _u: u32 = doc_upsert(1, 12, vl, 5, now_sec, 0)
+            }
+            // about.quote
+            tmp_d[0]=113; tmp_d[1]=117; tmp_d[2]=111; tmp_d[3]=116; tmp_d[4]=101
+            if json_find_k(1, as0, ae0, 5) == 1 and jp_res[3] == 1 {
+                let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                tmp_a[0]=97; tmp_a[1]=98; tmp_a[2]=111; tmp_a[3]=117; tmp_a[4]=116; tmp_a[5]=46
+                tmp_a[6]=113; tmp_a[7]=117; tmp_a[8]=111; tmp_a[9]=116; tmp_a[10]=101
+                let _u: u32 = doc_upsert(1, 11, vl, 5, now_sec, 0)
+            }
+            // bible_verse
+            tmp_d[0]=98; tmp_d[1]=105; tmp_d[2]=98; tmp_d[3]=108; tmp_d[4]=101; tmp_d[5]=95; tmp_d[6]=118; tmp_d[7]=101; tmp_d[8]=114; tmp_d[9]=115; tmp_d[10]=101
+            if json_find_k(1, as0, ae0, 11) == 1 and jp_res[3] == 7 {
+                let bs: u32 = jp_res[1]; let be: u32 = jp_res[2]
+                tmp_d[0]=116; tmp_d[1]=101; tmp_d[2]=120; tmp_d[3]=116
+                if json_find_k(1, bs, be, 4) == 1 and jp_res[3] == 1 {
+                    let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                    tmp_a[0]=98; tmp_a[1]=105; tmp_a[2]=98; tmp_a[3]=108; tmp_a[4]=101; tmp_a[5]=46; tmp_a[6]=116; tmp_a[7]=101; tmp_a[8]=120; tmp_a[9]=116
+                    let _u: u32 = doc_upsert(1, 10, vl, 5, now_sec, 0)
+                }
+                tmp_d[0]=114; tmp_d[1]=101; tmp_d[2]=102; tmp_d[3]=101; tmp_d[4]=114; tmp_d[5]=101; tmp_d[6]=110; tmp_d[7]=99; tmp_d[8]=101
+                if json_find_k(1, bs, be, 9) == 1 and jp_res[3] == 1 {
+                    let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                    tmp_a[0]=98; tmp_a[1]=105; tmp_a[2]=98; tmp_a[3]=108; tmp_a[4]=101; tmp_a[5]=46
+                    tmp_a[6]=114; tmp_a[7]=101; tmp_a[8]=102; tmp_a[9]=101; tmp_a[10]=114; tmp_a[11]=101; tmp_a[12]=110; tmp_a[13]=99; tmp_a[14]=101
+                    let _u: u32 = doc_upsert(1, 15, vl, 5, now_sec, 0)
+                }
+            }
+            // how_it_works
+            tmp_d[0]=104; tmp_d[1]=111; tmp_d[2]=119; tmp_d[3]=95; tmp_d[4]=105; tmp_d[5]=116; tmp_d[6]=95; tmp_d[7]=119; tmp_d[8]=111; tmp_d[9]=114; tmp_d[10]=107; tmp_d[11]=115
+            if json_find_k(1, as0, ae0, 12) == 1 and jp_res[3] == 6 {
+                let hs: u32 = jp_res[1] + 1; let he: u32 = jp_res[2]
+                let p: u32 = hs; let idx: u32 = 1
+                loop {
+                    p = json_skip_ws(1, p, he)
+                    if p >= he or file_buf[p] == 93 { break }
+                    let ve: u32 = json_skip_val(1, p, he)
+                    if file_buf[p] == 34 {
+                        let vl: u32 = json_unescape_to(1, p, ve, 1, 1020)
+                        tmp_c[0]=104; tmp_c[1]=111; tmp_c[2]=119; tmp_c[3]=116; tmp_c[4]=111
+                        tmp_a[0]=104; tmp_a[1]=111; tmp_a[2]=119; tmp_a[3]=116; tmp_a[4]=111; tmp_a[5]=46; tmp_a[6]=115; tmp_a[7]=116; tmp_a[8]=101; tmp_a[9]=112
+                        tmp_a[10] = u8(48 + (idx % 10))
+                        let _u: u32 = doc_upsert(1, 11, vl, 5, now_sec, 0)
+                        idx = idx + 1
+                    }
+                    p = json_skip_ws(1, ve, he)
+                    if p < he and file_buf[p] == 44 { p = p + 1 }
+                }
+            }
+            // goals
+            tmp_d[0]=103; tmp_d[1]=111; tmp_d[2]=97; tmp_d[3]=108; tmp_d[4]=115
+            if json_find_k(1, as0, ae0, 5) == 1 and jp_res[3] == 6 {
+                let gs: u32 = jp_res[1] + 1; let ge: u32 = jp_res[2]
+                let p: u32 = gs; let idx: u32 = 1
+                loop {
+                    p = json_skip_ws(1, p, ge)
+                    if p >= ge or file_buf[p] == 93 { break }
+                    let ve: u32 = json_skip_val(1, p, ge)
+                    if file_buf[p] == 34 {
+                        let vl: u32 = json_unescape_to(1, p, ve, 1, 1020)
+                        tmp_c[0]=103; tmp_c[1]=111; tmp_c[2]=97; tmp_c[3]=108; tmp_c[4]=115
+                        tmp_a[0]=103; tmp_a[1]=111; tmp_a[2]=97; tmp_a[3]=108; tmp_a[4]=115; tmp_a[5]=46
+                        tmp_a[6] = u8(48 + (idx % 10))
+                        let _u: u32 = doc_upsert(1, 7, vl, 5, now_sec, 0)
+                        idx = idx + 1
+                    }
+                    p = json_skip_ws(1, ve, ge)
+                    if p < ge and file_buf[p] == 44 { p = p + 1 }
+                }
+            }
+        }
+        // --- prayer ---
+        tmp_d[0]=112; tmp_d[1]=114; tmp_d[2]=97; tmp_d[3]=121; tmp_d[4]=101; tmp_d[5]=114
+        if json_find_k(1, 0, flen, 6) == 1 and jp_res[3] == 7 {
+            let ps0: u32 = jp_res[1]; let pe0: u32 = jp_res[2]
+            tmp_c[0]=112; tmp_c[1]=114; tmp_c[2]=97; tmp_c[3]=121; tmp_c[4]=101; tmp_c[5]=114
+            tmp_d[0]=116; tmp_d[1]=105; tmp_d[2]=116; tmp_d[3]=108; tmp_d[4]=101
+            if json_find_k(1, ps0, pe0, 5) == 1 and jp_res[3] == 1 {
+                let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                tmp_a[0]=112; tmp_a[1]=114; tmp_a[2]=97; tmp_a[3]=121; tmp_a[4]=101; tmp_a[5]=114; tmp_a[6]=46; tmp_a[7]=116; tmp_a[8]=105; tmp_a[9]=116; tmp_a[10]=108; tmp_a[11]=101
+                let _u: u32 = doc_upsert(1, 12, vl, 6, now_sec, 0)
+            }
+            tmp_d[0]=116; tmp_d[1]=101; tmp_d[2]=120; tmp_d[3]=116
+            if json_find_k(1, ps0, pe0, 4) == 1 and jp_res[3] == 1 {
+                let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                tmp_a[0]=112; tmp_a[1]=114; tmp_a[2]=97; tmp_a[3]=121; tmp_a[4]=101; tmp_a[5]=114; tmp_a[6]=46; tmp_a[7]=116; tmp_a[8]=101; tmp_a[9]=120; tmp_a[10]=116
+                let _u: u32 = doc_upsert(1, 11, vl, 6, now_sec, 0)
+            }
+        }
+        // --- faq ---
+        tmp_d[0]=102; tmp_d[1]=97; tmp_d[2]=113
+        if json_find_k(1, 0, flen, 3) == 1 and jp_res[3] == 6 {
+            let fs0: u32 = jp_res[1] + 1; let fe0: u32 = jp_res[2]
+            let p: u32 = fs0; let idx: u32 = 1
+            loop {
+                p = json_skip_ws(1, p, fe0)
+                if p >= fe0 or file_buf[p] == 93 { break }
+                let oe: u32 = json_skip_val(1, p, fe0)
+                if file_buf[p] == 123 {
+                    tmp_c[0]=102; tmp_c[1]=97; tmp_c[2]=113
+                    tmp_d[0]=113; tmp_d[1]=117; tmp_d[2]=101; tmp_d[3]=115; tmp_d[4]=116; tmp_d[5]=105; tmp_d[6]=111; tmp_d[7]=110
+                    if json_find_k(1, p, oe, 8) == 1 and jp_res[3] == 1 {
+                        let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                        tmp_a[0]=102; tmp_a[1]=97; tmp_a[2]=113; tmp_a[3]=46; tmp_a[4]=113; tmp_a[5]=u8(48 + (idx % 10))
+                        let _u: u32 = doc_upsert(1, 6, vl, 3, now_sec, 0)
+                    }
+                    tmp_d[0]=97; tmp_d[1]=110; tmp_d[2]=115; tmp_d[3]=119; tmp_d[4]=101; tmp_d[5]=114
+                    if json_find_k(1, p, oe, 6) == 1 and jp_res[3] == 1 {
+                        let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                        tmp_a[0]=102; tmp_a[1]=97; tmp_a[2]=113; tmp_a[3]=46; tmp_a[4]=97; tmp_a[5]=u8(48 + (idx % 10))
+                        let _u: u32 = doc_upsert(1, 6, vl, 3, now_sec, 0)
+                    }
+                    idx = idx + 1
+                }
+                p = json_skip_ws(1, oe, fe0)
+                if p < fe0 and file_buf[p] == 44 { p = p + 1 }
+            }
+        }
+        // --- prayer_topics ---
+        tmp_d[0]=112; tmp_d[1]=114; tmp_d[2]=97; tmp_d[3]=121; tmp_d[4]=101; tmp_d[5]=114; tmp_d[6]=95; tmp_d[7]=116; tmp_d[8]=111; tmp_d[9]=112; tmp_d[10]=105; tmp_d[11]=99; tmp_d[12]=115
+        if json_find_k(1, 0, flen, 13) == 1 and jp_res[3] == 7 {
+            let ts0: u32 = jp_res[1]; let te0: u32 = jp_res[2]
+            tmp_c[0]=116; tmp_c[1]=111; tmp_c[2]=112; tmp_c[3]=105; tmp_c[4]=99; tmp_c[5]=115
+            tmp_d[0]=116; tmp_d[1]=105; tmp_d[2]=116; tmp_d[3]=108; tmp_d[4]=101
+            if json_find_k(1, ts0, te0, 5) == 1 and jp_res[3] == 1 {
+                let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                tmp_a[0]=116; tmp_a[1]=111; tmp_a[2]=112; tmp_a[3]=105; tmp_a[4]=99; tmp_a[5]=115; tmp_a[6]=46; tmp_a[7]=116; tmp_a[8]=105; tmp_a[9]=116; tmp_a[10]=108; tmp_a[11]=101
+                let _u: u32 = doc_upsert(1, 12, vl, 6, now_sec, 0)
+            }
+            tmp_d[0]=117; tmp_d[1]=112; tmp_d[2]=100; tmp_d[3]=97; tmp_d[4]=116; tmp_d[5]=101; tmp_d[6]=100
+            if json_find_k(1, ts0, te0, 7) == 1 and jp_res[3] == 1 {
+                let vl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 1020)
+                tmp_a[0]=116; tmp_a[1]=111; tmp_a[2]=112; tmp_a[3]=105; tmp_a[4]=99; tmp_a[5]=115; tmp_a[6]=46; tmp_a[7]=117; tmp_a[8]=112; tmp_a[9]=100; tmp_a[10]=97; tmp_a[11]=116; tmp_a[12]=101; tmp_a[13]=100
+                let _u: u32 = doc_upsert(1, 14, vl, 6, now_sec, 0)
+            }
+            tmp_d[0]=99; tmp_d[1]=97; tmp_d[2]=116; tmp_d[3]=101; tmp_d[4]=103; tmp_d[5]=111; tmp_d[6]=114; tmp_d[7]=105; tmp_d[8]=101; tmp_d[9]=115
+            if json_find_k(1, ts0, te0, 10) == 1 and jp_res[3] == 6 {
+                let cs0: u32 = jp_res[1] + 1; let ce0: u32 = jp_res[2]
+                let p: u32 = cs0
+                loop {
+                    p = json_skip_ws(1, p, ce0)
+                    if p >= ce0 or file_buf[p] == 93 { break }
+                    let oe: u32 = json_skip_val(1, p, ce0)
+                    if file_buf[p] == 123 {
+                        tmp_d[0]=110; tmp_d[1]=97; tmp_d[2]=109; tmp_d[3]=101
+                        if json_find_k(1, p, oe, 4) == 1 and jp_res[3] == 1 {
+                            let nl: u32 = json_unescape_to(1, jp_res[1], jp_res[2], 1, 40)
+                            path_buf2[0]=116; path_buf2[1]=111; path_buf2[2]=112; path_buf2[3]=105; path_buf2[4]=99; path_buf2[5]=115; path_buf2[6]=46
+                            let si: u32 = 0
+                            loop {
+                                if si >= nl { break }
+                                let ch: u8 = tmp_b[si]
+                                path_buf2[7 + si] = if ch == 32 { 95 } else { ascii_lower(ch) }
+                                si = si + 1
+                            }
+                            path_buf2[7 + nl] = 46
+                            let pfx_l: u32 = 8 + nl
+                            tmp_a.copy_from(0, path_buf2, 0, pfx_l)
+                            tmp_a[pfx_l]=116; tmp_a[pfx_l+1]=105; tmp_a[pfx_l+2]=116; tmp_a[pfx_l+3]=108; tmp_a[pfx_l+4]=101
+                            tmp_c[0]=116; tmp_c[1]=111; tmp_c[2]=112; tmp_c[3]=105; tmp_c[4]=99; tmp_c[5]=115
+                            let _u1: u32 = doc_upsert(1, pfx_l + 5, nl, 6, now_sec, 0)
+                            tmp_d[0]=105; tmp_d[1]=116; tmp_d[2]=101; tmp_d[3]=109; tmp_d[4]=115
+                            if json_find_k(1, p, oe, 5) == 1 and jp_res[3] == 6 {
+                                let is0: u32 = jp_res[1] + 1; let ie0: u32 = jp_res[2]
+                                let q: u32 = is0; let ji: u32 = 1
+                                loop {
+                                    q = json_skip_ws(1, q, ie0)
+                                    if q >= ie0 or file_buf[q] == 93 { break }
+                                    let ive: u32 = json_skip_val(1, q, ie0)
+                                    if file_buf[q] == 34 {
+                                        let ivl: u32 = json_unescape_to(1, q, ive, 1, 1020)
+                                        tmp_a.copy_from(0, path_buf2, 0, pfx_l)
+                                        tmp_a[pfx_l] = u8(48 + (ji % 10))
+                                        tmp_c[0]=116; tmp_c[1]=111; tmp_c[2]=112; tmp_c[3]=105; tmp_c[4]=99; tmp_c[5]=115
+                                        let _u2: u32 = doc_upsert(1, pfx_l + 1, ivl, 6, now_sec, 0)
+                                        ji = ji + 1
+                                    }
+                                    q = json_skip_ws(1, ive, ie0)
+                                    if q < ie0 and file_buf[q] == 44 { q = q + 1 }
+                                }
+                            }
+                        }
+                    }
+                    p = json_skip_ws(1, oe, ce0)
+                    if p < ce0 and file_buf[p] == 44 { p = p + 1 }
+                }
+            }
+        }
+    }
+    0
+
+fn db_init_all() cap(io) -> u32 =
+    let now_sec: i64 = sys_clock_gettime_real_sec()
+    // Pre-register App 1: Adoptuj si politika (303 politicians, 52 site_content keys)
+    app_used[0] = 1; app_id[0] = 1; app_live_rev[0] = 1; app_pol_cnt[0] = 303; app_created[0] = now_sec
+    let _a10: u32 = copy_z_to_app(0, 0, 0)
+    let _a11: u32 = copy_z_to_app(0, 1, 0)
+    let _a12: u32 = copy_z_to_app(0, 2, 0)
+    let _a13: u32 = copy_z_to_app(0, 3, 0)
+    let _a14: u32 = copy_z_to_app(0, 4, 0)
+    // Pre-register App 2: KMS Praha
+    app_used[1] = 1; app_id[1] = 2; app_live_rev[1] = 1; app_pol_cnt[1] = 0; app_created[1] = now_sec
+    let _a20: u32 = copy_z_to_app(1, 0, 1)
+    let _a21: u32 = copy_z_to_app(1, 1, 1)
+    let _a22: u32 = copy_z_to_app(1, 2, 1)
+    let _a23: u32 = copy_z_to_app(1, 3, 1)
+    let _a24: u32 = copy_z_to_app(1, 4, 1)
+    // Pre-register App 3: Evropská konvokace
+    app_used[2] = 1; app_id[2] = 3; app_live_rev[2] = 1; app_pol_cnt[2] = 0; app_created[2] = now_sec
+    let _a30: u32 = copy_z_to_app(2, 0, 2)
+    let _a31: u32 = copy_z_to_app(2, 1, 2)
+    let _a32: u32 = copy_z_to_app(2, 2, 2)
+    let _a33: u32 = copy_z_to_app(2, 3, 2)
+    let _a34: u32 = copy_z_to_app(2, 4, 2)
+    db_seq[0] = 3
+
+    let _sa: u32 = seed_adoptuj_content(now_sec)
+    let _k0: u32 = seed_kms_doc(0, now_sec)
+    let _k1: u32 = seed_kms_doc(1, now_sec)
+    let _k2: u32 = seed_kms_doc(2, now_sec)
+    let _k3: u32 = seed_kms_doc(3, now_sec)
+    let _v0: u32 = seed_konv_doc(0, now_sec)
+    let _v1: u32 = seed_konv_doc(1, now_sec)
+    let _se: u32 = seed_elements_defaults(now_sec)
+    let _ss: u32 = seed_social_defaults(now_sec)
+
+    // Replay WAL on top of seeded defaults so all live edits & runtime state survive kill -9!
+    let _wr: u32 = wal_open_and_replay()
+    let _lk: u32 = lock_starter_accounts()
+    let _sx: u32 = seed_social_extra_defaults(now_sec)
+    let _hs: u32 = seed_fps_scores_defaults(now_sec)
+    let _dr: u32 = seed_derma_defaults(now_sec)
+    let _cc: u32 = seed_curiosity_defaults(now_sec)
+    0

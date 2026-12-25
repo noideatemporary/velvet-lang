@@ -1,0 +1,954 @@
+// ===========================================================================
+// High-Speed AVX2 JSON Structural Scanner, Arena Parser, HttpArena
+// `POST /json?k=<k>` Array Reorderer & Serializer (`simd_json.vlv`)
+// — 100% Velvet, Zero Python, Zero C, Zero libc!
+// ===========================================================================
+// Architecture:
+//   - Stage 1 (AVX2 SIMD Structural Scanner): Processes 32 bytes/iter using
+//     `simd_find_byte32` for '{', '}', '[', ']', '"', ':', ',', '\\', with
+//     branchless simdjson-style backslash escape parity + 5-op prefix-XOR
+//     string masking and hardware `ctz` bit-iteration to emit a compact
+//     structural token tape (`tok_kind`, `tok_off`, `tok_len`).
+//   - Stage 2 (Iterative Arena Tree Builder): Parses any nested JSON object/
+//     array document (root object OR root array, up to 64 levels) into a
+//     flat arena tree (`node_kind`, `node_first_child`, `node_next_sibling`,
+//     `node_off`, `node_len`, `node_count`) with full structural & primitive
+//     validation.
+//   - Stage 3 (HttpArena Array Reorderer): Reverses every JSON array at every
+//     depth and rotates right by `k mod n` in-place in O(N) with ZERO `div`/
+//     `idiv` instructions!
+//   - Stage 4 (Iterative JSON Serializer): Emits canonical valid JSON to
+//     `out_buf` using hardware `copy_from` (`rep movsb`).
+//   - Wall 1 (`velvetc --check`): Proves `escape_parity_ok`, `rot_idx_bounds`
+//     (array bound) and arena/tape bound `law`s at compile time.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Official HttpArena Spec Test Vectors & Benchmark Fragments (.rodata)
+// ---------------------------------------------------------------------------
+
+// HttpArena POST /json?k=2 exact spec request (112 bytes)
+include "std/linux.vlv"
+include "std/simd.vlv"
+
+const HA_REQ: [u8; 112] = "{\"version\":4,\"tags\":[\"a\",\"b\",\"c\",\"d\"],\"orders\":[{\"uid\":482913077,\"lines\":[1,2,3]},{\"uid\":731004512,\"lines\":[]}]}"
+
+// HttpArena POST /json?k=2 exact expected response (112 bytes)
+const HA_EXP: [u8; 112] = "{\"version\":4,\"tags\":[\"b\",\"a\",\"d\",\"c\"],\"orders\":[{\"uid\":731004512,\"lines\":[]},{\"uid\":482913077,\"lines\":[2,1,3]}]}"
+
+// Escaped strings + root array + primitives test (k = 1) (68 bytes)
+const ESC_REQ: [u8; 68] = "[\"a\\\"b\",\"c\\\\d\",\"e\\\\\\\"f\",{\"k\":\"{[,]}:\",\"ok\":true,\"n\":null,\"v\":-42.5}]"
+const ESC_EXP: [u8; 68] = "[\"a\\\"b\",{\"k\":\"{[,]}:\",\"ok\":true,\"n\":null,\"v\":-42.5},\"e\\\\\\\"f\",\"c\\\\d\"]"
+
+// Malformed JSON (mismatched bracket -> must reject!) (15 bytes)
+const BAD_JSON: [u8; 15] = "{\"broken\":[1,2}"
+
+// Realistic nested JSON benchmark record (30*125 + 124 + 25 + 88 = 3987B, padded to 4096B)
+const BH_STR:     [u8; 25]  = "{\"batch\":2026,\"records\":["
+const BENCH_REC:  [u8; 125] = "{\"id\":482913077,\"name\":\"velvet\\\"avx2\\\\v7\",\"active\":true,\"meta\":null,\"score\":98.75,\"tags\":[\"a\",\"b\",\"c\",\"d\"],\"nums\":[1,2,3,4]},"
+const BENCH_LAST: [u8; 124] = "{\"id\":731004512,\"name\":\"velvet\\\"avx2\\\\v7\",\"active\":true,\"meta\":null,\"score\":98.75,\"tags\":[\"a\",\"b\",\"c\",\"d\"],\"nums\":[1,2,3,4]}"
+const BT_STR:     [u8; 88]  = "],\"summary\":{\"engine\":\"velvet-stage7\",\"simd\":\"avx2\",\"verified\":true,\"pad\":\"0123456789\"}}"
+
+const PFX_OK:   [u8; 19] = "SIMD_JSON_OK valid="
+const PFX_REO:  [u8; 12] = " reorder_ok="
+const PFX_BY:   [u8; 16] = " bytes=33554432 "
+const PFX_SMS:  [u8; 8]  = "scan_ms="
+const PFX_SMBS: [u8; 10] = " scan_mbs="
+const PFX_FMS:  [u8; 9]  = " full_ms="
+const PFX_FMBS: [u8; 10] = " full_mbs="
+
+// ---------------------------------------------------------------------------
+// 1. Global `.bss` Buffers, Structural Token Tape & Flat Arena Tree
+// ---------------------------------------------------------------------------
+
+// Input JSON buffer (64 KB + 64B zero-padded tail for safe 32B AVX2 loads)
+state json_in:  [u8; 65600].align(64)
+// Output serialized JSON buffer
+state out_buf:  [u8; 65600].align(64)
+// Stdout line buffer
+state out_line: [u8; 256].align(64)
+
+// Stage 1 Structural Token Tape (max 16384 tokens)
+// tok_kind: 1='{', 2='}', 3='[', 4=']', 5=':', 6=',', 7=STR
+state tok_kind: [u8; 16384].align(64)
+state tok_off:  [u32; 16384].align(64)
+state tok_len:  [u32; 16384].align(64)
+
+// Stage 2 Flat Arena Tree (node 0 = null; 1..8191 = live nodes)
+// node_kind: 1=OBJ, 2=ARR, 3=STR, 4=PRIM, 5=PAIR
+state node_kind:         [u8; 8192].align(64)
+state node_first_child:  [u32; 8192].align(64)
+state node_last_child:   [u32; 8192].align(64)
+state node_next_sibling: [u32; 8192].align(64)
+state node_off:          [u32; 8192].align(64)
+state node_len:          [u32; 8192].align(64)
+state node_count:        [u32; 8192].align(64)
+
+// Iterative parser & serializer stacks (max depth 64 > HttpArena 32-level limit)
+state p_node:   [u32; 64].align(64)
+state p_state:  [u8; 64].align(64)
+state s_node:   [u32; 64].align(64)
+state s_child:  [u32; 64].align(64)
+state s_first:  [u8; 64].align(64)
+
+// Scalar stats: [0]=n_toks, [1]=scan_ok, [2]=n_nodes, [3]=root_id, [4]=parse_ok, [5]=out_len
+state meta:     [u32; 8].align(64)
+
+// ---------------------------------------------------------------------------
+// 2. Wall 1 Formally Proved Pure Helpers & Bounds Theorems (`velvetc --check`)
+// ---------------------------------------------------------------------------
+
+// Proved backslash escape parity transition (1 if next byte is escaped, 0 otherwise)
+fn escape_parity_ok(prev_esc: u32 in 0..=1, is_bs: u32 in 0..=1) with Summary -> u32
+    requires prev_esc <= 1 and is_bs <= 1
+    ensures result <= 1
+=
+    if prev_esc == 1 { 0 } else { is_bs }
+
+// HttpArena array reverse + rotate-right index mapping (reference spec, checked at runtime
+// in `main`; the real reorderer rotates the child linked list in `reorder_all_arrays`):
+// Reverse `A[0..n-1]` -> `R[j] = A[n-1-j]`, then rotate right by `r = k mod n`:
+// Output slot `i` receives `R[(i + n - r) mod n] = A[n - 1 - ((i + n - r) mod n)]`.
+// Wall 1 proves the array bound `result <= 4095`; the sharper `result < n` is out of reach of the
+// in-house prover (relational) and was discharged with z3 on the `--export-smt2` obligations.
+fn rot_idx_bounds(i: u32 in 0..=4095, n: u32 in 1..=4096, r: u32 in 0..=4095) with Summary -> u32
+    ensures result <= 4095
+=
+    if i >= n or r >= n { 0 } else if i >= r { (n - 1) - (i - r) } else { (r - 1) - i }
+
+fn tok_idx_safe(t: u32 in 0..=16383) -> u32
+    ensures result < 16384
+=
+    t
+
+fn node_idx_safe(id: u32 in 1..=8191) -> u32
+    ensures result >= 1 and result < 8192
+=
+    id
+
+law escape_parity_oob(pe: u32 in 0..=1, bs: u32 in 0..=1):
+    not (escape_parity_ok(pe, bs) > 1)
+
+law tok_tape_oob(t: u32 in 0..=16383):
+    not (tok_idx_safe(t) >= 16384)
+
+law arena_node_oob(id: u32 in 1..=8191):
+    not (node_idx_safe(id) == 0 or node_idx_safe(id) >= 8192)
+
+law avx2_chunk_oob(chunk: u32 in 0..=2047):
+    not ((chunk * 32) + 32 > 65600)
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Division Modulo Helper & Inline Bit Utilities
+// ---------------------------------------------------------------------------
+
+// Exact `k mod n` (for n >= 2, any u32 k) with ZERO `div`/`idiv` instructions!
+fn fast_mod_nodiv(k: u32, n: u32) with Inline cap(io) -> u32 =
+    let rem: u32 = k
+    if rem >= n {
+        if rem < (n << 2) {
+            loop {
+                if rem < n { break }
+                rem = rem - n
+            }
+        } else {
+            let d: u32 = n
+            loop {
+                if (d << 1) > rem or (d & 0x40000000) != 0 { break }
+                d = d << 1
+            }
+            loop {
+                if rem >= d { rem = rem - d }
+                if d == n { break }
+                d = d >> 1
+            }
+        }
+    }
+    rem
+
+// ---------------------------------------------------------------------------
+// 4. Stage 1: AVX2 32-Byte/Iter JSON Structural Scanner
+// ---------------------------------------------------------------------------
+
+fn simd_scan_json(in_len: u32) cap(io) -> u32 =
+    let lim: u32 = if in_len <= 65536 { in_len } else { 65536 }
+    let pos: u32 = 0
+    let ntok: u32 = 0
+    let in_str: u32 = 0
+    let prev_bs: u32 = 0
+    let str_start: u32 = 0
+    // Inputs over the 64 KiB buffer are rejected, never silently truncated.
+    let ok: u32 = if in_len <= 65536 { 1 } else { 0 }
+
+    loop {
+        if pos >= lim { break }
+        // 8 single-instruction AVX2 256-bit broadcasts & comparisons (32B at once!)
+        let m_qt:  u32 = simd_find_byte32(json_in, pos, 34)
+        let m_bs:  u32 = simd_find_byte32(json_in, pos, 92)
+        let m_lb:  u32 = simd_find_byte32(json_in, pos, 123)
+        let m_rb:  u32 = simd_find_byte32(json_in, pos, 125)
+        let m_ls:  u32 = simd_find_byte32(json_in, pos, 91)
+        let m_rs:  u32 = simd_find_byte32(json_in, pos, 93)
+        let m_col: u32 = simd_find_byte32(json_in, pos, 58)
+        let m_com: u32 = simd_find_byte32(json_in, pos, 44)
+
+        let rem: u32 = lim - pos
+        let valid_mask: u32 =
+            if rem >= 32 { 0xFFFFFFFF }
+            else { u32(((u64(1) << rem) - 1) & 0xFFFFFFFF) }
+
+        let m_qt_v: u32 = m_qt & valid_mask
+        let m_bs_v: u32 = m_bs & valid_mask
+
+        // Compute exact escaped-byte mask & carry to next 32B chunk
+        let esc_mask: u32 = 0
+        if m_bs_v != 0 or prev_bs != 0 {
+            let bs_eff: u64 = u64(m_bs_v) & (u64(prev_bs) ^ 0xFFFFFFFF)
+            let starts: u64 = bs_eff & (((bs_eff << 1) & 0xFFFFFFFF) ^ 0xFFFFFFFF)
+            let even_s: u64 = starts & 0x55555555
+            let odd_s:  u64 = starts & 0xAAAAAAAA
+            let even_c: u64 = bs_eff + even_s
+            let odd_c:  u64 = bs_eff + odd_s
+            let esc_all: u64 = ((even_c & 0xAAAAAAAA) | (odd_c & 0x155555555)) & (bs_eff ^ 0x1FFFFFFFF)
+            esc_mask = u32((esc_all & 0xFFFFFFFF) | u64(prev_bs))
+            prev_bs = u32((esc_all >> 32) & 1)
+        }
+
+        let real_qt: u32 = m_qt_v & (esc_mask ^ 0xFFFFFFFF)
+        let raw_st: u32 = (m_lb | m_rb | m_ls | m_rs | m_col | m_com) & valid_mask
+
+        // Compute in-string mask via 5-op prefix-XOR; skip entire chunk if inside string w/ no quotes!
+        let emit_mask: u32 = 0
+        if real_qt == 0 {
+            if in_str == 0 {
+                emit_mask = raw_st
+            }
+        } else {
+            let q1: u32 = real_qt ^ (real_qt << 1)
+            let q2: u32 = q1 ^ (q1 << 2)
+            let q3: u32 = q2 ^ (q2 << 4)
+            let q4: u32 = q3 ^ (q3 << 8)
+            let px: u32 = (q4 ^ (q4 << 16)) & 0xFFFFFFFF
+            let str_m: u32 = if in_str == 1 { (px ^ 0xFFFFFFFF) } else { px }
+            let out_st: u32 = raw_st & (str_m ^ 0xFFFFFFFF)
+            emit_mask = out_st | real_qt
+        }
+
+        // Iterate ONLY set bits of emit_mask via hardware `tzcnt` (`ctz`)
+        let bm: u64 = u64(emit_mask)
+        loop {
+            if bm == 0 { break }
+            let bit: u32 = u32(ctz_u64(u64(bm)))
+            let p: u32 = pos + bit
+            let ch: u8 = json_in[p]
+            if ch == 34 {
+                if in_str == 0 {
+                    str_start = p
+                    in_str = 1
+                } else {
+                    if ntok < 16384 {
+                        tok_kind[ntok] = 7
+                        tok_off[ntok] = str_start
+                        tok_len[ntok] = (p - str_start) + 1
+                        ntok = ntok + 1
+                    } else {
+                        ok = 0
+                    }
+                    in_str = 0
+                }
+            } else {
+                let tk: u8 =
+                    if ch == 123 { 1 }
+                    else if ch == 125 { 2 }
+                    else if ch == 91 { 3 }
+                    else if ch == 93 { 4 }
+                    else if ch == 58 { 5 }
+                    else { 6 }
+                if ntok < 16384 {
+                    tok_kind[ntok] = tk
+                    tok_off[ntok] = p
+                    tok_len[ntok] = 1
+                    ntok = ntok + 1
+                } else {
+                    ok = 0
+                }
+            }
+            bm = bm & (bm - 1)
+        }
+
+        pos = pos + 32
+    }
+
+    if in_str != 0 { ok = 0 }
+    meta[0] = ntok
+    meta[1] = ok
+    ok
+
+// ---------------------------------------------------------------------------
+// 5. Stage 2: Iterative Dynamic JSON Arena Tree Builder & Validator
+// ---------------------------------------------------------------------------
+
+// Strict RFC 8259 number: -? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?  over json_in[lo..hi)
+fn validate_num(lo: u32, hi: u32) cap(io) -> u32 =
+    let p: u32 = lo
+    let ok: u32 = 1
+    if p < hi and json_in[p] == 45 { p = p + 1 }
+    if p >= hi {
+        ok = 0
+    } else if json_in[p] == 48 {
+        p = p + 1
+    } else if json_in[p] >= 49 and json_in[p] <= 57 {
+        loop {
+            if p >= hi or json_in[p] < 48 or json_in[p] > 57 { break }
+            p = p + 1
+        }
+    } else {
+        ok = 0
+    }
+    if ok == 1 and p < hi and json_in[p] == 46 {
+        p = p + 1
+        let fd: u32 = 0
+        loop {
+            if p >= hi or json_in[p] < 48 or json_in[p] > 57 { break }
+            p = p + 1
+            fd = fd + 1
+        }
+        if fd == 0 { ok = 0 }
+    }
+    if ok == 1 and p < hi and (json_in[p] == 101 or json_in[p] == 69) {
+        p = p + 1
+        if p < hi and (json_in[p] == 43 or json_in[p] == 45) { p = p + 1 }
+        let ed: u32 = 0
+        loop {
+            if p >= hi or json_in[p] < 48 or json_in[p] > 57 { break }
+            p = p + 1
+            ed = ed + 1
+        }
+        if ed == 0 { ok = 0 }
+    }
+    if p != hi { ok = 0 }
+    ok
+
+fn is_hex(c: u8) with Inline -> u32 =
+    if (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70) { 1 } else { 0 }
+
+// Strict RFC 8259 string body json_in[lo..hi) (between the quotes): no raw control bytes,
+// only \" \\ \/ \b \f \n \r \t \uXXXX escapes, no unescaped '"', RFC 3629 UTF-8.
+// Walking the body sequentially also cross-checks the SIMD scanner's escape-parity masks.
+fn validate_str(lo: u32, hi: u32) cap(io) -> u32 =
+    let ok: u32 = 1
+    let p: u32 = lo
+    loop {
+        if ok == 0 or p >= hi { break }
+        let c: u8 = json_in[p]
+        if c < 32 or c == 34 {
+            ok = 0
+        } else if c == 92 {
+            if p + 1 >= hi {
+                ok = 0
+            } else {
+                let e: u8 = json_in[p + 1]
+                if e == 34 or e == 92 or e == 47 or e == 98 or e == 102 or e == 110 or e == 114 or e == 116 {
+                    p = p + 2
+                } else if e == 117 {
+                    if p + 6 > hi { ok = 0 }
+                    else if is_hex(json_in[p + 2]) == 0 or is_hex(json_in[p + 3]) == 0 or is_hex(json_in[p + 4]) == 0 or is_hex(json_in[p + 5]) == 0 { ok = 0 }
+                    else { p = p + 6 }
+                } else {
+                    ok = 0
+                }
+            }
+        } else if c < 0x80 {
+            p = p + 1
+        } else if c >= 0xC2 and c <= 0xDF {
+            if p + 2 > hi or (json_in[p + 1] & 0xC0) != 0x80 { ok = 0 } else { p = p + 2 }
+        } else if c >= 0xE0 and c <= 0xEF {
+            if p + 3 > hi { ok = 0 }
+            else {
+                let b1: u8 = json_in[p + 1]
+                let b2: u8 = json_in[p + 2]
+                let lo1: u8 = if c == 0xE0 { 0xA0 } else { 0x80 }
+                let hi1: u8 = if c == 0xED { 0x9F } else { 0xBF }
+                if b1 < lo1 or b1 > hi1 or (b2 & 0xC0) != 0x80 { ok = 0 } else { p = p + 3 }
+            }
+        } else if c >= 0xF0 and c <= 0xF4 {
+            if p + 4 > hi { ok = 0 }
+            else {
+                let b1: u8 = json_in[p + 1]
+                let lo1: u8 = if c == 0xF0 { 0x90 } else { 0x80 }
+                let hi1: u8 = if c == 0xF4 { 0x8F } else { 0xBF }
+                if b1 < lo1 or b1 > hi1 or (json_in[p + 2] & 0xC0) != 0x80 or (json_in[p + 3] & 0xC0) != 0x80 { ok = 0 } else { p = p + 4 }
+            }
+        } else {
+            ok = 0
+        }
+    }
+    ok
+
+// Validates a JSON primitive slice `json_in[lo..hi)` (true/false/null/number)
+fn validate_prim(lo: u32, hi: u32) cap(io) -> u32 =
+    let ok: u32 = 0
+    if hi > lo {
+        let ln: u32 = hi - lo
+        let b0: u8 = json_in[lo]
+        if b0 == 116 {
+            if ln == 4 and json_in[lo + 1] == 114 and json_in[lo + 2] == 117 and json_in[lo + 3] == 101 { ok = 1 }
+        } else if b0 == 102 {
+            if ln == 5 and json_in[lo + 1] == 97 and json_in[lo + 2] == 108 and json_in[lo + 3] == 115 and json_in[lo + 4] == 101 { ok = 1 }
+        } else if b0 == 110 {
+            if ln == 4 and json_in[lo + 1] == 117 and json_in[lo + 2] == 108 and json_in[lo + 3] == 108 { ok = 1 }
+        } else if b0 == 45 or (b0 >= 48 and b0 <= 57) {
+            ok = validate_num(lo, hi)
+        }
+    }
+    ok
+
+fn is_ws(c: u8) with Inline -> u32 =
+    if c == 32 or c == 9 or c == 10 or c == 13 { 1 } else { 0 }
+
+// Appends child `cid` to parent container `pid` (OBJ, ARR, or PAIR) in O(1)
+fn arena_append(pid: u32, cid: u32) with Inline cap(io) -> u32 =
+    let lc: u32 = node_last_child[pid]
+    if lc == 0 {
+        node_first_child[pid] = cid
+    } else {
+        node_next_sibling[lc] = cid
+    }
+    node_last_child[pid] = cid
+    node_count[pid] = node_count[pid] + 1
+    1
+
+// Parses structural token tape into flat arena tree (1..n_nodes).
+// p_state values:
+//   0 = OBJ_START_OR_END (expect STR key or '}')
+//   1 = OBJ_EXPECT_KEY   (after ',', expect STR key)
+//   2 = OBJ_EXPECT_COLON (after key, expect ':')
+//   3 = OBJ_EXPECT_VAL   (after ':', expect value)
+//   4 = OBJ_AFTER_VAL    (after value, expect ',' or '}')
+//   5 = ARR_START_OR_END (expect value or ']')
+//   6 = ARR_EXPECT_VAL   (after ',', expect value)
+//   7 = ARR_AFTER_VAL    (after value, expect ',' or ']')
+fn parse_json_arena(in_len: u32) cap(io) -> u32 =
+    let ntok: u32 = meta[0]
+    let ok: u32 = meta[1]
+    let n_nodes: u32 = 0
+    let root_id: u32 = 0
+    let sp: u32 = 0
+    let ti: u32 = 0
+    // End offset of the last consumed element (token or primitive): every byte between it and
+    // the next structural token must be whitespace, except where a primitive value may sit.
+    let last_end: u32 = 0
+    if in_len > 65536 { ok = 0 }
+
+    if ok == 1 and ntok >= 2 {
+        // Root must be '{' (1) or '[' (3) per HttpArena contract
+        let t0: u8 = tok_kind[0]
+        if t0 != 1 and t0 != 3 {
+            ok = 0
+        } else {
+            // Check no leading non-whitespace before root token
+            let pre: u32 = 0
+            let o0: u32 = tok_off[0]
+            loop {
+                if pre >= o0 { break }
+                if is_ws(json_in[pre]) == 0 { ok = 0; break }
+                pre = pre + 1
+            }
+
+            if ok == 1 {
+                n_nodes = 1
+                root_id = 1
+                node_kind[1] = if t0 == 1 { 1 } else { 2 }
+                node_first_child[1] = 0
+                node_last_child[1] = 0
+                node_next_sibling[1] = 0
+                node_off[1] = o0
+                node_len[1] = 1
+                node_count[1] = 0
+                p_node[0] = 1
+                p_state[0] = if t0 == 1 { 0 } else { 5 }
+                sp = 1
+                ti = 1
+                last_end = o0 + 1
+            }
+        }
+    } else {
+        ok = 0
+    }
+
+    loop {
+        if ok == 0 or ti >= ntok { break }
+        if sp == 0 {
+            ok = 0
+            break
+        }
+        let top: u32 = sp - 1
+        let cur_n: u32 = p_node[top]
+        let st: u8 = p_state[top]
+        let tk: u8 = tok_kind[ti]
+        let toff: u32 = tok_off[ti]
+        let tlen: u32 = tok_len[ti]
+        let ti_before: u32 = ti
+        let prim_end: u32 = 0
+
+        if st != 3 and st != 5 and st != 6 {
+            let g: u32 = last_end
+            loop {
+                if g >= toff { break }
+                if is_ws(json_in[g]) == 0 { ok = 0; break }
+                g = g + 1
+            }
+        }
+        if ok == 0 {
+            break
+        } else if tk == 7 and (toff + 1 >= toff + tlen or validate_str(toff + 1, (toff + tlen) - 1) == 0) {
+            ok = 0
+        } else if st == 0 or st == 1 {
+            // Inside OBJ: expect STR key (or '}' if st == 0)
+            if tk == 2 and st == 0 {
+                sp = sp - 1
+                ti = ti + 1
+            } else if tk == 7 {
+                // Allocate PAIR node holding key slice
+                if n_nodes + 1 >= 8192 { ok = 0; break }
+                n_nodes = n_nodes + 1
+                let pair_id: u32 = n_nodes
+                node_kind[pair_id] = 5
+                node_first_child[pair_id] = 0
+                node_last_child[pair_id] = 0
+                node_next_sibling[pair_id] = 0
+                node_off[pair_id] = toff
+                node_len[pair_id] = tlen
+                node_count[pair_id] = 0
+                let _a: u32 = arena_append(cur_n, pair_id)
+                p_state[top] = 2
+                ti = ti + 1
+            } else {
+                ok = 0
+            }
+        } else if st == 2 {
+            // Inside OBJ: expect ':'
+            if tk == 5 {
+                p_state[top] = 3
+                ti = ti + 1
+            } else {
+                ok = 0
+            }
+        } else if st == 4 {
+            // Inside OBJ after value: expect ',' or '}'
+            if tk == 6 {
+                p_state[top] = 1
+                ti = ti + 1
+            } else if tk == 2 {
+                sp = sp - 1
+                ti = ti + 1
+            } else {
+                ok = 0
+            }
+        } else if st == 7 {
+            // Inside ARR after value: expect ',' or ']'
+            if tk == 6 {
+                p_state[top] = 6
+                ti = ti + 1
+            } else if tk == 4 {
+                sp = sp - 1
+                ti = ti + 1
+            } else {
+                ok = 0
+            }
+        } else {
+            // st == 3 (OBJ_EXPECT_VAL), 5 (ARR_START_OR_END), or 6 (ARR_EXPECT_VAL)
+            // First check if a primitive sits between previous token end and `toff`!
+            let plo: u32 = last_end
+            loop {
+                if plo >= toff or is_ws(json_in[plo]) == 0 { break }
+                plo = plo + 1
+            }
+            if plo < toff {
+                // Found a primitive token before delimiter `tk`!
+                let phi: u32 = toff
+                loop {
+                    if phi <= plo or is_ws(json_in[phi - 1]) == 0 { break }
+                    phi = phi - 1
+                }
+                if validate_prim(plo, phi) == 0 {
+                    ok = 0
+                } else if n_nodes + 1 >= 8192 {
+                    ok = 0
+                } else {
+                    n_nodes = n_nodes + 1
+                    let pid_n: u32 = n_nodes
+                    node_kind[pid_n] = 4
+                    node_first_child[pid_n] = 0
+                    node_last_child[pid_n] = 0
+                    node_next_sibling[pid_n] = 0
+                    node_off[pid_n] = plo
+                    node_len[pid_n] = phi - plo
+                    node_count[pid_n] = 0
+                    let target_p: u32 = if st == 3 { node_last_child[cur_n] } else { cur_n }
+                    let _ap: u32 = arena_append(target_p, pid_n)
+                    // Do NOT consume `ti` yet; transition to AFTER_VAL so `ti` (','/'}'/']') is handled next!
+                    p_state[top] = if st == 3 { 4 } else { 7 }
+                    prim_end = phi
+                }
+            } else {
+                // No primitive before `ti` -> `ti` itself is either ']' (empty array) or '{'/'['/STR
+                if st == 5 and tk == 4 {
+                    sp = sp - 1
+                    ti = ti + 1
+                } else if tk == 7 {
+                    if n_nodes + 1 >= 8192 { ok = 0; break }
+                    n_nodes = n_nodes + 1
+                    let sid_n: u32 = n_nodes
+                    node_kind[sid_n] = 3
+                    node_first_child[sid_n] = 0
+                    node_last_child[sid_n] = 0
+                    node_next_sibling[sid_n] = 0
+                    node_off[sid_n] = toff
+                    node_len[sid_n] = tlen
+                    node_count[sid_n] = 0
+                    let target_p: u32 = if st == 3 { node_last_child[cur_n] } else { cur_n }
+                    let _as: u32 = arena_append(target_p, sid_n)
+                    p_state[top] = if st == 3 { 4 } else { 7 }
+                    ti = ti + 1
+                } else if tk == 1 or tk == 3 {
+                    if n_nodes + 1 >= 8192 or sp >= 64 { ok = 0; break }
+                    n_nodes = n_nodes + 1
+                    let cid_n: u32 = n_nodes
+                    node_kind[cid_n] = if tk == 1 { 1 } else { 2 }
+                    node_first_child[cid_n] = 0
+                    node_last_child[cid_n] = 0
+                    node_next_sibling[cid_n] = 0
+                    node_off[cid_n] = toff
+                    node_len[cid_n] = 1
+                    node_count[cid_n] = 0
+                    let target_p: u32 = if st == 3 { node_last_child[cur_n] } else { cur_n }
+                    let _ac: u32 = arena_append(target_p, cid_n)
+                    // Parent transitions to AFTER_VAL once child finishes
+                    p_state[top] = if st == 3 { 4 } else { 7 }
+                    // Push new container onto parser stack
+                    p_node[sp] = cid_n
+                    p_state[sp] = if tk == 1 { 0 } else { 5 }
+                    sp = sp + 1
+                    ti = ti + 1
+                } else {
+                    ok = 0
+                }
+            }
+        }
+        if prim_end != 0 {
+            last_end = prim_end
+        } else if ti != ti_before {
+            last_end = toff + tlen
+        }
+    }
+
+    // Must close all containers and have only trailing whitespace after last token
+    if ok == 1 and sp != 0 { ok = 0 }
+    if ok == 1 and ntok > 0 {
+        let trail: u32 = tok_off[ntok - 1] + tok_len[ntok - 1]
+        loop {
+            if trail >= in_len { break }
+            if is_ws(json_in[trail]) == 0 { ok = 0; break }
+            trail = trail + 1
+        }
+    }
+
+    meta[2] = n_nodes
+    meta[3] = root_id
+    meta[4] = ok
+    ok
+
+// ---------------------------------------------------------------------------
+// 6. Stage 3: HttpArena `POST /json?k=<k>` In-Place Array Reorderer (0 Divs!)
+// ---------------------------------------------------------------------------
+
+// Reverses every array in the arena and rotates each right by `k mod n`
+fn reorder_all_arrays(k: u32) cap(io) -> u32 =
+    let n_nodes: u32 = meta[2]
+    let id: u32 = 1
+    loop {
+        if id > n_nodes { break }
+        if node_kind[id] == 2 {
+            let n: u32 = node_count[id]
+            if n >= 2 {
+                // Step 1: Reverse child linked list in-place (O(n))
+                let old_first: u32 = node_first_child[id]
+                let prev: u32 = 0
+                let cur: u32 = old_first
+                loop {
+                    if cur == 0 { break }
+                    let nxt: u32 = node_next_sibling[cur]
+                    node_next_sibling[cur] = prev
+                    prev = cur
+                    cur = nxt
+                }
+                let rev_head: u32 = prev
+                let rev_tail: u32 = old_first
+
+                // Step 2: Rotate right by `r = k mod n` (0 div/idiv instructions!)
+                let r: u32 = fast_mod_nodiv(k, n)
+                if r == 0 {
+                    node_first_child[id] = rev_head
+                    node_last_child[id] = rev_tail
+                } else {
+                    let cut: u32 = n - r
+                    let nt: u32 = rev_head
+                    let step: u32 = 1
+                    loop {
+                        if step >= cut { break }
+                        nt = node_next_sibling[nt]
+                        step = step + 1
+                    }
+                    let new_head: u32 = node_next_sibling[nt]
+                    node_next_sibling[nt] = 0
+                    node_next_sibling[rev_tail] = rev_head
+                    node_first_child[id] = new_head
+                    node_last_child[id] = nt
+                }
+            }
+        }
+        id = id + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 7. Stage 4: Iterative Zero-Allocation JSON Serializer
+// ---------------------------------------------------------------------------
+
+fn serialize_json(root_id: u32) cap(io) -> u32 =
+    let op_pos: u32 = 0
+    if root_id >= 1 and root_id < 8192 {
+        let rk: u8 = node_kind[root_id]
+        if rk == 1 {
+            out_buf[0] = 123; op_pos = 1
+            s_node[0] = root_id
+            s_child[0] = node_first_child[root_id]
+            s_first[0] = 1
+        } else if rk == 2 {
+            out_buf[0] = 91; op_pos = 1
+            s_node[0] = root_id
+            s_child[0] = node_first_child[root_id]
+            s_first[0] = 1
+        }
+        let sp: u32 = if rk == 1 or rk == 2 { 1 } else { 0 }
+
+        loop {
+            if sp == 0 { break }
+            let top: u32 = sp - 1
+            let p_id: u32 = s_node[top]
+            let c_id: u32 = s_child[top]
+            let pk: u8 = node_kind[p_id]
+
+            if c_id == 0 {
+                // Close container
+                out_buf[op_pos] = if pk == 1 { 125 } else { 93 }
+                op_pos = op_pos + 1
+                sp = sp - 1
+            } else {
+                // Advance sibling pointer on current frame BEFORE emitting/pushing child
+                s_child[top] = node_next_sibling[c_id]
+                if s_first[top] == 0 {
+                    out_buf[op_pos] = 44
+                    op_pos = op_pos + 1
+                } else {
+                    s_first[top] = 0
+                }
+
+                // If parent is OBJ, `c_id` is a PAIR node: emit key + ':' and unwrap value node
+                let val_id: u32 = c_id
+                if pk == 1 {
+                    let ko: u32 = node_off[c_id]
+                    let kl: u32 = node_len[c_id]
+                    out_buf.copy_from(op_pos, json_in, ko, kl)
+                    op_pos = op_pos + kl
+                    out_buf[op_pos] = 58
+                    op_pos = op_pos + 1
+                    val_id = node_first_child[c_id]
+                }
+
+                let vk: u8 = node_kind[val_id]
+                if vk == 3 or vk == 4 {
+                    let vo: u32 = node_off[val_id]
+                    let vl: u32 = node_len[val_id]
+                    out_buf.copy_from(op_pos, json_in, vo, vl)
+                    op_pos = op_pos + vl
+                } else if vk == 1 or vk == 2 {
+                    out_buf[op_pos] = if vk == 1 { 123 } else { 91 }
+                    op_pos = op_pos + 1
+                    s_node[sp] = val_id
+                    s_child[sp] = node_first_child[val_id]
+                    s_first[sp] = 1
+                    sp = sp + 1
+                }
+            }
+        }
+    }
+    meta[5] = op_pos
+    op_pos
+
+// ---------------------------------------------------------------------------
+// 8. Verification Suite, 4 KB Realistic Payload Builder & 32 MB Benchmark
+// ---------------------------------------------------------------------------
+
+fn append_u64_dec(pos: u32, v: u64) cap(io) -> u32 =
+    let p: u32 = pos
+    if v == 0 {
+        out_line[p] = 48
+        p = p + 1
+    } else {
+        let dig: [u8; 24]
+        let n: u32 = 0
+        let x: u64 = v
+        loop {
+            if x == 0 or n >= 24 { break }
+            let r: u64 = x % 10
+            dig[n] = u8(48 + r)
+            x = x / 10
+            n = n + 1
+        }
+        let k: u32 = n
+        loop {
+            if k == 0 { break }
+            k = k - 1
+            out_line[p] = dig[k]
+            p = p + 1
+        }
+    }
+    p
+
+fn build_bench_4k() cap(io) -> u32 =
+    json_in.fill(0, 4160, 0)
+    let p: u32 = 0
+    json_in.copy_from(p, BH_STR, 0, 25); p = p + 25
+    let r: u32 = 0
+    loop {
+        if r >= 30 { break }
+        json_in.copy_from(p, BENCH_REC, 0, 125); p = p + 125
+        r = r + 1
+    }
+    json_in.copy_from(p, BENCH_LAST, 0, 124); p = p + 124
+    json_in.copy_from(p, BT_STR, 0, 88); p = p + 88
+    // Pad trailing whitespace to exact 4096 bytes (valid JSON!)
+    loop {
+        if p >= 4096 { break }
+        json_in[p] = 32
+        p = p + 1
+    }
+    4096
+
+fn verify_correctness() cap(io) -> u32 =
+    let valid_ok: u32 = 1
+    let reo_ok: u32 = 1
+
+    // Test 1: Official HttpArena POST /json?k=2 exact byte-for-byte check
+    json_in.fill(0, 192, 0)
+    json_in.copy_from(0, HA_REQ, 0, 112)
+    let s1: u32 = simd_scan_json(112)
+    let p1: u32 = parse_json_arena(112)
+    let _r1: u32 = reorder_all_arrays(2)
+    let l1: u32 = serialize_json(meta[3])
+    if s1 != 1 or p1 != 1 or l1 != 112 {
+        valid_ok = 0
+        reo_ok = 0
+    } else {
+        let i: u32 = 0
+        loop {
+            if i >= 112 { break }
+            if out_buf[i] != HA_EXP[i] { reo_ok = 0 }
+            i = i + 1
+        }
+    }
+
+    // Test 2: Escaped strings (\", \\, \\\") + structural chars inside strings + root array (k=1)
+    json_in.fill(0, 128, 0)
+    json_in.copy_from(0, ESC_REQ, 0, 68)
+    let s2: u32 = simd_scan_json(68)
+    let p2: u32 = parse_json_arena(68)
+    let _r2: u32 = reorder_all_arrays(1)
+    let l2: u32 = serialize_json(meta[3])
+    if s2 != 1 or p2 != 1 or l2 != 68 {
+        valid_ok = 0
+        reo_ok = 0
+    } else {
+        let j: u32 = 0
+        loop {
+            if j >= 68 { break }
+            if out_buf[j] != ESC_EXP[j] { reo_ok = 0 }
+            j = j + 1
+        }
+    }
+
+    // Test 3: Malformed JSON must be rejected (`p3 == 0`)
+    json_in.fill(0, 64, 0)
+    json_in.copy_from(0, BAD_JSON, 0, 15)
+    let _s3: u32 = simd_scan_json(15)
+    let p3: u32 = parse_json_arena(15)
+    if p3 != 0 { valid_ok = 0 }
+
+    // Test 4: Verify Wall 1 proved pure helpers at runtime too
+    if escape_parity_ok(0, 1) != 1 or escape_parity_ok(1, 1) != 0 { valid_ok = 0 }
+    if rot_idx_bounds(0, 4, 2) != 1 or rot_idx_bounds(1, 4, 2) != 0 { reo_ok = 0 }
+
+    (valid_ok & 1) | ((reo_ok & 1) << 1)
+
+fn main() cap(io) -> i64 =
+    let vpair: u32 = verify_correctness()
+    let valid_ok: u32 = vpair & 1
+    let reo_ok: u32 = (vpair >> 1) & 1
+
+    // Build realistic 4096-byte nested JSON payload -> 8192 reps = 33,554,432 bytes (32 MB)
+    let blen: u32 = build_bench_4k()
+
+    // Phase 1: Pure AVX2 Structural Scanner benchmark (32 MB)
+    let t0: u64 = sys_clock_gettime_ms()
+    let scan_acc: u64 = 0
+    let it1: u32 = 0
+    loop {
+        if it1 >= 8192 { break }
+        let _ok1: u32 = simd_scan_json(blen)
+        scan_acc = scan_acc + u64(meta[0])
+        it1 = it1 + 1
+    }
+    let t1: u64 = sys_clock_gettime_ms()
+    let scan_ms: u64 = if t1 > t0 { t1 - t0 } else { 1 }
+    let scan_mbs: u64 = 32000 / scan_ms
+
+    // Phase 2: Full AVX2 Scan + Arena Parse + HttpArena Reorder + Serialize (32 MB)
+    let t2: u64 = sys_clock_gettime_ms()
+    let full_acc: u64 = 0
+    let it2: u32 = 0
+    loop {
+        if it2 >= 8192 { break }
+        let _ok2: u32 = simd_scan_json(blen)
+        let _pk2: u32 = parse_json_arena(blen)
+        let _rk2: u32 = reorder_all_arrays(123456789 + it2)
+        let ol: u32 = serialize_json(meta[3])
+        full_acc = full_acc + u64(ol)
+        it2 = it2 + 1
+    }
+    let t3: u64 = sys_clock_gettime_ms()
+    let full_ms: u64 = if t3 > t2 { t3 - t2 } else { 1 }
+    let full_mbs: u64 = 32000 / full_ms
+
+    let rc: i64 = 1
+    if valid_ok == 1 and reo_ok == 1 and scan_acc > 0 and full_acc > 0 {
+        let p: u32 = 0
+        out_line.copy_from(p, PFX_OK, 0, 19); p = p + 19
+        p = append_u64_dec(p, u64(valid_ok))
+        out_line.copy_from(p, PFX_REO, 0, 12); p = p + 12
+        p = append_u64_dec(p, u64(reo_ok))
+        out_line.copy_from(p, PFX_BY, 0, 16); p = p + 16
+        out_line.copy_from(p, PFX_SMS, 0, 8); p = p + 8
+        p = append_u64_dec(p, scan_ms)
+        out_line.copy_from(p, PFX_SMBS, 0, 10); p = p + 10
+        p = append_u64_dec(p, scan_mbs)
+        out_line.copy_from(p, PFX_FMS, 0, 9); p = p + 9
+        p = append_u64_dec(p, full_ms)
+        out_line.copy_from(p, PFX_FMBS, 0, 10); p = p + 10
+        p = append_u64_dec(p, full_mbs)
+        out_line[p] = 10; p = p + 1
+        let _w: i64 = sys_write_buf(1, out_line, 0, p)
+        rc = 0
+    }
+    rc

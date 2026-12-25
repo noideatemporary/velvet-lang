@@ -1,0 +1,1714 @@
+// ===========================================================================
+// Strict RFC 8259 Dynamic JSON Server (`velvet_json_rfc8259.vlv`)
+// — 100% Velvet, Zero Python, Zero C, Zero libc!
+// Build: `velvetc json/velvet_json_rfc8259.vlv -o <out> --allow-cap` (cap(net, io)).
+// ===========================================================================
+// Architecture:
+//   - Multi-worker SO_REUSEPORT + non-blocking epoll HTTP/1.1 Keep-Alive Server
+//     on 127.0.0.1:<port> (default 8090, or argv[1]).
+//   - Supports Content-Length (up to 1 MiB = 1,048,576 B), Transfer-Encoding:
+//     chunked, Expect: 100-continue, keep-alive, and pipelining across 64
+//     concurrent slots/worker + 4 dynamic 1.5 MiB big slots/worker.
+//   - Strict framing: Content-Length must be bare digits (no lists/junk),
+//     duplicates must agree, Transfer-Encoding must be exactly `chunked`, and
+//     Content-Length + Transfer-Encoding together is rejected (RFC 9112 6.1/6.3).
+//   - Strict RFC 8259 Iterative Dynamic JSON Tree Parser:
+//     * Flat .bss arena (600,000 nodes = > theoretical max for 1 MiB JSON)
+//     * Strict RFC 8259 whitespace (0x20, 0x09, 0x0A, 0x0D ONLY)
+//     * Strict RFC 3629 UTF-8 validation (no overlongs, no surrogates, <= U+10FFFF)
+//     * Strict \uXXXX hex & UTF-16 surrogate pair decoding into UTF-8 str_arena
+//     * Strict RFC 8259 number grammar preserving exact raw canonical tokens
+//     * Nesting depth cap = 512 (clean 400 Bad Request, never crashes)
+//     * Rejects trailing garbage, trailing commas, unescaped control chars,
+//       comments, single quotes, NaN/Infinity, lone surrogates, empty body
+//   - In-Place O(N) Array Transform (json_bodies.transform):
+//     * Single linear scan over arena reversing & right-rotating every array
+//       by `k % len` in O(1) extra space.
+//   - Strict Iterative UTF-8 JSON Serializer with run-copy fast path.
+//   - Wall 1: the pure helpers' `ensures` contracts and `law` checks below are
+//     proved by velvetc. The cap(io) parser/server code is NOT bounds-checked by
+//     the compiler; its bounds were audited by hand and differential-tested.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Immutable `.rodata` Constants
+// ---------------------------------------------------------------------------
+
+include "std/linux.vlv"
+
+const H_200_KA:   [u8; 65]  = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+const H_200_CL:   [u8; 84]  = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+const H_100:      [u8; 25]  = "HTTP/1.1 100 Continue\r\n\r\n"
+const H_400:      [u8; 105] = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request"
+const H_404:      [u8; 99]  = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+const H_CRLF2:    [u8; 4]   = "\r\n\r\n"
+
+const HDR_PATS:   [u8; 75]  = "content-length:transfer-encoding:connection:expect:closechunked100-continue"
+const LIT_TRUE:   [u8; 4]   = "true"
+const LIT_FALSE:  [u8; 5]   = "false"
+const LIT_NULL:   [u8; 4]   = "null"
+const HEX_LOWER:  [u8; 16]  = "0123456789abcdef"
+const ESC_U00:    [u8; 4]   = "\\u00"
+
+// ---------------------------------------------------------------------------
+// 1. Global `.bss` Arena, Scratch Buffers & epoll Per-Worker State
+// ---------------------------------------------------------------------------
+
+// CPU discovery
+state cpu_mask:     [u64; 2].align(64)
+state cpu_list:     [u32; 128].align(64)
+
+// epoll fd (ep_meta[0]) & decoded event batch: ep_pairs[2*i] = events, [2*i+1] = data
+state ep_meta:      [u64; 2].align(64)
+state ep_pairs:     [u64; 128].align(64)
+
+// Per-connection state (MAX_SLOTS = 64 per worker)
+state c_fd:         [u32; 64].align(64)
+state c_gen:        [u16; 64].align(64)
+state c_state:      [u8; 64].align(64)
+state c_rx_len:     [u32; 64].align(64)
+state c_tx_len:     [u32; 64].align(64)
+state c_tx_sent:    [u32; 64].align(64)
+state c_consumed:   [u32; 64].align(64)
+state c_want_close: [u8; 64].align(64)
+state c_sent_100:   [u8; 64].align(64)
+state c_big_idx:    [u8; 64].align(64)
+state big_in_use:   [u8; 4].align(64)
+
+// Small per-slot buffers (64 * 32768 = 2 MB RX, 2 MB TX)
+state rx_pool:      [u8; 2097152].align(64)
+state tx_pool:      [u8; 2097152].align(64)
+
+// Dynamic big slots (4 * 1,114,112 = 4.25 MB RX, 4 * 1,572,864 = 6 MB TX; demand-paged)
+state big_rx:       [u8; 4456448].align(64)
+state big_tx:       [u8; 6291456].align(64)
+
+// HTTP header parsing scratch
+state hdr_tmp:      [u8; 128].align(64)
+state rev_digits:   [u8; 24].align(64)
+// hdr_out: [0]=content_len, [1]=is_chunked, [2]=want_close, [3]=want_100, [4]=bad_hdr, [5]=chunk_consumed, [6]=chunk_body_len
+state hdr_out:      [u32; 8].align(64)
+
+// Shared per-worker JSON parse/transform/serialize scratch (used synchronously)
+state json_in:      [u8; 1048640].align(64)
+state str_arena:    [u8; 1179648].align(64)
+state json_out:     [u8; 1572864].align(64)
+
+// Flat Dynamic JSON Arena Tree (node 0 = null; 1..599999 = live nodes)
+// node_kind: 1=OBJ, 2=ARR, 3=STR, 4=NUM, 5=TRUE, 6=FALSE, 7=NULL, 8=PAIR
+state node_kind:    [u8; 600000].align(64)
+state node_first:   [u32; 600000].align(64)
+state node_next:    [u32; 600000].align(64)
+state node_off:     [u32; 600000].align(64)
+state node_len:     [u32; 600000].align(64)
+
+// Iterative parser & serializer stacks (MAX_DEPTH = 512)
+state p_node:       [u32; 516].align(64)
+state p_kind:       [u8; 516].align(64)
+state p_last:       [u32; 516].align(64)
+state p_pair:       [u32; 516].align(64)
+
+state s_node:       [u32; 516].align(64)
+state s_cur:        [u32; 516].align(64)
+state s_first:      [u8; 516].align(64)
+
+// Parser/serializer state registers:
+// jst[0]=pos, jst[1]=n_nodes, jst[2]=str_pos, jst[3]=root_id, jst[4]=last_str_off, jst[5]=last_str_len, jst[6]=out_pos, jst[7]=out_ok
+state jst:          [u32; 8].align(64)
+
+// ---------------------------------------------------------------------------
+// 2. Wall 1 Formally Proved Pure Operations & Safety Laws
+// ---------------------------------------------------------------------------
+
+fn decode_port(port_arg: u32) -> u32
+    ensures result >= 1 and result <= 65535
+=
+    if port_arg == 0 { 8090 }
+    else if port_arg > 65535 { 65535 }
+    else { port_arg }
+
+fn decode_workers(n_avail: u32 in 1..=128) -> u32
+    ensures result >= 1 and result <= 16 and result <= n_avail
+=
+    if n_avail > 16 { 16 } else { n_avail }
+
+fn to_lower_ascii(b: u8) with Inline -> u8
+    ensures result <= 255
+=
+    if b >= 65 and b <= 90 { (b + 32) } else { b }
+
+// Exact RFC 8259 Section 2 whitespace predicate: ONLY 0x20, 0x09, 0x0A, 0x0D
+fn is_json_ws(b: u8) with Inline -> u32
+    ensures result <= 1
+=
+    if b == 32 or b == 9 or b == 10 or b == 13 { 1 } else { 0 }
+
+// Exact ASCII hex digit decoder (returns 0..15, or 16 if invalid)
+fn hex_nibble(b: u8) with Inline -> u32
+    ensures result <= 16
+=
+    let v: u32 = u32(b)
+    if v >= 48 and v <= 57 { (v - 48) }
+    else if v >= 97 and v <= 102 { (v - 87) }
+    else if v >= 65 and v <= 70 { (v - 55) }
+    else { 16 }
+
+// Strict RFC 3629 UTF-8 leading byte sequence length (0 = invalid/overlong)
+fn utf8_seq_len(b0: u8) with Inline -> u32
+    ensures result <= 4
+=
+    if b0 < 0x80 { 1 }
+    else if b0 >= 0xC2 and b0 <= 0xDF { 2 }
+    else if b0 >= 0xE0 and b0 <= 0xEF { 3 }
+    else if b0 >= 0xF0 and b0 <= 0xF4 { 4 }
+    else { 0 }
+
+// Strict RFC 3629 3-byte UTF-8 validator (forbids overlongs < U+0800 & surrogates U+D800..U+DFFF)
+fn utf8_valid_3b(b0: u8, b1: u8, b2: u8) with Inline -> u32
+    ensures result <= 1
+=
+    if (b2 & 0xC0) != 0x80 { 0 }
+    else if b0 == 0xE0 { (if b1 >= 0xA0 and b1 <= 0xBF { 1 } else { 0 }) }
+    else if b0 == 0xED { (if b1 >= 0x80 and b1 <= 0x9F { 1 } else { 0 }) }
+    else if b0 >= 0xE1 and b0 <= 0xEF { (if (b1 & 0xC0) == 0x80 { 1 } else { 0 }) }
+    else { 0 }
+
+// Strict RFC 3629 4-byte UTF-8 validator (forbids overlongs < U+10000 & > U+10FFFF)
+fn utf8_valid_4b(b0: u8, b1: u8, b2: u8, b3: u8) with Inline -> u32
+    ensures result <= 1
+=
+    if (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 { 0 }
+    else if b0 == 0xF0 { (if b1 >= 0x90 and b1 <= 0xBF { 1 } else { 0 }) }
+    else if b0 == 0xF4 { (if b1 >= 0x80 and b1 <= 0x8F { 1 } else { 0 }) }
+    else if b0 >= 0xF1 and b0 <= 0xF3 { (if (b1 & 0xC0) == 0x80 { 1 } else { 0 }) }
+    else { 0 }
+
+// Exact UTF-16 surrogate pair -> Unicode scalar value U+10000..U+10FFFF
+fn surrogate_pair_cp(hi: u32 in 0xD800..=0xDBFF, lo: u32 in 0xDC00..=0xDFFF) -> u32
+    ensures result >= 0x10000 and result <= 0x10FFFF
+=
+    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+
+// Exact in-place array right-rotation walk count after reversal
+fn rot_steps_safe(n: u32 in 2..=600000, r: u32 in 1..=599999) -> u32
+    requires r < n
+    ensures result < n
+=
+    (n - r) - 1
+
+fn node_id_safe(id: u32 in 1..=599999) -> u32
+    ensures result >= 1 and result < 600000
+=
+    id
+
+fn slot_rx_base(s: u32 in 0..=63) -> u32
+    ensures result + 32768 <= 2097152
+=
+    s * 32768
+
+fn big_rx_base(bi: u32 in 0..=3) -> u32
+    ensures result + 1114112 <= 4456448
+=
+    bi * 1114112
+
+fn big_tx_base(bi: u32 in 0..=3) -> u32
+    ensures result + 1572864 <= 6291456
+=
+    bi * 1572864
+
+law port_oob(p: u32):
+    not (decode_port(p) < 1 or decode_port(p) > 65535)
+
+law workers_oob(n: u32 in 1..=128):
+    not (decode_workers(n) < 1 or decode_workers(n) > 16 or decode_workers(n) > n)
+
+law ws_accepts_non_rfc_ctrl():
+    not (is_json_ws(0) != 0 or is_json_ws(11) != 0 or is_json_ws(12) != 0)
+
+law hex_nibble_oob(b: u8):
+    not (hex_nibble(b) > 16)
+
+law utf8_overlong_or_invalid_lead():
+    not (utf8_seq_len(0x80) != 0 or utf8_seq_len(0xC0) != 0 or utf8_seq_len(0xC1) != 0 or utf8_seq_len(0xF5) != 0 or utf8_seq_len(0xFF) != 0)
+
+law utf8_3b_surrogate_or_overlong(b1: u8 in 0xA0..=0xBF, b2: u8 in 0x80..=0xBF):
+    not (utf8_valid_3b(0xED, b1, b2) != 0)
+
+law utf8_3b_e0_overlong(b1: u8 in 0x80..=0x9F, b2: u8 in 0x80..=0xBF):
+    not (utf8_valid_3b(0xE0, b1, b2) != 0)
+
+law utf8_4b_f0_overlong(b1: u8 in 0x80..=0x8F, b2: u8 in 0x80..=0xBF, b3: u8 in 0x80..=0xBF):
+    not (utf8_valid_4b(0xF0, b1, b2, b3) != 0)
+
+law utf8_4b_f4_overflow(b1: u8 in 0x90..=0xBF, b2: u8 in 0x80..=0xBF, b3: u8 in 0x80..=0xBF):
+    not (utf8_valid_4b(0xF4, b1, b2, b3) != 0)
+
+law surrogate_cp_oob(hi: u32 in 0xD800..=0xDBFF, lo: u32 in 0xDC00..=0xDFFF):
+    not (surrogate_pair_cp(hi, lo) < 0x10000 or surrogate_pair_cp(hi, lo) > 0x10FFFF)
+
+law arena_node_oob(id: u32 in 1..=599999):
+    not (node_id_safe(id) == 0 or node_id_safe(id) >= 600000)
+
+law rx_slab_oob(s: u32 in 0..=63):
+    not (slot_rx_base(s) + 32768 > 2097152)
+
+law big_slab_oob(bi: u32 in 0..=3):
+    not (big_rx_base(bi) + 1114112 > 4456448 or big_tx_base(bi) + 1572864 > 6291456)
+
+// ---------------------------------------------------------------------------
+// 3. Strict RFC 8259 Dynamic JSON Tree Parser (No Recursion, 0-Crash)
+// ---------------------------------------------------------------------------
+
+fn alloc_node(kind: u8) with Inline cap(io) -> u32 =
+    let nn: u32 = jst[1] + 1
+    let id: u32 = 0
+    if nn < 600000 {
+        jst[1] = nn
+        node_kind[nn] = kind
+        node_first[nn] = 0
+        node_next[nn] = 0
+        node_off[nn] = 0
+        node_len[nn] = 0
+        id = nn
+    }
+    id
+
+fn skip_ws(in_len: u32) with Inline cap(io) -> u32 =
+    let p: u32 = jst[0]
+    loop {
+        if p >= in_len { break }
+        let b: u8 = json_in[p]
+        if b == 32 or b == 9 or b == 10 or b == 13 {
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    jst[0] = p
+    p
+
+// Parse 4 hex digits at json_in[p..p+4]; returns 0..65535, or 65536 on error.
+fn parse_hex4(p: u32, in_len: u32) with Inline cap(io) -> u32 =
+    let res: u32 = 65536
+    if p + 4 <= in_len {
+        let h0: u32 = hex_nibble(json_in[p])
+        let h1: u32 = hex_nibble(json_in[p + 1])
+        let h2: u32 = hex_nibble(json_in[p + 2])
+        let h3: u32 = hex_nibble(json_in[p + 3])
+        if h0 < 16 and h1 < 16 and h2 < 16 and h3 < 16 {
+            res = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+        }
+    }
+    res
+
+// Strict RFC 8259 string parser & UTF-8 decoder into str_arena.
+// Expects json_in[jst[0]] == '"'. Updates jst[0], jst[2], jst[4]=off, jst[5]=len.
+// Returns 1 on success, 0 on any RFC 8259 or RFC 3629 UTF-8 violation.
+fn parse_string(in_len: u32) cap(io) -> u32 =
+    let p: u32 = jst[0]
+    let sp: u32 = jst[2]
+    let s_start: u32 = sp
+    let ok: u32 = 0
+
+    if p < in_len and json_in[p] == 34 {
+        p = p + 1
+        let done: u32 = 0
+        let err: u32 = 0
+        loop {
+            if p >= in_len { err = 1; break }
+            let b: u8 = json_in[p]
+            if b == 34 {
+                p = p + 1
+                done = 1
+                break
+            } else if b >= 32 and b < 128 and b != 92 {
+                // Fast run of plain printable ASCII (including 0x7F DEL)
+                let run_s: u32 = p
+                p = p + 1
+                loop {
+                    if p >= in_len { break }
+                    let c: u8 = json_in[p]
+                    if c >= 32 and c < 128 and c != 34 and c != 92 {
+                        p = p + 1
+                    } else {
+                        break
+                    }
+                }
+                let rlen: u32 = p - run_s
+                if sp + rlen > 1179648 { err = 1; break }
+                if rlen == 1 {
+                    str_arena[sp] = b
+                } else {
+                    str_arena.copy_from(sp, json_in, run_s, rlen)
+                }
+                sp = sp + rlen
+            } else if b < 32 {
+                // Unescaped control char 0x00..0x1F -> forbidden by RFC 8259
+                err = 1
+                break
+            } else if b == 92 {
+                // Escape sequence
+                p = p + 1
+                if p >= in_len { err = 1; break }
+                let e: u8 = json_in[p]
+                p = p + 1
+                if e == 34 or e == 92 or e == 47 {
+                    if sp + 1 > 1179648 { err = 1; break }
+                    str_arena[sp] = e; sp = sp + 1
+                } else if e == 98 {
+                    if sp + 1 > 1179648 { err = 1; break }
+                    str_arena[sp] = 8; sp = sp + 1
+                } else if e == 102 {
+                    if sp + 1 > 1179648 { err = 1; break }
+                    str_arena[sp] = 12; sp = sp + 1
+                } else if e == 110 {
+                    if sp + 1 > 1179648 { err = 1; break }
+                    str_arena[sp] = 10; sp = sp + 1
+                } else if e == 114 {
+                    if sp + 1 > 1179648 { err = 1; break }
+                    str_arena[sp] = 13; sp = sp + 1
+                } else if e == 116 {
+                    if sp + 1 > 1179648 { err = 1; break }
+                    str_arena[sp] = 9; sp = sp + 1
+                } else if e == 117 {
+                    // \uXXXX
+                    let u1: u32 = parse_hex4(p, in_len)
+                    if u1 >= 65536 { err = 1; break }
+                    p = p + 4
+                    if u1 >= 0xD800 and u1 <= 0xDBFF {
+                        // High surrogate: MUST be followed by \uDC00..\uDFFF
+                        if p + 6 > in_len or json_in[p] != 92 or json_in[p + 1] != 117 {
+                            err = 1; break
+                        }
+                        let u2: u32 = parse_hex4(p + 2, in_len)
+                        if u2 < 0xDC00 or u2 > 0xDFFF { err = 1; break }
+                        p = p + 6
+                        let cp: u32 = surrogate_pair_cp(u1, u2)
+                        if sp + 4 > 1179648 { err = 1; break }
+                        str_arena[sp]     = u8(0xF0 | (cp >> 18))
+                        str_arena[sp + 1] = u8(0x80 | ((cp >> 12) & 0x3F))
+                        str_arena[sp + 2] = u8(0x80 | ((cp >> 6) & 0x3F))
+                        str_arena[sp + 3] = u8(0x80 | (cp & 0x3F))
+                        sp = sp + 4
+                    } else if u1 >= 0xDC00 and u1 <= 0xDFFF {
+                        // Lone low surrogate -> reject
+                        err = 1; break
+                    } else if u1 <= 0x7F {
+                        if sp + 1 > 1179648 { err = 1; break }
+                        str_arena[sp] = u8(u1)
+                        sp = sp + 1
+                    } else if u1 <= 0x7FF {
+                        if sp + 2 > 1179648 { err = 1; break }
+                        str_arena[sp]     = u8(0xC0 | (u1 >> 6))
+                        str_arena[sp + 1] = u8(0x80 | (u1 & 0x3F))
+                        sp = sp + 2
+                    } else {
+                        if sp + 3 > 1179648 { err = 1; break }
+                        str_arena[sp]     = u8(0xE0 | (u1 >> 12))
+                        str_arena[sp + 1] = u8(0x80 | ((u1 >> 6) & 0x3F))
+                        str_arena[sp + 2] = u8(0x80 | (u1 & 0x3F))
+                        sp = sp + 3
+                    }
+                } else {
+                    err = 1; break
+                }
+            } else {
+                // Multi-byte UTF-8 sequence validation (RFC 3629)
+                let slen: u32 = utf8_seq_len(b)
+                if slen == 2 {
+                    if p + 2 > in_len or sp + 2 > 1179648 { err = 1; break }
+                    let b1: u8 = json_in[p + 1]
+                    if (b1 & 0xC0) != 0x80 { err = 1; break }
+                    str_arena[sp] = b; str_arena[sp + 1] = b1
+                    p = p + 2; sp = sp + 2
+                } else if slen == 3 {
+                    if p + 3 > in_len or sp + 3 > 1179648 { err = 1; break }
+                    let b1: u8 = json_in[p + 1]
+                    let b2: u8 = json_in[p + 2]
+                    if utf8_valid_3b(b, b1, b2) == 0 { err = 1; break }
+                    str_arena[sp] = b; str_arena[sp + 1] = b1; str_arena[sp + 2] = b2
+                    p = p + 3; sp = sp + 3
+                } else if slen == 4 {
+                    if p + 4 > in_len or sp + 4 > 1179648 { err = 1; break }
+                    let b1: u8 = json_in[p + 1]
+                    let b2: u8 = json_in[p + 2]
+                    let b3: u8 = json_in[p + 3]
+                    if utf8_valid_4b(b, b1, b2, b3) == 0 { err = 1; break }
+                    str_arena[sp] = b; str_arena[sp + 1] = b1; str_arena[sp + 2] = b2; str_arena[sp + 3] = b3
+                    p = p + 4; sp = sp + 4
+                } else {
+                    err = 1; break
+                }
+            }
+        }
+        if done == 1 and err == 0 {
+            jst[0] = p
+            jst[2] = sp
+            jst[4] = s_start
+            jst[5] = sp - s_start
+            ok = 1
+        }
+    }
+    ok
+
+// Strict RFC 8259 number parser preserving exact raw canonical token span.
+// Returns node id (>0) on success, 0 on error.
+fn parse_number(in_len: u32) cap(io) -> u32 =
+    let p: u32 = jst[0]
+    let start: u32 = p
+    let err: u32 = 0
+
+    // Optional leading minus
+    if p < in_len and json_in[p] == 45 {
+        p = p + 1
+    }
+    // Required integer part: '0' OR ('1'..'9' followed by '0'..'9'*)
+    if p >= in_len {
+        err = 1
+    } else {
+        let d0: u8 = json_in[p]
+        if d0 == 48 {
+            p = p + 1
+        } else if d0 >= 49 and d0 <= 57 {
+            p = p + 1
+            loop {
+                if p >= in_len { break }
+                let dc: u8 = json_in[p]
+                if dc >= 48 and dc <= 57 { p = p + 1 } else { break }
+            }
+        } else {
+            err = 1
+        }
+    }
+    // Optional fraction: '.' followed by 1+ digits
+    if err == 0 and p < in_len and json_in[p] == 46 {
+        p = p + 1
+        if p >= in_len or json_in[p] < 48 or json_in[p] > 57 {
+            err = 1
+        } else {
+            p = p + 1
+            loop {
+                if p >= in_len { break }
+                let dc: u8 = json_in[p]
+                if dc >= 48 and dc <= 57 { p = p + 1 } else { break }
+            }
+        }
+    }
+    // Optional exponent: ('e'|'E') ['+'|'-'] followed by 1+ digits
+    if err == 0 and p < in_len and (json_in[p] == 101 or json_in[p] == 69) {
+        p = p + 1
+        if p < in_len and (json_in[p] == 43 or json_in[p] == 45) {
+            p = p + 1
+        }
+        if p >= in_len or json_in[p] < 48 or json_in[p] > 57 {
+            err = 1
+        } else {
+            p = p + 1
+            loop {
+                if p >= in_len { break }
+                let dc: u8 = json_in[p]
+                if dc >= 48 and dc <= 57 { p = p + 1 } else { break }
+            }
+        }
+    }
+
+    let id: u32 = 0
+    if err == 0 {
+        id = alloc_node(4)
+        if id != 0 {
+            node_off[id] = start
+            node_len[id] = p - start
+            jst[0] = p
+        }
+    }
+    id
+
+// Strict iterative RFC 8259 parser over json_in[0..in_len].
+// Returns 1 on valid JSON (root in jst[3]), 0 on any violation.
+fn parse_json(in_len: u32) cap(io) -> u32 =
+    let ok: u32 = 0
+    if in_len > 0 and in_len <= 1048576 {
+        jst[0] = 0
+        jst[1] = 0
+        jst[2] = 0
+        jst[3] = 0
+
+        let depth: u32 = 0
+        // expect: 0=VAL, 1=AFTER_VAL, 2=FIRST_ELEM, 3=FIRST_KEY, 4=KEY
+        let expect: u32 = 0
+        let err: u32 = 0
+        let finished: u32 = 0
+
+        loop {
+            let p: u32 = skip_ws(in_len)
+
+            if expect == 1 {
+                if depth == 0 {
+                    finished = 1
+                    break
+                }
+                if p >= in_len { err = 1; break }
+                let b: u8 = json_in[p]
+                let top: u32 = depth - 1
+                if p_kind[top] == 2 {
+                    if b == 44 {
+                        jst[0] = p + 1
+                        expect = 0
+                    } else if b == 93 {
+                        jst[0] = p + 1
+                        depth = depth - 1
+                        expect = 1
+                    } else {
+                        err = 1; break
+                    }
+                } else {
+                    if b == 44 {
+                        jst[0] = p + 1
+                        expect = 4
+                    } else if b == 125 {
+                        jst[0] = p + 1
+                        depth = depth - 1
+                        expect = 1
+                    } else {
+                        err = 1; break
+                    }
+                }
+            } else if expect == 2 {
+                if p >= in_len { err = 1; break }
+                if json_in[p] == 93 {
+                    jst[0] = p + 1
+                    depth = depth - 1
+                    expect = 1
+                } else {
+                    expect = 0
+                }
+            } else if expect == 3 or expect == 4 {
+                if p >= in_len { err = 1; break }
+                if expect == 3 and json_in[p] == 125 {
+                    jst[0] = p + 1
+                    depth = depth - 1
+                    expect = 1
+                } else {
+                    if json_in[p] != 34 { err = 1; break }
+                    if parse_string(in_len) == 0 { err = 1; break }
+                    let k_off: u32 = jst[4]
+                    let k_len: u32 = jst[5]
+                    let p2: u32 = skip_ws(in_len)
+                    if p2 >= in_len or json_in[p2] != 58 { err = 1; break }
+                    jst[0] = p2 + 1
+                    let pid: u32 = alloc_node(8)
+                    if pid == 0 { err = 1; break }
+                    node_off[pid] = k_off
+                    node_len[pid] = k_len
+                    let top: u32 = depth - 1
+                    let oid: u32 = p_node[top]
+                    let prev: u32 = p_last[top]
+                    if prev == 0 {
+                        node_first[oid] = pid
+                    } else {
+                        node_next[prev] = pid
+                    }
+                    p_last[top] = pid
+                    p_pair[top] = pid
+                    expect = 0
+                }
+            } else {
+                // expect == 0: parse any JSON value
+                if p >= in_len { err = 1; break }
+                let b: u8 = json_in[p]
+                let vid: u32 = 0
+                let is_container: u32 = 0
+
+                if b == 123 {
+                    // '{' Object
+                    if depth >= 512 { err = 1; break }
+                    vid = alloc_node(1)
+                    if vid == 0 { err = 1; break }
+                    jst[0] = p + 1
+                    is_container = 1
+                } else if b == 91 {
+                    // '[' Array
+                    if depth >= 512 { err = 1; break }
+                    vid = alloc_node(2)
+                    if vid == 0 { err = 1; break }
+                    jst[0] = p + 1
+                    is_container = 2
+                } else if b == 34 {
+                    // String
+                    if parse_string(in_len) == 0 { err = 1; break }
+                    vid = alloc_node(3)
+                    if vid == 0 { err = 1; break }
+                    node_off[vid] = jst[4]
+                    node_len[vid] = jst[5]
+                } else if b == 45 or (b >= 48 and b <= 57) {
+                    // Number
+                    vid = parse_number(in_len)
+                    if vid == 0 { err = 1; break }
+                } else if b == 116 {
+                    // true
+                    if p + 4 > in_len or json_in[p + 1] != 114 or json_in[p + 2] != 117 or json_in[p + 3] != 101 {
+                        err = 1; break
+                    }
+                    vid = alloc_node(5)
+                    if vid == 0 { err = 1; break }
+                    jst[0] = p + 4
+                } else if b == 102 {
+                    // false
+                    if p + 5 > in_len or json_in[p + 1] != 97 or json_in[p + 2] != 108 or json_in[p + 3] != 115 or json_in[p + 4] != 101 {
+                        err = 1; break
+                    }
+                    vid = alloc_node(6)
+                    if vid == 0 { err = 1; break }
+                    jst[0] = p + 5
+                } else if b == 110 {
+                    // null
+                    if p + 4 > in_len or json_in[p + 1] != 117 or json_in[p + 2] != 108 or json_in[p + 3] != 108 {
+                        err = 1; break
+                    }
+                    vid = alloc_node(7)
+                    if vid == 0 { err = 1; break }
+                    jst[0] = p + 4
+                } else {
+                    err = 1; break
+                }
+
+                // Attach vid to root or current open container
+                if depth == 0 {
+                    jst[3] = vid
+                } else {
+                    let top: u32 = depth - 1
+                    if p_kind[top] == 1 {
+                        let pid: u32 = p_pair[top]
+                        node_first[pid] = vid
+                    } else {
+                        let aid: u32 = p_node[top]
+                        let prev: u32 = p_last[top]
+                        if prev == 0 {
+                            node_first[aid] = vid
+                        } else {
+                            node_next[prev] = vid
+                        }
+                        p_last[top] = vid
+                        node_len[aid] = node_len[aid] + 1
+                    }
+                }
+
+                if is_container == 1 {
+                    p_node[depth] = vid
+                    p_kind[depth] = 1
+                    p_last[depth] = 0
+                    p_pair[depth] = 0
+                    depth = depth + 1
+                    expect = 3
+                } else if is_container == 2 {
+                    p_node[depth] = vid
+                    p_kind[depth] = 2
+                    p_last[depth] = 0
+                    p_pair[depth] = 0
+                    depth = depth + 1
+                    expect = 2
+                } else {
+                    expect = 1
+                }
+            }
+        }
+
+        if finished == 1 and err == 0 and depth == 0 {
+            let end_p: u32 = skip_ws(in_len)
+            if end_p == in_len and jst[3] != 0 {
+                ok = 1
+            }
+        }
+    }
+    ok
+
+// ---------------------------------------------------------------------------
+// 4. In-Place O(N) Array Reorder (`json_bodies.transform`: reverse + rot-right k)
+// ---------------------------------------------------------------------------
+
+fn transform_all_arrays(k: u32) cap(io) -> u32 =
+    let nn: u32 = jst[1]
+    let id: u32 = 1
+    loop {
+        if id > nn { break }
+        if node_kind[id] == 2 {
+            let n: u32 = node_len[id]
+            if n >= 2 {
+                // Step 1: Reverse singly-linked children list in-place.
+                // orig_head becomes the tail of the reversed list!
+                let orig_head: u32 = node_first[id]
+                let prev: u32 = 0
+                let cur: u32 = orig_head
+                loop {
+                    if cur == 0 { break }
+                    let nxt: u32 = node_next[cur]
+                    node_next[cur] = prev
+                    prev = cur
+                    cur = nxt
+                }
+                let rev_head: u32 = prev
+
+                // Step 2: Rotate reversed list right by r = k % n.
+                let r: u32 = k % n
+                if r == 0 {
+                    node_first[id] = rev_head
+                } else {
+                    let steps: u32 = rot_steps_safe(n, r)
+                    let walk: u32 = rev_head
+                    let si: u32 = 0
+                    loop {
+                        if si >= steps { break }
+                        walk = node_next[walk]
+                        si = si + 1
+                    }
+                    let new_head: u32 = node_next[walk]
+                    node_next[walk] = 0
+                    node_next[orig_head] = rev_head
+                    node_first[id] = new_head
+                }
+            }
+        }
+        id = id + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 5. Strict Iterative UTF-8 JSON Serializer (with Run-Copy Fast Path)
+// ---------------------------------------------------------------------------
+
+fn out_byte(b: u8) with Inline cap(io) -> u32 =
+    let p: u32 = jst[6]
+    if p < 1572864 {
+        json_out[p] = b
+        jst[6] = p + 1
+    } else {
+        jst[7] = 0
+    }
+    0
+
+fn emit_json_str(soff: u32, slen: u32) cap(io) -> u32 =
+    let _q0: u32 = out_byte(34)
+    let i: u32 = 0
+    let op_pos: u32 = jst[6]
+    loop {
+        if i >= slen or jst[7] == 0 { break }
+        let c: u8 = str_arena[soff + i]
+        if c >= 32 and c != 34 and c != 92 {
+            // Fast run of safe UTF-8 / ASCII bytes
+            let rs: u32 = i
+            i = i + 1
+            loop {
+                if i >= slen { break }
+                let d: u8 = str_arena[soff + i]
+                if d >= 32 and d != 34 and d != 92 { i = i + 1 } else { break }
+            }
+            let rlen: u32 = i - rs
+            if op_pos + rlen <= 1572864 {
+                if rlen == 1 {
+                    json_out[op_pos] = c
+                } else {
+                    json_out.copy_from(op_pos, str_arena, soff + rs, rlen)
+                }
+                op_pos = op_pos + rlen
+            } else {
+                jst[7] = 0; break
+            }
+        } else if c == 34 {
+            if op_pos + 2 <= 1572864 {
+                json_out[op_pos] = 92; json_out[op_pos + 1] = 34; op_pos = op_pos + 2
+            } else { jst[7] = 0; break }
+            i = i + 1
+        } else if c == 92 {
+            if op_pos + 2 <= 1572864 {
+                json_out[op_pos] = 92; json_out[op_pos + 1] = 92; op_pos = op_pos + 2
+            } else { jst[7] = 0; break }
+            i = i + 1
+        } else if c == 8 {
+            if op_pos + 2 <= 1572864 {
+                json_out[op_pos] = 92; json_out[op_pos + 1] = 98; op_pos = op_pos + 2
+            } else { jst[7] = 0; break }
+            i = i + 1
+        } else if c == 12 {
+            if op_pos + 2 <= 1572864 {
+                json_out[op_pos] = 92; json_out[op_pos + 1] = 102; op_pos = op_pos + 2
+            } else { jst[7] = 0; break }
+            i = i + 1
+        } else if c == 10 {
+            if op_pos + 2 <= 1572864 {
+                json_out[op_pos] = 92; json_out[op_pos + 1] = 110; op_pos = op_pos + 2
+            } else { jst[7] = 0; break }
+            i = i + 1
+        } else if c == 13 {
+            if op_pos + 2 <= 1572864 {
+                json_out[op_pos] = 92; json_out[op_pos + 1] = 114; op_pos = op_pos + 2
+            } else { jst[7] = 0; break }
+            i = i + 1
+        } else if c == 9 {
+            if op_pos + 2 <= 1572864 {
+                json_out[op_pos] = 92; json_out[op_pos + 1] = 116; op_pos = op_pos + 2
+            } else { jst[7] = 0; break }
+            i = i + 1
+        } else {
+            // Remaining control chars 0x00..0x1F -> \u00XX
+            if op_pos + 6 <= 1572864 {
+                json_out.copy_from(op_pos, ESC_U00, 0, 4)
+                let hi: u32 = u32(c >> 4)
+                let lo: u32 = u32(c & 15)
+                json_out[op_pos + 4] = HEX_LOWER[hi]
+                json_out[op_pos + 5] = HEX_LOWER[lo]
+                op_pos = op_pos + 6
+            } else { jst[7] = 0; break }
+            i = i + 1
+        }
+    }
+    jst[6] = op_pos
+    let _q1: u32 = out_byte(34)
+    0
+
+fn emit_node_or_push(nid: u32, sp: u32) cap(io) -> u32 =
+    let k: u8 = node_kind[nid]
+    let nsp: u32 = sp
+    if k == 3 {
+        let _es: u32 = emit_json_str(node_off[nid], node_len[nid])
+    } else if k == 4 {
+        let off: u32 = node_off[nid]
+        let len: u32 = node_len[nid]
+        let op_pos: u32 = jst[6]
+        if op_pos + len <= 1572864 {
+            json_out.copy_from(op_pos, json_in, off, len)
+            jst[6] = op_pos + len
+        } else {
+            jst[7] = 0
+        }
+    } else if k == 5 {
+        let op_pos: u32 = jst[6]
+        if op_pos + 4 <= 1572864 {
+            json_out.copy_from(op_pos, LIT_TRUE, 0, 4)
+            jst[6] = op_pos + 4
+        } else { jst[7] = 0 }
+    } else if k == 6 {
+        let op_pos: u32 = jst[6]
+        if op_pos + 5 <= 1572864 {
+            json_out.copy_from(op_pos, LIT_FALSE, 0, 5)
+            jst[6] = op_pos + 5
+        } else { jst[7] = 0 }
+    } else if k == 7 {
+        let op_pos: u32 = jst[6]
+        if op_pos + 4 <= 1572864 {
+            json_out.copy_from(op_pos, LIT_NULL, 0, 4)
+            jst[6] = op_pos + 4
+        } else { jst[7] = 0 }
+    } else if k == 1 {
+        let _ob: u32 = out_byte(123)
+        if sp < 516 {
+            s_node[sp] = nid
+            s_cur[sp] = node_first[nid]
+            s_first[sp] = 1
+            nsp = sp + 1
+        } else { jst[7] = 0 }
+    } else if k == 2 {
+        let _oa: u32 = out_byte(91)
+        if sp < 516 {
+            s_node[sp] = nid
+            s_cur[sp] = node_first[nid]
+            s_first[sp] = 1
+            nsp = sp + 1
+        } else { jst[7] = 0 }
+    }
+    nsp
+
+fn serialize_json(root_id: u32) cap(io) -> u32 =
+    jst[6] = 0
+    jst[7] = 1
+    let sp: u32 = emit_node_or_push(root_id, 0)
+    loop {
+        if sp == 0 or jst[7] == 0 { break }
+        let top: u32 = sp - 1
+        let cn: u32 = s_node[top]
+        let cur: u32 = s_cur[top]
+        if cur == 0 {
+            let close_ch: u8 = if node_kind[cn] == 1 { 125 } else { 93 }
+            let _cb: u32 = out_byte(close_ch)
+            sp = sp - 1
+        } else {
+            if s_first[top] == 0 {
+                let _cm: u32 = out_byte(44)
+            } else {
+                s_first[top] = 0
+            }
+            s_cur[top] = node_next[cur]
+            if node_kind[cn] == 1 {
+                let _ek: u32 = emit_json_str(node_off[cur], node_len[cur])
+                let _cl: u32 = out_byte(58)
+                sp = emit_node_or_push(node_first[cur], sp)
+            } else {
+                sp = emit_node_or_push(cur, sp)
+            }
+        }
+    }
+    jst[7]
+
+// ---------------------------------------------------------------------------
+// 6. HTTP/1.1 Framing, Header Parser, Chunked Decoder & Response Builder
+// ---------------------------------------------------------------------------
+
+fn rx_b(bi: u32, base: u32, off: u32) with Inline cap(io) -> u8 =
+    if bi >= 4 { rx_pool[base + off] } else { big_rx[base + off] }
+
+fn ci_match_hdr(bi: u32, base: u32, off: u32, poff: u32, plen: u32) cap(io) -> u32 =
+    let eq: u32 = 1
+    let i: u32 = 0
+    loop {
+        if i >= plen { break }
+        if to_lower_ascii(rx_b(bi, base, off + i)) != HDR_PATS[poff + i] {
+            eq = 0; break
+        }
+        i = i + 1
+    }
+    eq
+
+// Scan HTTP headers up to hdr_end; writes hdr_out[0..4].
+fn scan_http_headers(bi: u32, base: u32, hdr_end: u32) cap(io) -> u32 =
+    hdr_out[0] = 0
+    hdr_out[1] = 0
+    hdr_out[2] = 0
+    hdr_out[3] = 0
+    hdr_out[4] = 0
+    let cl_seen: u32 = 0
+
+    // Check HTTP/1.0 in request line -> default close unless keep-alive
+    let p: u32 = 0
+    loop {
+        if p + 1 >= hdr_end { break }
+        if rx_b(bi, base, p) == 13 and rx_b(bi, base, p + 1) == 10 {
+            if p >= 8 and rx_b(bi, base, p - 1) == 48 and rx_b(bi, base, p - 2) == 46 and rx_b(bi, base, p - 3) == 49 {
+                hdr_out[2] = 1
+            }
+            p = p + 2
+            break
+        }
+        p = p + 1
+    }
+
+    loop {
+        if p >= hdr_end { break }
+        let ls: u32 = p
+        let le: u32 = hdr_end
+        loop {
+            if p + 1 >= hdr_end { p = hdr_end; break }
+            if rx_b(bi, base, p) == 13 and rx_b(bi, base, p + 1) == 10 {
+                le = p; p = p + 2; break
+            }
+            p = p + 1
+        }
+        let llen: u32 = le - ls
+        if llen >= 15 and ci_match_hdr(bi, base, ls, 0, 15) == 1 {
+            // Content-Length: 1*DIGIT surrounded by optional OWS only (RFC 9112 6.3).
+            // Lists ("3, 3"), trailing junk, and conflicting duplicates are 400.
+            let vp: u32 = ls + 15
+            loop {
+                if vp >= le { break }
+                let ch: u8 = rx_b(bi, base, vp)
+                if ch == 32 or ch == 9 { vp = vp + 1 } else { break }
+            }
+            let cl: u64 = 0
+            let digs: u32 = 0
+            loop {
+                if vp >= le { break }
+                let ch: u8 = rx_b(bi, base, vp)
+                if ch >= 48 and ch <= 57 {
+                    cl = (cl * 10) + u64(ch - 48)
+                    if cl > 2097152 { cl = 2097152 }
+                    digs = digs + 1
+                    vp = vp + 1
+                } else { break }
+            }
+            loop {
+                if vp >= le { break }
+                let ch: u8 = rx_b(bi, base, vp)
+                if ch == 32 or ch == 9 { vp = vp + 1 } else { break }
+            }
+            if digs == 0 or vp != le {
+                hdr_out[4] = 1
+            } else if cl_seen == 1 and hdr_out[0] != u32(cl) {
+                hdr_out[4] = 1
+            } else {
+                hdr_out[0] = u32(cl)
+                cl_seen = 1
+            }
+        } else if llen >= 18 and ci_match_hdr(bi, base, ls, 15, 18) == 1 {
+            // Transfer-Encoding: only exactly "chunked" is implemented; any other
+            // coding or coding list is rejected rather than mis-framed.
+            let vp: u32 = ls + 18
+            loop {
+                if vp >= le { break }
+                let ch: u8 = rx_b(bi, base, vp)
+                if ch == 32 or ch == 9 { vp = vp + 1 } else { break }
+            }
+            let te_ck: u32 = 0
+            if vp + 7 <= le and ci_match_hdr(bi, base, vp, 56, 7) == 1 {
+                te_ck = 1
+                vp = vp + 7
+                loop {
+                    if vp >= le { break }
+                    let ch: u8 = rx_b(bi, base, vp)
+                    if ch == 32 or ch == 9 { vp = vp + 1 } else { break }
+                }
+            }
+            if te_ck == 1 and vp == le {
+                hdr_out[1] = 1
+            } else {
+                hdr_out[4] = 1
+            }
+        } else if llen >= 11 and ci_match_hdr(bi, base, ls, 33, 11) == 1 {
+            // Connection:
+            let vp: u32 = ls + 11
+            loop {
+                if vp + 5 > le { break }
+                if ci_match_hdr(bi, base, vp, 51, 5) == 1 {
+                    hdr_out[2] = 1; break
+                }
+                vp = vp + 1
+            }
+        } else if llen >= 7 and ci_match_hdr(bi, base, ls, 44, 7) == 1 {
+            // Expect: 100-continue
+            let vp: u32 = ls + 7
+            loop {
+                if vp + 12 > le { break }
+                if ci_match_hdr(bi, base, vp, 63, 12) == 1 {
+                    hdr_out[3] = 1; break
+                }
+                vp = vp + 1
+            }
+        }
+    }
+    // Content-Length together with Transfer-Encoding is a smuggling vector (RFC 9112 6.1): 400.
+    if cl_seen == 1 and hdr_out[1] == 1 { hdr_out[4] = 1 }
+    0
+
+// Decode Transfer-Encoding: chunked body from rx buffer into json_in.
+// Returns: 0=incomplete, 1=complete (hdr_out[5]=consumed, hdr_out[6]=body_len), 2=bad syntax/too large.
+fn decode_chunked_into_json(bi: u32, base: u32, body_start: u32, rlen: u32) cap(io) -> u32 =
+    let p: u32 = body_start
+    let olen: u32 = 0
+    let st: u32 = 0
+
+    loop {
+        if p >= rlen { st = 0; break }
+        // Parse hex chunk size
+        let csz: u64 = 0
+        let hdigs: u32 = 0
+        loop {
+            if p >= rlen { break }
+            let hv: u32 = hex_nibble(rx_b(bi, base, p))
+            if hv < 16 {
+                csz = (csz << 4) | u64(hv)
+                if csz > 2097152 { csz = 2097152 }
+                hdigs = hdigs + 1
+                p = p + 1
+            } else { break }
+        }
+        if p >= rlen { st = 0; break }
+        if hdigs == 0 { st = 2; break }
+        // Optional ;chunk-ext until \r\n
+        let found_nl: u32 = 0
+        loop {
+            if p + 1 >= rlen { break }
+            if rx_b(bi, base, p) == 13 and rx_b(bi, base, p + 1) == 10 {
+                p = p + 2; found_nl = 1; break
+            }
+            p = p + 1
+        }
+        if found_nl == 0 { st = 0; break }
+
+        if csz == 0 {
+            // End of chunks: empty trailer line \r\n or trailer headers ending in \r\n\r\n
+            if p + 2 <= rlen and rx_b(bi, base, p) == 13 and rx_b(bi, base, p + 1) == 10 {
+                hdr_out[5] = p + 2
+                hdr_out[6] = olen
+                st = 1
+                break
+            }
+            let tp: u32 = p
+            let tfound: u32 = 0
+            loop {
+                if tp + 3 >= rlen { break }
+                if rx_b(bi, base, tp) == 13 and rx_b(bi, base, tp + 1) == 10 and rx_b(bi, base, tp + 2) == 13 and rx_b(bi, base, tp + 3) == 10 {
+                    hdr_out[5] = tp + 4
+                    hdr_out[6] = olen
+                    tfound = 1
+                    break
+                }
+                tp = tp + 1
+            }
+            st = if tfound == 1 { 1 } else { 0 }
+            break
+        } else {
+            let csz32: u32 = u32(csz)
+            if olen + csz32 > 1048576 { st = 2; break }
+            if p + csz32 + 2 > rlen { st = 0; break }
+            if rx_b(bi, base, p + csz32) != 13 or rx_b(bi, base, p + csz32 + 1) != 10 {
+                st = 2; break
+            }
+            if bi >= 4 {
+                json_in.copy_from(olen, rx_pool, base + p, csz32)
+            } else {
+                json_in.copy_from(olen, big_rx, base + p, csz32)
+            }
+            olen = olen + csz32
+            p = p + csz32 + 2
+        }
+    }
+    st
+
+fn fmt_resp_hdr(body_len: u32, want_close: u32) cap(io) -> u32 =
+    let hp: u32 = 0
+    if want_close == 0 {
+        hdr_tmp.copy_from(0, H_200_KA, 0, 65)
+        hp = 65
+    } else {
+        hdr_tmp.copy_from(0, H_200_CL, 0, 84)
+        hp = 84
+    }
+    // Format body_len in decimal
+    let v: u32 = body_len
+    let nd: u32 = 0
+    if v == 0 {
+        rev_digits[0] = 48; nd = 1
+    } else {
+        loop {
+            if v == 0 { break }
+            rev_digits[nd] = u8(48 + (v % 10))
+            v = v / 10
+            nd = nd + 1
+        }
+    }
+    let j: u32 = 0
+    loop {
+        if j >= nd { break }
+        hdr_tmp[hp + j] = rev_digits[(nd - 1) - j]
+        j = j + 1
+    }
+    hp = hp + nd
+    hdr_tmp.copy_from(hp, H_CRLF2, 0, 4)
+    hp + 4
+
+// ---------------------------------------------------------------------------
+// 7. epoll Connection Slot Management & Request Processing
+// ---------------------------------------------------------------------------
+
+fn slot_close(s: u32) cap(net, io) -> u32 =
+    let fd: i64 = i64(c_fd[s])
+    let _cc: i64 = sys_close(fd)
+    let bi: u32 = u32(c_big_idx[s])
+    if bi < 4 {
+        big_in_use[bi] = 0
+        c_big_idx[s] = 255
+    }
+    c_state[s] = 0
+    c_rx_len[s] = 0
+    c_tx_len[s] = 0
+    c_tx_sent[s] = 0
+    0
+
+fn promote_big(s: u32) cap(io) -> u32 =
+    let found: u32 = 255
+    let i: u32 = 0
+    loop {
+        if i >= 4 { break }
+        if big_in_use[i] == 0 {
+            found = i; break
+        }
+        i = i + 1
+    }
+    if found < 4 {
+        big_in_use[found] = 1
+        let rlen: u32 = c_rx_len[s]
+        if rlen > 0 {
+            big_rx.copy_from(big_rx_base(found), rx_pool, slot_rx_base(s), rlen)
+        }
+        c_big_idx[s] = u8(found)
+    }
+    found
+
+// Raw x86-64 syscalls used only by the event loop.
+// send(fd, buf, len, MSG_NOSIGNAL): a peer reset returns -EPIPE instead of killing the worker.
+fn send_nosig(fd: i64, buf: u64, off: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(44, fd, buf + off, len, 0x4000, 0, 0)
+
+fn accept_nb(fd: i64) with Inline cap(io) -> i64 =
+    sys_syscall(288, fd, 0, 0, 2048)
+
+// epoll_wait into a packed 12-byte `struct epoll_event` scratch, decoded into ep_pairs.
+fn ep_wait(epfd: i64) cap(io) -> i64 =
+    let raw: [u64; 96]
+    let rp: u64 = ptr_of(raw)
+    let n: i64 = sys_syscall(232, epfd, rp, 64, -1)
+    if n > 0 {
+        let cnt: u64 = if u64(n) > 64 { 64 } else { u64(n) }
+        let i: u64 = 0
+        loop {
+            if i >= cnt { break }
+            ep_pairs[u32(i * 2)] = ptr_read_u32(rp + i * 12)
+            ep_pairs[u32(i * 2 + 1)] = ptr_read_u64(rp + i * 12 + 4)
+            i = i + 1
+        }
+    }
+    n
+
+// Switch slot `s` to wait for readability (EPOLLIN=1) or writability (EPOLLOUT=4).
+fn ep_arm(s: u32, events: u64) cap(io) -> i64 =
+    sys_epoll_ctl(i64(ep_meta[0]), 3, i64(c_fd[s]), events, u64(s))
+
+fn arm_recv(s: u32) cap(net, io) -> i64 =
+    let bi: u32 = u32(c_big_idx[s])
+    let rlen: u32 = c_rx_len[s]
+    let cap_lim: u32 = if bi >= 4 { 32768 } else { 1114112 }
+    let rc: i64 = -1
+    if rlen < cap_lim {
+        rc = ep_arm(s, 1)
+    }
+    rc
+
+fn arm_send(s: u32) cap(net, io) -> i64 =
+    let rc: i64 = -1
+    if c_tx_sent[s] < c_tx_len[s] {
+        rc = ep_arm(s, 4)
+    }
+    rc
+
+// Non-blocking read into the slot's RX buffer (small slab or big slot).
+fn do_recv(s: u32) cap(net, io) -> i64 =
+    let bi: u32 = u32(c_big_idx[s])
+    let rlen: u32 = c_rx_len[s]
+    let cap_lim: u32 = if bi >= 4 { 32768 } else { 1114112 }
+    let rc: i64 = -11
+    if rlen < cap_lim {
+        let fd: i64 = i64(c_fd[s])
+        if bi >= 4 {
+            rc = sys_read_buf(fd, rx_pool, u64(slot_rx_base(s) + rlen), u64(cap_lim - rlen))
+        } else {
+            rc = sys_read_buf(fd, big_rx, u64(big_rx_base(bi) + rlen), u64(cap_lim - rlen))
+        }
+    }
+    rc
+
+// Non-blocking send of the pending TX bytes.
+fn do_send(s: u32) cap(net, io) -> i64 =
+    let bi: u32 = u32(c_big_idx[s])
+    let sent: u32 = c_tx_sent[s]
+    let tot: u32 = c_tx_len[s]
+    let rc: i64 = -11
+    if sent < tot {
+        let fd: i64 = i64(c_fd[s])
+        let rem: u32 = tot - sent
+        if bi >= 4 {
+            rc = send_nosig(fd, tx_pool, u64(slot_rx_base(s) + sent), u64(rem))
+        } else {
+            rc = send_nosig(fd, big_tx, u64(big_tx_base(bi) + sent), u64(rem))
+        }
+    }
+    rc
+
+fn send_err(s: u32, is_404: u32) cap(net, io) -> u32 =
+    let bi: u32 = u32(c_big_idx[s])
+    let elen: u32 = if is_404 == 1 { 99 } else { 105 }
+    if bi >= 4 {
+        let tb: u32 = slot_rx_base(s)
+        if is_404 == 1 { tx_pool.copy_from(tb, H_404, 0, 99) }
+        else { tx_pool.copy_from(tb, H_400, 0, 105) }
+    } else {
+        let tb: u32 = big_tx_base(bi)
+        if is_404 == 1 { big_tx.copy_from(tb, H_404, 0, 99) }
+        else { big_tx.copy_from(tb, H_400, 0, 105) }
+    }
+    c_tx_len[s] = elen
+    c_tx_sent[s] = 0
+    c_want_close[s] = 1
+    c_state[s] = 3
+    if arm_send(s) < 0 { 1 } else { 0 }
+
+fn send_100(s: u32) cap(net, io) -> u32 =
+    let bi: u32 = u32(c_big_idx[s])
+    if bi >= 4 {
+        tx_pool.copy_from(slot_rx_base(s), H_100, 0, 25)
+    } else {
+        big_tx.copy_from(big_tx_base(bi), H_100, 0, 25)
+    }
+    c_sent_100[s] = 1
+    c_tx_len[s] = 25
+    c_tx_sent[s] = 0
+    c_state[s] = 2
+    if arm_send(s) < 0 { 1 } else { 0 }
+
+// Process buffered RX bytes on slot `s`. Returns 0 to keep alive/pending, 1 to close.
+fn process_rx(s: u32) cap(net, io) -> u32 =
+    let bi: u32 = u32(c_big_idx[s])
+    let base: u32 = if bi >= 4 { slot_rx_base(s) } else { big_rx_base(bi) }
+    let rlen: u32 = c_rx_len[s]
+    let ret: u32 = 0
+
+    // Find end of HTTP headers (\r\n\r\n)
+    let hdr_end: u32 = 0
+    let p: u32 = 0
+    loop {
+        if p + 3 >= rlen { break }
+        if rx_b(bi, base, p) == 13 and rx_b(bi, base, p + 1) == 10 and rx_b(bi, base, p + 2) == 13 and rx_b(bi, base, p + 3) == 10 {
+            hdr_end = p + 4
+            break
+        }
+        p = p + 1
+    }
+
+    if hdr_end == 0 {
+        if rlen >= 16384 {
+            ret = send_err(s, 0)
+        } else if arm_recv(s) < 0 {
+            ret = 1
+        }
+    } else {
+        // Parse request line: METHOD SP TARGET SP HTTP/...
+        let sp1: u32 = 0
+        loop {
+            if sp1 >= hdr_end or rx_b(bi, base, sp1) == 32 { break }
+            sp1 = sp1 + 1
+        }
+        let path_start: u32 = sp1 + 1
+        let path_end: u32 = path_start
+        loop {
+            if path_end >= hdr_end or rx_b(bi, base, path_end) == 32 or rx_b(bi, base, path_end) == 13 { break }
+            path_end = path_end + 1
+        }
+        let is_post: u32 =
+            if sp1 == 4 and rx_b(bi, base, 0) == 80 and rx_b(bi, base, 1) == 79 and rx_b(bi, base, 2) == 83 and rx_b(bi, base, 3) == 84 { 1 } else { 0 }
+        let plen: u32 = if path_end > path_start { path_end - path_start } else { 0 }
+        let is_json_route: u32 =
+            if plen >= 5
+               and rx_b(bi, base, path_start) == 47
+               and rx_b(bi, base, path_start + 1) == 106
+               and rx_b(bi, base, path_start + 2) == 115
+               and rx_b(bi, base, path_start + 3) == 111
+               and rx_b(bi, base, path_start + 4) == 110
+               and (plen == 5 or rx_b(bi, base, path_start + 5) == 63) { 1 } else { 0 }
+
+        let _sh: u32 = scan_http_headers(bi, base, hdr_end - 2)
+        let content_len: u32 = hdr_out[0]
+        let is_chunked:  u32 = hdr_out[1]
+        let want_close:  u32 = hdr_out[2]
+        let want_100:    u32 = hdr_out[3]
+        let bad_hdr:     u32 = hdr_out[4]
+
+        if bad_hdr == 1 {
+            ret = send_err(s, 0)
+        } else if is_post == 0 or is_json_route == 0 {
+            ret = send_err(s, 1)
+        } else {
+            let ready: u32 = 0
+            let consumed: u32 = hdr_end
+            let body_len: u32 = 0
+
+            if is_chunked == 1 {
+                let cst: u32 = decode_chunked_into_json(bi, base, hdr_end, rlen)
+                if cst == 1 {
+                    consumed = hdr_out[5]
+                    body_len = hdr_out[6]
+                    ready = 1
+                } else if cst == 2 {
+                    ret = send_err(s, 0)
+                } else {
+                    if bi >= 4 and (rlen >= 24576 or want_100 == 1) {
+                        let nb: u32 = promote_big(s)
+                        if nb < 4 { bi = nb; base = big_rx_base(bi) }
+                        else if rlen >= 32768 { ret = send_err(s, 0) }
+                    }
+                    if ret == 0 {
+                        if want_100 == 1 and c_sent_100[s] == 0 { ret = send_100(s) }
+                        else if arm_recv(s) < 0 { ret = 1 }
+                    }
+                }
+            } else {
+                if content_len > 1048576 {
+                    ret = send_err(s, 0)
+                } else {
+                    if (content_len > 30000 or hdr_end + content_len > 32768) and bi >= 4 {
+                        let nb2: u32 = promote_big(s)
+                        if nb2 >= 4 { ret = send_err(s, 0) }
+                        else { bi = nb2; base = big_rx_base(bi) }
+                    }
+                    if ret == 0 {
+                        let need_tot: u32 = hdr_end + content_len
+                        if rlen < need_tot {
+                            if want_100 == 1 and c_sent_100[s] == 0 { ret = send_100(s) }
+                            else if arm_recv(s) < 0 { ret = 1 }
+                        } else {
+                            consumed = need_tot
+                            body_len = content_len
+                            if body_len > 0 {
+                                if bi >= 4 {
+                                    json_in.copy_from(0, rx_pool, base + hdr_end, body_len)
+                                } else {
+                                    json_in.copy_from(0, big_rx, base + hdr_end, body_len)
+                                }
+                            }
+                            ready = 1
+                        }
+                    }
+                }
+            }
+
+            if ready == 1 and ret == 0 {
+                // Parse query param k=<u32> (default 0)
+                let k_val: u32 = 0
+                let qp: u32 = path_start + 5
+                loop {
+                    if qp + 2 >= path_end { break }
+                    let q0: u8 = rx_b(bi, base, qp)
+                    if (q0 == 63 or q0 == 38) and rx_b(bi, base, qp + 1) == 107 and rx_b(bi, base, qp + 2) == 61 {
+                        let kp: u32 = qp + 3
+                        let kv: u64 = 0
+                        loop {
+                            if kp >= path_end { break }
+                            let dc: u8 = rx_b(bi, base, kp)
+                            if dc >= 48 and dc <= 57 {
+                                kv = (kv * 10) + u64(dc - 48)
+                                if kv > 999999999 { kv = 999999999 }
+                                kp = kp + 1
+                            } else { break }
+                        }
+                        k_val = u32(kv)
+                        break
+                    }
+                    qp = qp + 1
+                }
+
+                // Stage 1: Strict RFC 8259 Parse
+                if parse_json(body_len) == 0 {
+                    ret = send_err(s, 0)
+                } else {
+                    // Stage 2: In-Place Array Transform (reverse + rotate right by k % n)
+                    let _tr: u32 = transform_all_arrays(k_val)
+                    // Stage 3: Strict UTF-8 JSON Serialize
+                    if serialize_json(jst[3]) == 0 {
+                        ret = send_err(s, 0)
+                    } else {
+                        let jlen: u32 = jst[6]
+                        let hlen: u32 = fmt_resp_hdr(jlen, want_close)
+                        let tx_tot: u32 = hlen + jlen
+                        if tx_tot > 32768 and bi >= 4 {
+                            let nb3: u32 = promote_big(s)
+                            if nb3 >= 4 { ret = send_err(s, 0) }
+                            else { bi = nb3 }
+                        }
+                        if ret == 0 {
+                            if bi >= 4 {
+                                let tb: u32 = slot_rx_base(s)
+                                tx_pool.copy_from(tb, hdr_tmp, 0, hlen)
+                                if jlen > 0 { tx_pool.copy_from(tb + hlen, json_out, 0, jlen) }
+                            } else {
+                                let tb: u32 = big_tx_base(bi)
+                                big_tx.copy_from(tb, hdr_tmp, 0, hlen)
+                                if jlen > 0 { big_tx.copy_from(tb + hlen, json_out, 0, jlen) }
+                            }
+                            c_consumed[s] = consumed
+                            c_want_close[s] = u8(want_close)
+                            c_tx_len[s] = tx_tot
+                            c_tx_sent[s] = 0
+                            c_state[s] = 3
+                            if arm_send(s) < 0 { ret = 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ret
+
+// ---------------------------------------------------------------------------
+// 8. Worker Event Loop & Pre-Fork Entry Point (`main`)
+// ---------------------------------------------------------------------------
+
+// Readable event on slot `slot` (state 1 = receiving).
+fn on_recv(slot: u32) cap(net, io) -> u32 =
+    let res: i64 = do_recv(slot)
+    if res <= 0 {
+        if res == -11 or res == -4 {
+            if arm_recv(slot) < 0 { let _cc: u32 = slot_close(slot) }
+        } else {
+            let _cc: u32 = slot_close(slot)
+        }
+    } else {
+        c_rx_len[slot] = c_rx_len[slot] + u32(res)
+        if process_rx(slot) != 0 { let _cc: u32 = slot_close(slot) }
+    }
+    0
+
+// Writable event on slot `slot` (state 2 = sending 100-continue, 3 = sending response).
+fn on_send(slot: u32) cap(net, io) -> u32 =
+    let res: i64 = do_send(slot)
+    if res <= 0 {
+        if res == -11 or res == -4 {
+            if arm_send(slot) < 0 { let _cc: u32 = slot_close(slot) }
+        } else {
+            let _cc: u32 = slot_close(slot)
+        }
+    } else {
+        let nsent: u32 = c_tx_sent[slot] + u32(res)
+        c_tx_sent[slot] = nsent
+        if nsent < c_tx_len[slot] {
+            if arm_send(slot) < 0 { let _cc: u32 = slot_close(slot) }
+        } else if c_state[slot] == 2 {
+            c_state[slot] = 1
+            if arm_recv(slot) < 0 { let _cc: u32 = slot_close(slot) }
+        } else if c_want_close[slot] == 1 {
+            let _cc: u32 = slot_close(slot)
+        } else {
+            // Shift pipelined leftover bytes & release big slot if possible
+            let rlen: u32 = c_rx_len[slot]
+            let cons: u32 = c_consumed[slot]
+            let rem: u32 = if rlen > cons { rlen - cons } else { 0 }
+            let bi: u32 = u32(c_big_idx[slot])
+            if bi < 4 {
+                if rem > 0 and rem <= 32768 {
+                    rx_pool.copy_from(slot_rx_base(slot), big_rx, big_rx_base(bi) + cons, rem)
+                    big_in_use[bi] = 0; c_big_idx[slot] = 255
+                } else if rem == 0 {
+                    big_in_use[bi] = 0; c_big_idx[slot] = 255
+                } else {
+                    let bb: u32 = big_rx_base(bi)
+                    big_rx.copy_from(bb, big_rx, bb + cons, rem)
+                }
+            } else if rem > 0 {
+                let sb: u32 = slot_rx_base(slot)
+                rx_pool.copy_from(sb, rx_pool, sb + cons, rem)
+            }
+            c_rx_len[slot] = rem
+            c_sent_100[slot] = 0
+            c_want_close[slot] = 0
+            c_state[slot] = 1
+            if rem > 0 {
+                if process_rx(slot) != 0 { let _cc: u32 = slot_close(slot) }
+            } else {
+                if arm_recv(slot) < 0 { let _cc: u32 = slot_close(slot) }
+            }
+        }
+    }
+    0
+
+// Drain the non-blocking listen backlog into free slots.
+fn on_accept(sfd: i64, alloc_start: u32) cap(net, io) -> u32 =
+    let alloc_cur: u32 = alloc_start
+    loop {
+        let cfd: i64 = accept_nb(sfd)
+        if cfd < 0 { break }
+        let found: u32 = 64
+        let k: u32 = 0
+        loop {
+            if k >= 64 { break }
+            let idx: u32 = (alloc_cur + k) & 63
+            if c_state[idx] == 0 {
+                found = idx
+                alloc_cur = (idx + 1) & 63
+                break
+            }
+            k = k + 1
+        }
+        if found >= 64 {
+            let _cd: i64 = sys_close(cfd)
+        } else {
+            let _cnd: i64 = sys_setsockopt_nodelay(cfd)
+            c_fd[found] = u32(cfd)
+            c_state[found] = 1
+            c_rx_len[found] = 0
+            c_tx_len[found] = 0
+            c_tx_sent[found] = 0
+            c_consumed[found] = 0
+            c_want_close[found] = 0
+            c_sent_100[found] = 0
+            c_big_idx[found] = 255
+            if sys_epoll_ctl(i64(ep_meta[0]), 1, cfd, 1, u64(found)) < 0 {
+                let _cc: u32 = slot_close(found)
+            }
+        }
+    }
+    alloc_cur
+
+fn run_worker(target_cpu: u32, listen_port: u32) cap(net, io) -> i64 =
+    let _aff: i64 = sys_sched_setaffinity_cpu(u64(target_cpu))
+    let sfd: i64 = sys_socket(2, 2049, 0)
+    if sfd < 0 { let _e1: i64 = sys_exit(11) }
+    let _ra: i64 = sys_setsockopt_reuseaddr(sfd)
+    let _rp: i64 = sys_setsockopt_reuseport(sfd)
+    let _nd: i64 = sys_setsockopt_nodelay(sfd)
+    // 0x7F000001 = 127.0.0.1
+    if sys_bind_ipv4(sfd, 0x7F000001, u64(listen_port)) < 0 {
+        let _c1: i64 = sys_close(sfd); let _e2: i64 = sys_exit(12)
+    }
+    if sys_listen(sfd, 4096) < 0 {
+        let _c2: i64 = sys_close(sfd); let _e3: i64 = sys_exit(13)
+    }
+    let epfd: i64 = sys_epoll_create1(0)
+    if epfd < 0 {
+        let _c3: i64 = sys_close(sfd); let _e4: i64 = sys_exit(14)
+    }
+    ep_meta[0] = u64(epfd)
+    if sys_epoll_ctl(epfd, 1, sfd, 1, 0xFFFFFFFF) < 0 {
+        let _c4: i64 = sys_close(sfd); let _e5: i64 = sys_exit(15)
+    }
+
+    for i in 0..64 max 64 { c_big_idx[i] = 255 }
+    let alloc_cur: u32 = 0
+
+    loop {
+        let nev: i64 = ep_wait(epfd)
+        if nev > 0 {
+            let n_ev: u32 = if nev > 64 { 64 } else { u32(nev) }
+            let ei: u32 = 0
+            loop {
+                if ei >= n_ev { break }
+                let dat: u64 = ep_pairs[ei * 2 + 1]
+                if dat == 0xFFFFFFFF {
+                    alloc_cur = on_accept(sfd, alloc_cur)
+                } else if dat < 64 {
+                    let slot: u32 = u32(dat)
+                    // A stale event for a slot closed/reused earlier in this batch only
+                    // costs a non-blocking read/write returning -EAGAIN.
+                    if c_state[slot] == 1 {
+                        let _r: u32 = on_recv(slot)
+                    } else if c_state[slot] >= 2 {
+                        let _w: u32 = on_send(slot)
+                    }
+                }
+                ei = ei + 1
+            }
+        }
+    }
+    0
+
+fn main(port_arg: u32) cap(net, io) -> i64 =
+    let _rl: i64 = sys_setrlimit_nofile(65536)
+
+    cpu_mask[0] = 0; cpu_mask[1] = 0
+    let _ga: i64 = sys_sched_getaffinity_mask(cpu_mask)
+    let m0: u64 = cpu_mask[0]; let m1: u64 = cpu_mask[1]
+    let n_avail: u32 = 0; let c: u32 = 0
+    loop {
+        if c >= 128 { break }
+        let bit_set: u64 = if c < 64 { ((m0 >> u64(c)) & 1) } else { ((m1 >> u64(c - 64)) & 1) }
+        if bit_set != 0 { cpu_list[n_avail] = c; n_avail = n_avail + 1 }
+        c = c + 1
+    }
+    if n_avail == 0 { cpu_list[0] = 0; n_avail = 1 }
+
+    let listen_port: u32 = decode_port(port_arg)
+    let workers: u32 = decode_workers(n_avail)
+
+    let worker_id: u32 = 0
+    let wi: u32 = 1
+    loop {
+        if wi >= workers { break }
+        let pid: i64 = sys_fork()
+        if pid == 0 { worker_id = wi; break }
+        wi = wi + 1
+    }
+
+    run_worker(cpu_list[worker_id], listen_port)

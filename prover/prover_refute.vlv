@@ -1,0 +1,1078 @@
+// ===========================================================================
+// Velvet Phase 1 Prover: Concrete Evaluator & Counterexample Refuter
+// (`velvet/prover/prover_refute.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Evaluates Math-IR expressions concretely with exact checked/wrap/sat
+// semantics and short-circuiting `if`. A query is marked DISPROVED if and
+// only if concrete evaluation confirms ALL `assumes` hold and at least one
+// checked-op fault, `assert` failure, or `forbid` hit occurs.
+// ===========================================================================
+
+state ce_var:   [u64; 32]
+state ce_stk_n: [u64; 256]
+state ce_stk_k: [u8; 256]
+state ce_val:   [u64; 256]
+state ce_flt:   [u8; 256]
+state ce_abort: [u8; 2]
+state q_consts: [u64; 64]
+
+fn ce_sign_ext(v: u64, ty: u64) -> i64 =
+    ty_sign_ext(v, ty)
+
+// Stage 17 (T5-B2 root fix): CANONICAL concrete value representation, independent of the width of the
+// consumer. The frontend erases widening casts (`i64(a: i32)` arrives as a bare `var a` of type i32 inside
+// an i64 let/compare), so a value must carry its own extension: signed -> sign-extended to 64 bits,
+// unsigned -> zero-extended (masked). Previously every node masked to its OWN width, so an i32 `-1`
+// (`0xFFFFFFFF`) was re-read by an i64 consumer as `4294967295` (false disproof witness `a = -1`).
+// Signed consumers re-derive their width with `ce_sign_ext`; unsigned consumers truncate with `& tmask`.
+fn ce_canon(v: u64, ty: u64) -> u64 =
+    if ty == TyKind.F32 { v & 4294967295 }
+    else if ty_is_float(ty) == 1 { v }
+    else if ty_is_signed(ty) == 1 { u64(ty_sign_ext(v, ty)) }
+    else { v & ty_mask_u64(ty) }
+
+// 1 iff `opk` yields a 0/1 truth value (never width-extended).
+fn ce_is_bool_op(opk: u64) -> u64 =
+    if opk == OpKind.BAnd or opk == OpKind.BOr or opk == OpKind.Implies or opk == OpKind.BNot or opk == OpKind.Finite or opk == OpKind.IsNan or (opk >= OpKind.Eq and opk <= OpKind.Ge) { 1 } else { 0 }
+
+// Stage 17c (T5-B2): recognize the frontend's exact signed-widening lowering
+//   sub_wrap(dty, xor(dty, x, 2^(sbw-1)), 2^(sbw-1))
+// where `x` has signed integer value-type `sty` with `1 <= sbw < dbw`.
+// Because `ce_canon` (and the abstract domain) already carries signed values canonically sign-extended,
+// evaluating that zero-ext-assuming idiom literally would double-sign-extend negative inputs (`-1 -> -2^32-1`).
+// Recognizing it here gives exact sign-extension in both concrete evaluation and abstract analysis.
+fn sext_val_ty(nd: u64) cap(io) -> u64 =
+    if nd == 0 { return TyKind.U64 }
+    let opk: u64 = ExprNode.get(expr_arena, nd, op)
+    if ce_is_bool_op(opk) == 1 or opk == OpKind.ConstBool { TyKind.Bool }
+    else { ExprNode.get(expr_arena, nd, ty) }
+
+fn sext_operand(nd: u64) cap(io) -> u64 =
+    if nd == 0 { return 0 }
+    if ExprNode.get(expr_arena, nd, op) != OpKind.Sub { return 0 }
+    if ExprNode.get(expr_arena, nd, mode) != ArithMode.Wrap { return 0 }
+    let dty: u64 = ExprNode.get(expr_arena, nd, ty)
+    if ty_is_float(dty) == 1 { return 0 }
+    let xnd: u64 = ExprNode.get(expr_arena, nd, a)
+    let c2: u64 = ExprNode.get(expr_arena, nd, b)
+    if xnd == 0 or c2 == 0 { return 0 }
+    if ExprNode.get(expr_arena, xnd, op) != OpKind.BitXor or ExprNode.get(expr_arena, xnd, ty) != dty { return 0 }
+    if ExprNode.get(expr_arena, c2, op) != OpKind.ConstInt { return 0 }
+    let dmask: u64 = ty_mask_u64(dty)
+    let dbw: u64 = ty_bits(dty)
+    let s2: u64 = ExprNode.get(expr_arena, c2, val) & dmask
+    let xa: u64 = ExprNode.get(expr_arena, xnd, a)
+    let xb: u64 = ExprNode.get(expr_arena, xnd, b)
+    if xa == 0 or xb == 0 { return 0 }
+    if ExprNode.get(expr_arena, xb, op) == OpKind.ConstInt and (ExprNode.get(expr_arena, xb, val) & dmask) == s2 {
+        let sty: u64 = sext_val_ty(xa)
+        let sbw: u64 = ty_bits(sty)
+        if ty_is_float(sty) == 0 and ty_is_signed(sty) == 1 and sbw >= 1 and sbw < dbw {
+            let want_s: u64 = u64(1) << (sbw - 1)
+            if s2 == want_s { return xa }
+        }
+    }
+    if ExprNode.get(expr_arena, xa, op) == OpKind.ConstInt and (ExprNode.get(expr_arena, xa, val) & dmask) == s2 {
+        let sty2: u64 = sext_val_ty(xb)
+        let sbw2: u64 = ty_bits(sty2)
+        if ty_is_float(sty2) == 0 and ty_is_signed(sty2) == 1 and sbw2 >= 1 and sbw2 < dbw {
+            let want_s2: u64 = u64(1) << (sbw2 - 1)
+            if s2 == want_s2 { return xb }
+        }
+    }
+    0
+
+// Iterative concrete evaluator for expr `root` under `ce_var[0..31]`.
+// Returns (value, fault_flag): fault_flag == 1 iff a checked overflow/div0 occurred.
+// Sets `ce_abort[0] = 1` and returns `(0, 1)` on internal stack/step overflow.
+fn eval_concrete(root: u64) cap(io) -> (u64, u64) =
+    ce_abort[0] = 0
+    if root == 0 { return (0, 0) }
+    ce_stk_n[0] = root
+    ce_stk_k[0] = 0
+    let sp: u64 = 1
+    let vp: u64 = 0
+    let steps: u64 = 0
+    loop {
+        if sp == 0 { break }
+        if steps >= 65536 { ce_abort[0] = 1; return (0, 1) }
+        steps = steps + 1
+        sp = sp - 1
+        let nd: u64 = ce_stk_n[sp]
+        let kind: u8 = ce_stk_k[sp]
+        let opk: u64 = ExprNode.get(expr_arena, nd, op)
+        let ty: u64 = ExprNode.get(expr_arena, nd, ty)
+        let mode: u64 = ExprNode.get(expr_arena, nd, mode)
+        let a: u64 = ExprNode.get(expr_arena, nd, a)
+        let b: u64 = ExprNode.get(expr_arena, nd, b)
+        let c: u64 = ExprNode.get(expr_arena, nd, c)
+        let tmask: u64 = ty_mask_u64(ty)
+        let tmax: u64 = ty_max_u64(ty)
+        let is_sig: u64 = ty_is_signed(ty)
+
+        if kind == 0 {
+            if opk == OpKind.ConstInt or opk == OpKind.ConstBool {
+                if vp + 1 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                ce_val[vp] = if opk == OpKind.ConstInt { ce_canon(ExprNode.get(expr_arena, nd, val), ty) } else { ExprNode.get(expr_arena, nd, val) & tmask }
+                ce_flt[vp] = 0
+                vp = vp + 1
+            } else if opk == OpKind.ConstFloat {
+                if vp + 1 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                let fv_c: u64 = ExprNode.get(expr_arena, nd, val)
+                ce_val[vp] = if ty == TyKind.F32 { fv_c & 4294967295 } else { fv_c }
+                ce_flt[vp] = 0
+                vp = vp + 1
+            } else if opk == OpKind.Var {
+                if vp + 1 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                let vid: u64 = if a < 32 { a } else { 0 }
+                ce_val[vp] = ce_canon(ce_var[vid], ty)
+                ce_flt[vp] = 0
+                vp = vp + 1
+            } else if opk == OpKind.BNot or opk == OpKind.Neg or opk == OpKind.Not or opk == OpKind.FSqrt or opk == OpKind.FAbs or opk == OpKind.FNeg or opk == OpKind.Finite or opk == OpKind.IsNan {
+                if sp + 3 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                ce_stk_n[sp] = nd; ce_stk_k[sp] = 1; sp = sp + 1
+                ce_stk_n[sp] = a;  ce_stk_k[sp] = 0; sp = sp + 1
+            } else if opk == OpKind.If {
+                if sp + 3 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                // Evaluate condition first; short-circuit branch selection on kind==2!
+                ce_stk_n[sp] = nd; ce_stk_k[sp] = 2; sp = sp + 1
+                ce_stk_n[sp] = a;  ce_stk_k[sp] = 0; sp = sp + 1
+            } else if opk == OpKind.Sub and sext_operand(nd) != 0 {
+                if sp + 3 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                ce_stk_n[sp] = nd; ce_stk_k[sp] = 3; sp = sp + 1
+                ce_stk_n[sp] = sext_operand(nd); ce_stk_k[sp] = 0; sp = sp + 1
+            } else {
+                if sp + 3 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                // Binary op: eval a then b, then combine (kind==1)
+                ce_stk_n[sp] = nd; ce_stk_k[sp] = 1; sp = sp + 1
+                ce_stk_n[sp] = b;  ce_stk_k[sp] = 0; sp = sp + 1
+                ce_stk_n[sp] = a;  ce_stk_k[sp] = 0; sp = sp + 1
+            }
+        } else if kind == 2 {
+            // Short-circuit `if`: condition result is at top of value stack
+            if vp == 0 { ce_abort[0] = 1; return (0, 1) }
+            vp = vp - 1
+            let cv: u64 = ce_val[vp]
+            let cf: u8 = ce_flt[vp]
+            if cf != 0 {
+                if vp + 1 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                ce_val[vp] = 0; ce_flt[vp] = 1; vp = vp + 1
+            } else if cv != 0 {
+                if sp + 3 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                ce_stk_n[sp] = nd; ce_stk_k[sp] = 4; sp = sp + 1
+                ce_stk_n[sp] = b;  ce_stk_k[sp] = 0; sp = sp + 1
+            } else {
+                if sp + 3 >= 256 { ce_abort[0] = 1; return (0, 1) }
+                ce_stk_n[sp] = nd; ce_stk_k[sp] = 4; sp = sp + 1
+                ce_stk_n[sp] = c;  ce_stk_k[sp] = 0; sp = sp + 1
+            }
+        } else if kind == 3 {
+            // Stage 17c (T5-B2): signed widening `sext_operand(nd)` -> canonical value at destination `ty`
+            if vp < 1 { return (0, 1) }
+            if ce_flt[vp - 1] != 0 {
+                ce_val[vp - 1] = 0; ce_flt[vp - 1] = 1
+            } else {
+                ce_val[vp - 1] = ce_canon(ce_val[vp - 1], ty)
+            }
+        } else if kind == 4 {
+            // Canonicalize chosen `If` branch value to the `If` node's result type `ty`
+            if vp < 1 { return (0, 1) }
+            if ce_flt[vp - 1] != 0 {
+                ce_val[vp - 1] = 0; ce_flt[vp - 1] = 1
+            } else if ty == TyKind.Bool {
+                ce_val[vp - 1] = if ce_val[vp - 1] != 0 { 1 } else { 0 }
+            } else {
+                ce_val[vp - 1] = ce_canon(ce_val[vp - 1], ty)
+            }
+        } else {
+            // Post-order combine (kind == 1)
+            if opk == OpKind.BNot or opk == OpKind.Neg or opk == OpKind.Not or opk == OpKind.FSqrt or opk == OpKind.FAbs or opk == OpKind.FNeg or opk == OpKind.Finite or opk == OpKind.IsNan {
+                if vp < 1 { return (0, 1) }
+                let av: u64 = if ty_is_float(ty) == 0 and is_sig == 0 and opk != OpKind.BNot { ce_val[vp - 1] & tmask } else { ce_val[vp - 1] }
+                let af: u8 = ce_flt[vp - 1]
+                if af != 0 {
+                    ce_val[vp - 1] = 0; ce_flt[vp - 1] = 1
+                } else if opk == OpKind.BNot {
+                    ce_val[vp - 1] = if av == 0 { 1 } else { 0 }
+                } else if opk == OpKind.Not {
+                    ce_val[vp - 1] = (av ^ 18446744073709551615) & tmask
+                } else if opk == OpKind.FSqrt {
+                    ce_val[vp - 1] = flt_sqrt_b(ty, av)
+                } else if opk == OpKind.FAbs {
+                    ce_val[vp - 1] = flt_abs_bits(ty, av)
+                } else if opk == OpKind.FNeg {
+                    ce_val[vp - 1] = flt_neg_bits(ty, av)
+                } else if opk == OpKind.Finite {
+                    let aty_f: u64 = sext_val_ty(a)
+                    ce_val[vp - 1] = if ty_is_float(aty_f) == 1 { flt_is_finite_bits(aty_f, av) } else { 0 }
+                    if ty_is_float(aty_f) == 0 { ce_flt[vp - 1] = 1 }
+                } else if opk == OpKind.IsNan {
+                    let aty_n: u64 = sext_val_ty(a)
+                    ce_val[vp - 1] = if ty_is_float(aty_n) == 1 { flt_is_nan_bits(aty_n, av) } else { 0 }
+                    if ty_is_float(aty_n) == 0 { ce_flt[vp - 1] = 1 }
+                } else if ty_is_float(ty) == 1 {
+                    ce_val[vp - 1] = flt_neg_bits(ty, av)
+                } else if is_sig == 1 {
+                    let sa: i64 = ce_sign_ext(av, ty)
+                    if sa == ty_min_i64(ty) {
+                        if mode == ArithMode.Checked {
+                            ce_val[vp - 1] = 0; ce_flt[vp - 1] = 1
+                        } else if mode == ArithMode.Sat {
+                            ce_val[vp - 1] = u64(ty_max_i64(ty)) & tmask
+                        } else {
+                            ce_val[vp - 1] = u64(ty_min_i64(ty)) & tmask
+                        }
+                    } else {
+                        ce_val[vp - 1] = u64(-sa) & tmask
+                    }
+                } else {
+                    if mode == ArithMode.Checked and av != 0 {
+                        ce_val[vp - 1] = 0; ce_flt[vp - 1] = 1
+                    } else {
+                        let z: u64.wrap = 0
+                        let nv: u64.wrap = z - av
+                        ce_val[vp - 1] = nv & tmask
+                    }
+                }
+                if ce_flt[vp - 1] == 0 and (opk == OpKind.Neg or opk == OpKind.Not) and ty_is_float(ty) == 0 {
+                    ce_val[vp - 1] = ce_canon(ce_val[vp - 1], ty)
+                }
+            } else {
+                if vp < 2 { return (0, 1) }
+                // Unsigned integer consumers truncate canonical (possibly sign-extended) operands to their width;
+                // shift amounts keep their full value so `x << 256` on u8 still faults as out-of-range.
+                let int_u: u64 = if ty_is_float(ty) == 0 and is_sig == 0 and ce_is_bool_op(opk) == 0 { 1 } else { 0 }
+                let cmp_u: u64 = if ty_is_float(ty) == 0 and is_sig == 0 and opk >= OpKind.Eq and opk <= OpKind.Ge { 1 } else { 0 }
+                let bv: u64 = if (int_u == 1 and opk != OpKind.Shl and opk != OpKind.Shr) or cmp_u == 1 { ce_val[vp - 1] & tmask } else { ce_val[vp - 1] }
+                let bf: u8 = ce_flt[vp - 1]
+                let av: u64 = if int_u == 1 or cmp_u == 1 { ce_val[vp - 2] & tmask } else { ce_val[vp - 2] }
+                let af: u8 = ce_flt[vp - 2]
+                vp = vp - 1
+                if opk == OpKind.BAnd and af == 0 and av == 0 {
+                    // Short-circuit `false && ...`: ignore RHS fault!
+                    ce_val[vp - 1] = 0; ce_flt[vp - 1] = 0
+                } else if opk == OpKind.BOr and af == 0 and av != 0 {
+                    // Short-circuit `true || ...`: ignore RHS fault!
+                    ce_val[vp - 1] = 1; ce_flt[vp - 1] = 0
+                } else if opk == OpKind.Implies and af == 0 and av == 0 {
+                    // Short-circuit `false => ...`: ignore RHS fault!
+                    ce_val[vp - 1] = 1; ce_flt[vp - 1] = 0
+                } else if af != 0 or bf != 0 {
+                    ce_val[vp - 1] = 0; ce_flt[vp - 1] = 1
+                } else {
+                    let res: u64 = 0
+                    let flt: u8 = 0
+                    if opk == OpKind.BAnd { res = if av != 0 and bv != 0 { 1 } else { 0 } }
+                    else if opk == OpKind.BOr { res = if av != 0 or bv != 0 { 1 } else { 0 } }
+                    else if opk == OpKind.Implies { res = if av == 0 or bv != 0 { 1 } else { 0 } }
+                    else if opk == OpKind.FAdd or (opk == OpKind.Add and ty_is_float(ty) == 1) {
+                        if sext_val_ty(a) != ty or sext_val_ty(b) != ty { flt = 1 } else { res = flt_add_b(ty, av, bv) }
+                    }
+                    else if opk == OpKind.FSub or (opk == OpKind.Sub and ty_is_float(ty) == 1) {
+                        if sext_val_ty(a) != ty or sext_val_ty(b) != ty { flt = 1 } else { res = flt_sub_b(ty, av, bv) }
+                    }
+                    else if opk == OpKind.FMul or (opk == OpKind.Mul and ty_is_float(ty) == 1) {
+                        if sext_val_ty(a) != ty or sext_val_ty(b) != ty { flt = 1 } else { res = flt_mul_b(ty, av, bv) }
+                    }
+                    else if opk == OpKind.FDiv or (opk == OpKind.Div and ty_is_float(ty) == 1) {
+                        if sext_val_ty(a) != ty or sext_val_ty(b) != ty { flt = 1 } else { res = flt_div_b(ty, av, bv) }
+                    }
+                    else if ty_is_float(ty) == 1 and opk >= OpKind.Eq and opk <= OpKind.Ge {
+                        if sext_val_ty(a) != ty or sext_val_ty(b) != ty { flt = 1 }
+                        else if opk == OpKind.Eq { res = flt_eq(ty, av, bv) }
+                        else if opk == OpKind.Ne { res = flt_ne(ty, av, bv) }
+                        else if opk == OpKind.Lt { res = flt_lt(ty, av, bv) }
+                        else if opk == OpKind.Le { res = flt_le(ty, av, bv) }
+                        else if opk == OpKind.Gt { res = flt_gt(ty, av, bv) }
+                        else { res = flt_ge(ty, av, bv) }
+                    }
+                    else if opk == OpKind.Eq { res = if is_sig == 1 { (if ce_sign_ext(av, ty) == ce_sign_ext(bv, ty) { 1 } else { 0 }) } else { (if av == bv { 1 } else { 0 }) } }
+                    else if opk == OpKind.Ne { res = if is_sig == 1 { (if ce_sign_ext(av, ty) != ce_sign_ext(bv, ty) { 1 } else { 0 }) } else { (if av != bv { 1 } else { 0 }) } }
+                    else if opk == OpKind.Lt { res = if is_sig == 1 { (if ce_sign_ext(av, ty) < ce_sign_ext(bv, ty) { 1 } else { 0 }) } else { (if av < bv { 1 } else { 0 }) } }
+                    else if opk == OpKind.Le { res = if is_sig == 1 { (if ce_sign_ext(av, ty) <= ce_sign_ext(bv, ty) { 1 } else { 0 }) } else { (if av <= bv { 1 } else { 0 }) } }
+                    else if opk == OpKind.Gt { res = if is_sig == 1 { (if ce_sign_ext(av, ty) > ce_sign_ext(bv, ty) { 1 } else { 0 }) } else { (if av > bv { 1 } else { 0 }) } }
+                    else if opk == OpKind.Ge { res = if is_sig == 1 { (if ce_sign_ext(av, ty) >= ce_sign_ext(bv, ty) { 1 } else { 0 }) } else { (if av >= bv { 1 } else { 0 }) } }
+                    else if opk == OpKind.BitAnd { res = (av & bv) & tmask }
+                    else if opk == OpKind.BitOr  { res = (av | bv) & tmask }
+                    else if opk == OpKind.BitXor { res = (av ^ bv) & tmask }
+                    else if opk == OpKind.Min    { res = if is_sig == 1 { (if ce_sign_ext(av, ty) <= ce_sign_ext(bv, ty) { av } else { bv }) } else { (if av <= bv { av } else { bv }) } }
+                    else if opk == OpKind.Max    { res = if is_sig == 1 { (if ce_sign_ext(av, ty) >= ce_sign_ext(bv, ty) { av } else { bv }) } else { (if av >= bv { av } else { bv }) } }
+                    else if opk == OpKind.Shl {
+                        let bits: u64 = ty_bits(ty)
+                        if bv >= bits or (is_sig == 1 and ce_sign_ext(bv, ty) < 0) {
+                            if mode == ArithMode.Checked { flt = 1 } else { res = 0 }
+                        } else {
+                            let sv: u64.wrap = av << bv
+                            res = sv & tmask
+                        }
+                    } else if opk == OpKind.Shr {
+                        let bits: u64 = ty_bits(ty)
+                        if bv >= bits or (is_sig == 1 and ce_sign_ext(bv, ty) < 0) {
+                            if mode == ArithMode.Checked { flt = 1 } else { res = 0 }
+                        } else if is_sig == 1 {
+                            res = u64(i64_asr_u(ce_sign_ext(av, ty), bv)) & tmask
+                        } else {
+                            res = (av >> bv) & tmask
+                        }
+                    } else if opk == OpKind.Add {
+                        if is_sig == 1 {
+                            let sa: i64 = ce_sign_ext(av, ty)
+                            let sb: i64 = ce_sign_ext(bv, ty)
+                            let smin_t: i64 = ty_min_i64(ty)
+                            let smax_t: i64 = ty_max_i64(ty)
+                            let (ss: i64, ok_s: u64) = i64_add_exact(sa, sb)
+                            if mode == ArithMode.Checked {
+                                if ok_s == 0 or ss < smin_t or ss > smax_t { flt = 1 }
+                                else { res = u64(ss) & tmask }
+                            } else if mode == ArithMode.Sat {
+                                if ok_s == 0 {
+                                    res = u64(if sb > 0 { smax_t } else { smin_t }) & tmask
+                                } else if ss < smin_t {
+                                    res = u64(smin_t) & tmask
+                                } else if ss > smax_t {
+                                    res = u64(smax_t) & tmask
+                                } else {
+                                    res = u64(ss) & tmask
+                                }
+                            } else {
+                                let s: u64.wrap = av + bv
+                                res = s & tmask
+                            }
+                        } else if mode == ArithMode.Checked {
+                            if dom_add_will_ovf(av, bv, tmax) == 1 { flt = 1 }
+                            else { res = av + bv }
+                        } else if mode == ArithMode.Sat {
+                            res = dom_add_sat(av, bv, tmax)
+                        } else {
+                            let s: u64.wrap = av + bv
+                            res = s & tmask
+                        }
+                    } else if opk == OpKind.Sub {
+                        if is_sig == 1 {
+                            let sa: i64 = ce_sign_ext(av, ty)
+                            let sb: i64 = ce_sign_ext(bv, ty)
+                            let smin_t: i64 = ty_min_i64(ty)
+                            let smax_t: i64 = ty_max_i64(ty)
+                            let (sd: i64, ok_d: u64) = i64_sub_exact(sa, sb)
+                            if mode == ArithMode.Checked {
+                                if ok_d == 0 or sd < smin_t or sd > smax_t { flt = 1 }
+                                else { res = u64(sd) & tmask }
+                            } else if mode == ArithMode.Sat {
+                                if ok_d == 0 {
+                                    res = u64(if sb < 0 { smax_t } else { smin_t }) & tmask
+                                } else if sd < smin_t {
+                                    res = u64(smin_t) & tmask
+                                } else if sd > smax_t {
+                                    res = u64(smax_t) & tmask
+                                } else {
+                                    res = u64(sd) & tmask
+                                }
+                            } else {
+                                let d: u64.wrap = av - bv
+                                res = d & tmask
+                            }
+                        } else if mode == ArithMode.Checked {
+                            if av < bv { flt = 1 } else { res = av - bv }
+                        } else if mode == ArithMode.Sat {
+                            res = if av >= bv { av - bv } else { 0 }
+                        } else {
+                            let d: u64.wrap = av - bv
+                            res = d & tmask
+                        }
+                    } else if opk == OpKind.Mul {
+                        if is_sig == 1 {
+                            let sa: i64 = ce_sign_ext(av, ty)
+                            let sb: i64 = ce_sign_ext(bv, ty)
+                            let smin_t: i64 = ty_min_i64(ty)
+                            let smax_t: i64 = ty_max_i64(ty)
+                            let p_hi: i64 = imul_hi_i64(sa, sb)
+                            let p_lo: i64 = sa * sb
+                            let sign_ext_ok: u64 = if (p_lo < 0 and p_hi == -1) or (p_lo >= 0 and p_hi == 0) { 1 } else { 0 }
+                            if mode == ArithMode.Checked {
+                                if sign_ext_ok == 0 or p_lo < smin_t or p_lo > smax_t { flt = 1 }
+                                else { res = u64(p_lo) & tmask }
+                            } else if mode == ArithMode.Sat {
+                                if sign_ext_ok == 0 {
+                                    let neg_p: u64 = if (sa < 0 and sb > 0) or (sa > 0 and sb < 0) { 1 } else { 0 }
+                                    res = u64(if neg_p == 1 { smin_t } else { smax_t }) & tmask
+                                } else if p_lo < smin_t {
+                                    res = u64(smin_t) & tmask
+                                } else if p_lo > smax_t {
+                                    res = u64(smax_t) & tmask
+                                } else {
+                                    res = u64(p_lo) & tmask
+                                }
+                            } else {
+                                res = u64(p_lo) & tmask
+                            }
+                        } else {
+                            let hi: u64 = mul_hi_u64(av, bv)
+                            let lo: u64.wrap = av * bv
+                            if mode == ArithMode.Checked {
+                                if hi != 0 or lo > tmax { flt = 1 } else { res = lo }
+                            } else if mode == ArithMode.Sat {
+                                if hi != 0 or lo > tmax { res = tmax } else { res = lo }
+                            } else {
+                                res = lo & tmask
+                            }
+                        }
+                    } else if opk == OpKind.Div {
+                        if is_sig == 1 {
+                            let sa: i64 = ce_sign_ext(av, ty)
+                            let sb: i64 = ce_sign_ext(bv, ty)
+                            if sb == 0 or (sa == ty_min_i64(ty) and sb == -1) { flt = 1 }
+                            else { res = u64(sa / sb) & tmask }
+                        } else if bv == 0 {
+                            flt = 1
+                        } else {
+                            res = (av / bv) & tmask
+                        }
+                    } else if opk == OpKind.Rem {
+                        if is_sig == 1 {
+                            let sa: i64 = ce_sign_ext(av, ty)
+                            let sb: i64 = ce_sign_ext(bv, ty)
+                            if sb == 0 or (sa == ty_min_i64(ty) and sb == -1) { flt = 1 }
+                            else { res = u64(sa % sb) & tmask }
+                        } else if bv == 0 {
+                            flt = 1
+                        } else {
+                            res = (av % bv) & tmask
+                        }
+                    }
+                    ce_val[vp - 1] = if ce_is_bool_op(opk) == 1 { res } else { ce_canon(res, ty) }
+                    ce_flt[vp - 1] = flt
+                }
+            }
+        }
+    }
+    if vp >= 1 { return (ce_val[vp - 1], u64(ce_flt[vp - 1])) }
+    else { return (0, 1) }
+
+// Independently verify whether current `ce_var[0..n_params)` is a genuine
+// counterexample for the whole query (all assumes hold AND some fault/assert/forbid fails!).
+// Returns 1 iff CONFIRMED genuine counterexample (copies into `wit_val`).
+fn verify_concrete_witness() cap(io) -> u64 =
+    let nv: u64 = qm[1]
+    // 1. Check all `assumes` hold with zero fault
+    let na: u64 = qm[3]
+    let ai: u64 = 0
+    loop {
+        if ai >= na { break }
+        let (av, af) = eval_concrete(q_assumes[ai])
+        if ce_abort[0] != 0 or af != 0 or av == 0 { return 0 }
+        ai = ai + 1
+    }
+    // 2. Evaluate all `lets` in order (checked fault in a let IS a counterexample!)
+    let nl: u64 = qm[4]
+    let li: u64 = 0
+    let violated: u64 = 0
+    loop {
+        if li >= nl or violated == 1 { break }
+        let vid: u64 = q_lets[li]
+        let lex: u64 = VarSlot.get(var_arena, vid, let_expr)
+        let (lv, lf) = eval_concrete(lex)
+        if ce_abort[0] != 0 { return 0 }
+        if lf != 0 {
+            violated = 1
+        } else if vid < 32 {
+            ce_var[vid] = ce_canon(lv, VarSlot.get(var_arena, vid, ty))
+        }
+        li = li + 1
+    }
+    // 3. Check all `asserts` (fault or false => violated)
+    if violated == 0 {
+        let ns: u64 = qm[5]
+        let si: u64 = 0
+        loop {
+            if si >= ns or violated == 1 { break }
+            let (sv, sf) = eval_concrete(q_asserts[si])
+            if ce_abort[0] != 0 { return 0 }
+            if sf != 0 or sv == 0 { violated = 1 }
+            si = si + 1
+        }
+    }
+    // 4. Check all `forbids` (fault or true => violated)
+    if violated == 0 {
+        let nf: u64 = qm[6]
+        let fi: u64 = 0
+        loop {
+            if fi >= nf or violated == 1 { break }
+            let (fv, ff) = eval_concrete(q_forbids[fi])
+            if ce_abort[0] != 0 { return 0 }
+            if ff != 0 or fv != 0 { violated = 1 }
+            fi = fi + 1
+        }
+    }
+    if violated == 1 {
+        let wi: u64 = 0
+        loop {
+            if wi >= nv { break }
+            wit_val[wi] = ce_var[wi]
+            wi = wi + 1
+        }
+        qm[15] = 1
+        return 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Stage 17 (T4/T8): tiny-domain exhaustive enumeration.
+// `td_lo/td_hi` hold a per-parameter box (canonical values: signed sign-extended) that the
+// solver derived from the type ranges and the top-level `assumes` (abstract domain, frame 63).
+// ---------------------------------------------------------------------------
+state td_lo:  [u64; 32]
+state td_hi:  [u64; 32]
+state td_cur: [u64; 32]
+
+// 1 when variable `vi` is an uninterpreted array/state read (`__arr_*`)
+fn td_var_is_arr(vi: u64) cap(io) -> u64 =
+    let off: u64 = VarSlot.get(var_arena, vi, name_off)
+    let ln: u64 = VarSlot.get(var_arena, vi, name_len)
+    if ln < 6 { return 0 }
+    if mmap_load_u8(in_arena, off) == 95 and mmap_load_u8(in_arena, off + 1) == 95 and mmap_load_u8(in_arena, off + 2) == 97
+       and mmap_load_u8(in_arena, off + 3) == 114 and mmap_load_u8(in_arena, off + 4) == 114 and mmap_load_u8(in_arena, off + 5) == 95 { 1 } else { 0 }
+
+// Number of points in the `td` box (999 when the query is not enumerable: float or `__arr_*`
+// parameter, a non-parameter variable that is not a `let`, > 32 vars, or > 256 points).
+fn td_box_points() cap(io) -> u64 =
+    let nv: u64 = qm[1]
+    if nv == 0 or nv > 32 { return 99999 }
+    let pts: u64 = 1
+    let vi: u64 = 0
+    loop {
+        if vi >= nv { break }
+        let vty: u64 = VarSlot.get(var_arena, vi, ty)
+        if VarSlot.get(var_arena, vi, is_param) == 1 {
+            if ty_is_float(vty) == 1 or td_var_is_arr(vi) == 1 { return 99999 }
+            let lo: u64 = td_lo[vi]
+            let hi: u64 = td_hi[vi]
+            let sz: u64 = 0
+            if ty_is_signed(vty) == 1 {
+                if i64(lo) > i64(hi) { return 0 }
+                let d: u64.wrap = hi - lo
+                sz = if d >= 4096 { 99999 } else { d + 1 }
+            } else {
+                if lo > hi { return 0 }
+                sz = if hi - lo >= 4096 { 99999 } else { hi - lo + 1 }
+            }
+            if sz > 4096 { return 99999 }
+            pts = pts * sz
+            if pts > 4096 { return 99999 }
+        } else {
+            let nl: u64 = qm[4]
+            let found: u64 = 0
+            let li: u64 = 0
+            loop {
+                if li >= nl or found == 1 { break }
+                if q_lets[li] == vi { found = 1 }
+                li = li + 1
+            }
+            if found == 0 { return 99999 }
+        }
+        vi = vi + 1
+    }
+    pts
+
+// Load box point number `k` (mixed radix over parameters) into `ce_var`, then
+// evaluate `q_lets` sequentially in order (canonicalized to each let's declared
+// type). Returns 0 (fail-closed) if any `let` is out of bounds, missing, faults,
+// or triggers an evaluator abort.
+fn td_load_point(k: u64) cap(io) -> u64 =
+    let nv: u64 = qm[1]
+    let rem: u64 = k
+    let vi: u64 = 0
+    loop {
+        if vi >= nv { break }
+        if VarSlot.get(var_arena, vi, is_param) == 1 {
+            let lo: u64 = td_lo[vi]
+            let hi: u64 = td_hi[vi]
+            let szw: u64.wrap = hi - lo
+            let sz: u64 = szw + 1
+            let off: u64 = rem % sz
+            rem = rem / sz
+            let v: u64.wrap = lo + off
+            ce_var[vi] = v
+        } else {
+            ce_var[vi] = 0
+        }
+        vi = vi + 1
+    }
+    let nl: u64 = qm[4]
+    let li: u64 = 0
+    loop {
+        if li >= nl { break }
+        let vid: u64 = q_lets[li]
+        if vid >= 32 { return 0 }
+        let lex: u64 = VarSlot.get(var_arena, vid, let_expr)
+        if lex == 0 { return 0 }
+        let (lv, lf) = eval_concrete(lex)
+        if ce_abort[0] != 0 or lf != 0 { return 0 }
+        ce_var[vid] = ce_canon(lv, VarSlot.get(var_arena, vid, ty))
+        li = li + 1
+    }
+    1
+
+// Exhaustively check every box point. Returns 1 = every feasible point passes,
+// 2 = violation (witness in `wit_val`, `qm[15] = 1`), 0 = not decidable this way
+// (evaluator abort, or a faulting `let`/`assume`).
+fn td_enumerate(npts: u64) cap(io) -> u64 =
+    let na: u64 = qm[3]
+    let k: u64 = 0
+    loop {
+        if k >= npts { break }
+        if td_load_point(k) == 0 { return 0 }
+        let feasible: u64 = 1
+        let ai: u64 = 0
+        loop {
+            if ai >= na or feasible == 0 { break }
+            let (av, af) = eval_concrete(q_assumes[ai])
+            if ce_abort[0] != 0 or af != 0 { return 0 }
+            if av == 0 { feasible = 0 }
+            ai = ai + 1
+        }
+        if feasible == 1 {
+            if td_load_point(k) == 0 { return 0 }
+            let r: u64 = verify_concrete_witness()
+            if r == 1 { return 2 }
+            if ce_abort[0] != 0 { return 0 }
+        }
+        k = k + 1
+    }
+    1
+
+// Harvest constants from current query AST (so refuter hits exact targets like `x == 7`!)
+fn harvest_query_consts() cap(io) -> u64 =
+    let ne: u64 = qm[0]
+    let nc: u64 = 0
+    let i: u64 = 1
+    loop {
+        if i > ne or nc >= 60 { break }
+        if ExprNode.get(expr_arena, i, op) == OpKind.ConstInt {
+            let v: u64 = ExprNode.get(expr_arena, i, val)
+            q_consts[nc] = v; nc = nc + 1
+            if v > 0 and nc < 60 { q_consts[nc] = v - 1; nc = nc + 1 }
+            if v < 18446744073709551615 and nc < 60 { q_consts[nc] = v + 1; nc = nc + 1 }
+        }
+        i = i + 1
+    }
+    nc
+
+// DBM-guided counterexample sampler on an unproved feasible path frame `f`.
+// Samples boundary corners, harvested query constants, DBM-repaired points, and xorshift points.
+fn try_refute_on_frame(f: u64) cap(io) -> u64 =
+    if f >= 64 or env_bot[f] != 0 { return 0 }
+    let nv: u64 = qm[1]
+    let nc: u64 = harvest_query_consts()
+    let vbase: u64 = f * 32
+    let dbase: u64 = f * 1024
+    let rng: u64.wrap = 0x9E3779B97F4A7C15
+    let total_trials: u64 = 48 + nc
+    let trial: u64 = 0
+    loop {
+        if trial >= total_trials { break }
+        // Pick candidate param values inside [lo, hi]
+        let vi: u64 = 0
+        loop {
+            if vi >= nv { break }
+            if VarSlot.get(var_arena, vi, is_param) == 1 {
+                let vty: u64 = VarSlot.get(var_arena, vi, ty)
+                let vsig: u64 = ty_is_signed(vty)
+                let vflt: u64 = ty_is_float(vty)
+                let lo: u64 = env_lo[vbase + vi]
+                let hi: u64 = env_hi[vbase + vi]
+                let pick: u64 = lo
+                if vflt == 1 {
+                    let can_nan: u64 = env_om[vbase + vi]
+                    let f0: u64 = 0
+                    let f1: u64 = flt_from_i64(vty, 1)
+                    let fm1: u64 = flt_neg_bits(vty, f1)
+                    let fhalf: u64 = flt_div_b(vty, f1, flt_from_i64(vty, 2))
+                    if trial == 0 {
+                        pick = if flt_le(vty, lo, f0) == 1 and flt_ge(vty, hi, f0) == 1 { f0 } else { lo }
+                    } else if trial == 1 {
+                        pick = if can_nan != 0 { flt_qnan(vty) } else { hi }
+                    } else if trial == 2 {
+                        pick = if flt_le(vty, lo, fm1) == 1 and flt_ge(vty, hi, fm1) == 1 { fm1 } else { lo }
+                    } else if trial == 3 {
+                        pick = if flt_le(vty, lo, f1) == 1 and flt_ge(vty, hi, f1) == 1 { f1 } else { hi }
+                    } else if trial == 4 {
+                        pick = if flt_is_finite_bits(vty, lo) == 1 and flt_is_finite_bits(vty, hi) == 1 { flt_mul_b(vty, flt_add_b(vty, lo, hi), fhalf) } else { f0 }
+                    } else if trial == 5 {
+                        pick = lo
+                    } else if trial == 6 {
+                        pick = hi
+                    } else if trial == 7 and flt_is_finite_bits(vty, lo) == 1 {
+                        let up1: u64 = flt_add_b(vty, lo, f1)
+                        pick = if flt_le(vty, up1, hi) == 1 { up1 } else { lo }
+                    } else if trial == 8 and flt_is_finite_bits(vty, hi) == 1 {
+                        let dn1: u64 = flt_sub_b(vty, hi, f1)
+                        pick = if flt_ge(vty, dn1, lo) == 1 { dn1 } else { hi }
+                    } else {
+                        let sv: u64 = flt_from_i64(vty, trial - 8)
+                        pick = if flt_le(vty, lo, sv) == 1 and flt_ge(vty, hi, sv) == 1 { sv } else { (if flt_le(vty, lo, f0) == 1 and flt_ge(vty, hi, f0) == 1 { f0 } else { lo }) }
+                    }
+                } else if lo == hi {
+                    pick = lo
+                } else if trial >= 48 and trial - 48 < nc {
+                    let cand: u64 = q_consts[trial - 48]
+                    if vsig == 1 {
+                        let sc: i64 = i64(cand)
+                        pick = if sc >= i64(lo) and sc <= i64(hi) { cand } else { lo }
+                    } else {
+                        pick = if cand >= lo and cand <= hi { cand } else { lo }
+                    }
+                } else if trial == 0 {
+                    pick = lo
+                } else if trial == 1 {
+                    pick = hi
+                } else if trial == 2 {
+                    pick = if vsig == 1 { u64(i64(lo) + 1) } else { (if lo < hi { lo + 1 } else { lo }) }
+                } else if trial == 3 {
+                    pick = if vsig == 1 { u64(i64(hi) - 1) } else { (if hi > lo { hi - 1 } else { hi }) }
+                } else if trial == 4 {
+                    if vsig == 1 {
+                        pick = if i64(lo) <= 0 and 0 <= i64(hi) { 0 } else { lo }
+                    } else {
+                        pick = lo + ((hi - lo) >> 1)
+                    }
+                } else if trial == 5 {
+                    if vsig == 1 {
+                        pick = if i64(lo) <= -1 and -1 <= i64(hi) { u64(-1) } else { lo }
+                    } else {
+                        pick = if lo <= 1 and 1 <= hi { 1 } else { hi }
+                    }
+                } else if trial == 6 {
+                    if vsig == 1 {
+                        pick = if i64(lo) <= 1 and 1 <= i64(hi) { 1 } else { hi }
+                    } else {
+                        pick = lo
+                    }
+                } else if trial == 7 {
+                    // Explicitly hit (INT_MIN, -1) pairs for signed div/rem overflow!
+                    if (vi & 1) == 0 { pick = lo }
+                    else if vsig == 1 and i64(lo) <= -1 and -1 <= i64(hi) { pick = u64(-1) }
+                    else { pick = hi }
+                } else if trial == 8 {
+                    if (vi & 1) == 1 { pick = lo }
+                    else if vsig == 1 and i64(lo) <= -1 and -1 <= i64(hi) { pick = u64(-1) }
+                    else { pick = hi }
+                } else if trial == 9 {
+                    // Explicitly hit (INT_MAX, 1) pairs for signed add overflow!
+                    if (vi & 1) == 0 { pick = hi }
+                    else if vsig == 1 and i64(lo) <= 1 and 1 <= i64(hi) { pick = 1 }
+                    else { pick = lo }
+                } else if trial == 10 {
+                    if (vi & 1) == 1 { pick = hi }
+                    else if vsig == 1 and i64(lo) <= 1 and 1 <= i64(hi) { pick = 1 }
+                    else { pick = lo }
+                } else if trial < 20 {
+                    let bit: u64 = ((trial - 11) >> (vi & 7)) & 1
+                    if bit == 0 { pick = lo }
+                    else if vsig == 1 and i64(lo) <= -1 and -1 <= i64(hi) { pick = u64(-1) }
+                    else if vsig == 1 { pick = if i64(lo) < i64(hi) { u64(i64(lo) + 1) } else { hi } }
+                    else if lo < hi { pick = lo + 1 }
+                    else { pick = hi }
+                } else if trial < 28 {
+                    let bit: u64 = ((trial - 20) >> (vi & 7)) & 1
+                    pick = if bit == 0 { lo } else { hi }
+                } else {
+                    rng = rng ^ (rng << 13)
+                    rng = rng ^ (rng >> 7)
+                    rng = rng ^ (rng << 17)
+                    if vsig == 1 {
+                        let slo: i64 = i64(lo)
+                        let shi: i64 = i64(hi)
+                        let u_span: u64.wrap = hi - lo
+                        if u_span == 18446744073709551615 { pick = rng }
+                        else {
+                            let off_u: u64.wrap = lo + (rng % (u_span + 1))
+                            pick = off_u
+                        }
+                    } else {
+                        let span: u64 = hi - lo
+                        if span == 18446744073709551615 {
+                            pick = rng
+                        } else {
+                            pick = lo + (rng % (span + 1))
+                        }
+                    }
+                }
+                if vflt == 0 and vsig == 0 {
+                    let cm_s: u64 = env_cm[vbase + vi]
+                    if cm_s >= 2 and pick >= lo and pick <= hi {
+                        let cr_s: u64 = env_cr[vbase + vi]
+                        let rp: u64 = pick % cm_s
+                        let dp: u64 = if cr_s >= rp { cr_s - rp } else { cm_s - (rp - cr_s) }
+                        if dp <= hi - pick { pick = pick + dp }
+                    }
+                }
+                ce_var[vi] = pick
+            } else {
+                ce_var[vi] = 0
+            }
+            vi = vi + 1
+        }
+        // Repair pass against DBM constraints (v_i <= v_j + c) for unsigned vars
+        let rpass: u64 = 0
+        loop {
+            if rpass >= 4 { break }
+            let ri: u64 = 0
+            loop {
+                if ri >= nv { break }
+                if VarSlot.get(var_arena, ri, is_param) == 1 and ty_is_signed(VarSlot.get(var_arena, ri, ty)) == 0 and ty_is_float(VarSlot.get(var_arena, ri, ty)) == 0 {
+                    let lo_r: u64 = env_lo[vbase + ri]
+                    let hi_r: u64 = env_hi[vbase + ri]
+                    let rj: u64 = 0
+                    loop {
+                        if rj >= nv { break }
+                        if ri != rj and VarSlot.get(var_arena, rj, is_param) == 1 and ty_is_signed(VarSlot.get(var_arena, rj, ty)) == 0 and ty_is_float(VarSlot.get(var_arena, rj, ty)) == 0 {
+                            let ij: u64 = dbase + ri * 32 + rj
+                            if dbm_has[ij] == 1 {
+                                let c: i64 = dbm_c[ij]
+                                let vj_val: u64 = ce_var[rj]
+                                if c >= 0 {
+                                    let lim: u64 = dom_add_sat(vj_val, u64(c), hi_r)
+                                    if ce_var[ri] > lim { ce_var[ri] = if lim >= lo_r { lim } else { lo_r } }
+                                } else {
+                                    let mag: u64 = u64(-c)
+                                    if vj_val >= mag {
+                                        let lim2: u64 = vj_val - mag
+                                        if ce_var[ri] > lim2 { ce_var[ri] = if lim2 >= lo_r { lim2 } else { lo_r } }
+                                    }
+                                }
+                            }
+                        }
+                        rj = rj + 1
+                    }
+                }
+                ri = ri + 1
+            }
+            rpass = rpass + 1
+        }
+        if verify_concrete_witness() == 1 { return 1 }
+        trial = trial + 1
+    }
+    try_refute_invert_targets(f)
+
+state inv_scan:  [u64; 64]
+state inv_stk_n: [u64; 32]
+state inv_stk_t: [u64; 32]
+
+fn inv_modinv_odd_u64(odd: u64) cap(io) -> u64 =
+    let inv: u64.wrap = odd
+    let i: u64 = 0
+    loop {
+        if i >= 5 { break }
+        inv = inv * (2 - odd * inv)
+        i = i + 1
+    }
+    inv
+
+fn inv_try_param_val(f: u64, pvi: u64, cand: u64) cap(io) -> u64 =
+    let nv: u64 = qm[1]
+    if f >= 64 or pvi >= nv or pvi >= 32 { return 0 }
+    let vbase: u64 = f * 32
+    let pty: u64 = VarSlot.get(var_arena, pvi, ty)
+    if ty_is_signed(pty) != 0 or ty_is_float(pty) != 0 { return 0 }
+    let v: u64 = cand & ft_mask(pty)
+    if v < env_lo[vbase + pvi] or v > env_hi[vbase + pvi] { return 0 }
+    let pass: u64 = 0
+    loop {
+        if pass >= 3 { break }
+        let vi: u64 = 0
+        let flipped_b: u64 = 0
+        loop {
+            if vi >= nv { break }
+            if VarSlot.get(var_arena, vi, is_param) == 1 {
+                if vi == pvi {
+                    ce_var[vi] = v
+                } else if pass == 0 {
+                    ce_var[vi] = env_lo[vbase + vi]
+                } else if pass == 1 {
+                    ce_var[vi] = env_hi[vbase + vi]
+                } else if flipped_b == 0 and VarSlot.get(var_arena, vi, ty) == TyKind.Bool
+                          and env_lo[vbase + vi] == 0 and env_hi[vbase + vi] == 1 {
+                    ce_var[vi] = 1
+                    flipped_b = 1
+                } else {
+                    ce_var[vi] = env_lo[vbase + vi]
+                }
+            } else {
+                ce_var[vi] = 0
+            }
+            vi = vi + 1
+        }
+        if verify_concrete_witness() == 1 { return 1 }
+        pass = pass + 1
+    }
+    0
+
+fn inv_backtrack_expr(f: u64, root: u64, target0: u64) cap(io) -> u64 =
+    if root == 0 { return 0 }
+    inv_stk_n[0] = root
+    inv_stk_t[0] = target0
+    let sp: u64 = 1
+    let steps: u64 = 0
+    let tried: u64 = 0
+    loop {
+        if sp == 0 or steps >= 64 or tried >= 16 { break }
+        steps = steps + 1
+        sp = sp - 1
+        let nd: u64 = inv_stk_n[sp]
+        let tgt: u64.wrap = inv_stk_t[sp]
+        if nd != 0 {
+            let opk: u64 = ExprNode.get(expr_arena, nd, op)
+            let ty: u64 = ExprNode.get(expr_arena, nd, ty)
+            if ft_sig(ty) == 0 and ft_flt(ty) == 0 {
+                let tm: u64 = ft_mask(ty)
+                let t: u64.wrap = tgt & tm
+                let a: u64 = ExprNode.get(expr_arena, nd, a)
+                let b: u64 = ExprNode.get(expr_arena, nd, b)
+                let c: u64 = ExprNode.get(expr_arena, nd, c)
+                let md: u64 = ExprNode.get(expr_arena, nd, mode)
+                if opk == OpKind.Var {
+                    if a < 32 {
+                        if VarSlot.get(var_arena, a, is_param) == 1 {
+                            tried = tried + 1
+                            if inv_try_param_val(f, a, t) == 1 { return 1 }
+                        } else {
+                            let lex: u64 = VarSlot.get(var_arena, a, let_expr)
+                            if lex != 0 and sp < 31 { inv_stk_n[sp] = lex; inv_stk_t[sp] = t; sp = sp + 1 }
+                        }
+                    }
+                } else if opk == OpKind.If {
+                    if sp < 30 {
+                        inv_stk_n[sp] = c; inv_stk_t[sp] = t; sp = sp + 1
+                        inv_stk_n[sp] = b; inv_stk_t[sp] = t; sp = sp + 1
+                    }
+                } else if opk == OpKind.BitXor {
+                    if b != 0 and ExprNode.get(expr_arena, b, op) == OpKind.ConstInt and sp < 31 {
+                        let kv: u64.wrap = ExprNode.get(expr_arena, b, val) & tm
+                        inv_stk_n[sp] = a; inv_stk_t[sp] = (t ^ kv) & tm; sp = sp + 1
+                    } else if a != 0 and ExprNode.get(expr_arena, a, op) == OpKind.ConstInt and sp < 31 {
+                        let kv2: u64.wrap = ExprNode.get(expr_arena, a, val) & tm
+                        inv_stk_n[sp] = b; inv_stk_t[sp] = (t ^ kv2) & tm; sp = sp + 1
+                    }
+                } else if opk == OpKind.Add and md != ArithMode.Sat {
+                    if b != 0 and ExprNode.get(expr_arena, b, op) == OpKind.ConstInt and sp < 31 {
+                        let kv: u64.wrap = ExprNode.get(expr_arena, b, val) & tm
+                        inv_stk_n[sp] = a; inv_stk_t[sp] = (t - kv) & tm; sp = sp + 1
+                    } else if a != 0 and ExprNode.get(expr_arena, a, op) == OpKind.ConstInt and sp < 31 {
+                        let kv2: u64.wrap = ExprNode.get(expr_arena, a, val) & tm
+                        inv_stk_n[sp] = b; inv_stk_t[sp] = (t - kv2) & tm; sp = sp + 1
+                    }
+                } else if opk == OpKind.Sub and md != ArithMode.Sat {
+                    if b != 0 and ExprNode.get(expr_arena, b, op) == OpKind.ConstInt and sp < 31 {
+                        let kv: u64.wrap = ExprNode.get(expr_arena, b, val) & tm
+                        inv_stk_n[sp] = a; inv_stk_t[sp] = (t + kv) & tm; sp = sp + 1
+                    } else if a != 0 and ExprNode.get(expr_arena, a, op) == OpKind.ConstInt and sp < 31 {
+                        let kv2: u64.wrap = ExprNode.get(expr_arena, a, val) & tm
+                        inv_stk_n[sp] = b; inv_stk_t[sp] = (kv2 - t) & tm; sp = sp + 1
+                    }
+                } else if (opk == OpKind.Mul or opk == OpKind.Shl) and md != ArithMode.Sat {
+                    let x_n: u64 = 0
+                    let cv: u64 = 0
+                    let ok_m: u64 = 0
+                    if opk == OpKind.Shl {
+                        if b != 0 and ExprNode.get(expr_arena, b, op) == OpKind.ConstInt {
+                            let sv: u64 = ExprNode.get(expr_arena, b, val) & tm
+                            if sv < ft_bits(ty) and sv < 64 { x_n = a; cv = u64(1) << sv; ok_m = 1 }
+                        }
+                    } else if b != 0 and ExprNode.get(expr_arena, b, op) == OpKind.ConstInt {
+                        x_n = a; cv = ExprNode.get(expr_arena, b, val) & tm; ok_m = 1
+                    } else if a != 0 and ExprNode.get(expr_arena, a, op) == OpKind.ConstInt {
+                        x_n = b; cv = ExprNode.get(expr_arena, a, val) & tm; ok_m = 1
+                    }
+                    if ok_m == 1 and cv != 0 {
+                        let tz: u64 = 0
+                        let odd: u64 = cv
+                        loop {
+                            if (odd & 1) != 0 { break }
+                            odd = odd >> 1
+                            tz = tz + 1
+                        }
+                        let low_m: u64 = if tz == 0 { 0 } else if tz >= 64 { 18446744073709551615 } else { (u64(1) << tz) - 1 }
+                        if (t & low_m) == 0 and tz < ft_bits(ty) and sp < 30 {
+                            let inv_o: u64.wrap = inv_modinv_odd_u64(odd)
+                            let q: u64.wrap = ((t >> tz) * inv_o) & tm
+                            inv_stk_n[sp] = x_n; inv_stk_t[sp] = q; sp = sp + 1
+                            if tz > 0 {
+                                let hi_bit: u64 = u64(1) << (ft_bits(ty) - tz)
+                                inv_stk_n[sp] = x_n; inv_stk_t[sp] = (q | hi_bit) & tm; sp = sp + 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+
+fn try_refute_invert_targets(f: u64) cap(io) -> u64 =
+    let nl: u64 = qm[4]
+    let ns: u64 = qm[5]
+    let nf: u64 = qm[6]
+    let sp: u64 = 0
+    let li: u64 = 0
+    loop {
+        if li >= nl or sp >= 63 { break }
+        let vid: u64 = q_lets[li]
+        if vid < 32 {
+            let lex: u64 = VarSlot.get(var_arena, vid, let_expr)
+            if lex != 0 { inv_scan[sp] = lex; sp = sp + 1 }
+        }
+        li = li + 1
+    }
+    let si: u64 = 0
+    loop {
+        if si >= ns or sp >= 63 { break }
+        if q_asserts[si] != 0 { inv_scan[sp] = q_asserts[si]; sp = sp + 1 }
+        si = si + 1
+    }
+    let fi: u64 = 0
+    loop {
+        if fi >= nf or sp >= 63 { break }
+        if q_forbids[fi] != 0 { inv_scan[sp] = q_forbids[fi]; sp = sp + 1 }
+        fi = fi + 1
+    }
+    let steps: u64 = 0
+    loop {
+        if sp == 0 or steps >= 256 { break }
+        steps = steps + 1
+        sp = sp - 1
+        let cur: u64 = inv_scan[sp]
+        if cur != 0 {
+            let opk: u64 = ExprNode.get(expr_arena, cur, op)
+            let ty: u64 = ExprNode.get(expr_arena, cur, ty)
+            let md: u64 = ExprNode.get(expr_arena, cur, mode)
+            let a: u64 = ExprNode.get(expr_arena, cur, a)
+            let b: u64 = ExprNode.get(expr_arena, cur, b)
+            let c: u64 = ExprNode.get(expr_arena, cur, c)
+            if ft_sig(ty) == 0 and ft_flt(ty) == 0 {
+                let tm: u64 = ft_mask(ty)
+                if opk == OpKind.Add and md == ArithMode.Checked {
+                    if b != 0 and ExprNode.get(expr_arena, b, op) == OpKind.ConstInt and (ExprNode.get(expr_arena, b, val) & tm) != 0 {
+                        if inv_backtrack_expr(f, a, tm) == 1 { return 1 }
+                    } else if a != 0 and ExprNode.get(expr_arena, a, op) == OpKind.ConstInt and (ExprNode.get(expr_arena, a, val) & tm) != 0 {
+                        if inv_backtrack_expr(f, b, tm) == 1 { return 1 }
+                    }
+                } else if opk == OpKind.Sub and md == ArithMode.Checked {
+                    if b != 0 and ExprNode.get(expr_arena, b, op) == OpKind.ConstInt and (ExprNode.get(expr_arena, b, val) & tm) != 0 {
+                        if inv_backtrack_expr(f, a, 0) == 1 { return 1 }
+                    } else if a != 0 and ExprNode.get(expr_arena, a, op) == OpKind.ConstInt {
+                        if inv_backtrack_expr(f, b, tm) == 1 { return 1 }
+                    }
+                } else if opk == OpKind.Div or opk == OpKind.Rem {
+                    if inv_backtrack_expr(f, b, 0) == 1 { return 1 }
+                }
+            }
+            if (opk == OpKind.If or opk == OpKind.BAnd or opk == OpKind.BOr or opk == OpKind.Implies) and sp < 60 {
+                if a != 0 { inv_scan[sp] = a; sp = sp + 1 }
+                if b != 0 { inv_scan[sp] = b; sp = sp + 1 }
+                if opk == OpKind.If and c != 0 { inv_scan[sp] = c; sp = sp + 1 }
+            } else if opk == OpKind.BNot and a != 0 and sp < 63 {
+                inv_scan[sp] = a; sp = sp + 1
+            }
+        }
+    }
+    0

@@ -1,0 +1,432 @@
+// ===========================================================================
+// Pure-Velvet Linux AArch64 Syscall Library (`linux_arm64.vlv`)
+// ---------------------------------------------------------------------------
+// Drop-in ARM64 counterpart of `std/linux.vlv`: identical wrapper names and
+// signatures, but every `sys_syscall(nr, ...)` uses the asm-generic numbers
+// of Linux arm64 (`svc #0`, nr in x8, args x0..x5, result x0).
+//
+// Lowering contract with `vlv_arm64_backend`:
+//   VIR SYSCALL(imm32 = nr) with args in VIR r7,r6,r2,r10,r8,r9
+//   -> mov x0..x5 ; mov x8, #nr ; svc #0 ; mov x9(r0), x0
+//
+// Include this file INSTEAD of `std/linux.vlv` when targeting aarch64. Every
+// wrapper of `std/linux.vlv` exists here with the same name and signature;
+// calls that do not exist on arm64 (open, fork, pipe, dup2, mkdir, unlink,
+// access, lstat, epoll_wait, ...) are built on their *at / clone / pipe2 /
+// dup3 / epoll_pwait forms with the same observable result.
+// ABI differences absorbed here (callers keep passing x86-64 values):
+//   * open(2) flags: O_DIRECTORY/O_NOFOLLOW/O_DIRECT/O_LARGEFILE use other bits
+//     on arm64 -> translated by `arm64_oflags`.
+//   * struct epoll_event is 16 B on arm64 (u64 data @8), packed 12 B on x86-64:
+//     sys_epoll_ctl writes the arm64 layout; sys_epoll_wait fills ev_buf with
+//     16-byte records (callers must use a 16-byte stride on arm64).
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Portable OS modifier pattern: OS-neutral op ids -> per-OS syscall table
+// ---------------------------------------------------------------------------
+// Portable op ids (shared by every `Os*` target module):
+//   0 read   1 write   2 openat  3 close   4 mmap    5 munmap  6 exit
+//   7 exit_group  8 getpid  9 getrandom  10 nanosleep  11 clock_gettime
+//   12 brk  13 mprotect  14 ioctl  15 getcwd
+//
+// `OsLinuxArm64` is a zero-runtime-cost, law-carrying modifier: attaching it
+// with `with OsLinuxArm64` makes velvetc prove (Wall-1, all inputs) that the
+// table only yields arm64 asm-generic numbers and never leaks an x86-64
+// number (read=0, write=1, open=2, mmap=9, exit=60, exit_group=231) — which on
+// arm64 would silently mean io_setup / io_destroy / io_submit / ... instead.
+
+modifier OsLinuxArm64() {
+    ensures result >= 17 and result <= 278
+    law no_x86_64_numbers(op: u64 in 0..=15):
+        proceed(op) != 0 and proceed(op) != 1 and proceed(op) != 2 and proceed(op) != 9
+        and proceed(op) != 60 and proceed(op) != 231
+    law exit_group_is_94(): proceed(7) == 94
+    law write_is_64(): proceed(1) == 64
+}
+
+fn os_sys_nr(op: u64 in 0..=15) with OsLinuxArm64 -> u64 =
+    if op == 0 { 63 }          // read
+    else if op == 1 { 64 }     // write
+    else if op == 2 { 56 }     // openat
+    else if op == 3 { 57 }     // close
+    else if op == 4 { 222 }    // mmap
+    else if op == 5 { 215 }    // munmap
+    else if op == 6 { 93 }     // exit
+    else if op == 7 { 94 }     // exit_group
+    else if op == 8 { 172 }    // getpid
+    else if op == 9 { 278 }    // getrandom
+    else if op == 10 { 101 }   // nanosleep
+    else if op == 11 { 113 }   // clock_gettime
+    else if op == 12 { 214 }   // brk
+    else if op == 13 { 226 }   // mprotect
+    else if op == 14 { 29 }    // ioctl
+    else { 17 }                // getcwd
+
+// ---------------------------------------------------------------------------
+// 2. Core I/O & files (`sys_syscall` needs compile-time-constant numbers,
+//    so each wrapper spells the literal that `os_sys_nr` proves above)
+// ---------------------------------------------------------------------------
+
+fn sys_read_buf(fd: i64, buf: u64, off: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(63, fd, buf + off, len)
+
+fn sys_write_buf(fd: i64, buf: u64, off: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(64, fd, buf + off, len)
+
+fn sys_pread_buf(fd: i64, buf: u64, off: u64, len: u64, foff: u64) with Inline cap(io) -> i64 =
+    sys_syscall(67, fd, buf + off, len, foff)
+
+fn sys_pwrite_buf(fd: i64, buf: u64, off: u64, len: u64, foff: u64) with Inline cap(io) -> i64 =
+    sys_syscall(68, fd, buf + off, len, foff)
+
+// x86-64 open(2) flag bits -> arm64 (asm-generic arm64 overrides):
+//   O_DIRECT 0x4000 -> 0x10000, O_LARGEFILE 0x8000 -> 0x20000,
+//   O_DIRECTORY 0x10000 -> 0x4000, O_NOFOLLOW 0x20000 -> 0x8000; all others equal.
+fn arm64_oflags(f: u64) -> u64
+    ensures (result & 0x3C000) == ((if (f & 0x4000) != 0 { 0x10000 } else { 0 }) | (if (f & 0x8000) != 0 { 0x20000 } else { 0 })
+                                  | (if (f & 0x10000) != 0 { 0x4000 } else { 0 }) | (if (f & 0x20000) != 0 { 0x8000 } else { 0 }))
+=
+    (f & 0xFFFFFFFFFFFC3FFF)
+    | (if (f & 0x4000) != 0 { 0x10000 } else { 0 })
+    | (if (f & 0x8000) != 0 { 0x20000 } else { 0 })
+    | (if (f & 0x10000) != 0 { 0x4000 } else { 0 })
+    | (if (f & 0x20000) != 0 { 0x8000 } else { 0 })
+
+law oflags_creat_trunc_rdwr_unchanged():
+    arm64_oflags(578) == 578
+
+law oflags_directory_not_direct():
+    arm64_oflags(0x10000) == 0x4000
+
+fn sys_open_file(path: u64, flags: u64, mode: u64) with Inline cap(io) -> i64 =
+    sys_syscall(56, -100, path, arm64_oflags(flags), mode)
+
+fn sys_close(fd: i64) with Inline cap(io) -> i64 =
+    sys_syscall(57, fd)
+
+fn sys_ioctl(fd: i64, req: u64, arg: u64) with Inline cap(io) -> i64 =
+    sys_syscall(29, fd, req, arg)
+
+fn sys_dup3(oldfd: i64, newfd: i64) with Inline cap(io) -> i64 =
+    sys_syscall(24, oldfd, newfd, 0)
+
+fn sys_fcntl_fl(fd: i64, flags: u64) with Inline cap(io) -> i64 =
+    sys_syscall(25, fd, 4, arm64_oflags(flags))
+
+// fstat(2) st_size (asm-generic struct stat: 128 B, st_size at +48), or -errno.
+fn sys_file_size(fd: i64) with Inline cap(io) -> i64 =
+    let st: [u64; 18]
+    let p: u64 = ptr_of(st)
+    let r: i64 = sys_syscall(80, fd, p)
+    if r < 0 { r } else { i64(ptr_read_u64(p + 48)) }
+
+// dup2 semantics on dup3: dup2(fd, fd) returns fd if it is open (dup3 would fail -EINVAL)
+fn sys_dup2(oldfd: i64, newfd: i64) with Inline cap(io) -> i64 =
+    if oldfd == newfd {
+        let r: i64 = sys_syscall(25, oldfd, 1)
+        if r < 0 { return r }
+        return newfd
+    }
+    sys_syscall(24, oldfd, newfd, 0)
+
+fn sys_fdatasync(fd: i64) with Inline cap(io) -> i64 =
+    sys_syscall(83, fd)
+
+fn sys_ftruncate(fd: i64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(46, fd, len)
+
+fn sys_mkdir(path: u64, mode: u64) with Inline cap(io) -> i64 =
+    sys_syscall(34, -100, path, mode)
+
+fn sys_unlink(path: u64) with Inline cap(io) -> i64 =
+    sys_syscall(35, -100, path, 0)
+
+fn sys_rmdir(path: u64) with Inline cap(io) -> i64 =
+    sys_syscall(35, -100, path, 512)
+
+fn sys_rename(oldp: u64, newp: u64) with Inline cap(io) -> i64 =
+    sys_syscall(38, -100, oldp, -100, newp)
+
+fn sys_readlink(path: u64, buf: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(78, -100, path, buf, len)
+
+fn sys_getdents64(fd: i64, buf: u64, count: u64) with Inline cap(io) -> i64 =
+    sys_syscall(61, fd, buf, count)
+
+fn sys_getcwd(buf: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(17, buf, len)
+
+fn sys_getrandom(buf: u64, off: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(278, buf + off, len, 0)
+
+fn sys_access(path_ptr: u64, mode: u64) with Inline cap(io) -> i64 =
+    sys_syscall(48, -100, path_ptr, mode)
+
+fn sys_lstat(path_ptr: u64, stat_buf_ptr: u64) with Inline cap(io) -> i64 =
+    sys_syscall(79, -100, path_ptr, stat_buf_ptr, 256)
+
+// ---------------------------------------------------------------------------
+// 3. Process, time & signals
+// ---------------------------------------------------------------------------
+
+fn sys_getpid() with Inline cap(io) -> i64 =
+    sys_syscall(172)
+
+fn sys_nanosleep(req: u64, rem: u64) with Inline cap(io) -> i64 =
+    sys_syscall(101, req, rem)
+
+fn sys_clock_gettime(clk: u64, ts: u64) with Inline cap(io) -> i64 =
+    sys_syscall(113, clk, ts)
+
+fn sys_kill(pid: i64, sig: u64) with Inline cap(io) -> i64 =
+    sys_syscall(129, pid, sig)
+
+fn sys_setsid() with Inline cap(io) -> i64 =
+    sys_syscall(157)
+
+// wait4(pid, wstatus, options, rusage): wait for child process state change.
+fn sys_wait4(pid: i64, wstatus: u64, options: u64, rusage: u64) with Inline cap(io) -> i64 =
+    sys_syscall(260, pid, wstatus, options, rusage)
+
+// wait4(pid, NULL, 0, NULL): reaps the child, discards its exit status.
+fn sys_waitpid(pid: i64) with Inline cap(io) -> i64 =
+    sys_syscall(260, pid, 0, 0, 0)
+
+// fork() == clone(SIGCHLD, 0, NULL, 0, NULL)  (arm64 clone: flags, stack, ptid, tls, ctid)
+fn sys_fork() with Inline cap(io) -> i64 =
+    sys_syscall(220, 17, 0, 0, 0, 0)
+
+fn sys_execve_env(path: u64, argv_ptr: u64, envp: u64) with Inline cap(io) -> i64 =
+    sys_syscall(221, path, argv_ptr, envp)
+
+// execve(prog, [prog, arg1?, arg2?, NULL], [NULL]); a NULL or empty arg1 also drops arg2.
+fn sys_execve_3(prog: u64, arg1: u64, arg2: u64) with Inline cap(io) -> i64 =
+    let tmp: [u64; 5]
+    let p: u64 = ptr_of(tmp)
+    _ = ptr_write_u64(p, prog)
+    _ = ptr_write_u64(p + 8, 0)
+    _ = ptr_write_u64(p + 16, 0)
+    _ = ptr_write_u64(p + 24, 0)
+    _ = ptr_write_u64(p + 32, 0)
+    if arg1 != 0 {
+        if ptr_read_u8(arg1) != 0 {
+            _ = ptr_write_u64(p + 8, arg1)
+            if arg2 != 0 {
+                if ptr_read_u8(arg2) != 0 {
+                    _ = ptr_write_u64(p + 16, arg2)
+                }
+            }
+        }
+    }
+    sys_syscall(221, prog, p, p + 32)
+
+// pipe(fds) == pipe2(fds32, 0), widened to two i64 fds like std/linux.vlv
+fn sys_pipe(fds: u64) with Inline cap(io) -> i64 =
+    let tmp: [u64; 1]
+    let p: u64 = ptr_of(tmp)
+    let r: i64 = sys_syscall(59, p, 0)
+    if r == 0 {
+        let rfd: i64 = i64(i32(ptr_read_u32(p)))
+        let wfd: i64 = i64(i32(ptr_read_u32(p + 4)))
+        _ = ptr_write_u64(fds, u64(rfd))
+        _ = ptr_write_u64(fds + 8, u64(wfd))
+    }
+    r
+
+fn sys_exit(code: u64) with Inline cap(io) -> i64 =
+    sys_syscall(94, code)
+
+fn sys_exit_thread(code: u64) with Inline cap(io) -> i64 =
+    sys_syscall(93, code)
+
+fn assert(cond: u32, code: u32) with Inline cap(io) -> u32 =
+    if cond == 0 { sys_exit(code) } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 4. Memory mapping (arm64: mmap = 222, munmap = 215, mprotect = 226, brk = 214)
+// ---------------------------------------------------------------------------
+
+fn sys_mmap_anon_rw(len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(222, 0, len, 3, 34, -1, 0)
+
+fn sys_mmap_shared_rw(len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(222, 0, len, 3, 33, -1, 0)
+
+fn sys_mmap_ro_file(fd: i64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(222, 0, len, 1, 1, fd, 0)
+
+fn sys_munmap(addr: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(215, addr, len)
+
+fn sys_mprotect(addr: u64, len: u64, prot: u64) with Inline cap(io) -> i64 =
+    sys_syscall(226, addr, len, prot)
+
+fn sys_brk(addr: u64) with Inline cap(io) -> i64 =
+    sys_syscall(214, addr)
+
+fn sys_mremap(addr: u64, old_len: u64, new_len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(216, addr, old_len, new_len, 1, 0)
+
+// ---------------------------------------------------------------------------
+// 5. Sockets (arm64 has no socketcall multiplexer; direct numbers)
+// ---------------------------------------------------------------------------
+
+fn sys_socket(domain: u64, stype: u64, proto: u64) with Inline cap(io) -> i64 =
+    sys_syscall(198, domain, stype, proto)
+
+fn sys_bind(fd: i64, addr: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(200, fd, addr, len)
+
+fn sys_listen(fd: i64, backlog: u64) with Inline cap(io) -> i64 =
+    sys_syscall(201, fd, backlog)
+
+fn sys_accept4(fd: i64, flags: u64) with Inline cap(io) -> i64 =
+    sys_syscall(242, fd, 0, 0, flags)
+
+fn sys_connect(fd: i64, addr: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(203, fd, addr, len)
+
+fn sys_shutdown(fd: i64, how: u64) with Inline cap(io) -> i64 =
+    sys_syscall(210, fd, how)
+
+fn sys_accept(fd: i64) with Inline cap(io) -> i64 =
+    sys_syscall(202, fd, 0, 0)
+
+fn sys_getsockname(fd: i64, addr: u64, addrlen_ptr: u64) with Inline cap(io) -> i64 =
+    sys_syscall(204, fd, addr, addrlen_ptr)
+
+// Fill the 16-byte `sockaddr_in` at `p` (AF_INET, big-endian port/address);
+// `ip_u32` is host order. Returns 0, or -22 for port > 65535 / ip > 0xFFFFFFFF.
+fn sys_sockaddr_in4(p: u64, ip_u32: u64, port: u64) with Inline cap(io) -> i64 =
+    if port > 65535 or ip_u32 > 0xFFFFFFFF { return -22 }
+    _ = ptr_write_u64(p, 0)
+    _ = ptr_write_u64(p + 8, 0)
+    _ = ptr_write_u16(p, 2)
+    _ = ptr_write_u16(p + 2, ((port & 255) << 8) | (port >> 8))
+    _ = ptr_write_u32(p + 4, bswap_u32(ip_u32))
+    0
+
+fn sys_connect_ipv4(fd: i64, ip_u32: u64, port: u64) with Inline cap(io) -> i64 =
+    let tmp: [u64; 2]
+    let p: u64 = ptr_of(tmp)
+    let e: i64 = sys_sockaddr_in4(p, ip_u32, port)
+    if e < 0 { return e }
+    sys_syscall(203, fd, p, 16)
+
+fn sys_bind_ipv4(fd: i64, ip_u32: u64, port: u64) with Inline cap(io) -> i64 =
+    let tmp: [u64; 2]
+    let p: u64 = ptr_of(tmp)
+    let e: i64 = sys_sockaddr_in4(p, ip_u32, port)
+    if e < 0 { return e }
+    sys_syscall(200, fd, p, 16)
+
+fn sys_setsockopt_buf(fd: i64, level: u64, opt: u64, buf: u64, off: u64, len: u64) with Inline cap(io) -> i64 =
+    sys_syscall(208, fd, level, opt, buf + off, len)
+
+// setsockopt(fd, level, opt, &(int)1, 4)
+fn sys_setsockopt_on(fd: i64, level: u64, opt: u64) with Inline cap(io) -> i64 =
+    let tmp: [u64; 1]
+    let p: u64 = ptr_of(tmp)
+    _ = ptr_write_u32(p, 1)
+    sys_syscall(208, fd, level, opt, p, 4)
+
+fn sys_setsockopt_reuseaddr(fd: i64) with Inline cap(io) -> i64 =
+    sys_setsockopt_on(fd, 1, 2)
+
+fn sys_setsockopt_nodelay(fd: i64) with Inline cap(io) -> i64 =
+    sys_setsockopt_on(fd, 6, 1)
+
+fn sys_setsockopt_reuseport(fd: i64) with Inline cap(io) -> i64 =
+    sys_setsockopt_on(fd, 1, 15)
+
+// ---------------------------------------------------------------------------
+// 6. Epoll, clocks, affinity, rlimits, futex
+// ---------------------------------------------------------------------------
+
+fn sys_epoll_create1(flags: u64) with Inline cap(io) -> i64 =
+    sys_syscall(20, flags)
+
+// arm64 `struct epoll_event` is NOT packed: u32 events @0, u64 data @8 (16 B).
+fn sys_epoll_ctl(epfd: i64, eop: u64, fd: i64, events: u64, data: u64) with Inline cap(io) -> i64 =
+    let tmp: [u64; 2]
+    let p: u64 = ptr_of(tmp)
+    _ = ptr_write_u64(p, 0)
+    _ = ptr_write_u32(p, events)
+    _ = ptr_write_u64(p + 8, data)
+    sys_syscall(21, epfd, eop, fd, p)
+
+// epoll_wait == epoll_pwait(..., sigmask = NULL, 8); ev_buf receives 16-byte records
+fn sys_epoll_wait(epfd: i64, ev_buf: u64, maxev: u64, timeout_ms: i64) with Inline cap(io) -> i64 =
+    sys_syscall(22, epfd, ev_buf, maxev, timeout_ms, 0, 8)
+
+fn sys_sched_yield() with Inline cap(io) -> i64 =
+    sys_syscall(124)
+
+fn sys_clock_gettime_ms() with Inline cap(io) -> i64 =
+    let tmp: [u64; 2]
+    let p: u64 = ptr_of(tmp)
+    let r: i64 = sys_syscall(113, 1, p)
+    if r < 0 { return r }
+    let sec: i64 = i64(ptr_read_u64(p))
+    let nsec: i64 = i64(ptr_read_u64(p + 8))
+    sec * 1000 + (nsec / 1000000)
+
+fn sys_clock_gettime_real_sec() with Inline cap(io) -> i64 =
+    let tmp: [u64; 2]
+    let p: u64 = ptr_of(tmp)
+    let r: i64 = sys_syscall(113, 0, p)
+    if r < 0 { return r }
+    i64(ptr_read_u64(p))
+
+fn sys_setrlimit_nofile(lim: u64) with Inline cap(io) -> i64 =
+    let tmp: [u64; 2]
+    let p: u64 = ptr_of(tmp)
+    _ = ptr_write_u64(p, lim)
+    _ = ptr_write_u64(p + 8, lim)
+    sys_syscall(261, 0, 7, p, 0)
+
+// Pin the calling thread to exactly `cpu` (0..1023); otherwise -22.
+fn sys_sched_setaffinity_cpu(cpu: u64) with Inline cap(io) -> i64 =
+    if cpu >= 1024 { return -22 }
+    let tmp: [u64; 16]
+    let p: u64 = ptr_of(tmp)
+    let i: u64 = 0
+    loop {
+        if i >= 128 { break }
+        _ = ptr_write_u64(p + i, 0)
+        i = i + 8
+    }
+    _ = ptr_write_u64(p + ((cpu >> 6) << 3), u64(1) << (cpu & 63))
+    sys_syscall(122, 0, 128, p)
+
+// CPUs 0..127 of the affinity mask -> `mask_ptr` (16 B); 16 on success, -errno otherwise.
+fn sys_sched_getaffinity_mask(mask_ptr: u64) with Inline cap(io) -> i64 =
+    let tmp: [u64; 16]
+    let p: u64 = ptr_of(tmp)
+    let i: u64 = 0
+    loop {
+        if i >= 128 { break }
+        _ = ptr_write_u64(p + i, 0)
+        i = i + 8
+    }
+    let r: i64 = sys_syscall(123, 0, 128, p)
+    if r < 0 { return r }
+    _ = ptr_write_u64(mask_ptr, ptr_read_u64(p))
+    _ = ptr_write_u64(mask_ptr + 8, ptr_read_u64(p + 8))
+    16
+
+// Futex on the u32 at arena handle `m` + off (FUTEX_*_PRIVATE); bad span -> -EFAULT.
+fn sys_futex_wait(m: u64, off: u64, expected: u64) with Inline cap(io) -> i64 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if mlen < 4 or off > mlen - 4 { return -14 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return -14 }
+    sys_syscall(98, base + off, 128, expected, 0, 0, 0)
+
+fn sys_futex_wake(m: u64, off: u64, count: u64) with Inline cap(io) -> i64 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if mlen < 4 or off > mlen - 4 { return -14 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return -14 }
+    sys_syscall(98, base + off, 129, count, 0, 0, 0)

@@ -1,0 +1,682 @@
+// ===========================================================================
+// Velvet Product: Pure-Velvet ELF64 `ET_REL` (`.o`) Linker & VPB5 Composer
+// (`velvet/verify/elf_reloc.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Composes multiple relocatable ELF64 `.o` objects + data blobs (from either
+// a VPB5 bundle or direct CLI files) into a unified canonical 32 MB virtual
+// memory image (`vmem_arena` at `0x400000`), resolves SHA-256 VPB5 selectors
+// & symbol bindings, applies all x86_64 relocations (`64`, `PC32`, `PLT32`,
+// `32`, `32S`, `PC64`, `GOTPCREL*`), and exposes `entry_va` & `fail_va`.
+// ===========================================================================
+
+// Canonical Virtual Memory Layout:
+//   VMEM_BASE    = 0x00400000 (4194304), size = 32 MiB (33554432)
+//   FAIL_STUB_VA = 0x00400000 (16 bytes: `ud2; ret`)
+//   RET_STUB_VA  = 0x00400010 (sentinel return address pushed onto entry stack!)
+//   GOT_BASE_VA  = 0x00400100 (up to 4096 8-byte GOT entries -> 0x408100)
+//   SEC_START_VA = 0x00410000 (placed .text/.rodata/.data/.bss + data blobs)
+//   VSTACK_TOP   = 0x700000000000 (123145302310912), size = 8 MiB (8388608)
+
+state vmem_arena:   [u64; 4]   // 32 MiB linked code + data + GOT
+state vstack_arena: [u64; 4]   // 8 MiB execution stack
+state sec_va_arena: [u64; 4]   // 65536 * 8B = 512 KiB per-object section virtual bases
+state sym_va_arena: [u64; 4]   // 65536 * 8B = 512 KiB resolved per-object symbol VAs
+
+// Linker metadata `lnk_m`:
+//   [0] = ok (1 if linked cleanly)
+//   [1] = next_va (bump pointer inside vmem_arena)
+//   [2] = got_cnt (next GOT slot index)
+//   [3] = n_objs (loaded ET_REL objects, max 16)
+//   [4] = n_res  (placed data/resource regions, max 32)
+//   [5] = entry_va
+//   [6] = fail_va (= 0x400000)
+//   [7] = sec_va_used (total slots in sec_va_arena)
+//   [8] = sym_va_used (total slots in sym_va_arena)
+//   [9] = n_relocs_applied
+//   [10]= n_unresolved_relocs
+//   [11]= has_universal_resource (1 if any SourceInitializer.universal / --univ present)
+state lnk_m: [u64; 16]
+
+// Loaded ET_REL object descriptors (up to 16 objects)
+//   obj_src_kind: 0 = inside `vpb_file_arena` at [obj_off .. obj_off + obj_len)
+//                 1 = own mmap ptr stored in `obj_ptr[oi]` (for native CLI `.o` files!)
+state obj_skind:    [u64; 16]
+state obj_ptr:      [u64; 16]
+state obj_off:      [u64; 16]
+state obj_len:      [u64; 16]
+state obj_aidx:     [u64; 16]  // VPB5 artifact index (for selector SHA-256)
+state obj_sidx:     [u64; 16]  // VPB5 source index
+state obj_shoff:    [u64; 16]
+state obj_shnum:    [u64; 16]
+state obj_shentsz:  [u64; 16]
+state obj_sec_base: [u64; 16]  // base index into `sec_va_arena`
+state obj_sym_base: [u64; 16]  // base index into `sym_va_arena`
+state obj_sym_off:  [u64; 16]  // file offset of .symtab
+state obj_sym_cnt:  [u64; 16]  // number of Elf64_Sym entries
+state obj_str_off:  [u64; 16]  // file offset of .strtab
+state obj_str_sz:   [u64; 16]  // byte size of .strtab
+
+// Placed data/resource regions (up to 32)
+state res_sidx:     [u64; 32]  // VPB5 source index
+state res_beg_va:   [u64; 32]
+state res_end_va:   [u64; 32]
+state res_ro:       [u64; 32]  // 1 = read-only, 0 = read-write
+state res_is_univ:  [u64; 32]  // 1 = universal unconstrained symbolic input resource!
+
+// Scratch arena wrapper for reading whichever object `oi` is active
+state cur_obj_a:    [u64; 4]
+
+fn lnk_init_arenas() cap(io) -> u64 =
+    if vmem_arena[0] == 0 {
+        let p: u64 = sys_mmap_anon_rw(33554432)
+        if p == 0 { return 0 }
+        vmem_arena[0] = p; vmem_arena[1] = 33554432
+    }
+    if vstack_arena[0] == 0 {
+        let p2: u64 = sys_mmap_anon_rw(8388608)
+        if p2 == 0 { return 0 }
+        vstack_arena[0] = p2; vstack_arena[1] = 8388608
+    }
+    if sec_va_arena[0] == 0 {
+        let p3: u64 = sys_mmap_anon_rw(524288)
+        if p3 == 0 { return 0 }
+        sec_va_arena[0] = p3; sec_va_arena[1] = 524288
+    }
+    if sym_va_arena[0] == 0 {
+        let p4: u64 = sys_mmap_anon_rw(524288)
+        if p4 == 0 { return 0 }
+        sym_va_arena[0] = p4; sym_va_arena[1] = 524288
+    }
+    1
+
+fn lnk_reset() cap(io) -> u64 =
+    if lnk_init_arenas() == 0 { return 0 }
+    // Zero initial 64 KiB (stubs + GOT); sections overwrite/zero their own ranges as placed
+    let _zf: u64 = mmap_fill(vmem_arena, 0, 0, 65536)
+    // Install FAIL_STUB_VA (0x400000): `0F 0B C3` (ud2; ret)
+    let _f0: u64 = mmap_store_u8(vmem_arena, 0, 15)
+    let _f1: u64 = mmap_store_u8(vmem_arena, 1, 11)
+    let _f2: u64 = mmap_store_u8(vmem_arena, 2, 195)
+    // Install RET_STUB_VA (0x400010): `C3` (ret)
+    let _r0: u64 = mmap_store_u8(vmem_arena, 16, 195)
+    // Install UNRESOLVED_STUB_VA (0x400020): `0F 0B C3` (hitting an unresolved external -> UNKNOWN!)
+    let _u0: u64 = mmap_store_u8(vmem_arena, 32, 15)
+    let _u1: u64 = mmap_store_u8(vmem_arena, 33, 11)
+    let _u2: u64 = mmap_store_u8(vmem_arena, 34, 195)
+    lnk_m[0] = 0
+    lnk_m[1] = 4259840 // 0x410000
+    lnk_m[2] = 0
+    lnk_m[3] = 0
+    lnk_m[4] = 0
+    lnk_m[5] = 0
+    lnk_m[6] = 4194304 // 0x400000 FAIL_STUB_VA
+    lnk_m[7] = 0
+    lnk_m[8] = 0
+    lnk_m[9] = 0
+    lnk_m[10] = 0
+    lnk_m[11] = 0
+    1
+
+// Select object `oi` into `cur_obj_a` and return base offset inside it
+fn lnk_bind_obj(oi: u64) cap(io) -> u64 =
+    if obj_skind[oi] == 0 {
+        cur_obj_a[0] = vpb_file_arena[0]
+        cur_obj_a[1] = vpb_file_arena[1]
+        obj_off[oi]
+    } else {
+        cur_obj_a[0] = obj_ptr[oi]
+        cur_obj_a[1] = obj_len[oi]
+        0
+    }
+
+fn obj_u8(base: u64, off: u64) cap(io) -> u64 = mmap_load_u8(cur_obj_a, base + off)
+fn obj_u16(base: u64, off: u64) cap(io) -> u64 = mmap_load_u16(cur_obj_a, base + off)
+fn obj_u32(base: u64, off: u64) cap(io) -> u64 = mmap_load_u32(cur_obj_a, base + off)
+fn obj_u64(base: u64, off: u64) cap(io) -> u64 = mmap_load_u64(cur_obj_a, base + off)
+
+fn lnk_align_up(v: u64, al: u64) -> u64 =
+    let a: u64 = if al > 16 and al <= 4096 { al } else { 16 }
+    let m: u64 = a - 1
+    if v <= 18446744073709547519 { ((v + m) & (18446744073709551615 ^ m)) } else { v }
+
+// Add one ET_REL object (already mapped in `vpb_file_arena` or `own_ptr`), place all SHF_ALLOC sections!
+fn lnk_add_et_rel(skind: u64, own_ptr: u64, foff: u64, flen: u64, aidx: u64, sidx: u64) cap(io) -> u64 =
+    let oi: u64 = lnk_m[3]
+    if oi >= 16 or flen < 64 { return 999999 }
+    obj_skind[oi] = skind; obj_ptr[oi] = own_ptr; obj_off[oi] = foff; obj_len[oi] = flen
+    obj_aidx[oi] = aidx; obj_sidx[oi] = sidx
+    let b: u64 = lnk_bind_obj(oi)
+
+    // Verify ELF64 ET_REL x86_64 magic
+    if obj_u8(b, 0) != 127 or obj_u8(b, 1) != 69 or obj_u8(b, 2) != 76 or obj_u8(b, 3) != 70 { return 999999 }
+    if obj_u8(b, 4) != 2 or obj_u16(b, 16) != 1 or obj_u16(b, 18) != 62 { return 999999 }
+
+    let shoff: u64 = obj_u64(b, 40)
+    let shent: u64 = obj_u16(b, 58)
+    let shnum: u64 = obj_u16(b, 60)
+    if shnum == 0 and shoff + 64 <= flen {
+        // Extended ELF section numbering (`SHN_XINDEX` / `e_shnum == 0 -> shdr[0].sh_size`)!
+        shnum = obj_u64(b, shoff + 32)
+    }
+    if shoff == 0 or shent < 64 or shnum == 0 or lnk_m[7] + shnum > 65536 { return 999999 }
+
+    obj_shoff[oi] = shoff; obj_shnum[oi] = shnum; obj_shentsz[oi] = shent
+    let sb: u64 = lnk_m[7]
+    obj_sec_base[oi] = sb
+    lnk_m[7] = sb + shnum
+    obj_sym_off[oi] = 0; obj_sym_cnt[oi] = 0; obj_str_off[oi] = 0; obj_str_sz[oi] = 0
+
+    // Place every SHF_ALLOC section into `vmem_arena` and locate `.symtab` + `.strtab`!
+    let s: u64 = 0
+    loop {
+        if s >= shnum { break }
+        let sh: u64 = shoff + s * shent
+        let stype: u64 = obj_u32(b, sh + 4)
+        let sflags: u64 = obj_u64(b, sh + 8)
+        let soff: u64 = obj_u64(b, sh + 24)
+        let ssz: u64 = obj_u64(b, sh + 32)
+        let slink: u64 = obj_u32(b, sh + 40)
+        let salign: u64 = obj_u64(b, sh + 48)
+        let sentsz: u64 = obj_u64(b, sh + 56)
+
+        let placed_va: u64 = 0
+        // SHF_ALLOC = 2
+        if (sflags & 2) != 0 and ssz > 0 and (stype == 1 or stype == 8 or stype == 14 or stype == 15) {
+            let va: u64 = lnk_align_up(lnk_m[1], salign)
+            let voff: u64 = va - 4194304
+            if voff + ssz <= 33554432 {
+                if stype == 8 {
+                    // SHT_NOBITS (.bss): zero-fill!
+                    let _z: u64 = mmap_fill(vmem_arena, voff, 0, ssz)
+                } else if soff + ssz <= flen {
+                    // SHT_PROGBITS (.text/.rodata/.data): copy exact section bytes!
+                    let _cp: u64 = mmap_copy(vmem_arena, voff, cur_obj_a, b + soff, ssz)
+                }
+                placed_va = va
+                lnk_m[1] = va + ssz
+            }
+        }
+        let _sv: u64 = mmap_store_u64(sec_va_arena, (sb + s) * 8, placed_va)
+
+        // SHT_SYMTAB = 2
+        if stype == 2 and sentsz >= 24 and soff + ssz <= flen {
+            obj_sym_off[oi] = soff
+            obj_sym_cnt[oi] = ssz / sentsz
+            if slink < shnum {
+                let lsh: u64 = shoff + slink * shent
+                obj_str_off[oi] = obj_u64(b, lsh + 24)
+                obj_str_sz[oi] = obj_u64(b, lsh + 32)
+            }
+        }
+        s = s + 1
+    }
+
+    // Populate initial per-symbol VAs for all defined symbols in this object!
+    let nsym: u64 = obj_sym_cnt[oi]
+    let symb: u64 = lnk_m[8]
+    if symb + nsym > 65536 { return 999999 }
+    obj_sym_base[oi] = symb
+    lnk_m[8] = symb + nsym
+    let sym_off: u64 = obj_sym_off[oi]
+    let k: u64 = 0
+    loop {
+        if k >= nsym { break }
+        let se: u64 = sym_off + k * 24
+        let shndx: u64 = obj_u16(b, se + 6)
+        let sval: u64 = obj_u64(b, se + 8)
+        let resolved: u64 = 0
+        if shndx != 0 and shndx < shnum {
+            let sva: u64 = mmap_load_u64(sec_va_arena, (sb + shndx) * 8)
+            if sva != 0 { resolved = sva + sval }
+        } else if shndx == 65521 {
+            // SHN_ABS
+            resolved = sval
+        }
+        let _st: u64 = mmap_store_u64(sym_va_arena, (symb + k) * 8, resolved)
+        k = k + 1
+    }
+
+    lnk_m[3] = oi + 1
+    oi
+
+// Place a data/resource blob (e.g. `weth9-runtime.evm` or universal input) into canonical `vmem_arena`
+fn lnk_place_resource(sidx: u64, src_a: u64, src_off: u64, sz: u64, is_ro: u64, zero_fill: u64) cap(io) -> u64 =
+    let ri: u64 = lnk_m[4]
+    if ri >= 32 { return 999999 }
+    let va: u64 = lnk_align_up(lnk_m[1], 64)
+    let voff: u64 = va - 4194304
+    if voff + sz > 33554432 { return 999999 }
+    if zero_fill == 1 {
+        let _z: u64 = mmap_fill(vmem_arena, voff, 0, sz)
+    } else if sz > 0 {
+        let _cp: u64 = mmap_copy(vmem_arena, voff, src_a, src_off, sz)
+    }
+    res_sidx[ri] = sidx
+    res_beg_va[ri] = va
+    res_end_va[ri] = va + sz
+    res_ro[ri] = is_ro
+    res_is_univ[ri] = zero_fill
+    if zero_fill == 1 { lnk_m[11] = 1 }
+    lnk_m[1] = va + sz
+    lnk_m[4] = ri + 1
+    ri
+
+// Classify concrete VA into universal symbolic input region (returns `(1, ri, byte_off)` or `(0, 0, 0)`)
+fn lnk_find_univ_addr(addr: u64) cap(io) -> (u64, u64, u64) =
+    let n: u64 = lnk_m[4]
+    let i: u64 = 0
+    loop {
+        if i >= n or i >= 32 { break }
+        if res_is_univ[i] == 1 and addr >= res_beg_va[i] and addr < res_end_va[i] {
+            return (1, i, addr - res_beg_va[i])
+        }
+        i = i + 1
+    }
+    return (0, 0, 0)
+
+// Mount the linked `vmem_arena` image into `elf_file_arena` + `elf_phdr_arena` so our
+// x86_64 decoder, CFG builder, and symbolic SSA lifter work directly on composed ET_REL objects!
+fn lnk_mount_into_elf() cap(io) -> u64 =
+    if elf_init_arenas() == 0 { return 0 }
+    elf_file_arena[0] = vmem_arena[0]
+    elf_file_arena[1] = vmem_arena[1]
+    let used_sz: u64 = if lnk_m[1] > 4194304 { (lnk_m[1] - 4194304) } else { 65536 }
+    elf_m[0] = 1
+    elf_m[1] = used_sz
+    elf_m[2] = lnk_m[5]
+    elf_m[4] = 0
+    elf_m[5] = 4194304
+    elf_m[6] = used_sz
+    elf_m[7] = 0
+    elf_m[11] = 2
+    let np: u64 = 0
+    // Segment 0: FAIL_STUB + RET_STUB + GOT (RX/RW at 0x400000..0x410000)
+    ElfPhdr.set(elf_phdr_arena, np, vaddr, 4194304)
+    ElfPhdr.set(elf_phdr_arena, np, offset, 0)
+    ElfPhdr.set(elf_phdr_arena, np, filesz, 65536)
+    ElfPhdr.set(elf_phdr_arena, np, memsz, 65536)
+    ElfPhdr.set(elf_phdr_arena, np, flags, 5) // PF_R | PF_X
+    np = np + 1
+    // Emit exact per-section phdrs (preserving RO vs RW vs RX!)
+    let nobj: u64 = lnk_m[3]
+    let oi: u64 = 0
+    loop {
+        if oi >= nobj { break }
+        let b: u64 = lnk_bind_obj(oi)
+        let shoff: u64 = obj_shoff[oi]
+        let shnum: u64 = obj_shnum[oi]
+        let shent: u64 = obj_shentsz[oi]
+        let sb: u64 = obj_sec_base[oi]
+        let s: u64 = 0
+        loop {
+            if s >= shnum or np >= 1590 { break }
+            let sva: u64 = mmap_load_u64(sec_va_arena, (sb + s) * 8)
+            if sva != 0 {
+                let sh: u64 = shoff + s * shent
+                let sflags: u64 = obj_u64(b, sh + 8)
+                let ssz: u64 = obj_u64(b, sh + 32)
+                // ELF section flags: SHF_WRITE=1, SHF_EXECINSTR=4 -> Phdr flags: PF_X=1, PF_W=2, PF_R=4
+                let pfl: u64 = 4 | (if (sflags & 1) != 0 { 2 } else { 0 }) | (if (sflags & 4) != 0 { 1 } else { 0 })
+                ElfPhdr.set(elf_phdr_arena, np, vaddr, sva)
+                ElfPhdr.set(elf_phdr_arena, np, offset, sva - 4194304)
+                ElfPhdr.set(elf_phdr_arena, np, filesz, ssz)
+                ElfPhdr.set(elf_phdr_arena, np, memsz, ssz)
+                ElfPhdr.set(elf_phdr_arena, np, flags, pfl)
+                np = np + 1
+            }
+            s = s + 1
+        }
+        oi = oi + 1
+    }
+    // Emit placed resource regions (RO for concrete data blobs; RW for universal so elf_vaddr_is_ro==0!)
+    let ri: u64 = 0
+    loop {
+        if ri >= lnk_m[4] or np >= 1598 { break }
+        let rva: u64 = res_beg_va[ri]
+        let rsz: u64 = res_end_va[ri] - rva
+        let pfl: u64 = if res_is_univ[ri] == 1 { 6 } else if res_ro[ri] == 1 { 4 } else { 6 }
+        ElfPhdr.set(elf_phdr_arena, np, vaddr, rva)
+        ElfPhdr.set(elf_phdr_arena, np, offset, rva - 4194304)
+        ElfPhdr.set(elf_phdr_arena, np, filesz, rsz)
+        ElfPhdr.set(elf_phdr_arena, np, memsz, rsz)
+        ElfPhdr.set(elf_phdr_arena, np, flags, pfl)
+        np = np + 1
+        ri = ri + 1
+    }
+    elf_m[3] = np
+    1
+
+// ---------------------------------------------------------------------------
+// VPB5 SHA-256 Selector Resolution (`selectorDigest` & `resourceConsumerSelectorDigest`)
+// ---------------------------------------------------------------------------
+
+const LDOM_ET_REL: [u8; 35] = "velvet-loader/x86-64-elf-et-rel/v1\0"
+const LDOM_RES_CON: [u8; 52] = "velvet-selector/x86-64-elf-et-rel/resource-range/v1\0"
+
+// Resolve a callable/value/test_failure selector digest to symbol index in object `oi`!
+//   role: 1=provider (port.dir==0), 2=consumer (port.dir==1)
+fn lnk_resolve_vpb5_sym_selector(oi: u64, sdig_off: u64, role: u64) cap(io) -> u64 =
+    let aidx: u64 = obj_aidx[oi]
+    if aidx >= vpb_m[10] { return 999999 }
+    let adig_off: u64 = vpb_a_dig[aidx]
+    let nsym: u64 = obj_sym_cnt[oi]
+    let b: u64 = lnk_bind_obj(oi)
+    let sym_off: u64 = obj_sym_off[oi]
+    let k: u64 = 1
+    loop {
+        if k >= nsym { break }
+        let se: u64 = sym_off + k * 24
+        let info: u64 = obj_u8(b, se + 4)
+        let bind: u64 = info >> 4
+        let shndx: u64 = obj_u16(b, se + 6)
+        // Quick filter: provider must be defined (shndx != 0) & global/weak; consumer must be UND (shndx == 0)
+        let cand_ok: u64 =
+            if role == 1 { (if shndx != 0 and bind >= 1 { 1 } else { 0 }) }
+            else { (if shndx == 0 and bind >= 1 { 1 } else { 0 }) }
+        if cand_ok == 1 {
+            let _si: u64 = sha256_init()
+            let d: u64 = 0
+            loop { if d >= 35 { break }; let _u: u64 = sha256_update_u8(u64(LDOM_ET_REL[d])); d = d + 1 }
+            let _ua: u64 = sha256_update_mmap(vpb_file_arena, adig_off, 32)
+            let _ui: u64 = sha256_update_be32(k)
+            let _ur: u64 = sha256_update_u8(role)
+            let _sf: u64 = sha256_final()
+            if sha256_eq_mmap(vpb_file_arena, sdig_off) == 1 { return k }
+        }
+        k = k + 1
+    }
+    999999
+
+// Resolve a resource-range consumer selector digest to `(begin_sym_idx, end_sym_idx)` in object `oi`!
+state rcand_sym: [u64; 64]
+
+fn lnk_resolve_vpb5_res_consumer(oi: u64, sdig_off: u64) cap(io) -> (u64, u64) =
+    let aidx: u64 = obj_aidx[oi]
+    if aidx >= vpb_m[10] { return (999999, 999999) }
+    let adig_off: u64 = vpb_a_dig[aidx]
+    let nsym: u64 = obj_sym_cnt[oi]
+    let b: u64 = lnk_bind_obj(oi)
+    let sym_off: u64 = obj_sym_off[oi]
+
+    // Collect UND global/weak symbol indices in `oi` (normally 2..16 symbols total!)
+    let nc: u64 = 0
+    let k: u64 = 1
+    loop {
+        if k >= nsym or nc >= 64 { break }
+        let se: u64 = sym_off + k * 24
+        let bind: u64 = obj_u8(b, se + 4) >> 4
+        let shndx: u64 = obj_u16(b, se + 6)
+        if shndx == 0 and bind >= 1 {
+            rcand_sym[nc] = k
+            nc = nc + 1
+        }
+        k = k + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= nc { break }
+        let j: u64 = 0
+        loop {
+            if j >= nc { break }
+            if i != j {
+                let sb: u64 = rcand_sym[i]
+                let se: u64 = rcand_sym[j]
+                let _si: u64 = sha256_init()
+                let d: u64 = 0
+                loop { if d >= 52 { break }; let _u: u64 = sha256_update_u8(u64(LDOM_RES_CON[d])); d = d + 1 }
+                let _ua: u64 = sha256_update_mmap(vpb_file_arena, adig_off, 32)
+                let _ub: u64 = sha256_update_be32(sb)
+                let _ue: u64 = sha256_update_be32(se)
+                let _sf: u64 = sha256_final()
+                if sha256_eq_mmap(vpb_file_arena, sdig_off) == 1 { return (sb, se) }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return (999999, 999999)
+
+// Find loaded object index for VPB5 source `sidx`
+fn lnk_find_obj_by_sidx(sidx: u64) cap(io) -> u64 =
+    let n: u64 = lnk_m[3]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if obj_sidx[i] == sidx { return i }
+        i = i + 1
+    }
+    999999
+
+fn lnk_find_res_by_sidx(sidx: u64) cap(io) -> u64 =
+    let n: u64 = lnk_m[4]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if res_sidx[i] == sidx { return i }
+        i = i + 1
+    }
+    999999
+
+// Allocate an 8-byte GOT slot for target VA `sym_va` (returns GOT slot VA)
+fn lnk_alloc_got(sym_va: u64) cap(io) -> u64 =
+    let gc: u64 = lnk_m[2]
+    if gc >= 4096 { return 0 }
+    let gva: u64 = 4194560 + gc * 8 // 0x400100 + gc * 8
+    let _st: u64 = mmap_store_u64(vmem_arena, gva - 4194304, sym_va)
+    lnk_m[2] = gc + 1
+    gva
+
+// Apply all SHT_RELA relocations across every loaded ET_REL object!
+fn lnk_apply_all_relocs() cap(io) -> u64 =
+    let nobj: u64 = lnk_m[3]
+    let oi: u64 = 0
+    loop {
+        if oi >= nobj { break }
+        let b: u64 = lnk_bind_obj(oi)
+        let shoff: u64 = obj_shoff[oi]
+        let shnum: u64 = obj_shnum[oi]
+        let shent: u64 = obj_shentsz[oi]
+        let sb: u64 = obj_sec_base[oi]
+        let symb: u64 = obj_sym_base[oi]
+        let nsym: u64 = obj_sym_cnt[oi]
+
+        let s: u64 = 0
+        loop {
+            if s >= shnum { break }
+            let sh: u64 = shoff + s * shent
+            let stype: u64 = obj_u32(b, sh + 4)
+            // SHT_RELA = 4
+            if stype == 4 {
+                let roff: u64 = obj_u64(b, sh + 24)
+                let rsz: u64 = obj_u64(b, sh + 32)
+                let target_sec: u64 = obj_u32(b, sh + 44) // sh_info
+                let rents: u64 = obj_u64(b, sh + 56)
+                if target_sec < shnum and rents >= 24 {
+                    let tsec_va: u64 = mmap_load_u64(sec_va_arena, (sb + target_sec) * 8)
+                    if tsec_va != 0 {
+                        let nr: u64 = rsz / rents
+                        let ri: u64 = 0
+                        loop {
+                            if ri >= nr { break }
+                            let re: u64 = roff + ri * rents
+                            let r_offset: u64 = obj_u64(b, re)
+                            let r_info: u64 = obj_u64(b, re + 8)
+                            let r_addend: u64 = obj_u64(b, re + 16)
+                            let r_type: u64 = r_info & 4294967295
+                            let r_sym: u64 = r_info >> 32
+                            let p_va: u64 = tsec_va + r_offset
+                            let p_off: u64 = p_va - 4194304
+                            let s_va: u64 =
+                                if r_sym < nsym { mmap_load_u64(sym_va_arena, (symb + r_sym) * 8) } else { 0 }
+                            if s_va == 0 {
+                                lnk_m[10] = lnk_m[10] + 1
+                                // Bind unresolved dead/external symbols to UNRESOLVED_STUB_VA (0x400020):
+                                // reaching it halts cleanly as UNKNOWN (never PROVED, never false DISPROVED!)
+                                s_va = 4194336
+                            }
+                            if p_off + 8 <= 33554432 {
+                                if r_type == 1 {
+                                    // R_X86_64_64: S + A
+                                    let _w: u64 = mmap_store_u64(vmem_arena, p_off, s_va + r_addend)
+                                } else if r_type == 2 or r_type == 4 {
+                                    // R_X86_64_PC32 / R_X86_64_PLT32: (S + A - P) as u32
+                                    let _w: u64 = mmap_store_u32(vmem_arena, p_off, (s_va + r_addend - p_va) & 4294967295)
+                                } else if r_type == 10 or r_type == 11 {
+                                    // R_X86_64_32 / R_X86_64_32S: (S + A) as u32
+                                    let _w: u64 = mmap_store_u32(vmem_arena, p_off, (s_va + r_addend) & 4294967295)
+                                } else if r_type == 24 {
+                                    // R_X86_64_PC64: S + A - P
+                                    let _w: u64 = mmap_store_u64(vmem_arena, p_off, s_va + r_addend - p_va)
+                                } else if r_type == 9 or r_type == 41 or r_type == 42 {
+                                    // R_X86_64_GOTPCREL / GOTPCRELX / REX_GOTPCRELX: G + A - P
+                                    let gva: u64 = lnk_alloc_got(s_va)
+                                    let _w: u64 = mmap_store_u32(vmem_arena, p_off, (gva + r_addend - p_va) & 4294967295)
+                                }
+                                lnk_m[9] = lnk_m[9] + 1
+                            }
+                            ri = ri + 1
+                        }
+                    }
+                }
+            }
+            s = s + 1
+        }
+        oi = oi + 1
+    }
+    1
+
+// Compose & link the currently loaded VPB5 bundle into `vmem_arena`!
+fn vpb5_link_composition() cap(io) -> u64 =
+    if vpb_m[0] == 0 { return 0 }
+    if lnk_reset() == 0 { return 0 }
+
+    // 1. Load every capsule source: executable -> ET_REL object, read_only/read_write -> resource blob!
+    let ns: u64 = vpb_src_cnt[0]
+    let si: u64 = 0
+    loop {
+        if si >= ns { break }
+        let mode: u64 = vpb_s_mode[si]
+        let ik: u64 = vpb_s_ikind[si]
+        let aidx: u64 = vpb_s_aidx[si]
+        let alen: u64 = vpb_s_alen[si]
+        if mode == 0 and ik == 1 and aidx < vpb_m[10] {
+            let _oi: u64 = lnk_add_et_rel(0, 0, vpb_a_off[aidx], vpb_a_len[aidx], aidx, si)
+        } else if mode == 1 or mode == 2 {
+            let is_ro: u64 = if mode == 1 { 1 } else { 0 }
+            if ik == 1 and aidx < vpb_m[10] {
+                let _ri: u64 = lnk_place_resource(si, vpb_file_arena, vpb_a_off[aidx], vpb_a_len[aidx], is_ro, 0)
+            } else if ik == 0 {
+                let _ri: u64 = lnk_place_resource(si, vpb_file_arena, aidx, alen, is_ro, 0)
+            } else if ik == 2 {
+                let _ri: u64 = lnk_place_resource(si, vpb_file_arena, 0, alen, is_ro, 1)
+            }
+        }
+        si = si + 1
+    }
+
+    // 2. Resolve TestSpec entry & failure ports!
+    let tc_idx: u64 = vpb_find_comp_by_dig(vpb_ts[8])
+    if tc_idx >= vpb_m[9] { return 0 }
+    let ent_p: u64 = vpb_find_port(tc_idx, vpb_ts[0], vpb_ts[1], vpb_ts[2], vpb_ts[3])
+    let fail_p: u64 = vpb_find_port(tc_idx, vpb_ts[4], vpb_ts[5], vpb_ts[6], vpb_ts[7])
+    if ent_p >= vpb_m[15] { return 0 }
+    let ent_oi: u64 = lnk_find_obj_by_sidx(vpb_p_sidx[ent_p])
+    if ent_oi >= lnk_m[3] { return 0 }
+    let ent_sym: u64 = lnk_resolve_vpb5_sym_selector(ent_oi, vpb_p_sdig[ent_p], 1)
+    if ent_sym >= obj_sym_cnt[ent_oi] { return 0 }
+    lnk_m[5] = mmap_load_u64(sym_va_arena, (obj_sym_base[ent_oi] + ent_sym) * 8)
+
+    if fail_p < vpb_m[15] {
+        let fail_oi: u64 = lnk_find_obj_by_sidx(vpb_p_sidx[fail_p])
+        if fail_oi < lnk_m[3] {
+            let fail_sym: u64 = lnk_resolve_vpb5_sym_selector(fail_oi, vpb_p_sdig[fail_p], 2)
+            if fail_sym < obj_sym_cnt[fail_oi] {
+                let _sf: u64 = mmap_store_u64(sym_va_arena, (obj_sym_base[fail_oi] + fail_sym) * 8, lnk_m[6])
+            }
+        }
+    }
+
+    // 3. Resolve all SemanticQuery composed bindings (provider -> consumer)!
+    let nb: u64 = vpb_m[11]
+    let bi: u64 = 0
+    loop {
+        if bi >= nb { break }
+        let pc: u64 = vpb_find_comp_by_name(vpb_b_pc_off[bi], vpb_b_pc_len[bi])
+        let cc: u64 = vpb_find_comp_by_name(vpb_b_cc_off[bi], vpb_b_cc_len[bi])
+        if pc < vpb_m[9] and cc < vpb_m[9] {
+            let pp: u64 = vpb_find_port(pc, vpb_b_pi_off[bi], vpb_b_pi_len[bi], vpb_b_pp_off[bi], vpb_b_pp_len[bi])
+            let cp: u64 = vpb_find_port(cc, vpb_b_ci_off[bi], vpb_b_ci_len[bi], vpb_b_cp_off[bi], vpb_b_cp_len[bi])
+            if pp < vpb_m[15] and cp < vpb_m[15] {
+                let pk: u64 = vpb_p_kind[pp]
+                let ps: u64 = vpb_p_sidx[pp]
+                let cs: u64 = vpb_p_sidx[cp]
+                let coi: u64 = lnk_find_obj_by_sidx(cs)
+                if coi < lnk_m[3] {
+                    if pk == 0 {
+                        // Callable binding: resolve provider defined sym VA -> consumer UND sym VA!
+                        let poi: u64 = lnk_find_obj_by_sidx(ps)
+                        if poi < lnk_m[3] {
+                            let psym: u64 = lnk_resolve_vpb5_sym_selector(poi, vpb_p_sdig[pp], 1)
+                            let csym: u64 = lnk_resolve_vpb5_sym_selector(coi, vpb_p_sdig[cp], 2)
+                            if psym < obj_sym_cnt[poi] and csym < obj_sym_cnt[coi] {
+                                let pva: u64 = mmap_load_u64(sym_va_arena, (obj_sym_base[poi] + psym) * 8)
+                                let _st: u64 = mmap_store_u64(sym_va_arena, (obj_sym_base[coi] + csym) * 8, pva)
+                            }
+                        }
+                    } else if pk == 1 or pk == 2 {
+                        // Value / State resource binding: bind `(begin_sym, end_sym)` to placed resource range!
+                        let ridx: u64 = lnk_find_res_by_sidx(ps)
+                        if ridx < lnk_m[4] {
+                            let (bsym, esym) = lnk_resolve_vpb5_res_consumer(coi, vpb_p_sdig[cp])
+                            if bsym < obj_sym_cnt[coi] and esym < obj_sym_cnt[coi] {
+                                let _sb: u64 = mmap_store_u64(sym_va_arena, (obj_sym_base[coi] + bsym) * 8, res_beg_va[ridx])
+                                let _se: u64 = mmap_store_u64(sym_va_arena, (obj_sym_base[coi] + esym) * 8, res_end_va[ridx])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bi = bi + 1
+    }
+
+    // 4. Patch all relocations across all objects!
+    let _ar: u64 = lnk_apply_all_relocs()
+    if lnk_m[5] != 0 and lnk_m[10] == 0 { lnk_m[0] = 1 }
+    lnk_m[0]
+
+// Reset all placed .data/.bss sections of loaded objects from immutable source bytes & re-apply relocs
+// (used for independent TCB Run 2 confirmation in native `claim` mode!)
+fn lnk_reload_sections_and_relocs() cap(io) -> u64 =
+    let nobj: u64 = lnk_m[3]
+    lnk_m[2] = 0; lnk_m[9] = 0; lnk_m[10] = 0
+    let oi: u64 = 0
+    loop {
+        if oi >= nobj { break }
+        let b: u64 = lnk_bind_obj(oi)
+        let shoff: u64 = obj_shoff[oi]
+        let shnum: u64 = obj_shnum[oi]
+        let shent: u64 = obj_shentsz[oi]
+        let flen: u64 = obj_len[oi]
+        let sb: u64 = obj_sec_base[oi]
+        let s: u64 = 0
+        loop {
+            if s >= shnum { break }
+            let sva: u64 = mmap_load_u64(sec_va_arena, (sb + s) * 8)
+            if sva != 0 {
+                let sh: u64 = shoff + s * shent
+                let stype: u64 = obj_u32(b, sh + 4)
+                let soff: u64 = obj_u64(b, sh + 24)
+                let ssz: u64 = obj_u64(b, sh + 32)
+                let voff: u64 = sva - 4194304
+                if voff + ssz <= 33554432 {
+                    if stype == 8 { let _z: u64 = mmap_fill(vmem_arena, voff, 0, ssz) }
+                    else if soff + ssz <= flen { let _cp: u64 = mmap_copy(vmem_arena, voff, cur_obj_a, b + soff, ssz) }
+                }
+            }
+            s = s + 1
+        }
+        oi = oi + 1
+    }
+    let _ar: u64 = lnk_apply_all_relocs()
+    1

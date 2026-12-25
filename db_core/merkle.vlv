@@ -1,0 +1,186 @@
+// VelvetDB Phase 1: Incremental Slot-Addressed Page Merkle Tree
+// 16 pages x 256 bytes = 4,096 B page buffer, 4-level binary Merkle tree
+// packed into a single 31-node array (`tree[0]` = root, `tree[15..31]` = leaves).
+// Domain tags: 1 = VDB_PAGE_V1 (leaf page), 2 = VDB_NODE_V1 (internal parent pair).
+//
+// Stage 17 port notes:
+//   * `mut` array parameters are gone: the helpers operate on the module
+//     `state` directly. State writes require `cap(io)` and cap(io) bodies get
+//     no compiler bounds checks, so the node arithmetic lives in the pure,
+//     Wall-1-proved core below and every shell index is masked.
+//   * The parent LUT (`parent_lut`) is replaced by the proved arithmetic
+//     parent function `(node - 1) >> 1`; results are bit-identical.
+//   * `hash_window(buf, off, len, 64, tag)` (old engine builtin) is FNV-1a over
+//     the bytes (u64 lanes in little-endian byte order) seeded with
+//     0xCBF29CE484222325 ^ (tag * 0x9E3779B97F4A7C15), then SplitMix64 fmix.
+//   * Dropped laws (they were FALSE, not just unportable):
+//       - `merkle_page_byte_diff` claimed hash(a) != hash(b) whenever
+//         a[1] != b[1]; a and b may differ in other bytes too, so 64-bit
+//         collisions of 256-byte pages exist and the claim cannot hold.
+//       - `merkle_index_insert` claimed inputs of different lengths never
+//         collide (same pigeonhole problem) and used a `Map` type that the
+//         language does not have.
+//     `merkle_copy_congruence` (hash of a memcpy'd page is unchanged) needs
+//     array-valued law parameters; it is exercised by the smoke test.
+
+include "std/sha256.vlv"
+
+state page_buf: [u8; 4096]
+state tree: [u64; 31]
+state tree_sha: [u8; 992]     // PP-08: 31 x 32-byte FIPS 180-4 SHA-256 node digests
+state mk_ctx: [u64; 14]
+state mk_in: [u8; 65]
+
+// ---------------------------------------------------------------------------
+// Pure Wall-1 Core
+// ---------------------------------------------------------------------------
+// @pure-core-begin
+
+fn merkle_leaf_node(page_idx: u32 in 0..=15) -> u32
+    ensures result >= 15 and result <= 30
+=
+    15 + page_idx
+
+// Parent of a non-root node in the implicit binary heap layout.
+fn merkle_parent(node: u32 in 1..=30) -> u32
+    ensures result <= 14 and result <= node - 1
+=
+    (node - 1) / 2
+
+// Children of internal node `node` are 2*node + 1 and 2*node + 2.
+fn merkle_left_child(node: u32 in 0..=14) -> u32
+    ensures result >= 1 and result <= 29
+=
+    (node << 1) + 1
+
+// Tree-shape laws. The in-tree Wall-1 prover abstains (`unknown`) on the
+// divide/shift round trips ((2n + 1 - 1) / 2 == n), so these are kept
+// behind a `//z3 ` prefix and discharged by Z3 on the compiler's own QF_BV
+// export (all `unsat` = PROVED as of 2026-12-20). Re-check:
+//   f=db_core/merkle.vlv; { sed -n '/^\/\/ @pure-core-begin$/,/^\/\/ @pure-core-end$/p' $f; \
+//     sed -n 's,^//z3 ,,p' $f; } | build/velvetc --export-smt2 - | z3 -in
+// Every check must print `unsat`.
+//z3 law parent_of_left_child(n: u32 in 0..14):
+//z3     merkle_parent(merkle_left_child(n)) == n
+//z3
+//z3 law parent_of_right_child(n: u32 in 0..14):
+//z3     merkle_parent(merkle_left_child(n) + 1) == n
+//z3
+//z3 // The 4-step leaf-to-root path the old parent LUT encoded.
+//z3 law path_level3(p: u32 in 0..15):
+//z3     merkle_parent(merkle_leaf_node(p)) == 7 + (p >> 1)
+//z3
+//z3 law path_level2(p: u32 in 0..15):
+//z3     merkle_parent(7 + (p >> 1)) == 3 + (p >> 2)
+//z3
+//z3 law path_level1(p: u32 in 0..15):
+//z3     merkle_parent(3 + (p >> 2)) == 1 + (p >> 3)
+//z3
+//z3 law path_level0(p: u32 in 0..15):
+//z3     merkle_parent(1 + (p >> 3)) == 0
+
+fn merkle_fnv_word8(h_in: u64, w: u64) -> u64 =
+    let h0: u64.wrap = (h_in ^ (w & 255)) * 0x100000001B3
+    let h1: u64.wrap = (h0 ^ ((w >> 8) & 255)) * 0x100000001B3
+    let h2: u64.wrap = (h1 ^ ((w >> 16) & 255)) * 0x100000001B3
+    let h3: u64.wrap = (h2 ^ ((w >> 24) & 255)) * 0x100000001B3
+    let h4: u64.wrap = (h3 ^ ((w >> 32) & 255)) * 0x100000001B3
+    let h5: u64.wrap = (h4 ^ ((w >> 40) & 255)) * 0x100000001B3
+    let h6: u64.wrap = (h5 ^ ((w >> 48) & 255)) * 0x100000001B3
+    let h7: u64.wrap = (h6 ^ ((w >> 56) & 255)) * 0x100000001B3
+    h7
+
+fn merkle_fmix64(h: u64) -> u64 =
+    let s1: u64.wrap = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
+    let s2: u64.wrap = (s1 ^ (s1 >> 27)) * 0x94D049BB133111EB
+    s2 ^ (s2 >> 31)
+
+fn merkle_seed(tag: u64 in 0..=15) -> u64 =
+    let g: u64.wrap = tag * 0x9E3779B97F4A7C15
+    0xCBF29CE484222325 ^ g
+
+// hash_window([left, right], 0, 2, 64, 2): internal node hash.
+fn merkle_hash_pair(left: u64, right: u64) -> u64 =
+    merkle_fmix64(merkle_fnv_word8(merkle_fnv_word8(merkle_seed(2), left), right))
+
+// @pure-core-end
+
+// ---------------------------------------------------------------------------
+// cap(io) State Shell
+// ---------------------------------------------------------------------------
+
+// PP-08: FIPS 180-4 SHA-256 domain-separated leaf page hash (`0x00 || page[256]`).
+// Stores full 32-byte digest into `tree_sha[leaf*32..)` and returns its LE u64 prefix.
+fn merkle_hash_page_sha256(page_idx: u32, dst_off: u32) cap(io) -> u64 =
+    let base: u32 = (page_idx & 15) << 8
+    mk_in[0] = 0x00
+    _ = sha256_init(ptr_of(mk_ctx))
+    _ = sha256_update(ptr_of(mk_ctx), ptr_of(mk_in), 1)
+    _ = sha256_update(ptr_of(mk_ctx), ptr_of(page_buf) + u64(base), 256)
+    _ = sha256_final(ptr_of(mk_ctx), ptr_of(tree_sha) + u64(dst_off))
+    ptr_read_u64(ptr_of(tree_sha) + u64(dst_off))
+
+fn merkle_hash_page(page_idx: u32) cap(io) -> u64 =
+    let leaf: u32 = merkle_leaf_node(page_idx & 15)
+    merkle_hash_page_sha256(page_idx, leaf << 5)
+
+// Hash child pair (`0x01 || left[32] || right[32]`) with SHA-256 into `tree_sha[node*32..)` and `tree[node]`.
+fn hash_internal_node(node: u32) cap(io) -> u32 =
+    let n: u32 = if node > 14 { 14 } else { node }
+    let l: u32 = merkle_left_child(n)
+    mk_in[0] = 0x01
+    mk_in.copy_from(1, tree_sha, l << 5, 32)
+    mk_in.copy_from(33, tree_sha, (l + 1) << 5, 32)
+    _ = sha256_bytes(ptr_of(mk_in), 65, ptr_of(tree_sha) + u64(n << 5))
+    tree[n] = ptr_read_u64(ptr_of(tree_sha) + u64(n << 5))
+    n
+
+// Recompute leaf and the 4-step O(log N) Merkle path to root for page_idx.
+fn recompute_page_path(page_idx: u32) cap(io) -> u64 =
+    let p: u32 = page_idx & 15
+    let leaf: u32 = merkle_leaf_node(p)
+    tree[leaf] = merkle_hash_page_sha256(p, leaf << 5)
+    let n: u32 = leaf
+    for _lvl in 0..4 {
+        n = merkle_parent(n)
+        let _h: u32 = hash_internal_node(n)
+    }
+    tree[0]
+
+// Initialize all 16 pages to zero and compute the canonical zero-tree root.
+fn merkle_init() cap(io) -> u64 =
+    for i in 0..4096 { page_buf[i] = 0 }
+    let z_leaf: u64 = merkle_hash_page_sha256(0, 15 << 5)
+    tree[15] = z_leaf
+    for i in 16..31 {
+        tree_sha.copy_from(i << 5, tree_sha, 15 << 5, 32)
+        tree[i] = z_leaf
+    }
+    for k in 0..15 {
+        // bottom-up: nodes 14 down to 0
+        let _h: u32 = hash_internal_node(14 - k)
+    }
+    tree[0]
+
+fn merkle_get_root_sha256_ptr() cap(io) -> u64 =
+    ptr_of(tree_sha)
+
+fn merkle_get_node_sha256_ptr(node: u32) cap(io) -> u64 =
+    let n: u32 = if node > 30 { 30 } else { node }
+    ptr_of(tree_sha) + u64(n << 5)
+
+// Recompute leaf and O(log N) Merkle path for page_idx (0..15), returning the new root.
+fn merkle_recompute_page(page_idx: u32) cap(io) -> u64 =
+    recompute_page_path(page_idx)
+
+// Update a single byte inside page_idx at byte offset off and incrementally update the Merkle root.
+fn merkle_write_byte(page_idx: u32, off: u32, val: u32) cap(io) -> u64 =
+    let p: u32 = page_idx & 15
+    page_buf[(p << 8) + (off & 255)] = u8(val & 255)
+    recompute_page_path(p)
+
+fn merkle_get_root() -> u64 =
+    tree[0]
+
+fn merkle_get_leaf(page_idx: u32 in 0..=15) -> u64 =
+    tree[15 + page_idx]

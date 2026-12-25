@@ -1,0 +1,1617 @@
+// ===========================================================================
+// Pure-Velvet `VIR4` -> Windows x86-64 PE32+ (`.exe`) Backend
+// (`vlv_win64_backend.vlv`)
+// ===========================================================================
+// Reads binary VIR4 IR (exactly as emitted by `vlv_frontend 0|1`) on
+// stdin (fd 0) and writes a PE32+ console executable on stdout (fd 1).
+//
+// Calling convention (every emitted Velvet function is a real MS x64 callee):
+//   * args 0..3 in rcx, rdx, r8, r9; args 4..7 at [rsp+32..64) of the caller;
+//     args 8.. at [rsp+64..) (pushed by VIR `PUSH_REG`); 32-byte shadow space
+//     is always reserved by the caller; rsp % 16 == 0 at every `call`.
+//   * callee-saved rbx, rbp, rdi, rsi, r12..r15 are pushed in every prologue
+//     and restored by an unwinder-recognisable epilogue
+//     (`lea rsp,[rbp+X]; pop r15..rbx; pop rbp; ret`).
+//   * callee-saved xmm6..xmm15: a function whose body names a vector register
+//     >= 6 (SIMD ops 179/187) saves all ten with `movdqa` *before* the frame
+//     pointer is set (X = 168-byte area right above rbp) and restores them
+//     before its epilogue; each save has a UWOP_SAVE_XMM128 unwind code, so
+//     the offsets are identical whether the unwinder bases them on the
+//     establisher frame (rbp) or on RSP after the fixed allocation.
+//   * every function (incl. `mainCRTStartup` and the syscall shim) gets a
+//     RUNTIME_FUNCTION in `.pdata` + UNWIND_INFO (v1) in `.rdata`.
+//   * inside a body, values live in the VIR register file (VIR r7=rdi arg0,
+//     r6=rsi arg1, r2=rdx arg2, r1=rcx arg3, r8..r11 arg4..7); the prologue
+//     moves MS-ABI args into it and every call site moves them back.
+//   * VIR stack slots are renumbered densely per function (first-use order;
+//     the frontend numbers temporaries sparsely up to ~200) and live at
+//     [rbp-8(j+1)] in the slot area SL; `buf` stack buffers (LEA_STK d) live
+//     in their own area at [rbp-SL-d], exactly like vlv_x86_backend's
+//     `locals_base`.  Below them: 32-byte shadow space + out-args 4..7.
+//   * no code ever touches memory below rsp (Windows has no red zone).
+//
+// Linux-only `SYSCALL` (op 16) is lowered to a call into an in-image shim
+// which translates it to kernel32 through the IAT, with Linux register
+// semantics (only rax/rcx/r11 change; ymm0..15 are saved/restored around the
+// kernel32 calls when the program uses SIMD and the CPU/OS has AVX enabled):
+//     read(0)/write(1)  -> GetStdHandle + ReadFile/WriteFile  (fd 0/1/2 only,
+//                          other fds -> -EBADF; ERROR_BROKEN_PIPE -> EOF)
+//     exit(60)/231      -> ExitProcess
+//     mmap(9, anon)     -> VirtualAlloc(MEM_COMMIT|MEM_RESERVE, PAGE_*)
+//                          (PROT_EXEC -> -EACCES: strict W^X; MAP_FIXED -> -EINVAL)
+//     munmap(11)        -> VirtualFree(addr, 0, MEM_RELEASE)
+//     clock_gettime(228)-> QueryPerformanceCounter/Frequency (MONOTONIC*) or
+//                          GetSystemTimeAsFileTime (REALTIME)
+//     anything else     -> -38 (ENOSYS)
+//
+// Image: DOS stub | PE\0\0 | COFF (AMD64) | PE32+ optional header |
+//        .text (RX) | .rdata (R: IAT, IDT, ILT, hint/name, xdata, rodata) |
+//        .pdata (R) | .bss (RW, uninitialised Velvet `state`)
+//
+// Rejected (exit 3, never miscompiled): ops with no kernel32 mapping here —
+// argv/envp access (97, 172), FFI/dlopen/C trampolines (157, 158, 178, 183, 192),
+// threads/futex (146, 147, 149), io_uring/epoll/sockets/fs ops and other fixed
+// Linux syscall opcodes (the current frontend routes those through op 16 instead).
+//
+// Exit codes: 0 ok, 1 bad header/overflow, 3 unsupported opcode,
+//             4 undefined call target / label, 5 output write error.
+// ===========================================================================
+
+include "std/linux.vlv"
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 proved helpers & laws
+// ---------------------------------------------------------------------------
+
+fn align_up16(n: u32 in 0..=1048576) -> u32
+    ensures result >= n and result <= 1048592
+=
+    let r: u32 = n & 15
+    let pad: u32 = if r == 0 { 0 } else if r < 16 { 16 - r } else { 0 }
+    n + pad
+
+// Opcodes this backend lowers. Everything else is rejected (exit 3), never
+// silently miscompiled.
+fn win64_op_group_a(opc: u8) -> u32
+    ensures result <= 1
+=
+    if (opc >= 1 and opc <= 12) or opc == 16 or opc == 18 or (opc >= 21 and opc <= 42)
+       or opc == 45 or opc == 46 or opc == 49 or opc == 50 or (opc >= 53 and opc <= 61)
+       or (opc >= 72 and opc <= 74) or (opc >= 76 and opc <= 79) or opc == 85 or opc == 86
+    { 1 } else { 0 }
+
+fn win64_op_group_b(opc: u8) -> u32
+    ensures result <= 1
+=
+    if opc == 103 or opc == 106 or opc == 107 or (opc >= 130 and opc <= 145) or opc == 148
+       or (opc >= 151 and opc <= 156) or (opc >= 162 and opc <= 170) or opc == 176 or opc == 177
+       or (opc >= 179 and opc <= 182) or (opc >= 184 and opc <= 191) or (opc >= 193 and opc <= 198)
+       or opc == 205 or opc == 206
+    { 1 } else { 0 }
+
+// Opcodes this backend lowers. Everything else is rejected (exit 3), never
+// silently miscompiled.
+fn is_win64_supported_op(opc: u8) -> u32
+    ensures result <= 1
+=
+    if opc < 100 { win64_op_group_a(opc) } else { win64_op_group_b(opc) }
+
+law win64_accepts_io_uring():
+    not (is_win64_supported_op(66) != 0)
+
+law win64_accepts_epoll():
+    not (is_win64_supported_op(113) != 0)
+
+law win64_accepts_clone_thread():
+    not (is_win64_supported_op(149) != 0)
+
+law win64_accepts_c_trampoline():
+    not (is_win64_supported_op(192) != 0)
+
+law win64_rejects_core_call():
+    not (is_win64_supported_op(32) == 0)
+
+// Linux-process-specific ops with no kernel32 mapping in this target stay rejected
+law win64_accepts_argv_copy():
+    not (is_win64_supported_op(97) != 0)
+
+law win64_accepts_ffi_dlopen():
+    not (is_win64_supported_op(157) != 0 or is_win64_supported_op(178) != 0)
+
+law win64_accepts_ffi_dlopen_ext():
+    not (is_win64_supported_op(183) != 0)
+
+law win64_accepts_envp():
+    not (is_win64_supported_op(172) != 0)
+
+// VIR4 parity: SIMD, 128-bit division, atomics, AES, pause are lowered
+law win64_rejects_vir4_simd_ops():
+    not (is_win64_supported_op(179) == 0 or is_win64_supported_op(187) == 0)
+
+law win64_rejects_vir4_simd_ops2():
+    not (is_win64_supported_op(191) == 0 or is_win64_supported_op(107) == 0)
+
+law win64_rejects_vir4_div128_ops():
+    not (is_win64_supported_op(132) == 0 or is_win64_supported_op(133) == 0)
+
+law win64_rejects_vir4_atomic_ops():
+    not (is_win64_supported_op(144) == 0 or is_win64_supported_op(145) == 0)
+
+law win64_rejects_vir4_pause_op():
+    not (is_win64_supported_op(170) == 0)
+
+// ---------------------------------------------------------------------------
+// 2. Machine-code templates (identical semantics to vlv_x86_backend)
+// ---------------------------------------------------------------------------
+
+const DOS_STUB: [u8; 64] = [
+    0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21,
+    0x54, 0x68, 0x69, 0x73, 0x20, 0x70, 0x72, 0x6F, 0x67, 0x72, 0x61, 0x6D, 0x20,
+    0x63, 0x61, 0x6E, 0x6E, 0x6F, 0x74, 0x20, 0x62, 0x65, 0x20, 0x72, 0x75, 0x6E,
+    0x20, 0x69, 0x6E, 0x20, 0x44, 0x4F, 0x53, 0x20, 0x6D, 0x6F, 0x64, 0x65, 0x2E,
+    0x0D, 0x0D, 0x0A, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+]
+
+// push rbp; push rbx; push rsi; push rdi; push r12; push r13; push r14; push r15; mov rbp, rsp
+const PROLOGUE_TPL: [u8; 15] = [0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0xE5]
+// lea rsp, [rbp+0]; pop r15; pop r14; pop r13; pop r12; pop rdi; pop rsi; pop rbx; pop rbp; ret
+const EPILOGUE_TPL: [u8; 17] = [0x48, 0x8D, 0x65, 0x00, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0x5D, 0xC3]
+// MS x64 args -> VIR register file: rdi<-rcx, rsi<-rdx, rdx<-r8, rcx<-r9, r8..r11 <- [rbp+104..136)
+const ARGS_IN_TPL: [u8; 31] = [
+    0x48, 0x89, 0xCF, 0x48, 0x89, 0xD6, 0x4C, 0x89, 0xC2, 0x4C, 0x89, 0xC9,
+    0x4C, 0x8B, 0x45, 0x68, 0x4C, 0x8B, 0x4D, 0x70, 0x4C, 0x8B, 0x55, 0x78,
+    0x4C, 0x8B, 0x9D, 0x80, 0x00, 0x00, 0x00
+]
+// VIR register file -> MS x64 args: [rsp+32..64) <- r8..r11, r8<-rdx, r9<-rcx, rcx<-rdi, rdx<-rsi
+const ARGS_OUT_TPL: [u8; 32] = [
+    0x4C, 0x89, 0x44, 0x24, 0x20, 0x4C, 0x89, 0x4C, 0x24, 0x28,
+    0x4C, 0x89, 0x54, 0x24, 0x30, 0x4C, 0x89, 0x5C, 0x24, 0x38,
+    0x49, 0x89, 0xD0, 0x49, 0x89, 0xC9, 0x48, 0x89, 0xF9, 0x48, 0x89, 0xF2
+]
+// mainCRTStartup head: sub rsp, 72; zero rcx, rdx, r8, r9 and the 4 stack arg slots
+const ENTRY_TPL: [u8; 34] = [
+    0x48, 0x83, 0xEC, 0x48, 0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9,
+    0x48, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0x4C, 0x24, 0x28,
+    0x48, 0x89, 0x4C, 0x24, 0x30, 0x48, 0x89, 0x4C, 0x24, 0x38
+]
+const W64_JMP_TABLE_TPL: [u8; 21] = [
+    0x48, 0x8D, 0x15, 0x0E, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x54, 0x82, 0x04,
+    0x48, 0x63, 0x4A, 0xFC, 0x48, 0x01, 0xCA, 0xFF, 0xE2
+]
+const W64_MUL_HI_U64_TPL: [u8; 6] = [0x48, 0xF7, 0xE1, 0x48, 0x89, 0xD0]
+const W64_IMUL_HI_I64_TPL: [u8; 6] = [0x48, 0xF7, 0xE9, 0x48, 0x89, 0xD0]
+const W64_CLZ_U64_TPL: [u8; 5] = [0xF3, 0x48, 0x0F, 0xBD, 0xC7]
+const RDTSC_TPL: [u8; 9] = [0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0]
+const F64_BIN_TPL: [u8; 19] = [0x66, 0x48, 0x0F, 0x6E, 0xC7, 0x66, 0x48, 0x0F, 0x6E, 0xCE, 0xF2, 0x0F, 0x58, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]
+const W64_F64_SQRT_TPL: [u8; 14] = [0x66, 0x48, 0x0F, 0x6E, 0xC7, 0xF2, 0x0F, 0x51, 0xC0, 0x66, 0x48, 0x0F, 0x7E, 0xC0]
+const W64_F64_CMP_TPL: [u8; 37] = [0x66, 0x48, 0x0F, 0x6E, 0xC7, 0x66, 0x48, 0x0F, 0x6E, 0xCE, 0x31, 0xC0, 0x66, 0x0F, 0x2E, 0xC1, 0x7A, 0x13, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x72, 0x0C, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x74, 0x05, 0xB8, 0x03, 0x00, 0x00, 0x00]
+const W64_F64_FROM_I64_TPL: [u8; 10] = [0xF2, 0x48, 0x0F, 0x2A, 0xC7, 0x66, 0x48, 0x0F, 0x7E, 0xC0]
+const W64_F64_TO_I64_TPL: [u8; 10] = [0x66, 0x48, 0x0F, 0x6E, 0xC7, 0xF2, 0x48, 0x0F, 0x2C, 0xC0]
+const F32_BIN_TPL: [u8; 16] = [0x66, 0x0F, 0x6E, 0xC7, 0x66, 0x0F, 0x6E, 0xCE, 0xF3, 0x0F, 0x58, 0xC1, 0x66, 0x0F, 0x7E, 0xC0]
+const W64_F32_SQRT_TPL: [u8; 12] = [0x66, 0x0F, 0x6E, 0xC7, 0xF3, 0x0F, 0x51, 0xC0, 0x66, 0x0F, 0x7E, 0xC0]
+const W64_F32_CMP_TPL: [u8; 34] = [0x66, 0x0F, 0x6E, 0xC7, 0x66, 0x0F, 0x6E, 0xCE, 0x31, 0xC0, 0x0F, 0x2E, 0xC1, 0x7A, 0x13, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x72, 0x0C, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x74, 0x05, 0xB8, 0x03, 0x00, 0x00, 0x00]
+const W64_F32_FROM_I64_TPL: [u8; 9] = [0xF3, 0x48, 0x0F, 0x2A, 0xC7, 0x66, 0x0F, 0x7E, 0xC0]
+const W64_F32_TO_I64_TPL: [u8; 9] = [0x66, 0x0F, 0x6E, 0xC7, 0xF3, 0x48, 0x0F, 0x2C, 0xC0]
+const W64_F64_TO_F32_TPL: [u8; 13] = [0x66, 0x48, 0x0F, 0x6E, 0xC7, 0xF2, 0x0F, 0x5A, 0xC0, 0x66, 0x0F, 0x7E, 0xC0]
+const W64_F32_TO_F64_TPL: [u8; 13] = [0x66, 0x0F, 0x6E, 0xC7, 0xF3, 0x0F, 0x5A, 0xC0, 0x66, 0x48, 0x0F, 0x7E, 0xC0]
+const W64_PTR_READ_U8_TPL:   [u8; 3] = [0x0F, 0xB6, 0x07]
+const W64_PTR_READ_U16_TPL:  [u8; 3] = [0x0F, 0xB7, 0x07]
+const W64_PTR_READ_U32_TPL:  [u8; 2] = [0x8B, 0x07]
+const W64_PTR_READ_U64_TPL:  [u8; 3] = [0x48, 0x8B, 0x07]
+const W64_PTR_WRITE_U8_TPL:  [u8; 5] = [0x40, 0x88, 0x37, 0x31, 0xC0]
+const W64_PTR_WRITE_U16_TPL: [u8; 5] = [0x66, 0x89, 0x37, 0x31, 0xC0]
+const W64_PTR_WRITE_U32_TPL: [u8; 4] = [0x89, 0x37, 0x31, 0xC0]
+const W64_PTR_WRITE_U64_TPL: [u8; 5] = [0x48, 0x89, 0x37, 0x31, 0xC0]
+// rdx:rax / rcx (quotient | remainder), 0 if rcx == 0 or the quotient overflows
+const W64_UDIV128_U64_TPL: [u8; 17] = [0x48, 0x85, 0xC9, 0x74, 0x0A, 0x48, 0x39, 0xCA, 0x73, 0x05, 0x48, 0xF7, 0xF1, 0xEB, 0x02, 0x31, 0xC0]
+const W64_UREM128_U64_TPL: [u8; 20] = [0x48, 0x85, 0xC9, 0x74, 0x0D, 0x48, 0x39, 0xCA, 0x73, 0x08, 0x48, 0xF7, 0xF1, 0x48, 0x89, 0xD0, 0xEB, 0x02, 0x31, 0xC0]
+// bounds-checked lock xadd / lock cmpxchg on {ptr,len} meta at rdi, byte offset rsi
+const ATOMIC_XADD_TPL: [u8; 34] = [0x31, 0xC0, 0x4C, 0x8B, 0x57, 0x08, 0x49, 0x83, 0xEA, 0x08, 0x72, 0x16, 0x4C, 0x39, 0xD6, 0x77, 0x11, 0x4C, 0x8B, 0x1F, 0x4D, 0x85, 0xDB, 0x74, 0x09, 0xF0, 0x49, 0x0F, 0xC1, 0x14, 0x33, 0x48, 0x89, 0xD0]
+const ATOMIC_CMPXCHG_TPL: [u8; 34] = [0x31, 0xC0, 0x4C, 0x8B, 0x57, 0x08, 0x49, 0x83, 0xEA, 0x08, 0x72, 0x16, 0x4C, 0x39, 0xD6, 0x77, 0x11, 0x4C, 0x8B, 0x1F, 0x4D, 0x85, 0xDB, 0x74, 0x09, 0x48, 0x89, 0xD0, 0xF0, 0x49, 0x0F, 0xB1, 0x0C, 0x33]
+const W64_CPU_PAUSE_TPL: [u8; 4] = [0xF3, 0x90, 0x31, 0xC0]
+// AES-128 encrypt block [rsi] with round keys [rdi] (xmm0/xmm1 only: volatile in MS x64)
+const AES128_ENC_TPL: [u8; 127] = [
+    0xF3, 0x0F, 0x6F, 0x06, 0xF3, 0x0F, 0x6F, 0x0F, 0x66, 0x0F, 0xEF, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x4F, 0x10, 0x66, 0x0F, 0x38, 0xDC, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x4F, 0x20, 0x66, 0x0F, 0x38, 0xDC, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x4F, 0x30, 0x66, 0x0F, 0x38, 0xDC, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x4F, 0x40, 0x66, 0x0F, 0x38, 0xDC, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x4F, 0x50, 0x66, 0x0F, 0x38, 0xDC, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x4F, 0x60, 0x66, 0x0F, 0x38, 0xDC, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x4F, 0x70, 0x66, 0x0F, 0x38, 0xDC, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x8F, 0x80, 0x00, 0x00, 0x00, 0x66, 0x0F, 0x38, 0xDC, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x8F, 0x90, 0x00, 0x00, 0x00, 0x66, 0x0F, 0x38, 0xDC, 0xC1,
+    0xF3, 0x0F, 0x6F, 0x8F, 0xA0, 0x00, 0x00, 0x00, 0x66, 0x0F, 0x38, 0xDD, 0xC1,
+    0xF3, 0x0F, 0x7F, 0x06, 0x31, 0xC0
+]
+// rax = 1 iff CPU has AVX2 and the OS saves ymm state (cpuid.1 OSXSAVE|AVX, XCR0 & 6, cpuid.7 AVX2|BMI)
+const W64_CPU_HAS_AVX2_TPL: [u8; 62] = [
+    0x53, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xA2,
+    0x81, 0xE1, 0x00, 0x00, 0x00, 0x18, 0x81, 0xF9, 0x00, 0x00, 0x00, 0x18, 0x75, 0x25,
+    0x31, 0xC9, 0x0F, 0x01, 0xD0, 0x83, 0xE0, 0x06, 0x83, 0xF8, 0x06, 0x75, 0x18,
+    0xB8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2,
+    0x83, 0xE3, 0x28, 0x83, 0xFB, 0x28, 0x75, 0x07,
+    0xB8, 0x01, 0x00, 0x00, 0x00, 0xEB, 0x02, 0x31, 0xC0, 0x5B
+]
+
+const SEC_TEXT:  [u8; 8] = ".text\u0000\u0000\u0000"
+const SEC_RDATA: [u8; 8] = ".rdata\u0000\u0000"
+const SEC_PDATA: [u8; 8] = ".pdata\u0000\u0000"
+const SEC_BSS:   [u8; 8] = ".bss\u0000\u0000\u0000\u0000"
+const DLL_NAME:  [u8; 13] = "KERNEL32.dll\u0000"
+// IAT slot index == import number (fixup kind 4 target)
+const IMP_N0: [u8] = "ExitProcess"
+const IMP_N1: [u8] = "GetStdHandle"
+const IMP_N2: [u8] = "WriteFile"
+const IMP_N3: [u8] = "VirtualAlloc"
+const IMP_N4: [u8] = "ReadFile"
+const IMP_N5: [u8] = "VirtualFree"
+const IMP_N6: [u8] = "QueryPerformanceCounter"
+const IMP_N7: [u8] = "QueryPerformanceFrequency"
+const IMP_N8: [u8] = "GetSystemTimeAsFileTime"
+const IMP_N9: [u8] = "GetLastError"
+
+const W64_ERR_HDR:   [u8] = "ERROR [win64_backend:bad_vir4_header]\n"
+const W64_ERR_OVF:   [u8] = "ERROR [win64_backend:overflow]\n"
+const W64_ERR_UNSUP: [u8] = "REJECTED [win64:unsupported_op] opcode="
+const ERR_UFN:   [u8] = "REJECTED [win64:undefined_function] fid="
+const ERR_ULBL:  [u8] = "REJECTED [win64:undefined_label] id="
+const ERR_WR:    [u8] = "ERROR [win64_backend:write_failed]\n"
+
+// ---------------------------------------------------------------------------
+// 3. Zero-heap `.bss` buffers
+// ---------------------------------------------------------------------------
+
+state w64_ir_in:    [u8; 5242880]
+state w64_code:     [u8; 4194304]
+state pe:       [u8; 6291456]
+
+// fixups: kind 0 = function (rel32), 1 = label (rel32), 2 = rodata off (rel32),
+//         3 = bss off (rel32), 4 = IAT slot index (rel32)
+state w64_fx_pos:   [u32; 1048576]
+state w64_fx_tgt:   [u32; 1048576]
+state w64_fx_kind:  [u8; 1048576]
+
+state fn_pos:   [u32; 32768]
+state fn_has:   [u8; 32768]
+
+// Per-function dense slot map, rebuilt at every FUNC_DEF (0xFFFF = unused)
+state w64_slot_map: [u16; 256]
+
+state w64_lbl_ptr:  [u64; 2] // [0]=lbl_pos(u32[]), [1]=lbl_has(u8[])
+state w64_lbl_cap:  [u32; 1]
+state shim_lbl_pos: [u32; 64]
+state shim_lbl_has: [u8; 64]
+
+fn w64_lbl_ensure(need: u32) cap(io) -> u32 =
+    let cur: u32 = w64_lbl_cap[0]
+    if need <= cur { return 1 }
+    let ncap: u32 = if cur >= 65536 { cur } else { 65536 }
+    loop {
+        if ncap >= need { break }
+        if ncap >= 0x80000000 { return 0 }
+        ncap = ncap << 1
+    }
+    let np_pos: i64 = sys_mmap_anon_rw(u64(ncap) << 2)
+    let np_has: i64 = sys_mmap_anon_rw(u64(ncap))
+    if np_pos < 0 or np_has < 0 { return 0 }
+    if cur > 0 {
+        let op: u64 = w64_lbl_ptr[0]
+        let oh: u64 = w64_lbl_ptr[1]
+        let np: u64 = u64(np_pos)
+        let nh: u64 = u64(np_has)
+        let i: u32 = 0
+        loop {
+            if i >= cur { break }
+            let _wp: u64 = ptr_write_u32(np + (u64(i) << 2), ptr_read_u32(op + (u64(i) << 2)))
+            let _wh: u64 = ptr_write_u8(nh + u64(i), ptr_read_u8(oh + u64(i)))
+            i = i + 1
+        }
+    }
+    w64_lbl_ptr[0] = u64(np_pos)
+    w64_lbl_ptr[1] = u64(np_has)
+    w64_lbl_cap[0] = ncap
+    1
+
+// RUNTIME_FUNCTION list in text order: begin, end, prolog size, alloc,
+// kind (0 entry stub, 1 frame fn, 2 frame fn saving xmm6..15), xdata offset
+state rf_beg:   [u32; 32776]
+state rf_end:   [u32; 32776]
+state rf_pro:   [u32; 32776]
+state rf_alloc: [u32; 32776]
+state rf_kind:  [u8; 32776]
+state rf_xoff:  [u32; 32776]
+
+// [0]=n_funcs [1]=entry_fn [2]=rodata_len [3]=bss_pages [4]=n_insns [5]=flags
+// [6]=insns_off [7]=ro_src_off [8]=code_pos [9]=n_fix [10]=overflow [11]=pending_push
+// [12]=unused [13]=n_rf [14]=err_code [15]=err_arg [16]=shim_off [17]=xdata_bytes
+// [18]=cur SL (slot area bytes) [19]=program uses SIMD vector state
+// [20]=cur fn saves xmm6..15 [21]=cur fn incoming-arg displacement extra (0 | 168)
+state g:        [u32; 64]
+
+// layout: [0]=text_rva [1]=text_raw [2]=rdata_rva [3]=rdata_len [4]=pdata_rva
+// [5]=pdata_len [6]=bss_rva [7]=bss_size [8]=image_size [9]=text_foff [10]=rdata_foff
+// [11]=pdata_foff [12]=file_size [13]=iat_off [14]=idt_off [15]=ilt_off [16]=hn_off
+// [17]=dll_off [18]=xdata_off [19]=ro_off [20]=rdata_raw [21]=pdata_raw
+state ly:       [u32; 32]
+state hn_rel:   [u32; 16]
+
+// ---------------------------------------------------------------------------
+// 4. Byte emitters
+// ---------------------------------------------------------------------------
+
+fn eb(b: u32) cap(io) -> u32 =
+    let p: u32 = g[8]
+    if p < 4194304 { w64_code[p] = u8(b & 255); g[8] = p + 1 } else { g[10] = 1 }
+    0
+
+fn e32(v: u32) cap(io) -> u32 =
+    _ = eb(v & 255)
+    _ = eb((v >> 8) & 255)
+    _ = eb((v >> 16) & 255)
+    _ = eb((v >> 24) & 255)
+    0
+
+fn etpl(kind: u32, n: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        let b: u8 =
+            if kind == 0 { PROLOGUE_TPL[i] }
+            else if kind == 1 { EPILOGUE_TPL[i] }
+            else if kind == 2 { ARGS_IN_TPL[i] }
+            else if kind == 3 { ARGS_OUT_TPL[i] }
+            else if kind == 4 { ENTRY_TPL[i] }
+            else if kind == 5 { W64_JMP_TABLE_TPL[i] }
+            else if kind == 6 { W64_MUL_HI_U64_TPL[i] }
+            else if kind == 7 { W64_IMUL_HI_I64_TPL[i] }
+            else if kind == 8 { W64_CLZ_U64_TPL[i] }
+            else if kind == 9 { RDTSC_TPL[i] }
+            else if kind == 10 { F64_BIN_TPL[i] }
+            else if kind == 11 { W64_F64_SQRT_TPL[i] }
+            else if kind == 12 { W64_F64_CMP_TPL[i] }
+            else if kind == 13 { W64_F64_FROM_I64_TPL[i] }
+            else if kind == 14 { W64_F64_TO_I64_TPL[i] }
+            else if kind == 15 { F32_BIN_TPL[i] }
+            else if kind == 16 { W64_F32_SQRT_TPL[i] }
+            else if kind == 17 { W64_F32_CMP_TPL[i] }
+            else if kind == 18 { W64_F32_FROM_I64_TPL[i] }
+            else if kind == 19 { W64_F32_TO_I64_TPL[i] }
+            else if kind == 20 { W64_F64_TO_F32_TPL[i] }
+            else if kind == 21 { W64_F32_TO_F64_TPL[i] }
+            else if kind == 22 { W64_PTR_READ_U8_TPL[i] }
+            else if kind == 23 { W64_PTR_READ_U16_TPL[i] }
+            else if kind == 24 { W64_PTR_READ_U32_TPL[i] }
+            else if kind == 25 { W64_PTR_READ_U64_TPL[i] }
+            else if kind == 26 { W64_PTR_WRITE_U8_TPL[i] }
+            else if kind == 27 { W64_PTR_WRITE_U16_TPL[i] }
+            else if kind == 28 { W64_PTR_WRITE_U32_TPL[i] }
+            else if kind == 29 { W64_PTR_WRITE_U64_TPL[i] }
+            else if kind == 30 { W64_UDIV128_U64_TPL[i] }
+            else if kind == 31 { W64_UREM128_U64_TPL[i] }
+            else if kind == 32 { ATOMIC_XADD_TPL[i] }
+            else if kind == 33 { ATOMIC_CMPXCHG_TPL[i] }
+            else if kind == 34 { W64_CPU_PAUSE_TPL[i] }
+            else if kind == 35 { AES128_ENC_TPL[i] }
+            else { W64_CPU_HAS_AVX2_TPL[i] }
+        _ = eb(u32(b))
+        i = i + 1
+    }
+    0
+
+// Record a rel32 fixup at the current position and emit 4 placeholder bytes
+fn efix(kind: u32, tgt: u32) cap(io) -> u32 =
+    let n: u32 = g[9]
+    if n < 1048576 {
+        w64_fx_pos[n] = g[8]; w64_fx_tgt[n] = tgt; w64_fx_kind[n] = u8(kind); g[9] = n + 1
+    } else { g[10] = 1 }
+    e32(0)
+
+fn rex_w(r: u32, b: u32) cap(io) -> u32 = 0x48 | (((r >> 3) & 1) << 2) | ((b >> 3) & 1)
+
+// mov dst, src (64-bit)
+fn e_mov_rr(dst: u32, src: u32) cap(io) -> u32 =
+    _ = eb(rex_w(src, dst)); _ = eb(0x89); eb(0xC0 | ((src & 7) << 3) | (dst & 7))
+
+// op r64, [rbp + disp32] (op = 0x8B load, 0x89 store, 0x8D lea)
+fn e_rbp_mem(op: u32, r: u32, disp: u32) cap(io) -> u32 =
+    _ = eb(rex_w(r, 0)); _ = eb(op); _ = eb(0x85 | ((r & 7) << 3)); e32(disp)
+
+// rbp displacement (two's complement u32) of VIR stack slot k in the current frame:
+// dense index j = slot_map[k] -> [rbp - 8(j+1)]
+fn slot_disp(k: u32) cap(io) -> u32 =
+    let j: u32 = u32(w64_slot_map[k & 255])
+    let pos: u32 = if j < 256 { (j + 1) << 3 } else { 8 }
+    let neg: u32.wrap = 0 - pos
+    neg
+
+// [r12 + idx*scale + disp32] memory operand helper used by MEM_* ops:
+// emits prefix bytes `pfx` (0 = none), REX(0x41|...), opcode bytes, ModRM/SIB, disp32
+fn e_r12_idx(pfx: u32, w: u32, op0: u32, op1: u32, reg: u32, idx: u32, scale_bits: u32, disp: u32) cap(io) -> u32 =
+    if pfx != 0 { _ = eb(pfx) }
+    _ = eb(0x41 | (w << 3) | (((reg >> 3) & 1) << 2) | (((idx >> 3) & 1) << 1))
+    _ = eb(op0)
+    if op1 != 0 { _ = eb(op1) }
+    _ = eb(0x84 | ((reg & 7) << 3))
+    _ = eb((scale_bits << 6) | ((idx & 7) << 3) | 4)
+    e32(disp)
+
+fn e_r12_abs(w: u32, op0: u32, reg: u32, disp: u32) cap(io) -> u32 =
+    _ = eb(0x41 | (w << 3) | (((reg >> 3) & 1) << 2))
+    _ = eb(op0)
+    _ = eb(0x84 | ((reg & 7) << 3))
+    _ = eb(0x24)
+    e32(disp)
+
+fn align_code16() cap(io) -> u32 =
+    loop {
+        if (g[8] & 15) == 0 or g[10] != 0 { break }
+        _ = eb(0xCC)
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 5. VIR4 header parser
+// ---------------------------------------------------------------------------
+
+fn w64_rd32(off: u32) cap(io) -> u32 =
+    u32(w64_ir_in[off]) | (u32(w64_ir_in[off + 1]) << 8) | (u32(w64_ir_in[off + 2]) << 16) | (u32(w64_ir_in[off + 3]) << 24)
+
+fn w64_rd16(off: u32) cap(io) -> u32 = u32(w64_ir_in[off]) | (u32(w64_ir_in[off + 1]) << 8)
+
+fn w64_parse_hdr(ir_len: u32) cap(io) -> u32 =
+    if ir_len < 24 or w64_ir_in[0] != 0x56 or w64_ir_in[1] != 0x49 or w64_ir_in[2] != 0x52 or w64_ir_in[3] != 0x34 { return 0 }
+    let nf: u32 = w64_rd16(4)
+    let ef: u32 = w64_rd16(6)
+    let ro: u32 = w64_rd32(8)
+    let bp: u32 = w64_rd32(12)
+    let ni: u32 = w64_rd32(16)
+    let fl: u32 = w64_rd32(20)
+    let hl: u32 = 24
+    if nf == 0 or nf > 32768 or ro > 2097152 or bp > 131072 or ni > 524288 { return 0 }
+    let ioff: u32 = hl + ro
+    if ioff > ir_len or u64(ioff) + (u64(ni) << 3) > u64(ir_len) { return 0 }
+    g[0] = nf
+    g[1] = if ef < nf { ef } else { 0 }
+    g[2] = ro
+    g[3] = if bp < 1 { 1 } else { bp }
+    g[4] = ni
+    g[5] = fl
+    g[6] = ioff
+    g[7] = hl
+    1
+
+// ---------------------------------------------------------------------------
+// 6. Pre-pass: validate opcodes, compute per-function frame sizes
+// ---------------------------------------------------------------------------
+
+fn prepass() cap(io) -> u32 =
+    let ni: u32 = g[4]
+    let ioff: u32 = g[6]
+    let cur: u32 = 32768
+    let i: u32 = 0
+    loop {
+        if i >= ni { break }
+        let p: u32 = ioff + (i << 3)
+        let opc: u8 = w64_ir_in[p]
+        if is_win64_supported_op(opc) == 0 {
+            g[14] = 3; g[15] = u32(opc); return 0
+        }
+        if opc == 30 {
+            let fid: u32 = (u32(w64_ir_in[p + 1]) | ((u32(w64_ir_in[p + 2]) & 127) << 8)) & 32767
+            if fid >= g[0] or fn_has[fid] != 0 { g[14] = 4; g[15] = fid; return 0 }
+            fn_has[fid] = 1
+            cur = fid
+        } else if opc == 32 {
+            let cfid: u32 = u32(w64_ir_in[p + 1]) | ((u32(w64_ir_in[p + 2]) & 127) << 8)
+            if cfid >= 32768 or cfid >= g[0] or w64_rd32(p + 4) != 0 { g[14] = 4; g[15] = if cfid >= g[0] { cfid } else { w64_rd32(p + 4) }; return 0 }
+        } else if opc == 205 {
+            let pdst: u32 = u32(w64_ir_in[p + 1])
+            let pmode: u32 = u32(w64_ir_in[p + 2])
+            let pidx: u32 = u32(w64_ir_in[p + 3])
+            if pmode > 1 or w64_rd32(p + 4) != 0 or (pmode == 1 and pdst >= 16) or (pidx >= 8 and 16 + (pidx - 8) * 8 > 127) {
+                g[14] = 3; g[15] = 205; return 0
+            }
+        } else if opc == 206 {
+            let amode: u32 = u32(w64_ir_in[p + 1])
+            let asrc: u32 = u32(w64_ir_in[p + 2])
+            let aidx: u32 = u32(w64_ir_in[p + 3])
+            let aimm: u32 = w64_rd32(p + 4)
+            if amode > 1 or aidx >= 8 or (amode == 0 and (asrc != 0 or aimm > 255)) or (amode == 1 and (asrc >= 16 or aimm != 0)) {
+                g[14] = 3; g[15] = 206; return 0
+            }
+        } else if opc == 185 and u32(w64_ir_in[p + 3]) > 127 {
+            g[14] = 3; g[15] = 185; return 0
+        } else if opc == 179 or opc == 187 {
+            g[19] = 1
+        }
+        i = i + 1
+    }
+    1
+
+// Frame contract of the frontend (same as vlv_x86_backend's `locals_base`):
+//   SL = slot area   [rbp - SL, rbp)            dense slot j -> rbp - 8(j+1)
+//   SB = buffer area [rbp - SL - SB, rbp - SL)  LEA_STK d -> rbp - (SL + d); FUNC_DEF.imm32 = buffer bytes
+// Scans one function body (from its FUNC_DEF at byte offset p0 up to the next
+// FUNC_DEF), rebuilds slot_map, and returns SB; sets g[18] = SL and
+// g[20] = 1 if the body names a vector register >= 6 (xmm6..15 are callee-saved).
+fn scan_fn(p0: u32) cap(io) -> u32 =
+    let k: u32 = 0
+    loop {
+        if k >= 256 { break }
+        w64_slot_map[k] = 0xFFFF
+        k = k + 1
+    }
+    let end: u32 = g[6] + (g[4] << 3)
+    let q: u32 = p0 + 8
+    let n: u32 = 0
+    let hstk: u32 = 0
+    let mstk: u32 = 0
+    let xmm: u32 = 0
+    loop {
+        if q >= end { break }
+        let o: u8 = w64_ir_in[q]
+        if o == 30 { break }
+        if o == 33 or o == 34 or (o >= 187 and o <= 190) {
+            let s: u32 = u32(w64_ir_in[q + 3])
+            if w64_slot_map[s] == 0xFFFF { w64_slot_map[s] = u16(n); n = n + 1 }
+            if o == 190 {
+                let s2: u32 = u32(w64_ir_in[q + 4])
+                if w64_slot_map[s2] == 0xFFFF { w64_slot_map[s2] = u16(n); n = n + 1 }
+            }
+        } else if o == 205 and w64_ir_in[q + 2] == 0 {
+            let s: u32 = u32(w64_ir_in[q + 1])
+            if w64_slot_map[s] == 0xFFFF { w64_slot_map[s] = u16(n); n = n + 1 }
+        } else if o == 206 and w64_ir_in[q + 1] == 0 {
+            let s: u32 = w64_rd32(q + 4) & 255
+            if w64_slot_map[s] == 0xFFFF { w64_slot_map[s] = u16(n); n = n + 1 }
+        }
+        if o == 193 {
+            hstk = 1
+            let d: u32 = w64_rd32(q + 4)
+            if d > mstk { mstk = d }
+        }
+        if o == 179 {
+            // operands: dst vreg, src vreg, 3rd vreg / shift amount (counted conservatively)
+            if (w64_ir_in[q + 1] & 15) >= 6 or (w64_ir_in[q + 2] & 15) >= 6 or (w64_ir_in[q + 3] & 15) >= 6 { xmm = 1 }
+        } else if o == 187 {
+            if (w64_ir_in[q + 1] & 15) >= 6 { xmm = 1 }
+        }
+        q = q + 8
+    }
+    let fb: u32 = w64_rd32(p0 + 4)
+    let sb_raw: u32 = if hstk != 0 { (if fb > mstk { fb } else { mstk }) } else { 0 }
+    if sb_raw > 1048576 { g[10] = 1; return 0 }
+    g[18] = align_up16(n << 3)
+    g[20] = xmm
+    align_up16(sb_raw)
+
+// ---------------------------------------------------------------------------
+// 7. Function frames, entry stub and Linux-syscall -> kernel32 shim
+// ---------------------------------------------------------------------------
+
+// movdqa [rsp+16i], xmm(6+i) (save=1) / movdqa xmm(6+i), [rbp+16i] (save=0), disp32;
+// save length is 9 bytes for xmm6/7 and 10 for xmm8..15 (REX.R), see xmm_save_end.
+fn e_xmm_mov(save: u32, i: u32) cap(io) -> u32 =
+    let r: u32 = 6 + i
+    _ = eb(0x66)
+    if r >= 8 { _ = eb(0x44) }
+    _ = eb(0x0F)
+    if save != 0 {
+        _ = eb(0x7F); _ = eb(0x84 | ((r & 7) << 3)); _ = eb(0x24)
+    } else {
+        _ = eb(0x6F); _ = eb(0x85 | ((r & 7) << 3))
+    }
+    e32(i << 4)
+
+// Prolog byte offset just after the save of xmm(6+i): pushes(12) + sub rsp,168 (7) + saves
+fn xmm_save_end(i: u32) cap(io) -> u32 =
+    if i < 2 { 19 + 9 * (i + 1) } else { 37 + 10 * (i - 1) }
+
+// Emit MS x64 prologue with `sub rsp, alloc` (+ inline stack probe for >= 4 KB).
+// xmm != 0: pushes; sub rsp,168; movdqa [rsp+16i],xmm(6+i) x10; mov rbp,rsp; ...
+// Returns prolog size in bytes.
+fn emit_prologue(alloc: u32, xmm: u32) cap(io) -> u32 =
+    let start: u32 = g[8]
+    if xmm != 0 {
+        _ = etpl(0, 12)
+        _ = eb(0x48); _ = eb(0x81); _ = eb(0xEC); _ = e32(168)
+        let i: u32 = 0
+        loop {
+            if i >= 10 { break }
+            _ = e_xmm_mov(1, i)
+            i = i + 1
+        }
+        _ = eb(0x48); _ = eb(0x89); _ = eb(0xE5)
+    } else {
+        _ = etpl(0, 15)
+    }
+    if alloc >= 4096 {
+        // mov r11, rsp; mov eax, pages; L: sub r11, 4096; test [r11], eax; dec eax; jnz L
+        _ = eb(0x49); _ = eb(0x89); _ = eb(0xE3)
+        _ = eb(0xB8); _ = e32((alloc >> 12) + 1)
+        _ = eb(0x49); _ = eb(0x81); _ = eb(0xEB); _ = e32(4096)
+        _ = eb(0x41); _ = eb(0x85); _ = eb(0x03)
+        _ = eb(0xFF); _ = eb(0xC8)
+        _ = eb(0x75); _ = eb(0xF2)
+    }
+    _ = eb(0x48); _ = eb(0x81); _ = eb(0xEC); _ = e32(alloc)
+    g[8] - start
+
+// [movdqa xmm6..15 <- [rbp+16i]]; lea rsp,[rbp+X]; pop r15..rbx; pop rbp; ret
+fn emit_epilogue(xmm: u32) cap(io) -> u32 =
+    if xmm == 0 { return etpl(1, 17) }
+    let i: u32 = 0
+    loop {
+        if i >= 10 { break }
+        _ = e_xmm_mov(0, i)
+        i = i + 1
+    }
+    _ = eb3(0x48, 0x8D, 0xA5); _ = e32(168)
+    let k: u32 = 4
+    loop {
+        if k >= 17 { break }
+        _ = eb(u32(EPILOGUE_TPL[k]))
+        k = k + 1
+    }
+    0
+
+fn rf_open(kind: u32, pro: u32, alloc: u32, beg: u32) cap(io) -> u32 =
+    let n: u32 = g[13]
+    if n >= 32776 { g[10] = 1; return 0 }
+    if n > 0 { rf_end[n - 1] = beg }
+    rf_beg[n] = beg; rf_end[n] = beg; rf_pro[n] = pro; rf_alloc[n] = alloc; rf_kind[n] = u8(kind)
+    g[13] = n + 1
+    0
+
+fn w64_emit_entry_stub() cap(io) -> u32 =
+    _ = rf_open(0, 4, 72, g[8])
+    _ = etpl(4, 34)
+    _ = eb(0xE8); _ = efix(0, g[1])          // call main
+    _ = eb(0x89); _ = eb(0xC1)               // mov ecx, eax
+    _ = eb(0xFF); _ = eb(0x15); _ = efix(4, 0) // call [ExitProcess]
+    _ = eb(0xCC)
+    0
+
+// shim-local labels live in dedicated shim_lbl_pos[0..64] (fixup kind 5)
+fn shim_lbl(k: u32) cap(io) -> u32 =
+    if k < 64 { shim_lbl_pos[k] = g[8]; shim_lbl_has[k] = 1 }
+    0
+
+fn shim_j(jop: u32, k: u32) cap(io) -> u32 =
+    if jop == 0xE9 { _ = eb(0xE9) } else { _ = eb(0x0F); _ = eb(jop) }
+    efix(5, k)
+
+fn eb2(a: u32, b: u32) cap(io) -> u32 = _ = eb(a); eb(b)
+fn eb3(a: u32, b: u32, c: u32) cap(io) -> u32 = _ = eb(a); _ = eb(b); eb(c)
+fn eb4(a: u32, b: u32, c: u32, d: u32) cap(io) -> u32 = _ = eb(a); _ = eb(b); _ = eb(c); eb(d)
+fn eb5(a: u32, b: u32, c: u32, d: u32, e: u32) cap(io) -> u32 = _ = eb4(a, b, c, d); eb(e)
+
+// call [rip + IAT slot k]
+fn e_iat(k: u32) cap(io) -> u32 = _ = eb2(0xFF, 0x15); efix(4, k)
+
+// mov rax, simm32; jmp shim exit
+fn e_ret_err(v: u32) cap(io) -> u32 = _ = eb3(0x48, 0xC7, 0xC0); _ = e32(v); shim_j(0xE9, 4)
+
+// vmovdqu [rbp-576+32i], ymm_i (save=1) / vmovdqu ymm_i, [rbp-576+32i] (save=0), i = 0..15
+fn e_ymm_area(save: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= 16 { break }
+        _ = eb3(0xC5, if i >= 8 { 0x7E } else { 0xFE }, if save != 0 { 0x7F } else { 0x6F })
+        _ = eb(0x85 | ((i & 7) << 3))
+        let d: u32.wrap = (i << 5) - 576
+        _ = e32(d)
+        i = i + 1
+    }
+    0
+
+// Shim frame (rbp-relative): -8 rdx, -16 r8, -24 r9, -32 r10 (restored on exit),
+// -40 syscall nr, -48 ymm-saved flag, -56 read/write selector, [-576,-64) ymm0..15;
+// [rsp+32] 5th kernel32 arg, [rsp+40]/[rsp+48] out-params.
+fn emit_shim_head() cap(io) -> u32 =
+    _ = eb4(0x48, 0x89, 0x55, 0xF8)
+    _ = eb4(0x4C, 0x89, 0x45, 0xF0)
+    _ = eb4(0x4C, 0x89, 0x4D, 0xE8)
+    _ = eb4(0x4C, 0x89, 0x55, 0xE0)
+    if g[19] != 0 {
+        // Linux syscalls preserve every vector register, kernel32 does not
+        // (xmm0..5 and all ymm upper halves are volatile): save ymm0..15 iff AVX is usable.
+        _ = eb4(0x48, 0x89, 0x45, 0xD8)                                   // mov [rbp-40], rax
+        _ = eb4(0x48, 0xC7, 0x45, 0xD0); _ = e32(0)                       // mov qword [rbp-48], 0
+        _ = eb(0xB8); _ = e32(1); _ = eb2(0x0F, 0xA2)                      // cpuid.1
+        _ = eb2(0x81, 0xE1); _ = e32(0x18000000)                          // and ecx, OSXSAVE|AVX
+        _ = eb2(0x81, 0xF9); _ = e32(0x18000000)
+        _ = shim_j(0x85, 19)
+        _ = eb2(0x31, 0xC9); _ = eb3(0x0F, 0x01, 0xD0)                    // xgetbv(0)
+        _ = eb3(0x83, 0xE0, 0x06); _ = eb3(0x83, 0xF8, 0x06)
+        _ = shim_j(0x85, 19)
+        _ = eb4(0x48, 0xC7, 0x45, 0xD0); _ = e32(1)                       // mov qword [rbp-48], 1
+        _ = e_ymm_area(1)
+        _ = shim_lbl(19)
+        _ = eb4(0x48, 0x8B, 0x45, 0xD8)                                   // mov rax, [rbp-40]
+    }
+    _ = eb2(0x85, 0xC0);                 _ = shim_j(0x84, 8)               // read
+    _ = eb3(0x83, 0xF8, 1);              _ = shim_j(0x84, 0)               // write
+    _ = eb3(0x83, 0xF8, 60);             _ = shim_j(0x84, 1)               // exit
+    _ = eb(0x3D); _ = e32(231);          _ = shim_j(0x84, 1)               // exit_group
+    _ = eb3(0x83, 0xF8, 9);              _ = shim_j(0x84, 2)               // mmap
+    _ = eb3(0x83, 0xF8, 11);             _ = shim_j(0x84, 12)              // munmap
+    _ = eb(0x3D); _ = e32(228);          _ = shim_j(0x84, 13)              // clock_gettime
+    _ = shim_lbl(3)
+    e_ret_err(0xFFFFFFDA)                                                  // -ENOSYS
+
+// read(fd=rdi, buf=rsi, len=rdx) / write(fd=rdi, buf=rsi, len=rdx) on the std handles
+fn emit_shim_io() cap(io) -> u32 =
+    _ = shim_lbl(8)
+    _ = eb4(0x48, 0xC7, 0x45, 0xC8); _ = e32(0); _ = shim_j(0xE9, 6)       // selector 0 = read
+    _ = shim_lbl(0)
+    _ = eb4(0x48, 0xC7, 0x45, 0xC8); _ = e32(1)                           // selector 1 = write
+    _ = shim_lbl(6)
+    _ = eb4(0x48, 0x83, 0xFF, 2); _ = shim_j(0x87, 5)                     // fd > 2 (unsigned) -> EBADF
+    _ = eb(0xB9); _ = e32(0xFFFFFFF6); _ = eb2(0x29, 0xF9)                // ecx = -10 - fd
+    _ = e_iat(1)                                                          // GetStdHandle
+    _ = eb3(0x48, 0x89, 0xC1)                                             // rcx = handle
+    _ = eb3(0x48, 0x89, 0xF2)                                             // rdx = buf
+    _ = eb4(0x4C, 0x8B, 0x45, 0xF8)                                       // r8 = len
+    _ = eb2(0x41, 0xBB); _ = e32(0xFFFFFFFF)                              // DWORD cap
+    _ = eb3(0x4D, 0x39, 0xD8); _ = eb4(0x4D, 0x0F, 0x47, 0xC3)
+    _ = eb5(0x4C, 0x8D, 0x4C, 0x24, 0x28)                                 // r9 = &n
+    _ = eb5(0x48, 0xC7, 0x44, 0x24, 0x28); _ = e32(0)
+    _ = eb5(0x48, 0xC7, 0x44, 0x24, 0x20); _ = e32(0)                     // lpOverlapped = NULL
+    _ = eb5(0x48, 0x83, 0x7D, 0xC8, 0); _ = shim_j(0x84, 9)
+    _ = e_iat(2); _ = shim_j(0xE9, 10)                                    // WriteFile
+    _ = shim_lbl(9)
+    _ = e_iat(4)                                                          // ReadFile
+    _ = shim_lbl(10)
+    _ = eb2(0x85, 0xC0); _ = shim_j(0x84, 11)
+    _ = eb4(0x8B, 0x44, 0x24, 0x28); _ = shim_j(0xE9, 4)                  // eax = bytes moved
+    _ = shim_lbl(11)
+    _ = eb5(0x48, 0x83, 0x7D, 0xC8, 0); _ = shim_j(0x85, 7)               // write failed -> EIO
+    _ = e_iat(9)                                                          // GetLastError
+    _ = eb3(0x83, 0xF8, 109); _ = shim_j(0x85, 7)                         // ERROR_BROKEN_PIPE = EOF
+    _ = eb2(0x31, 0xC0); _ = shim_j(0xE9, 4)
+    _ = shim_lbl(7)
+    _ = e_ret_err(0xFFFFFFFB)                                             // -EIO
+    _ = shim_lbl(5)
+    _ = e_ret_err(0xFFFFFFF7)                                             // -EBADF
+    // exit(edi): ExitProcess(UINT)
+    _ = shim_lbl(1)
+    _ = eb2(0x89, 0xF9); _ = e_iat(0)
+    eb(0xCC)
+
+// mmap(addr=rdi, len=rsi, prot=rdx, flags=r10, fd=r8, off=r9) / munmap(rdi, rsi)
+fn emit_shim_mem() cap(io) -> u32 =
+    _ = shim_lbl(2)
+    _ = eb3(0x41, 0xF7, 0xC2); _ = e32(0x20); _ = shim_j(0x84, 3)        // !MAP_ANONYMOUS -> ENOSYS
+    _ = eb3(0x41, 0xF7, 0xC2); _ = e32(0x10); _ = shim_j(0x85, 16)       // MAP_FIXED -> EINVAL
+    _ = eb3(0x48, 0x85, 0xF6); _ = shim_j(0x84, 16)                       // len 0 -> EINVAL
+    _ = eb2(0xF7, 0xC2); _ = e32(4); _ = shim_j(0x85, 17)                 // PROT_EXEC -> EACCES (W^X)
+    _ = eb2(0x41, 0xB9); _ = e32(4)                                       // PAGE_READWRITE
+    _ = eb2(0xF7, 0xC2); _ = e32(2); _ = shim_j(0x85, 18)
+    _ = eb2(0x41, 0xB9); _ = e32(2)                                       // PAGE_READONLY
+    _ = eb2(0xF7, 0xC2); _ = e32(1); _ = shim_j(0x85, 18)
+    _ = eb2(0x41, 0xB9); _ = e32(1)                                       // PAGE_NOACCESS
+    _ = shim_lbl(18)
+    _ = eb2(0x31, 0xC9); _ = eb3(0x48, 0x89, 0xF2)
+    _ = eb2(0x41, 0xB8); _ = e32(0x3000)                                  // MEM_COMMIT|MEM_RESERVE
+    _ = e_iat(3)                                                          // VirtualAlloc
+    _ = eb3(0x48, 0x85, 0xC0); _ = shim_j(0x85, 4)
+    _ = e_ret_err(0xFFFFFFF4)                                             // -ENOMEM
+    _ = shim_lbl(12)
+    _ = eb3(0x48, 0x89, 0xF9); _ = eb2(0x31, 0xD2)
+    _ = eb2(0x41, 0xB8); _ = e32(0x8000)                                  // MEM_RELEASE, dwSize = 0
+    _ = e_iat(5)                                                          // VirtualFree
+    _ = eb2(0x85, 0xC0); _ = shim_j(0x84, 16)
+    _ = eb2(0x31, 0xC0); _ = shim_j(0xE9, 4)
+    _ = shim_lbl(16)
+    _ = e_ret_err(0xFFFFFFEA)                                             // -EINVAL
+    _ = shim_lbl(17)
+    e_ret_err(0xFFFFFFF3)                                                 // -EACCES
+
+// clock_gettime(clk=rdi, ts=rsi): MONOTONIC(1)/MONOTONIC_RAW(4)/BOOTTIME(7) via QPC, REALTIME(0) via FILETIME
+fn emit_shim_clock() cap(io) -> u32 =
+    _ = shim_lbl(13)
+    _ = eb3(0x48, 0x85, 0xFF); _ = shim_j(0x84, 15)
+    _ = eb4(0x48, 0x83, 0xFF, 1); _ = shim_j(0x84, 14)
+    _ = eb4(0x48, 0x83, 0xFF, 4); _ = shim_j(0x84, 14)
+    _ = eb4(0x48, 0x83, 0xFF, 7); _ = shim_j(0x84, 14)
+    _ = shim_j(0xE9, 16)
+    _ = shim_lbl(14)
+    _ = eb5(0x48, 0x8D, 0x4C, 0x24, 0x28); _ = e_iat(6)                   // QueryPerformanceCounter(&t)
+    _ = eb5(0x48, 0x8D, 0x4C, 0x24, 0x30); _ = e_iat(7)                   // QueryPerformanceFrequency(&f)
+    _ = eb5(0x48, 0x8B, 0x44, 0x24, 0x28); _ = eb5(0x48, 0x8B, 0x4C, 0x24, 0x30)
+    _ = eb3(0x48, 0x85, 0xC9); _ = shim_j(0x84, 16)
+    _ = eb2(0x31, 0xD2); _ = eb3(0x48, 0xF7, 0xF1)                        // sec = t / f
+    _ = eb3(0x48, 0x89, 0x06)
+    _ = eb3(0x48, 0x89, 0xD0); _ = eb(0xBA); _ = e32(1000000000)
+    _ = eb3(0x48, 0xF7, 0xE2); _ = eb3(0x48, 0xF7, 0xF1)                  // nsec = (t % f) * 1e9 / f
+    _ = eb4(0x48, 0x89, 0x46, 0x08)
+    _ = eb2(0x31, 0xC0); _ = shim_j(0xE9, 4)
+    _ = shim_lbl(15)
+    _ = eb5(0x48, 0x8D, 0x4C, 0x24, 0x28); _ = e_iat(8)                   // GetSystemTimeAsFileTime(&ft)
+    _ = eb5(0x48, 0x8B, 0x44, 0x24, 0x28)
+    _ = eb2(0x48, 0xB9); _ = e32(0xD53E8000); _ = e32(0x019DB1DE)         // 1601 -> 1970 in 100 ns
+    _ = eb3(0x48, 0x29, 0xC8)
+    _ = eb(0xB9); _ = e32(10000000); _ = eb2(0x31, 0xD2); _ = eb3(0x48, 0xF7, 0xF1)
+    _ = eb3(0x48, 0x89, 0x06); _ = eb4(0x48, 0x6B, 0xD2, 100); _ = eb4(0x48, 0x89, 0x56, 0x08)
+    _ = eb2(0x31, 0xC0)
+    // common exit: restore ymm (if saved) and rdx, r8, r9, r10
+    _ = shim_lbl(4)
+    if g[19] != 0 {
+        _ = eb5(0x48, 0x83, 0x7D, 0xD0, 0); _ = shim_j(0x84, 20)
+        _ = e_ymm_area(0)
+        _ = shim_lbl(20)
+    }
+    _ = eb4(0x48, 0x8B, 0x55, 0xF8)
+    _ = eb4(0x4C, 0x8B, 0x45, 0xF0)
+    _ = eb4(0x4C, 0x8B, 0x4D, 0xE8)
+    _ = eb4(0x4C, 0x8B, 0x55, 0xE0)
+    emit_epilogue(0)
+
+fn emit_syscall_shim() cap(io) -> u32 =
+    _ = align_code16()
+    g[16] = g[8]
+    let beg: u32 = g[8]
+    let pro: u32 = emit_prologue(648, 0)
+    _ = rf_open(1, pro, 648, beg)
+    _ = emit_shim_head()
+    _ = emit_shim_io()
+    _ = emit_shim_mem()
+    emit_shim_clock()
+
+// ExitProcess(ecx) from a function body (rsp is 16-aligned with shadow space reserved)
+fn emit_exit_call(src_is_rdi: u32) cap(io) -> u32 =
+    _ = eb(0x89); _ = eb(if src_is_rdi != 0 { 0xF9 } else { 0xC1 })
+    _ = eb(0xFF); _ = eb(0x15); _ = efix(4, 0)
+    eb(0xCC)
+
+// MS x64 call site: move VIR args into rcx/rdx/r8/r9/[rsp+32..64) and call
+fn emit_call_site(is_ind: u32, fid: u32) cap(io) -> u32 =
+    let dyn: u32 = g[11]
+    if dyn != 0 { _ = eb(0x48); _ = eb(0x83); _ = eb(0xEC); _ = eb(0x40) }
+    _ = etpl(3, 32)
+    if is_ind != 0 {
+        _ = eb(0x41); _ = eb(0xFF); _ = eb(0xD3)
+    } else {
+        _ = eb(0xE8); _ = efix(0, fid)
+    }
+    if dyn != 0 { _ = eb(0x48); _ = eb(0x83); _ = eb(0xC4); _ = eb(0x40) }
+    g[11] = 0
+    0
+
+// ---------------------------------------------------------------------------
+// 8. Instruction selection (one VIR instruction -> x86-64)
+// ---------------------------------------------------------------------------
+
+fn w64_emit_insn(p: u32) cap(io) -> u32 =
+    let opc: u8 = w64_ir_in[p]
+    let dst: u32 = u32(w64_ir_in[p + 1]) & 15
+    let src: u32 = u32(w64_ir_in[p + 2]) & 15
+    let imm8: u32 = u32(w64_ir_in[p + 3])
+    let imm32: u32 = w64_rd32(p + 4)
+    let lid: u32 = imm32
+    let fidf: u32 = (u32(w64_ir_in[p + 1]) | ((u32(w64_ir_in[p + 2]) & 127) << 8)) & 32767
+
+    if opc == 30 {
+        _ = align_code16()
+        let beg: u32 = g[8]
+        fn_pos[fidf] = beg
+        let sb: u32 = scan_fn(p)
+        let xmm: u32 = g[20]
+        // alloc = SL + SB + 32 shadow + 32 out-args(4..7) [+ 8 so rsp % 16 == 0 at calls]
+        let alloc: u32 = g[18] + sb + 64 + (if xmm != 0 { 0 } else { 8 })
+        g[21] = if xmm != 0 { 168 } else { 0 }
+        let pro: u32 = emit_prologue(alloc, xmm)
+        _ = rf_open(if xmm != 0 { 2 } else { 1 }, pro, alloc, beg)
+        // MS x64 args -> VIR register file: rdi<-rcx, rsi<-rdx, rdx<-r8, rcx<-r9, r8..r11 <- caller [rsp+32..64)
+        _ = etpl(2, 12)
+        let x: u32 = g[21]
+        _ = e_rbp_mem(0x8B, 8, x + 104)
+        _ = e_rbp_mem(0x8B, 9, x + 112)
+        _ = e_rbp_mem(0x8B, 10, x + 120)
+        _ = e_rbp_mem(0x8B, 11, x + 128)
+        g[11] = 0
+    } else if opc == 31 {
+        _ = emit_epilogue(g[20])
+    } else if opc == 1 {
+        if imm8 != 0 {
+            _ = eb(rex_w(0, dst)); _ = eb(0xC7); _ = eb(0xC0 | (dst & 7)); _ = e32(imm32)
+        } else {
+            if dst >= 8 { _ = eb(0x41) }
+            _ = eb(0xB8 | (dst & 7)); _ = e32(imm32)
+        }
+    } else if opc == 2 or opc == 3 or opc == 4 or opc == 6 or opc == 7 or opc == 8 or opc == 12 {
+        let ob: u32 =
+            if opc == 2 { 0x89 } else if opc == 3 { 0x01 } else if opc == 4 { 0x29 }
+            else if opc == 6 { 0x31 } else if opc == 7 { 0x21 } else if opc == 8 { 0x09 } else { 0x39 }
+        _ = eb(rex_w(src, dst)); _ = eb(ob); _ = eb(0xC0 | ((src & 7) << 3) | (dst & 7))
+    } else if opc == 5 {
+        _ = eb(rex_w(dst, src)); _ = eb(0x0F); _ = eb(0xAF); _ = eb(0xC0 | ((dst & 7) << 3) | (src & 7))
+    } else if opc == 9 or opc == 10 or opc == 74 {
+        let ext: u32 = if opc == 9 { 0xE0 } else if opc == 10 { 0xE8 } else { 0xF8 }
+        _ = eb(rex_w(0, dst)); _ = eb(0xC1); _ = eb(ext | (dst & 7)); _ = eb(imm8)
+    } else if opc == 11 or opc == 50 {
+        _ = eb(0xF3); _ = eb(rex_w(dst, src)); _ = eb(0x0F); _ = eb(if opc == 11 { 0xB8 } else { 0xBC })
+        _ = eb(0xC0 | ((dst & 7) << 3) | (src & 7))
+    } else if opc == 53 {
+        _ = eb(0xF2); _ = eb(rex_w(dst, src)); _ = eb(0x0F); _ = eb(0x38); _ = eb(0xF1)
+        _ = eb(0xC0 | ((dst & 7) << 3) | (src & 7))
+    } else if opc == 16 {
+        _ = eb(0xB8); _ = e32(imm32)
+        _ = eb(0xE8)
+        let rel: u32.wrap = g[16] - (g[8] + 4)
+        _ = e32(rel)
+    } else if opc == 18 {
+        _ = emit_exit_call(0)
+    } else if opc == 135 {
+        _ = emit_exit_call(1)
+    } else if opc == 198 {
+        _ = eb2(0x0F, 0x0B)
+    } else if opc == 21 {
+        if imm32 <= 127 or imm32 >= 0xFFFFFF80 {
+            _ = eb(rex_w(0, dst)); _ = eb(0x83); _ = eb(0xC0 | (dst & 7)); _ = eb(imm32 & 255)
+        } else {
+            _ = eb(rex_w(0, dst)); _ = eb(0x81); _ = eb(0xC0 | (dst & 7)); _ = e32(imm32)
+        }
+    } else if opc == 22 or opc == 23 or opc == 72 {
+        // mov rax, dst; [mov r11, rdx if src==rdx]; xor edx,edx | cqo; (i)div src|r11; [mov rax, rdx]
+        let want_rem: u32 = if opc == 23 or (opc == 72 and imm8 != 0) { 1 } else { 0 }
+        _ = e_mov_rr(0, dst)
+        let sr: u32 = if src == 2 { 11 } else { src }
+        if src == 2 { _ = eb(0x49); _ = eb(0x89); _ = eb(0xD3) }
+        if opc == 72 { _ = eb(0x48); _ = eb(0x99) } else { _ = eb(0x31); _ = eb(0xD2) }
+        _ = eb(0x48 | ((sr >> 3) & 1)); _ = eb(0xF7); _ = eb((if opc == 72 { 0xF8 } else { 0xF0 }) | (sr & 7))
+        if want_rem != 0 { _ = eb(0x48); _ = eb(0x89); _ = eb(0xD0) }
+    } else if opc == 24 {
+        if w64_lbl_ensure(lid + 1) == 0 { g[14] = 5; g[15] = lid; return 0 }
+        let _wp: u64 = ptr_write_u32(w64_lbl_ptr[0] + (u64(lid) << 2), g[8])
+        let _wh: u64 = ptr_write_u8(w64_lbl_ptr[1] + u64(lid), 1)
+    } else if opc == 25 {
+        _ = eb(0xE9); _ = efix(1, lid)
+    } else if (opc >= 26 and opc <= 29) or opc == 45 or opc == 46 or (opc >= 76 and opc <= 79) {
+        let cc: u32 =
+            if opc == 26 { 0x84 } else if opc == 27 { 0x85 } else if opc == 28 { 0x8C }
+            else if opc == 29 { 0x8D } else if opc == 45 { 0x8E } else if opc == 46 { 0x8F }
+            else if opc == 76 { 0x82 } else if opc == 77 { 0x83 } else if opc == 78 { 0x86 } else { 0x87 }
+        _ = eb(0x0F); _ = eb(cc); _ = efix(1, lid)
+    } else if opc == 32 {
+        _ = emit_call_site(0, fidf)
+    } else if opc == 196 {
+        _ = emit_call_site(1, 0)
+    } else if opc == 33 {
+        _ = e_rbp_mem(0x8B, dst, slot_disp(imm8))
+    } else if opc == 34 {
+        _ = e_rbp_mem(0x89, src, slot_disp(imm8))
+    } else if opc == 35 or opc == 36 {
+        let r: u32 = if opc == 35 and dst == 0 { 12 } else { dst }
+        _ = eb(rex_w(r, 0)); _ = eb(0x8D); _ = eb(0x05 | ((r & 7) << 3))
+        _ = efix(if opc == 35 { 3 } else { 2 }, imm32)
+    } else if opc == 37 {
+        _ = e_r12_abs(1, 0x8B, dst, imm32)
+    } else if opc == 38 {
+        _ = e_r12_abs(1, 0x89, src, imm32)
+    } else if opc == 59 {
+        _ = e_r12_abs(0, 0x8B, dst, imm32)
+    } else if opc == 60 {
+        _ = e_r12_abs(0, 0x89, src, imm32)
+    } else if opc == 39 {
+        _ = e_r12_idx(0, 1, 0x8B, 0, dst, src, 3, imm32)
+    } else if opc == 40 {
+        _ = e_r12_idx(0, 1, 0x89, 0, dst, src, 3, imm32)
+    } else if opc == 41 {
+        _ = e_r12_idx(0, 1, 0x0F, 0xB6, dst, src, 0, imm32)
+    } else if opc == 42 {
+        _ = e_r12_idx(0, 0, 0x88, 0, dst, src, 0, imm32)
+    } else if opc == 55 {
+        _ = e_r12_idx(0, 0, 0x8B, 0, dst, src, 2, imm32)
+    } else if opc == 56 {
+        _ = e_r12_idx(0, 0, 0x89, 0, dst, src, 2, imm32)
+    } else if opc == 57 {
+        _ = e_r12_idx(0, 1, 0x0F, 0xB7, dst, src, 1, imm32)
+    } else if opc == 58 {
+        _ = e_r12_idx(0x66, 0, 0x89, 0, dst, src, 1, imm32)
+    } else if opc == 49 {
+        _ = eb(0xFC); _ = eb(0xF3); _ = eb(0xA4)
+    } else if opc == 61 {
+        _ = eb(0xFC); _ = eb(0xF3); _ = eb(0xAA)
+    } else if opc == 54 {
+        // lea r11, [rip + rodata + imm32]; movzx dst, byte [r11 + src]
+        _ = eb(0x4C); _ = eb(0x8D); _ = eb(0x1D); _ = efix(2, imm32)
+        _ = eb(0x49 | (((dst >> 3) & 1) << 2) | (((src >> 3) & 1) << 1)); _ = eb(0x0F); _ = eb(0xB6)
+        _ = eb(0x04 | ((dst & 7) << 3)); _ = eb(0x03 | ((src & 7) << 3))
+    } else if opc == 73 {
+        _ = eb(rex_w(0, dst)); _ = eb(0xF7); _ = eb(0xD8 | (dst & 7))
+    } else if opc == 85 or opc == 86 {
+        // rax = dst / imm32 (85) or dst % imm32 (86); clobbers rdx, r11 like the GM sequence
+        if imm32 <= 1 {
+            if opc == 85 { _ = e_mov_rr(0, dst) } else { _ = eb(0x31); _ = eb(0xC0) }
+        } else {
+            _ = e_mov_rr(0, dst)
+            _ = eb(0x31); _ = eb(0xD2)
+            _ = eb(0x41); _ = eb(0xBB); _ = e32(imm32)
+            _ = eb(0x49); _ = eb(0xF7); _ = eb(0xF3)
+            if opc == 86 { _ = eb(0x48); _ = eb(0x89); _ = eb(0xD0) }
+        }
+    } else if opc == 103 {
+        _ = etpl(6, 6)
+    } else if opc == 131 {
+        _ = etpl(7, 6)
+    } else if opc == 106 {
+        if imm8 != 0 { _ = eb(0x48) }
+        _ = eb(0x0F); _ = eb(0xC8)
+    } else if opc == 130 {
+        _ = etpl(8, 5)
+    } else if opc == 134 {
+        _ = etpl(9, 9)
+    } else if opc >= 136 and opc <= 139 {
+        let start: u32 = g[8]
+        _ = etpl(10, 19)
+        w64_code[start + 12] = if opc == 136 { 0x58 } else if opc == 137 { 0x5C } else if opc == 138 { 0x59 } else { 0x5E }
+    } else if opc == 140 {
+        _ = etpl(11, 14)
+    } else if opc == 141 {
+        _ = etpl(12, 37)
+    } else if opc == 142 {
+        _ = etpl(13, 10)
+    } else if opc == 143 {
+        _ = etpl(14, 10)
+    } else if opc >= 151 and opc <= 154 {
+        let start: u32 = g[8]
+        _ = etpl(15, 16)
+        w64_code[start + 10] = if opc == 151 { 0x58 } else if opc == 152 { 0x5C } else if opc == 153 { 0x59 } else { 0x5E }
+    } else if opc == 155 {
+        _ = etpl(16, 12)
+    } else if opc == 156 {
+        _ = etpl(17, 34)
+    } else if opc == 168 {
+        _ = etpl(18, 9)
+    } else if opc == 169 {
+        _ = etpl(19, 9)
+    } else if opc == 194 {
+        _ = etpl(20, 13)
+    } else if opc == 195 {
+        _ = etpl(21, 13)
+    } else if opc == 162 {
+        _ = etpl(22, 3)
+    } else if opc == 180 {
+        _ = etpl(23, 3)
+    } else if opc == 163 {
+        _ = etpl(24, 2)
+    } else if opc == 164 {
+        _ = etpl(25, 3)
+    } else if opc == 165 {
+        _ = etpl(26, 5)
+    } else if opc == 181 {
+        _ = etpl(27, 5)
+    } else if opc == 166 {
+        _ = etpl(28, 4)
+    } else if opc == 167 {
+        _ = etpl(29, 5)
+    } else if opc == 182 {
+        _ = eb(0x48); _ = eb(0xD3); _ = eb(if imm8 == 0 { 0xE0 } else if imm8 == 2 { 0xF8 } else { 0xE8 })
+    } else if opc == 148 or opc == 197 {
+        _ = eb(if opc == 148 { 0x4C } else { 0x48 }); _ = eb(0x8D); _ = eb(0x05); _ = efix(0, fidf)
+    } else if opc == 176 {
+        _ = etpl(5, 21)
+    } else if opc == 177 {
+        _ = efix(1, lid)
+    } else if opc == 184 {
+        if src >= 8 { _ = eb(0x41) }
+        _ = eb(0x50 | (src & 7))
+        g[11] = g[11] + 1
+    } else if opc == 185 {
+        _ = eb(0x48); _ = eb(0x83); _ = eb(0xC4); _ = eb(imm8)
+    } else if opc == 186 {
+        // stack arg (SysV disp d = 16 + 8(k-8)) -> MS x64 [rbp + xmm_area + d + 120]
+        _ = e_rbp_mem(0x8B, dst, g[21] + imm8 + 120)
+    } else if opc == 205 {
+        let rd_raw: u32 = u32(w64_ir_in[p + 1])
+        let sm_raw: u32 = u32(w64_ir_in[p + 2])
+        if imm8 < 8 {
+            let ar: u32 = if imm8 == 0 { 7 } else if imm8 == 1 { 6 } else if imm8 == 2 { 2 } else if imm8 == 3 { 1 }
+                          else if imm8 == 4 { 8 } else if imm8 == 5 { 9 } else if imm8 == 6 { 10 } else { 11 }
+            if sm_raw == 0 { _ = e_rbp_mem(0x89, ar, slot_disp(rd_raw)) } else { _ = e_mov_rr(dst, ar) }
+        } else {
+            let sd: u32 = 16 + (imm8 - 8) * 8
+            if sm_raw == 0 {
+                _ = e_rbp_mem(0x8B, 0, g[21] + sd + 120)
+                _ = e_rbp_mem(0x89, 0, slot_disp(rd_raw))
+            } else {
+                _ = e_rbp_mem(0x8B, dst, g[21] + sd + 120)
+            }
+        }
+    } else if opc == 206 {
+        let md_raw: u32 = u32(w64_ir_in[p + 1])
+        let ar: u32 = if imm8 == 0 { 7 } else if imm8 == 1 { 6 } else if imm8 == 2 { 2 } else if imm8 == 3 { 1 }
+                      else if imm8 == 4 { 8 } else if imm8 == 5 { 9 } else if imm8 == 6 { 10 } else { 11 }
+        if md_raw == 0 { _ = e_rbp_mem(0x8B, ar, slot_disp(imm32 & 255)) } else { _ = e_mov_rr(ar, src) }
+    } else if opc == 193 {
+        // stack buffer: below the slot area (see prepass frame contract)
+        let nd: u32.wrap = 0 - (g[18] + imm32)
+        _ = e_rbp_mem(0x8D, dst, nd)
+    } else if opc == 188 or opc == 189 or opc == 190 {
+        // ptr_read/ptr_write through a pointer held in slot imm8: rdi = slot; [rdi + disp32 | rsi]
+        let sz: u32 = src & 3
+        _ = e_rbp_mem(0x8B, 7, slot_disp(imm8))
+        if opc == 190 { _ = e_rbp_mem(0x8B, 6, slot_disp(u32(w64_ir_in[p + 4]))) }
+        let r: u32 = if opc == 189 { 0 } else { dst }
+        if sz == 1 and opc == 189 { _ = eb(0x66) }
+        if sz == 3 { _ = eb(0x48 | (((r >> 3) & 1) << 2)) }
+        else if r >= 8 { _ = eb(0x44) }
+        if opc == 189 {
+            _ = eb(if sz == 0 { 0x88 } else { 0x89 })
+        } else if sz >= 2 {
+            _ = eb(0x8B)
+        } else {
+            _ = eb(0x0F); _ = eb(if sz == 0 { 0xB6 } else { 0xB7 })
+        }
+        if opc == 190 {
+            _ = eb(0x04 | ((r & 7) << 3)); _ = eb(0x37)
+        } else {
+            _ = eb(0x87 | ((r & 7) << 3)); _ = e32(w64_rd32(p + 4))
+        }
+    } else if opc == 132 {
+        _ = etpl(30, 17)
+    } else if opc == 133 {
+        _ = etpl(31, 20)
+    } else if opc == 144 {
+        _ = etpl(32, 34)
+    } else if opc == 145 {
+        _ = etpl(33, 34)
+    } else if opc == 170 {
+        _ = etpl(34, 4)
+    } else if opc == 107 {
+        _ = etpl(35, 127)
+    } else if opc == 191 {
+        _ = etpl(36, 62)
+    } else if opc == 179 {
+        _ = emit_simd(dst, src, imm8, u32(w64_ir_in[p + 4]))
+    } else if opc == 187 {
+        _ = emit_simd_mem(dst, u32(w64_ir_in[p + 2]), imm8, imm32)
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 8b. Portable u8x32 SIMD (op 179 AVX2_OP, op 187 AVX2_MEM_LOCAL) — byte-exact
+//     port of vlv_x86_backend's VEX encodings; memory operands are [rdi].
+// ---------------------------------------------------------------------------
+
+fn vex3(b1: u32, b2: u32, op: u32, modrm: u32) cap(io) -> u32 = _ = eb3(0xC4, b1, b2); eb2(op, modrm)
+fn vex2(b1: u32, op: u32, modrm: u32) cap(io) -> u32 = eb4(0xC5, b1, op, modrm)
+
+fn emit_simd(vd: u32, va: u32, sh: u32, sub: u32) cap(io) -> u32 =
+    let vb: u32 = sh & 15
+    let hi: u32 =
+        if sub == 0 or sub == 1 or sub == 2 or sub == 11 or sub == 14 { (if vd >= 8 { 1 } else { 0 }) }
+        else if sub >= 17 and sub <= 20 { (if vd >= 8 or va >= 8 { 1 } else { 0 }) }
+        else { (if vd >= 8 or va >= 8 or vb >= 8 { 1 } else { 0 }) }
+    let r_d: u32 = ((vd >> 3) ^ 1) << 7
+    let b_d: u32 = ((vd >> 3) ^ 1) << 5
+    let b_a: u32 = ((va >> 3) ^ 1) << 5
+    let b_b: u32 = ((vb >> 3) ^ 1) << 5
+    let vvvv: u32 = ((va ^ 15) & 15) << 3
+    let vvvv_d: u32 = ((vd ^ 15) & 15) << 3
+    let vd3: u32 = vd & 7
+    let va3: u32 = va & 7
+    let vb3: u32 = vb & 7
+    if sub == 0 or sub == 1 {
+        // vmovdqu ymm_d, [rdi] / vmovdqu [rdi], ymm_d
+        let op: u32 = if sub == 0 { 0x6F } else { 0x7F }
+        if hi == 0 { _ = vex2(0xFE, op, (vd3 << 3) | 7) } else { _ = vex3(r_d | 0x61, 0x7E, op, (vd3 << 3) | 7) }
+    } else if sub == 2 {
+        // vmovd xmm_d, edi; vpbroadcastb ymm_d, xmm_d
+        if vd < 8 {
+            _ = vex2(0xF9, 0x6E, 0xC0 | (vd3 << 3) | 7)
+            _ = vex3(0xE2, 0x7D, 0x78, 0xC0 | (vd3 << 3) | vd3)
+        } else {
+            _ = vex3(r_d | 0x61, 0x79, 0x6E, 0xC0 | (vd3 << 3) | 7)
+            _ = vex3(r_d | 0x42 | b_d, 0x7D, 0x78, 0xC0 | (vd3 << 3) | vd3)
+        }
+    } else if sub == 3 {
+        // vmovq xmm_d, rdi; vpbroadcastq ymm_d, xmm_d
+        _ = vex3(r_d | 0x61, 0xF9, 0x6E, 0xC0 | (vd3 << 3) | 7)
+        _ = vex3(r_d | 0x42 | b_d, 0x7D, 0x59, 0xC0 | (vd3 << 3) | vd3)
+    } else if (sub >= 4 and sub <= 9) or sub == 15 or sub == 16 {
+        // vpcmpeqb / vpcmpgtb / vpand / vpandn / vpor / vpxor / vpaddb / vpsubb ymm_d, ymm_a, ymm_b
+        let opb: u32 = if sub == 4 { 0x74 } else if sub == 5 { 0x64 } else if sub == 6 { 0xDB } else if sub == 7 { 0xDF }
+            else if sub == 8 { 0xEB } else if sub == 9 { 0xEF } else if sub == 15 { 0xFC } else { 0xF8 }
+        if hi == 0 { _ = vex2(0x85 | vvvv, opb, 0xC0 | (vd3 << 3) | vb3) }
+        else { _ = vex3(r_d | 0x41 | b_b, 0x05 | vvvv, opb, 0xC0 | (vd3 << 3) | vb3) }
+    } else if sub == 10 or sub == 21 {
+        // vpshufb (0F38 00) / vpmaddubsw (0F38 04)
+        _ = vex3(r_d | 0x42 | b_b, 0x05 | vvvv, if sub == 10 { 0x00 } else { 0x04 }, 0xC0 | (vd3 << 3) | vb3)
+    } else if sub == 11 {
+        // vpmovmskb eax, ymm_d
+        if hi == 0 { _ = vex2(0xFD, 0xD7, 0xC0 | vd3) } else { _ = vex3(0xC1 | b_d, 0x7D, 0xD7, 0xC0 | vd3) }
+    } else if sub == 12 or sub == 22 {
+        // vpmovzxbq / vpmovzxbw ymm_d, [rdi]
+        _ = vex3(r_d | 0x62, 0x7D, if sub == 12 { 0x32 } else { 0x30 }, (vd3 << 3) | 7)
+    } else if sub == 13 {
+        _ = eb3(0xC5, 0xF8, 0x77)                                          // vzeroupper
+    } else if sub == 14 {
+        // vmovntdq [rdi], ymm_d
+        if hi == 0 { _ = vex2(0xFD, 0xE7, (vd3 << 3) | 7) } else { _ = vex3(r_d | 0x61, 0x7D, 0xE7, (vd3 << 3) | 7) }
+    } else if sub >= 17 and sub <= 20 {
+        // group 12/13 shifts ymm_d(vvvv), ymm_a, imm8 (/2 = psrl for 17,19; /6 = psll for 18,20)
+        let op_sh: u32 = if sub <= 18 { 0x71 } else { 0x72 }
+        let mr_sh: u32 = (if sub == 17 or sub == 19 { 0xD0 } else { 0xF0 }) | va3
+        if hi == 0 { _ = vex2(0x85 | vvvv_d, op_sh, mr_sh) }
+        else { _ = vex3(0xC1 | b_a, 0x05 | vvvv_d, op_sh, mr_sh) }
+        _ = eb(sh)
+    } else {
+        g[14] = 3; g[15] = 179; g[10] = 1
+    }
+    0
+
+// AVX2_MEM_LOCAL: rdi = slot `sl`; vmovdqu/vpmovzxbq/vmovntdq/vpmovzxbw on [rdi + disp]
+fn emit_simd_mem(vd: u32, sub_m: u32, sl: u32, disp: u32) cap(io) -> u32 =
+    _ = e_rbp_mem(0x8B, 7, slot_disp(sl))
+    let dlen: u32 = if disp == 0 { 0 } else if disp <= 127 { 1 } else { 4 }
+    let modb: u32 = if dlen == 0 { 0 } else if dlen == 1 { 0x40 } else { 0x80 }
+    let r_d: u32 = ((vd >> 3) ^ 1) << 7
+    let maps: u32 = if sub_m == 2 or sub_m == 4 { 2 } else { 1 }
+    let pp: u32 = if sub_m == 0 or sub_m == 1 { 2 } else { 1 }
+    let opb: u32 = if sub_m == 0 { 0x6F } else if sub_m == 1 { 0x7F } else if sub_m == 2 { 0x32 } else if sub_m == 4 { 0x30 } else { 0xE7 }
+    _ = vex3(r_d | 0x40 | 0x20 | maps, 0x7C | pp, opb, modb | ((vd & 7) << 3) | 7)
+    if dlen == 1 { _ = eb(disp & 255) } else if dlen == 4 { _ = e32(disp) }
+    0
+
+fn w64_emit_all() cap(io) -> u32 =
+    g[8] = 0; g[9] = 0; g[11] = 0; g[13] = 0
+    _ = w64_emit_entry_stub()
+    _ = emit_syscall_shim()
+    let ni: u32 = g[4]
+    let ioff: u32 = g[6]
+    let i: u32 = 0
+    loop {
+        if i >= ni or g[10] != 0 { break }
+        _ = w64_emit_insn(ioff + (i << 3))
+        i = i + 1
+    }
+    let n: u32 = g[13]
+    if n > 0 { rf_end[n - 1] = g[8] }
+    if g[10] != 0 { return 0 }
+    1
+
+// ---------------------------------------------------------------------------
+// 9. PE32+ layout, fixup resolution, import tables, unwind data
+// ---------------------------------------------------------------------------
+
+fn al(v: u32, a: u32) cap(io) -> u32 = if a == 0 { v } else { ((v + a - 1) / a) * a }
+
+fn pw8(off: u32, v: u32) cap(io) -> u32 = pe[off] = u8(v & 255); 0
+fn pw16(off: u32, v: u32) cap(io) -> u32 = pe[off] = u8(v & 255); pe[off + 1] = u8((v >> 8) & 255); 0
+fn pw32(off: u32, v: u32) cap(io) -> u32 =
+    pe[off] = u8(v & 255); pe[off + 1] = u8((v >> 8) & 255)
+    pe[off + 2] = u8((v >> 16) & 255); pe[off + 3] = u8((v >> 24) & 255)
+    0
+fn pw64(off: u32, lo: u32, hi: u32) cap(io) -> u32 = _ = pw32(off, lo); pw32(off + 4, hi)
+
+// UNWIND_INFO bytes reserved per RUNTIME_FUNCTION kind (DWORD-aligned)
+fn xdata_size(kind: u8) cap(io) -> u32 = if kind == 2 { 96 } else { 32 }
+
+fn compute_layout() cap(io) -> u32 =
+    let clen: u32 = g[8]
+    let nrf: u32 = g[13]
+    ly[0] = 0x1000
+    ly[1] = al(clen, 0x200)
+    ly[2] = ly[0] + al(clen, 0x1000)
+    // .rdata: IAT(88) | IDT(40) | ILT(88) | hint/name(184) | dll name(16) | xdata | rodata
+    ly[13] = 0
+    ly[14] = 88
+    ly[15] = 128
+    ly[16] = 216
+    ly[17] = 400
+    ly[18] = 416
+    let xo: u32 = 0
+    let k: u32 = 0
+    loop {
+        if k >= nrf { break }
+        rf_xoff[k] = ly[18] + xo
+        xo = xo + xdata_size(rf_kind[k])
+        k = k + 1
+    }
+    g[17] = xo
+    ly[19] = al(ly[18] + xo, 16)
+    ly[3] = ly[19] + g[2]
+    ly[20] = al(ly[3], 0x200)
+    ly[4] = ly[2] + al(ly[3], 0x1000)
+    ly[5] = nrf * 12
+    ly[21] = al(ly[5], 0x200)
+    ly[6] = ly[4] + al(ly[5], 0x1000)
+    ly[7] = g[3] << 12
+    ly[8] = ly[6] + al(ly[7], 0x1000)
+    ly[9] = 0x400
+    ly[10] = ly[9] + ly[1]
+    ly[11] = ly[10] + ly[20]
+    ly[12] = ly[11] + ly[21]
+    if ly[12] > 6291456 { g[10] = 1; return 0 }
+    1
+
+fn resolve_fixups() cap(io) -> u32 =
+    let n: u32 = g[9]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        let pos: u32 = w64_fx_pos[i]
+        let t: u32 = w64_fx_tgt[i]
+        let k: u8 = w64_fx_kind[i]
+        let tgt_rva: u32 = 0
+        if k == 0 {
+            if fn_has[t & 32767] == 0 { g[14] = 4; g[15] = t; return 0 }
+            tgt_rva = ly[0] + fn_pos[t & 32767]
+        } else if k == 1 {
+            if t >= w64_lbl_cap[0] or ptr_read_u8(w64_lbl_ptr[1] + u64(t)) == 0 { g[14] = 5; g[15] = t; return 0 }
+            tgt_rva = ly[0] + ptr_read_u32(w64_lbl_ptr[0] + (u64(t) << 2))
+        } else if k == 5 {
+            if t >= 64 or shim_lbl_has[t] == 0 { g[14] = 5; g[15] = t; return 0 }
+            tgt_rva = ly[0] + shim_lbl_pos[t]
+        } else if k == 2 {
+            tgt_rva = ly[2] + ly[19] + t
+        } else if k == 3 {
+            tgt_rva = ly[6] + t
+        } else {
+            tgt_rva = ly[2] + ly[13] + (t << 3)
+        }
+        let rel: u32.wrap = tgt_rva - (ly[0] + pos + 4)
+        w64_code[pos] = u8(rel & 255); w64_code[pos + 1] = u8((rel >> 8) & 255)
+        w64_code[pos + 2] = u8((rel >> 16) & 255); w64_code[pos + 3] = u8((rel >> 24) & 255)
+        i = i + 1
+    }
+    1
+
+fn imp_len(kind: u32) cap(io) -> u32 =
+    if kind == 0 { IMP_N0.len } else if kind == 1 { IMP_N1.len } else if kind == 2 { IMP_N2.len }
+    else if kind == 3 { IMP_N3.len } else if kind == 4 { IMP_N4.len } else if kind == 5 { IMP_N5.len }
+    else if kind == 6 { IMP_N6.len } else if kind == 7 { IMP_N7.len } else if kind == 8 { IMP_N8.len }
+    else { IMP_N9.len }
+
+fn imp_byte(kind: u32, i: u32) cap(io) -> u8 =
+    if kind == 0 { IMP_N0[i] } else if kind == 1 { IMP_N1[i] } else if kind == 2 { IMP_N2[i] }
+    else if kind == 3 { IMP_N3[i] } else if kind == 4 { IMP_N4[i] } else if kind == 5 { IMP_N5[i] }
+    else if kind == 6 { IMP_N6[i] } else if kind == 7 { IMP_N7[i] } else if kind == 8 { IMP_N8[i] }
+    else { IMP_N9[i] }
+
+// IMAGE_IMPORT_BY_NAME (hint 0, name, NUL, pad to even); returns its size
+fn put_name(off: u32, kind: u32) cap(io) -> u32 =
+    let ln: u32 = imp_len(kind)
+    _ = pw16(off, 0)
+    let i: u32 = 0
+    loop {
+        if i >= ln { break }
+        pe[off + 2 + i] = imp_byte(kind, i)
+        i = i + 1
+    }
+    pe[off + 2 + ln] = 0
+    al(2 + ln + 1, 2)
+
+// UNWIND_INFO v1 for one RUNTIME_FUNCTION.  Codes are in descending prolog
+// offset; the prolog byte offsets mirror emit_prologue exactly.
+fn put_xdata(off: u32, k: u32) cap(io) -> u32 =
+    let pro: u32 = rf_pro[k]
+    let alloc: u32 = rf_alloc[k]
+    let kind: u8 = rf_kind[k]
+    if kind == 0 {
+        // sub rsp, 72 -> UWOP_ALLOC_SMALL(info = 72/8 - 1)
+        _ = pw8(off, 0x01); _ = pw8(off + 1, pro); _ = pw8(off + 2, 1); _ = pw8(off + 3, 0)
+        _ = pw8(off + 4, pro); _ = pw8(off + 5, 0x02 | (((alloc >> 3) - 1) << 4))
+        return 0
+    }
+    let big: u32 = if (alloc >> 3) > 65535 { 1 } else { 0 }
+    let xmm: u32 = if kind == 2 { 1 } else { 0 }
+    // ALLOC(2|3) + SET_FPREG(1) + [SAVE_XMM128 x10 (20) + ALLOC_LARGE 168 (2)] + PUSH x8
+    let ncodes: u32 = (if big != 0 { 3 } else { 2 }) + 1 + (if xmm != 0 { 22 } else { 0 }) + 8
+    _ = pw8(off, 0x01); _ = pw8(off + 1, pro); _ = pw8(off + 2, ncodes); _ = pw8(off + 3, 0x05)
+    let c: u32 = off + 4
+    // UWOP_ALLOC_LARGE at end of the body `sub rsp`
+    _ = pw8(c, pro); _ = pw8(c + 1, 0x01 | (big << 4))
+    if big != 0 {
+        _ = pw16(c + 2, alloc & 0xFFFF); _ = pw16(c + 4, alloc >> 16); c = c + 6
+    } else {
+        _ = pw16(c + 2, alloc >> 3); c = c + 4
+    }
+    if xmm != 0 {
+        // pushes(12) sub rsp,168(7) movdqa x10 (98) mov rbp,rsp(3)
+        _ = pw8(c, xmm_save_end(9) + 3); _ = pw8(c + 1, 0x03); c = c + 2      // UWOP_SET_FPREG
+        let i: u32 = 10
+        loop {
+            if i == 0 { break }
+            i = i - 1
+            _ = pw8(c, xmm_save_end(i)); _ = pw8(c + 1, 0x08 | ((6 + i) << 4))  // UWOP_SAVE_XMM128
+            _ = pw16(c + 2, i); c = c + 4
+        }
+        _ = pw8(c, 19); _ = pw8(c + 1, 0x01); _ = pw16(c + 2, 21); c = c + 4    // ALLOC_LARGE 168
+    } else {
+        _ = pw8(c, 15); _ = pw8(c + 1, 0x03); c = c + 2                       // UWOP_SET_FPREG
+    }
+    // UWOP_PUSH_NONVOL r15, r14, r13, r12, rdi, rsi, rbx, rbp
+    _ = pw8(c, 12); _ = pw8(c + 1, 0xF0); c = c + 2
+    _ = pw8(c, 10); _ = pw8(c + 1, 0xE0); c = c + 2
+    _ = pw8(c, 8);  _ = pw8(c + 1, 0xD0); c = c + 2
+    _ = pw8(c, 6);  _ = pw8(c + 1, 0xC0); c = c + 2
+    _ = pw8(c, 4);  _ = pw8(c + 1, 0x70); c = c + 2
+    _ = pw8(c, 3);  _ = pw8(c + 1, 0x60); c = c + 2
+    _ = pw8(c, 2);  _ = pw8(c + 1, 0x30); c = c + 2
+    _ = pw8(c, 1);  _ = pw8(c + 1, 0x50)
+    0
+
+fn put_sec(off: u32, kind: u32, vsz: u32, va: u32, rsz: u32, rptr: u32, ch: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= 8 { break }
+        pe[off + i] = if kind == 0 { SEC_TEXT[i] } else if kind == 1 { SEC_RDATA[i] } else if kind == 2 { SEC_PDATA[i] } else { SEC_BSS[i] }
+        i = i + 1
+    }
+    _ = pw32(off + 8, vsz); _ = pw32(off + 12, va); _ = pw32(off + 16, rsz); _ = pw32(off + 20, rptr)
+    _ = pw32(off + 24, 0); _ = pw32(off + 28, 0); _ = pw32(off + 32, 0)
+    pw32(off + 36, ch)
+
+fn build_pe() cap(io) -> u32 =
+    let fsz: u32 = ly[12]
+    pe.fill(0, fsz, 0)
+    // --- DOS header + stub ---
+    _ = pw16(0, 0x5A4D); _ = pw16(2, 0x90); _ = pw16(4, 3); _ = pw16(8, 4)
+    _ = pw16(12, 0xFFFF); _ = pw16(16, 0xB8); _ = pw16(24, 0x40); _ = pw32(60, 0x80)
+    pe.copy_from(64, DOS_STUB, 0, 64)
+    // --- PE signature + COFF header ---
+    _ = pw32(0x80, 0x00004550)
+    let ch: u32 = 0x84
+    _ = pw16(ch, 0x8664); _ = pw16(ch + 2, 4); _ = pw32(ch + 4, 0); _ = pw32(ch + 8, 0); _ = pw32(ch + 12, 0)
+    _ = pw16(ch + 16, 240); _ = pw16(ch + 18, 0x0023)
+    // --- Optional header (PE32+) ---
+    let oh: u32 = 0x98
+    _ = pw16(oh, 0x20B); _ = pw8(oh + 2, 14); _ = pw8(oh + 3, 0)
+    _ = pw32(oh + 4, ly[1])
+    _ = pw32(oh + 8, ly[20] + ly[21])
+    _ = pw32(oh + 12, al(ly[7], 0x200))
+    _ = pw32(oh + 16, ly[0])                 // AddressOfEntryPoint = mainCRTStartup
+    _ = pw32(oh + 20, ly[0])                 // BaseOfCode
+    _ = pw64(oh + 24, 0x40000000, 0x1)       // ImageBase 0x140000000
+    _ = pw32(oh + 32, 0x1000); _ = pw32(oh + 36, 0x200)
+    _ = pw16(oh + 40, 6); _ = pw16(oh + 42, 0)   // OS version
+    _ = pw16(oh + 44, 0); _ = pw16(oh + 46, 0)   // image version
+    _ = pw16(oh + 48, 6); _ = pw16(oh + 50, 0)   // subsystem version
+    _ = pw32(oh + 52, 0)
+    _ = pw32(oh + 56, ly[8])                 // SizeOfImage
+    _ = pw32(oh + 60, 0x400)                 // SizeOfHeaders
+    _ = pw32(oh + 64, 0)                     // CheckSum (filled below)
+    _ = pw16(oh + 68, 3)                     // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    _ = pw16(oh + 70, 0x8100)                // NX_COMPAT | TERMINAL_SERVER_AWARE
+    _ = pw64(oh + 72, 0x800000, 0); _ = pw64(oh + 80, 0x1000, 0)   // stack reserve/commit
+    _ = pw64(oh + 88, 0x100000, 0); _ = pw64(oh + 96, 0x1000, 0)   // heap reserve/commit
+    _ = pw32(oh + 104, 0); _ = pw32(oh + 108, 16)
+    let dd: u32 = oh + 112
+    _ = pw32(dd + 8, ly[2] + ly[14]); _ = pw32(dd + 12, 40)        // [1] Import
+    _ = pw32(dd + 24, ly[4]); _ = pw32(dd + 28, ly[5])             // [3] Exception
+    _ = pw32(dd + 96, ly[2] + ly[13]); _ = pw32(dd + 100, 88)      // [12] IAT
+    // --- Section table ---
+    let st: u32 = dd + 128
+    _ = put_sec(st, 0, g[8], ly[0], ly[1], ly[9], 0x60000020)
+    _ = put_sec(st + 40, 1, ly[3], ly[2], ly[20], ly[10], 0x40000040)
+    _ = put_sec(st + 80, 2, ly[5], ly[4], ly[21], ly[11], 0x40000040)
+    _ = put_sec(st + 120, 3, ly[7], ly[6], 0, 0, 0xC0000080)
+    // --- .text (pad with int3) ---
+    let tf: u32 = ly[9]
+    pe.copy_from(tf, w64_code, 0, g[8])
+    pe.fill(tf + g[8], ly[1] - g[8], 0xCC)
+    // --- .rdata ---
+    let rf: u32 = ly[10]
+    let rr: u32 = ly[2]
+    let hn: u32 = rr + ly[16]
+    let o: u32 = 0
+    let k: u32 = 0
+    loop {
+        if k >= 10 { break }
+        hn_rel[k] = o
+        o = o + put_name(rf + ly[16] + o, k)
+        k = k + 1
+    }
+    k = 0
+    loop {
+        if k >= 10 { break }
+        _ = pw64(rf + ly[13] + (k << 3), hn + hn_rel[k], 0)      // IAT (pre-bind = ILT)
+        _ = pw64(rf + ly[15] + (k << 3), hn + hn_rel[k], 0)      // ILT
+        k = k + 1
+    }
+    // IDT[0] = kernel32, IDT[1] = null terminator
+    _ = pw32(rf + ly[14], rr + ly[15])
+    _ = pw32(rf + ly[14] + 12, rr + ly[17])
+    _ = pw32(rf + ly[14] + 16, rr + ly[13])
+    pe.copy_from(rf + ly[17], DLL_NAME, 0, 13)
+    // UNWIND_INFO + RUNTIME_FUNCTION table
+    let nrf: u32 = g[13]
+    let pf: u32 = ly[11]
+    k = 0
+    loop {
+        if k >= nrf { break }
+        let xo: u32 = rf_xoff[k]
+        _ = put_xdata(rf + xo, k)
+        _ = pw32(pf + k * 12, ly[0] + rf_beg[k])
+        _ = pw32(pf + k * 12 + 4, ly[0] + rf_end[k])
+        _ = pw32(pf + k * 12 + 8, rr + xo)
+        k = k + 1
+    }
+    // rodata
+    if g[2] > 0 { pe.copy_from(rf + ly[19], w64_ir_in, g[7], g[2]) }
+    // --- PE checksum ---
+    let ck: u32 = oh + 64
+    let sum: u64 = 0
+    let i: u32 = 0
+    loop {
+        if i + 1 >= fsz { break }
+        if i != ck and i != ck + 2 {
+            sum = sum + u64(u32(pe[i]) | (u32(pe[i + 1]) << 8))
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        i = i + 2
+    }
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    _ = pw32(ck, u32(sum & 0xFFFF) + fsz)
+    fsz
+
+// ---------------------------------------------------------------------------
+// 10. CLI entry (stdin VIR -> stdout .exe)
+// ---------------------------------------------------------------------------
+
+fn err_num(msg_kind: u32, v: u32) cap(io) -> u32 =
+    if msg_kind == 0 { _ = sys_write_buf(2, W64_ERR_UNSUP, 0, W64_ERR_UNSUP.len) }
+    else if msg_kind == 1 { _ = sys_write_buf(2, ERR_UFN, 0, ERR_UFN.len) }
+    else { _ = sys_write_buf(2, ERR_ULBL, 0, ERR_ULBL.len) }
+    let d: [u8; 12]
+    let n: u32 = 0
+    let x: u32 = v
+    if x == 0 { d[0] = 48; n = 1 }
+    loop {
+        if x == 0 or n >= 10 { break }
+        d[n] = u8(48 + (x % 10)); x = x / 10; n = n + 1
+    }
+    let r: [u8; 12]
+    let j: u32 = 0
+    loop {
+        if j >= n { break }
+        r[j] = d[n - 1 - j]; j = j + 1
+    }
+    r[n] = 10
+    _ = sys_write_buf(2, r, 0, u64(n + 1))
+    0
+
+fn w64_be_main(arg_off: u64) cap(io) -> i64 =
+    let _ao: u64 = arg_off
+    let rlen: u32 = 0
+    loop {
+        if rlen >= 5242880 { break }
+        let nr: i64 = sys_read_buf(0, w64_ir_in, u64(rlen), u64(5242880 - rlen))
+        if nr <= 0 { break }
+        rlen = rlen + u32(nr)
+    }
+    if w64_parse_hdr(rlen) == 0 {
+        _ = sys_write_buf(2, W64_ERR_HDR, 0, W64_ERR_HDR.len)
+        return 1
+    }
+    if prepass() == 0 {
+        if g[14] == 3 { _ = err_num(0, g[15]); return 3 }
+        if g[14] == 4 { _ = err_num(1, g[15]); return 4 }
+        _ = sys_write_buf(2, W64_ERR_OVF, 0, W64_ERR_OVF.len)
+        return 1
+    }
+    if fn_has[g[1]] == 0 { _ = err_num(1, g[1]); return 4 }
+    if w64_emit_all() == 0 or compute_layout() == 0 {
+        if g[14] == 3 { _ = err_num(0, g[15]); return 3 }
+        _ = sys_write_buf(2, W64_ERR_OVF, 0, W64_ERR_OVF.len)
+        return 1
+    }
+    if resolve_fixups() == 0 {
+        if g[14] == 4 { _ = err_num(1, g[15]) } else { _ = err_num(2, g[15]) }
+        return 4
+    }
+    let fsz: u32 = build_pe()
+    let sent: u32 = 0
+    loop {
+        if sent >= fsz { break }
+        let nw: i64 = sys_write_buf(1, pe, u64(sent), u64(fsz - sent))
+        if nw <= 0 { break }
+        sent = sent + u32(nw)
+    }
+    if sent != fsz { _ = sys_write_buf(2, ERR_WR, 0, ERR_WR.len); return 5 }
+    0

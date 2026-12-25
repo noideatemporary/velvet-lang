@@ -1,0 +1,190 @@
+// ===========================================================================
+// Stage 8B Compiler Scale & VIR5 Stress Test (`test_stage8b_scale.vlv`)
+// 100% Pure Velvet — generates a 1,500-function, >600 KB, 256 MB-.bss Velvet
+// program, compiles it via Stage 8B `velvetc`, runs it, and verifies exit 0!
+// ===========================================================================
+
+include "std/linux.vlv"
+
+const PATH_GEN_SRC:  [u8] = "/tmp/s8b_gen.vlv\u0000"
+const PATH_GEN_BIN:  [u8] = "/tmp/s8b_gen_bin\u0000"
+const PATH_VELVETC:  [u8] = "build/velvetc\u0000"
+const ARG_ALLOW_CAP: [u8] = "--allow-cap\u0000"
+const ARG_I:         [u8] = "-I\u0000"
+const ARG_DOT:       [u8] = ".\u0000"
+const ARG_EMPTY:     [u8] = "\u0000"
+
+const HDR_CODE:  [u8] = "include \"std/linux.vlv\"\nstate big_bss: [u8; 268435456]\nfn check_pad(x: u32 in 0..=10000) -> u32 ensures result == x + 1 = x + 1\n\n"
+const FN_PFX:    [u8] = "fn f_"
+const FN_MID:    [u8] = "(x: u64) cap(io) -> u64"
+const FN_BODY_A: [u8] = " =\n    let a: u64 = x + "
+const FN_PAD:    [u8] = "\n    // Stage 8B scale padding line to exceed the old 512 KB source limit cleanly across 1500 functions 0123456789abcdef0123456789abcdef\n    // Second padding line verifying >600 KB input, >1024 functions (13-bit fid), and 256 MB .bss support in Stage 8B VIR4.4!\n    let b: u64 = a + 0\n    b\n\n"
+const MAIN_HEAD: [u8] = "fn main() cap(io) -> u64 =\n    big_bss[200000000] = 77\n    let acc: u64 = check_pad(41)\n"
+const CALL_PFX:  [u8] = "    acc = acc + f_"
+const CALL_SUF:  [u8] = "(1)\n"
+const MAIN_TAIL: [u8] = "    if big_bss[200000000] == 77 and acc == 1125792 { let _w: i64 = sys_write_buf(1, ok_m, 0, 2); 0 } else { 99 }\n"
+const OK_DECL:   [u8] = "const ok_m: [u8] = \"OK\"\n"
+
+const MSG_PASS:  [u8] = "STAGE8B_SCALE_PASS\n"
+const MSG_FAIL:  [u8] = "STAGE8B_SCALE_FAIL\n"
+
+state gen_buf: [u8; 1048576]
+state dec_tmp: [u8; 24]
+state chk_pipe: [u64; 2]
+state chk_out:  [u8; 16]
+state vc_argv:  [u64; 6]
+
+fn push_bytes(pos: u32, src_id: u32, n: u32) cap(io) -> u32 =
+    if pos + n <= 1048576 {
+        if src_id == 0 { gen_buf.copy_from(pos, HDR_CODE, 0, n) }
+        else if src_id == 1 { gen_buf.copy_from(pos, FN_PFX, 0, n) }
+        else if src_id == 2 { gen_buf.copy_from(pos, FN_MID, 0, n) }
+        else if src_id == 3 { gen_buf.copy_from(pos, FN_BODY_A, 0, n) }
+        else if src_id == 4 { gen_buf.copy_from(pos, FN_PAD, 0, n) }
+        else if src_id == 5 { gen_buf.copy_from(pos, MAIN_HEAD, 0, n) }
+        else if src_id == 6 { gen_buf.copy_from(pos, CALL_PFX, 0, n) }
+        else if src_id == 7 { gen_buf.copy_from(pos, CALL_SUF, 0, n) }
+        else if src_id == 8 { gen_buf.copy_from(pos, MAIN_TAIL, 0, n) }
+        else if src_id == 9 { gen_buf.copy_from(pos, OK_DECL, 0, n) }
+        pos + n
+    } else {
+        pos
+    }
+
+fn push_u32(pos: u32, val: u32) cap(io) -> u32 =
+    let len: u32 = 0
+    if val == 0 {
+        dec_tmp[0] = 48
+        len = 1
+    } else {
+        let v: u32 = val
+        loop {
+            if v == 0 or len >= 12 { break }
+            dec_tmp[len] = u8(48 + (v % 10))
+            v = v / 10
+            len = len + 1
+        }
+    }
+    let out_p: u32 = pos
+    let k: u32 = len
+    loop {
+        if k == 0 { break }
+        k = k - 1
+        if out_p < 1048576 {
+            gen_buf[out_p] = dec_tmp[k]
+            out_p = out_p + 1
+        }
+    }
+    out_p
+
+fn write_all(fd: i64, total: u32) cap(io) -> i64 =
+    let off: u32 = 0
+    loop {
+        if off >= total { break }
+        let nw: i64 = sys_write_buf(fd, gen_buf, off, total - off)
+        if nw <= 0 { break }
+        off = off + u32(nw)
+    }
+    i64(off)
+
+fn run_exec(mode_kind: u32) cap(io) -> i64 =
+    let pid: i64 = sys_fork()
+    if pid == 0 {
+        if mode_kind == 0 {
+            let ofd: i64 = sys_open_file(PATH_GEN_BIN, 577, 493)
+            if ofd >= 0 {
+                let _d: i64 = sys_dup2(ofd, 1)
+                let _c: i64 = sys_close(ofd)
+            }
+            vc_argv[0] = ptr_of(PATH_VELVETC)
+            vc_argv[1] = ptr_of(ARG_ALLOW_CAP)
+            vc_argv[2] = ptr_of(ARG_I)
+            vc_argv[3] = ptr_of(ARG_DOT)
+            vc_argv[4] = ptr_of(PATH_GEN_SRC)
+            vc_argv[5] = 0
+            let _e: i64 = sys_execve_env(PATH_VELVETC, ptr_of(vc_argv), sys_envp())
+        } else {
+            let _e: i64 = sys_execve_3(PATH_GEN_BIN, ARG_EMPTY, ARG_EMPTY)
+        }
+        let _x: i64 = sys_exit(127)
+        127
+    } else if pid > 0 {
+        sys_waitpid(pid)
+    } else {
+        -1
+    }
+
+fn main() cap(io) -> u64 =
+    // Generate 1,500 functions f_0..f_1499 (each returning x + i) -> ~605 KB source,
+    // plus 256 MB .bss array, plus main calling all 1,500 functions:
+    // expected acc = 42 + sum_{i=0..1499}(1 + i) = 42 + 1500 + (1499*1500)/2 = 42 + 1500 + 1124250 = 1125792
+    let p: u32 = 0
+    p = push_bytes(p, 9, OK_DECL.len)
+    p = push_bytes(p, 0, HDR_CODE.len)
+    let i: u32 = 0
+    loop {
+        if i >= 1500 { break }
+        p = push_bytes(p, 1, FN_PFX.len)
+        p = push_u32(p, i)
+        p = push_bytes(p, 2, FN_MID.len)
+        p = push_bytes(p, 3, FN_BODY_A.len)
+        p = push_u32(p, i)
+        p = push_bytes(p, 4, FN_PAD.len)
+        i = i + 1
+    }
+    p = push_bytes(p, 5, MAIN_HEAD.len)
+    let j: u32 = 0
+    loop {
+        if j >= 1500 { break }
+        p = push_bytes(p, 6, CALL_PFX.len)
+        p = push_u32(p, j)
+        p = push_bytes(p, 7, CALL_SUF.len)
+        j = j + 1
+    }
+    p = push_bytes(p, 8, MAIN_TAIL.len)
+
+    // Verify generated source exceeds old 512 KB cap!
+    if p <= 524288 {
+        let _f0: i64 = sys_write_buf(1, MSG_FAIL, 0, 19)
+        sys_trap(10)
+    }
+
+    let fd: i64 = sys_open_file(PATH_GEN_SRC, 577, 420)
+    if fd < 0 {
+        let _f1: i64 = sys_write_buf(1, MSG_FAIL, 0, 19)
+        sys_trap(11)
+    }
+    let _wr: i64 = write_all(fd, p)
+    let _cl: i64 = sys_close(fd)
+
+    // Compile the 1,500-fn, >550 KB, 256 MB-.bss program via Stage 8B velvetc!
+    let pid1: i64 = run_exec(0)
+    if pid1 <= 0 {
+        let _f2: i64 = sys_write_buf(1, MSG_FAIL, 0, 19)
+        sys_trap(12)
+    }
+
+    // Run the compiled 1,500-function binary with stdout captured on a pipe and verify "OK"!
+    let _pp: i64 = sys_pipe(chk_pipe)
+    let rfd: i64 = i64(chk_pipe[0])
+    let wfd: i64 = i64(chk_pipe[1])
+    let pid2: i64 = sys_fork()
+    if pid2 == 0 {
+        let _cr: i64 = sys_close(rfd)
+        let _d2: i64 = sys_dup2(wfd, 1)
+        let _cw: i64 = sys_close(wfd)
+        let _e2: i64 = sys_execve_3(PATH_GEN_BIN, ARG_EMPTY, ARG_EMPTY)
+        let _x2: i64 = sys_exit(127)
+        127
+    }
+    let _cw2: i64 = sys_close(wfd)
+    let nr: i64 = sys_read_buf(rfd, chk_out, 0, 16)
+    let _cr2: i64 = sys_close(rfd)
+    let _wp2: i64 = sys_waitpid(pid2)
+    if nr != 2 or chk_out[0] != 79 or chk_out[1] != 75 {
+        let _f3: i64 = sys_write_buf(1, MSG_FAIL, 0, 19)
+        sys_trap(13)
+    }
+
+    let _ok: i64 = sys_write_buf(1, MSG_PASS, 0, 19)
+    0

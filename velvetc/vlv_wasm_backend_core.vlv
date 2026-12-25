@@ -1,0 +1,1397 @@
+// ===========================================================================
+// Native Pure-Velvet `VIR4` -> Binary WebAssembly (`.wasm`) Backend
+// (`vlv_wasm_backend.vlv`) — 100% Velvet! Zero C, Zero Zig, Zero Python!
+// ===========================================================================
+// Reads binary VIR4 IR from stdin (fd 0) and writes a valid WebAssembly
+// 1.0 (`.wasm`) module to stdout (fd 1).
+//
+// Wall-2 Browser Sandbox Enforcement:
+//   Rejects (exit 2) any Linux syscall opcode (open, socket, io_uring, fork,
+//   mmap, futex, etc.) so only pure compute, linear memory (.rodata/.bss),
+//   IEEE-754 f32/f64, and composable Velvet modifiers ship to browsers!
+//
+// Exports emitted:
+//   - "memory"     : linear memory (RO_BASE=0, BSS_BASE=align64(rodata_len))
+//   - "__bss_base" : immutable i32 global = BSS_BASE
+//   - "main"       : plain JS number wrapper for entry_fn (f64 x 8 -> f64)
+//   - "main64"     : exact 64-bit entry_fn (i64 x 8 -> i64, BigInt)
+//   - "w0".."wN"   : plain JS number wrappers for every function (f64 x 8 -> f64)
+//   - "f0".."fN"   : exact 64-bit functions (i64 x 8 -> i64, BigInt)
+//   8 params = the frontend's 8 register ABI words; ABI words 9+ travel on the shadow stack.
+//
+// Linear memory: [0, rodata_len) .rodata | [BSS_BASE, +bss_pages*4K) .bss |
+//   [STACK_LO, STACK_TOP) shadow stack (only when a function uses LEA_STK/PUSH_REG/LOAD_STK_ARG/ADD_RSP).
+// Globals: 0 = BSS_BASE (i32), 1..3 = extra return words rdx/r8/r9 (i64), 4 = shadow SP (i32).
+// Table 0: funcref, slot 0 = null (calling a null fn value traps), slot fid + 1 = function fid.
+// ===========================================================================
+
+// Shared core (included by both native CLI `vlv_wasm_backend.vlv` and browser `browser_wasm_backend.vlv`)
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Formally Proved Browser Sandbox & Encoding Laws
+// ---------------------------------------------------------------------------
+
+// Pure ops lowered to Wasm. Beyond plain ALU/memory/float ops this includes:
+//   53 CRC32Q, 103 MUL_HI_U64, 106 BSWAP, 131 IMUL_HI_I64, 132/133 UDIV128/UREM128 (exact x86 results),
+//   162..167/180/181 PTR_READ/PTR_WRITE (linear memory), 170 CPU_PAUSE (rax = 0),
+//   176/177 JMP_TABLE + entries (br_table), 184/185/186/193 PUSH_REG/ADD_RSP/LOAD_STK_ARG/LEA_STK
+//   (linear-memory shadow stack), 196/197 CALL_IND/LEA_FN_RAX (funcref table, index = fid + 1),
+//   198 TRAP_UD2 (unreachable).
+fn wasm_allowed_lo(opc: u8) -> u32
+    ensures result <= 1
+=
+    if (opc >= 1 and opc <= 12) or opc == 18 or (opc >= 21 and opc <= 42) or opc == 45 or opc == 46 or opc == 49 or opc == 50 or opc == 53 or (opc >= 54 and opc <= 61) or (opc >= 72 and opc <= 74) or (opc >= 76 and opc <= 79) or opc == 85 or opc == 86 { 1 } else { 0 }
+
+fn wasm_allowed_hi(opc: u8) -> u32
+    ensures result <= 1
+=
+    if opc == 103 or opc == 106 or (opc >= 130 and opc <= 133) or (opc >= 136 and opc <= 143) or (opc >= 151 and opc <= 156) or (opc >= 162 and opc <= 170) or opc == 176 or opc == 177 or opc == 180 or opc == 181 or opc == 182 or (opc >= 184 and opc <= 186) or (opc >= 188 and opc <= 191) or (opc >= 193 and opc <= 198) or opc == 203 or opc == 205 or opc == 206 { 1 } else { 0 }
+
+fn is_wasm_allowed_op(opc: u8) -> u32
+    ensures result <= 1
+=
+    if opc < 100 { wasm_allowed_lo(opc) } else { wasm_allowed_hi(opc) }
+
+// Pure (syscall-free) ops that still have no Wasm lowering: AVX2/AES-NI vector ops (43, 44, 62, 107,
+// 179, 187) and FN_CB_PTR (192, a native code address for FFI callbacks).
+fn is_wasm_unsupported_pure_op(opc: u8) -> u32
+    ensures result <= 1
+=
+    if opc == 43 or opc == 44 or opc == 62 or opc == 107 or opc == 179
+       or opc == 187 or opc == 192
+    { 1 } else { 0 }
+
+law wasm_allows_linux_syscall():
+    not (is_wasm_allowed_op(16) != 0)
+
+law wasm_allows_linux_open():
+    not (is_wasm_allowed_op(96) != 0)
+
+law wasm_allows_linux_uring():
+    not (is_wasm_allowed_op(66) != 0)
+
+fn align64(n: u32 in 0..=2097152) -> u32
+    ensures result >= n and result <= 2097216
+=
+    let r: u32 = n & 63
+    let pad: u32 = if r == 0 { 0 } else if r < 64 { 64 - r } else { 0 }
+    n + pad
+
+// ---------------------------------------------------------------------------
+// 2. Zero-Heap `.bss` Compiler Buffers
+// ---------------------------------------------------------------------------
+
+state ir_in:       [u8; 5242880]
+state wasm_out:    [u8; 10485760]
+state sec_buf:     [u8; 8388608]
+state fn_buf:      [u8; 2097152]
+
+// Header & metadata:
+// [0]=ok, [1]=n_funcs, [2]=entry_fn, [3]=rodata_len, [4]=bss_pages,
+// [5]=n_insns, [6]=flags, [7]=insns_off, [8]=is_v4, [9]=ro_src_off,
+// [10]=bss_base, [11]=mem_pages, [12]=out_pos, [13]=sec_pos, [14]=fn_pos, [15]=overflow,
+// [16]=cur fn dense slot count, [17]=cur fn has shadow frame, [18]=cur fn frame bytes,
+// [19]=module needs shadow stack, [20]=STACK_LO, [21]=STACK_TOP, [22]=max frame bytes
+state wm:          [u32; 24]
+
+// Per-function instruction span [start, end)
+state fn_start:    [u32; 16384]
+state fn_end:      [u32; 16384]
+state fn_seen:     [u8; 16384]
+
+// Per-function basic-block table (up to 4096 blocks per function)
+state blk_start:   [u32; 4096]
+state blk_end:     [u32; 4096]
+state wasm_lbl_ptr:[u64; 2] // [0]=lbl_to_blk(u32[]), [1]=lbl_def_bm(u8[])
+state wasm_lbl_cap:[u32; 1] // allocated label slots (multiple of 8)
+
+// Per-function dense VIR slot -> Wasm local map (only slots the function touches get a local)
+state slot_map:    [u32; 256]
+state slot_used:   [u8; 256]
+
+// Name constants
+const WASM_MAGIC:   [u8] = "\u0000asm\u0001\u0000\u0000\u0000"
+const EX_MEMORY:    [u8] = "memory"
+const EX_BSS_BASE:  [u8] = "__bss_base"
+const EX_MAIN:      [u8] = "main"
+const EX_MAIN64:    [u8] = "main64"
+const ERR_WALL2_W:  [u8] = "REJECTED [wall2:wasm_syscall_denied]\n"
+const ERR_UNSUP_W:  [u8] = "REJECTED [wasm:unsupported_op]\n"
+const ERR_OVF_W:    [u8] = "ERROR [wasm_backend:overflow]\n"
+const ERR_HDR_W:    [u8] = "ERROR [wasm_backend:bad_vir4_header]\n"
+
+// ---------------------------------------------------------------------------
+// 3. Byte & LEB128 Writers (target: 0=wasm_out, 1=sec_buf, 2=fn_buf)
+// ---------------------------------------------------------------------------
+
+fn wb(tgt: u32, b: u8) cap(io) -> u32 =
+    if tgt == 0 {
+        let p: u32 = wm[12]
+        if p < 10485760 { wasm_out[p] = b; wm[12] = p + 1 } else { wm[15] = 1 }
+    } else if tgt == 1 {
+        let p: u32 = wm[13]
+        if p < 8388608 { sec_buf[p] = b; wm[13] = p + 1 } else { wm[15] = 1 }
+    } else {
+        let p: u32 = wm[14]
+        if p < 2097152 { fn_buf[p] = b; wm[14] = p + 1 } else { wm[15] = 1 }
+    }
+    0
+
+fn w_uleb(tgt: u32, v_in: u32) cap(io) -> u32 =
+    let v: u32 = v_in
+    loop {
+        let b: u8 = u8(v & 127)
+        v = v >> 7
+        if v != 0 {
+            let _x: u32 = wb(tgt, b | 128)
+        } else {
+            let _x: u32 = wb(tgt, b)
+            break
+        }
+    }
+    0
+
+fn w_sleb64(tgt: u32, v_in: i64) cap(io) -> u32 =
+    let v: i64 = v_in
+    let steps: u32 = 0
+    loop {
+        if steps >= 10 { break }
+        let b: u8 = u8(v & 127)
+        v = v >> 7
+        let done: u32 = if (v == 0 and (b & 64) == 0) or (v == -1 and (b & 64) != 0) { 1 } else { 0 }
+        if done == 1 {
+            let _x: u32 = wb(tgt, b)
+            break
+        } else {
+            let _x: u32 = wb(tgt, b | 128)
+        }
+        steps = steps + 1
+    }
+    0
+
+fn w_str(tgt: u32, kind: u32) cap(io) -> u32 =
+    let ln: u32 =
+        if kind == 0 { EX_MEMORY.len }
+        else if kind == 1 { EX_BSS_BASE.len }
+        else if kind == 2 { EX_MAIN.len }
+        else { EX_MAIN64.len }
+    let _l: u32 = w_uleb(tgt, ln)
+    let i: u32 = 0
+    loop {
+        if i >= ln { break }
+        let b: u8 =
+            if kind == 0 { EX_MEMORY[i] }
+            else if kind == 1 { EX_BSS_BASE[i] }
+            else if kind == 2 { EX_MAIN[i] }
+            else { EX_MAIN64[i] }
+        let _w: u32 = wb(tgt, b); i = i + 1
+    }
+    0
+
+fn w_pfx_num_str(tgt: u32, pfx_ch: u8, n: u32) cap(io) -> u32 =
+    let digs: [u8; 10]
+    let nd: u32 = 0
+    let v: u32 = n
+    if v == 0 {
+        digs[0] = 48; nd = 1
+    } else {
+        loop {
+            if v == 0 or nd >= 10 { break }
+            digs[nd] = u8(48 + (v % 10))
+            v = v / 10; nd = nd + 1
+        }
+    }
+    let _l: u32 = w_uleb(tgt, 1 + nd)
+    let _p: u32 = wb(tgt, pfx_ch)
+    let k: u32 = nd
+    loop {
+        if k == 0 { break }
+        k = k - 1
+        let _d: u32 = wb(tgt, digs[k])
+    }
+    0
+
+fn flush_section(sec_id: u8) cap(io) -> u32 =
+    let slen: u32 = wm[13]
+    let _id: u32 = wb(0, sec_id)
+    let _ln: u32 = w_uleb(0, slen)
+    let op_p: u32 = wm[12]
+    if op_p + slen <= 10485760 {
+        if slen > 0 {
+            wasm_out.copy_from(op_p, sec_buf, 0, slen)
+            wm[12] = op_p + slen
+        }
+    } else {
+        wm[15] = 1
+    }
+    wm[13] = 0
+    0
+
+// ---------------------------------------------------------------------------
+// 4. VIR4 Header Parser + Wall-2 Syscall Scanner + Function Splitter
+// ---------------------------------------------------------------------------
+
+fn rd_u32_le(off: u32) cap(io) -> u32 =
+    u32(ir_in[off]) | (u32(ir_in[off + 1]) << 8) | (u32(ir_in[off + 2]) << 16) | (u32(ir_in[off + 3]) << 24)
+
+fn parse_vir_hdr(ir_len: u32) cap(io) -> u32 =
+    wm[15] = 0
+    if ir_len < 24 or ir_in[0] != 0x56 or ir_in[1] != 0x49 or ir_in[2] != 0x52 or ir_in[3] != 0x34 {
+        wm[0] = 0
+        return 0
+    }
+    let nf: u32 = u32(ir_in[4]) | (u32(ir_in[5]) << 8)
+    let ef: u32 = u32(ir_in[6]) | (u32(ir_in[7]) << 8)
+    let ro: u32 = rd_u32_le(8)
+    let bp: u32 = rd_u32_le(12)
+    let ni: u32 = rd_u32_le(16)
+    let fl: u32 = rd_u32_le(20)
+    if nf == 0 or nf > 16384 or ro > 2097152 or bp > 131072 or ni > 524288 {
+        wm[0] = 0; wm[15] = 1; return 0
+    }
+    let ioff: u32 = 24 + ro
+    if ioff > ir_len or u64(ioff) + (u64(ni) << 3) > u64(ir_len) {
+        wm[0] = 0; wm[15] = 1; return 0
+    }
+    wm[0] = 1
+    wm[1] = nf
+    wm[2] = if ef < nf { ef } else { 0 }
+    wm[3] = ro
+    wm[4] = if bp < 1 { 1 } else { bp }
+    wm[5] = ni
+    wm[6] = fl; wm[7] = ioff; wm[8] = 1; wm[9] = 24
+    1
+
+// Wall-2 check + locate per-function [start, end) instruction ranges
+// Returns: 1=ok, 2=wall2 syscall denied, 3=unsupported pure op, 4=limit/overflow
+fn scan_and_partition() cap(io) -> u32 =
+    for z in 0..16384 max 16384 { fn_seen[z] = 0; fn_start[z] = 0; fn_end[z] = 0 }
+    let ni: u32 = wm[5]
+    let ioff: u32 = wm[7]
+    let cur_fn: u32 = 0xFFFFFFFF
+    let status: u32 = 1
+    let max_fid: u32 = 0
+    let jt_rem: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= ni { break }
+        let p: u32 = ioff + (i << 3)
+        let opc: u8 = ir_in[p]
+        if is_wasm_allowed_op(opc) == 0 {
+            status = if is_wasm_unsupported_pure_op(opc) == 1 { 3 } else { 2 }
+            break
+        }
+        if opc == 177 {
+            if jt_rem == 0 { wm[15] = 1; status = 4; break }
+            jt_rem = jt_rem - 1
+        } else {
+            jt_rem = 0
+            if opc == 176 {
+                let span: u32 = rd_u32_le(p + 4)
+                if span == 0 or i + span >= ni { wm[15] = 1; status = 4; break }
+                jt_rem = span
+            }
+        }
+        if opc == 30 {
+            if cur_fn < 16384 { fn_end[cur_fn] = i }
+            let fid: u32 = u32(ir_in[p + 1]) | ((u32(ir_in[p + 2]) & 127) << 8)
+            if fid >= 16384 {
+                wm[15] = 1; status = 4; break
+            }
+            cur_fn = fid
+            fn_seen[fid] = 1
+            fn_start[fid] = i + 1
+            if fid + 1 > max_fid { max_fid = fid + 1 }
+        } else if opc == 205 {
+            let pmode: u8 = ir_in[p + 2]
+            let pdst: u8 = ir_in[p + 1]
+            let pidx: u8 = ir_in[p + 3]
+            if pmode > 1 or rd_u32_le(p + 4) != 0 or (pmode == 1 and pdst >= 16) or (pidx >= 8 and 16 + (u32(pidx) - 8) * 8 > 255) {
+                wm[15] = 1; status = 4; break
+            }
+        } else if opc == 206 {
+            let amode: u8 = ir_in[p + 1]
+            let asrc: u8 = ir_in[p + 2]
+            let aidx: u8 = ir_in[p + 3]
+            let aimm: u32 = rd_u32_le(p + 4)
+            if amode > 1 or aidx >= 8 or (amode == 0 and (asrc != 0 or aimm > 255)) or (amode == 1 and (asrc >= 16 or aimm != 0)) {
+                wm[15] = 1; status = 4; break
+            }
+        } else if opc == 32 or opc == 197 {
+            // CALL_FN / LEA_FN_RAX target must name an emitted function (fail closed on unresolved fid or non-zero imm32)
+            let cfid: u32 = u32(ir_in[p + 1]) | ((u32(ir_in[p + 2]) & 127) << 8)
+            if cfid >= 16384 or cfid >= wm[1] or (opc == 32 and rd_u32_le(p + 4) != 0) {
+                wm[15] = 1; status = 4; break
+            }
+            if cfid + 1 > max_fid { max_fid = cfid + 1 }
+        }
+        i = i + 1
+    }
+    if cur_fn < 16384 { fn_end[cur_fn] = ni }
+    // Verify every CALL_FN / LEA_FN_RAX target actually has a FUNC_DEF body
+    if status == 1 {
+        let j: u32 = 0
+        loop {
+            if j >= ni { break }
+            let q: u32 = ioff + (j << 3)
+            let qop: u8 = ir_in[q]
+            if qop == 32 or qop == 197 {
+                let qfid: u32 = u32(ir_in[q + 1]) | ((u32(ir_in[q + 2]) & 127) << 8)
+                if qfid >= 16384 or fn_seen[qfid] == 0 {
+                    wm[15] = 1; status = 4; break
+                }
+            }
+            j = j + 1
+        }
+    }
+    if max_fid > 16384 { wm[15] = 1; status = 4 }
+    else if max_fid > wm[1] { wm[1] = max_fid }
+    status
+
+// ---------------------------------------------------------------------------
+// 5. Wasm Local Layout & Instruction Lowering Helpers
+//    Params 0..7:     p0..p7 (i64) ARE registers r7(rdi), r6(rsi), r2(rdx), r1(rcx), r8, r9, r10, r11
+//                     (= the frontend's 8 register ABI words; ABI words 9+ are pushed on the
+//                     linear-memory shadow stack by PUSH_REG and read back by LOAD_STK_ARG)
+//    Locals 8..15:    r0, r3, r4, r5, r12, r13, r14, r15 (i64)
+//    Locals 16..:     NS dense VIR slots (i64) [slot s -> local 16 + slot_map[s]], NS = wm[16]
+//                     (only slots the function touches: the old fixed 283-local frame capped
+//                     cold recursion in node at ~400-800 frames; the dense layout reaches ~2500+)
+//    then 6 x i64:    aux 0 = cmp_a, 1 = cmp_b, 2..5 = scratch t0..t3
+//    then 3 x i32:    i32 0 = pc (relooper block), 1 = fp (shadow frame base = rbp), 2 = sp_entry
+// Every local index below is derived from wasm_nparams() and wm[16]; never hard-code one.
+// ---------------------------------------------------------------------------
+
+fn wasm_nparams() cap(io) -> u32 = 8
+fn n_aux64() cap(io) -> u32 = 6
+fn n_loc32() cap(io) -> u32 = 3
+// Global indices
+fn gl_sp() cap(io) -> u32 = 4
+// ABI word k (0..7) -> VIR register carrying it (System V order + r10, r11)
+fn abi_reg(k: u32) cap(io) -> u8 =
+    if k == 0 { 7 } else if k == 1 { 6 } else if k == 2 { 2 } else if k == 3 { 1 }
+    else if k == 4 { 8 } else if k == 5 { 9 } else if k == 6 { 10 } else { 11 }
+// VIR register -> Wasm local: ABI registers live in the parameter locals themselves (no prologue
+// copy, 8 fewer locals per frame); the other 8 registers get locals 8..15.
+fn reg_loc(r_in: u8) cap(io) -> u32 =
+    let r: u8 = r_in & 15
+    if r == 7 { 0 } else if r == 6 { 1 } else if r == 2 { 2 } else if r == 1 { 3 }
+    else if r == 8 { 4 } else if r == 9 { 5 } else if r == 10 { 6 } else if r == 11 { 7 }
+    else if r == 0 { 8 } else if r == 3 { 9 } else if r == 4 { 10 } else if r == 5 { 11 }
+    else { u32(r) }
+fn n_reg_locals() cap(io) -> u32 = 8
+fn slot_loc(s: u8) cap(io) -> u32 = wasm_nparams() + n_reg_locals() + (slot_map[u32(s)] & 255)
+// aux 0 = cmp_a, 1 = cmp_b, 2..5 = scratch t0..t3 (i64)
+fn aux_loc(k: u32) cap(io) -> u32 = wasm_nparams() + n_reg_locals() + wm[16] + k
+fn tmp_loc(k: u32) cap(io) -> u32 = aux_loc(2 + k)
+// i32 locals: 0 = pc, 1 = fp, 2 = sp_entry
+fn i32_loc(k: u32) cap(io) -> u32 = aux_loc(n_aux64()) + k
+
+fn f_get(loc: u32) cap(io) -> u32 = let _a: u32 = wb(2, 0x20); w_uleb(2, loc)
+fn f_set(loc: u32) cap(io) -> u32 = let _a: u32 = wb(2, 0x21); w_uleb(2, loc)
+fn f_tee(loc: u32) cap(io) -> u32 = let _a: u32 = wb(2, 0x22); w_uleb(2, loc)
+fn f_gget(g: u32) cap(io) -> u32 = let _a: u32 = wb(2, 0x23); w_uleb(2, g)
+fn f_gset(g: u32) cap(io) -> u32 = let _a: u32 = wb(2, 0x24); w_uleb(2, g)
+fn f_i32c(v: i64) cap(io) -> u32 =
+    let u: i64 = v & 0xFFFFFFFF
+    let s: i64 = if u >= 2147483648 { u - 4294967296 } else { u }
+    let _a: u32 = wb(2, 0x41)
+    w_sleb64(2, s)
+fn f_i64c(v: i64) cap(io) -> u32 = let _a: u32 = wb(2, 0x42); w_sleb64(2, v)
+// i64.const 0x8000000000000000 (INT64_MIN): 0x42, nine 0x80 continuation bytes, 0x7F
+fn f_i64c_min() cap(io) -> u32 =
+    let _a: u32 = wb(2, 0x42)
+    for k in 0..9 max 9 { let _c: u32 = wb(2, 0x80) }
+    wb(2, 0x7F)
+// f32.const / f64.const from raw IEEE-754 bits (little-endian immediate)
+fn f_f32c_bits(bits: u32) cap(io) -> u32 =
+    let _a: u32 = wb(2, 0x43)
+    for k in 0..4 max 4 { let _b: u32 = wb(2, u8((bits >> (k * 8)) & 255)) }
+    0
+fn f_f64c_bits(hi: u32, lo: u32) cap(io) -> u32 =
+    let _a: u32 = wb(2, 0x44)
+    for k in 0..4 max 4 { let _b: u32 = wb(2, u8((lo >> (k * 8)) & 255)) }
+    for k in 0..4 max 4 { let _c: u32 = wb(2, u8((hi >> (k * 8)) & 255)) }
+    0
+// Memory access: opcode + memarg (align hint 0, offset 0)
+fn f_mem(op: u8) cap(io) -> u32 =
+    let _o: u32 = wb(2, op); let _al: u32 = wb(2, 0); wb(2, 0)
+// i32 address from a 64-bit VIR register (x86 pointers -> 32-bit linear-memory offsets)
+fn f_addr_reg(r: u8) cap(io) -> u32 = let _g: u32 = f_get(reg_loc(r)); wb(2, 0xA7)
+
+fn emit_save_multi_ret() cap(io) -> u32 =
+    let _a0: u32 = f_get(reg_loc(2)); let _s1: u32 = f_gset(1)
+    let _a1: u32 = f_get(reg_loc(8)); let _s2: u32 = f_gset(2)
+    let _a2: u32 = f_get(reg_loc(9)); let _s3: u32 = f_gset(3)
+    0
+
+fn emit_load_multi_ret() cap(io) -> u32 =
+    let _g1: u32 = f_gget(1); let _s1: u32 = f_set(reg_loc(2))
+    let _g2: u32 = f_gget(2); let _s2: u32 = f_set(reg_loc(8))
+    let _g3: u32 = f_gget(3); let _s3: u32 = f_set(reg_loc(9))
+    0
+
+// Function exit: publish rdx/r8/r9 return words, pop this function's shadow frame
+// (restores SP on EVERY return path, early or fall-through), push r0 as the result.
+fn emit_exit_vals() cap(io) -> u32 =
+    let _mr: u32 = emit_save_multi_ret()
+    if wm[17] != 0 {
+        let _g: u32 = f_get(i32_loc(2)); let _s: u32 = f_gset(gl_sp())
+    }
+    f_get(reg_loc(0))
+
+// if (cond on stack) { unreachable }
+fn emit_trap_if() cap(io) -> u32 =
+    let _if: u32 = wb(2, 0x04); let _vt: u32 = wb(2, 0x40)
+    let _un: u32 = wb(2, 0x00)
+    wb(2, 0x0B)
+
+// Emit guarded div/rem: if rhs == 0 then 0 else lhs op rhs
+fn emit_guarded_div(dst_l: u32, src_l: u32, wasm_op: u8) cap(io) -> u32 =
+    let _g1: u32 = f_get(src_l)
+    let _ez: u32 = wb(2, 0x50) // i64.eqz
+    let _if: u32 = wb(2, 0x04); let _vt: u32 = wb(2, 0x7E) // if (result i64)
+    let _z0: u32 = f_i64c(0)
+    let _el: u32 = wb(2, 0x05)
+    let _g2: u32 = f_get(dst_l)
+    let _g3: u32 = f_get(src_l)
+    let _op: u32 = wb(2, wasm_op)
+    let _en: u32 = wb(2, 0x0B)
+    f_set(reg_loc(0)) // result in rax (r0)
+
+// Emit memory address: i32.wrap_i64(r12) + imm32
+fn emit_addr_bss(imm32: u32) cap(io) -> u32 =
+    let _g: u32 = f_addr_reg(12)
+    if imm32 != 0 {
+        let _c: u32 = f_i32c(i64(imm32))
+        let _a: u32 = wb(2, 0x6A) // i32.add
+    }
+    0
+
+// Emit memory address: i32.wrap_i64(r12) + (i32.wrap_i64(src) << shift) + imm32
+fn emit_addr_bss_idx(src: u8, shift: u32, imm32: u32) cap(io) -> u32 =
+    let _g: u32 = f_addr_reg(12)
+    let _gs: u32 = f_addr_reg(src)
+    if shift > 0 {
+        let _cs: u32 = f_i32c(i64(shift))
+        let _sh: u32 = wb(2, 0x74) // i32.shl
+    }
+    let _a1: u32 = wb(2, 0x6A)
+    if imm32 != 0 {
+        let _c: u32 = f_i32c(i64(imm32))
+        let _a2: u32 = wb(2, 0x6A)
+    }
+    0
+
+// Emit f64 binary op: r0 = i64.reinterpret_f64(f64.reinterpret_i64(r7) op f64.reinterpret_i64(r6))
+fn emit_f64_bin(wop: u8) cap(io) -> u32 =
+    let _a: u32 = f_get(reg_loc(7)); let _ra: u32 = wb(2, 0xBF) // r7 -> f64
+    let _b: u32 = f_get(reg_loc(6)); let _rb: u32 = wb(2, 0xBF) // r6 -> f64
+    let _o: u32 = wb(2, wop)
+    let _r: u32 = wb(2, 0xBD) // i64.reinterpret_f64
+    f_set(reg_loc(0)) // r0
+
+// Emit f32 binary op: r0 = u32->i64(i32.reinterpret_f32(f32(r7) op f32(r6)))
+fn emit_f32_bin(wop: u8) cap(io) -> u32 =
+    let _a: u32 = f_get(reg_loc(7)); let _wa: u32 = wb(2, 0xA7); let _ra: u32 = wb(2, 0xBE)
+    let _b: u32 = f_get(reg_loc(6)); let _wb: u32 = wb(2, 0xA7); let _rb: u32 = wb(2, 0xBE)
+    let _o: u32 = wb(2, wop)
+    let _r: u32 = wb(2, 0xBC); let _ex: u32 = wb(2, 0xAD)
+    f_set(reg_loc(0))
+
+// r7 as f64 (is_f32 == 0) or f32 (is_f32 == 1) on the Wasm stack
+fn emit_r7_float(is_f32: u32) cap(io) -> u32 =
+    let _a: u32 = f_get(reg_loc(7))
+    if is_f32 == 1 { let _w: u32 = wb(2, 0xA7); let _r: u32 = wb(2, 0xBE) }
+    else { let _r: u32 = wb(2, 0xBF) }
+    0
+
+// x86 cvttsd2si / cvttss2si rax: truncate toward zero; NaN or |x| >= 2^63 (except exactly -2^63)
+// gives the "integer indefinite" 0x8000000000000000. Wasm i64.trunc_f*_s would TRAP instead, and
+// i64.trunc_sat_f*_s saturates +big to INT64_MAX and NaN to 0, so select on the exact x86 domain:
+//   r0 = (x >= -2^63 and x < 2^63) ? i64.trunc_sat_f*_s(x) : INT64_MIN
+fn emit_float_to_i64(is_f32: u32) cap(io) -> u32 =
+    let _x0: u32 = emit_r7_float(is_f32)
+    let _p: u32 = wb(2, 0xFC); let _q: u32 = w_uleb(2, if is_f32 == 1 { 4 } else { 6 })
+    let _mn: u32 = f_i64c_min()
+    let _x1: u32 = emit_r7_float(is_f32)
+    if is_f32 == 1 { let _c1: u32 = f_f32c_bits(0xDF000000); let _ge: u32 = wb(2, 0x60) }
+    else { let _c1: u32 = f_f64c_bits(0xC3E00000, 0); let _ge: u32 = wb(2, 0x66) }
+    let _x2: u32 = emit_r7_float(is_f32)
+    if is_f32 == 1 { let _c2: u32 = f_f32c_bits(0x5F000000); let _lt: u32 = wb(2, 0x5D) }
+    else { let _c2: u32 = f_f64c_bits(0x43E00000, 0); let _lt: u32 = wb(2, 0x63) }
+    let _an: u32 = wb(2, 0x71) // i32.and
+    let _se: u32 = wb(2, 0x1B) // select
+    f_set(reg_loc(0))
+
+// Unsigned 64x64 -> high 64 bits of (r0 * r1), left on the Wasm stack (scratch t0..t2).
+//   t0 = al*bl; t1 = ah*bl + (t0 >> 32); t2 = al*bh + (t1 & 0xFFFFFFFF)
+//   hi = ah*bh + (t1 >> 32) + (t2 >> 32)   (every partial sum < 2^64, so i64 wrap never loses bits)
+fn emit_lo32(r: u8) cap(io) -> u32 = let _g: u32 = f_get(reg_loc(r)); let _c: u32 = f_i64c(0xFFFFFFFF); wb(2, 0x83)
+fn emit_hi32(r: u8) cap(io) -> u32 = let _g: u32 = f_get(reg_loc(r)); let _c: u32 = f_i64c(32); wb(2, 0x88)
+fn emit_mulhi_u() cap(io) -> u32 =
+    let _a: u32 = emit_lo32(0); let _b: u32 = emit_lo32(1); let _m: u32 = wb(2, 0x7E); let _s0: u32 = f_set(tmp_loc(0))
+    let _c: u32 = emit_hi32(0); let _d: u32 = emit_lo32(1); let _m1: u32 = wb(2, 0x7E)
+    let _e: u32 = f_get(tmp_loc(0)); let _e2: u32 = f_i64c(32); let _e3: u32 = wb(2, 0x88); let _ad: u32 = wb(2, 0x7C); let _s1: u32 = f_set(tmp_loc(1))
+    let _f: u32 = emit_lo32(0); let _g: u32 = emit_hi32(1); let _m2: u32 = wb(2, 0x7E)
+    let _h: u32 = f_get(tmp_loc(1)); let _h2: u32 = f_i64c(0xFFFFFFFF); let _h3: u32 = wb(2, 0x83); let _ad2: u32 = wb(2, 0x7C); let _s2: u32 = f_set(tmp_loc(2))
+    let _i: u32 = emit_hi32(0); let _j: u32 = emit_hi32(1); let _m3: u32 = wb(2, 0x7E)
+    let _k: u32 = f_get(tmp_loc(1)); let _k2: u32 = f_i64c(32); let _k3: u32 = wb(2, 0x88); let _ad3: u32 = wb(2, 0x7C)
+    let _l: u32 = f_get(tmp_loc(2)); let _l2: u32 = f_i64c(32); let _l3: u32 = wb(2, 0x88)
+    wb(2, 0x7C)
+
+// Emit Jcc condition onto Wasm stack (i32 0/1) from cmp_a (aux 0) vs cmp_b (aux 1)
+fn emit_jcc_cond(opc: u8) cap(io) -> u32 =
+    let _a: u32 = f_get(aux_loc(0))
+    let _b: u32 = f_get(aux_loc(1))
+    let cop: u8 =
+        if opc == 26 { 0x51 } // JE  -> i64.eq
+        else if opc == 27 { 0x52 } // JNE -> i64.ne
+        else if opc == 28 { 0x53 } // JL  -> i64.lt_s
+        else if opc == 29 { 0x59 } // JGE -> i64.ge_s
+        else if opc == 45 { 0x57 } // JLE -> i64.le_s
+        else if opc == 46 { 0x55 } // JG  -> i64.gt_s
+        else if opc == 76 { 0x54 } // JB  -> i64.lt_u
+        else if opc == 77 { 0x5A } // JAE -> i64.ge_u
+        else if opc == 78 { 0x58 } // JBE -> i64.le_u
+        else { 0x56 } // JA  -> i64.gt_u
+    wb(2, cop)
+
+// Emit a single non-branch VIR4 instruction into fn_buf (tgt 2)
+fn emit_insn_wasm(p: u32) cap(io) -> u32 =
+    let opc: u8 = ir_in[p]
+    let dst: u8 = ir_in[p + 1]
+    let src: u8 = ir_in[p + 2]
+    let imm8: u8 = ir_in[p + 3]
+    let imm32: u32 = rd_u32_le(p + 4)
+    let dl: u32 = reg_loc(dst)
+    let sl: u32 = reg_loc(src)
+
+    if opc == 1 {
+        // MOV_IMM32 (imm8==0 zero-ext, imm8!=0 sign-ext)
+        let val: i64 = if imm8 != 0 and imm32 >= 2147483648 { i64(imm32) - 4294967296 } else { i64(imm32) }
+        let _c: u32 = f_i64c(val); let _s: u32 = f_set(dl)
+    } else if opc == 2 {
+        let _g: u32 = f_get(sl); let _s: u32 = f_set(dl)
+    } else if opc == 3 {
+        let _a: u32 = f_get(dl); let _b: u32 = f_get(sl); let _o: u32 = wb(2, 0x7C); let _s: u32 = f_set(dl)
+    } else if opc == 4 {
+        let _a: u32 = f_get(dl); let _b: u32 = f_get(sl); let _o: u32 = wb(2, 0x7D); let _s: u32 = f_set(dl)
+    } else if opc == 5 {
+        let _a: u32 = f_get(dl); let _b: u32 = f_get(sl); let _o: u32 = wb(2, 0x7E); let _s: u32 = f_set(dl)
+    } else if opc == 6 {
+        let _a: u32 = f_get(dl); let _b: u32 = f_get(sl); let _o: u32 = wb(2, 0x85); let _s: u32 = f_set(dl)
+    } else if opc == 7 {
+        let _a: u32 = f_get(dl); let _b: u32 = f_get(sl); let _o: u32 = wb(2, 0x83); let _s: u32 = f_set(dl)
+    } else if opc == 8 {
+        let _a: u32 = f_get(dl); let _b: u32 = f_get(sl); let _o: u32 = wb(2, 0x84); let _s: u32 = f_set(dl)
+    } else if opc == 9 {
+        let _a: u32 = f_get(dl); let _b: u32 = f_i64c(i64(imm8 & 63)); let _o: u32 = wb(2, 0x86); let _s: u32 = f_set(dl)
+    } else if opc == 10 {
+        let _a: u32 = f_get(dl); let _b: u32 = f_i64c(i64(imm8 & 63)); let _o: u32 = wb(2, 0x88); let _s: u32 = f_set(dl)
+    } else if opc == 11 {
+        let _a: u32 = f_get(sl); let _o: u32 = wb(2, 0x7B); let _s: u32 = f_set(dl)
+    } else if opc == 12 {
+        let _a: u32 = f_get(dl); let _sa: u32 = f_set(aux_loc(0))
+        let _b: u32 = f_get(sl); let _sb: u32 = f_set(aux_loc(1))
+    } else if opc == 21 {
+        let val: i64 = if imm32 >= 2147483648 { i64(imm32) - 4294967296 } else { i64(imm32) }
+        let _a: u32 = f_get(dl); let _b: u32 = f_i64c(val); let _o: u32 = wb(2, 0x7C); let _s: u32 = f_set(dl)
+    } else if opc == 22 {
+        let _d: u32 = emit_guarded_div(dl, sl, 0x80)
+    } else if opc == 23 {
+        let _d: u32 = emit_guarded_div(dl, sl, 0x82)
+    } else if opc == 31 or opc == 18 {
+        // FUNC_RET (and EXIT_REG, which the frontend never emits; lowered as a return of rax)
+        let _ev: u32 = emit_exit_vals(); let _r: u32 = wb(2, 0x0F)
+    } else if opc == 32 {
+        // CALL_FN: pass all 8 register ABI words (r7, r6, r2, r1, r8, r9, r10, r11) -> call fid -> (r0, r2, r8, r9)
+        let fid: u32 = (u32(dst) | ((u32(src) & 127) << 8)) & 16383
+        for k in 0..8 max 8 { let _pk: u32 = f_get(reg_loc(abi_reg(k))) }
+        let _cl: u32 = wb(2, 0x10); let _fi: u32 = w_uleb(2, fid)
+        let _sr: u32 = f_set(reg_loc(0))
+        let _lm: u32 = emit_load_multi_ret()
+    } else if opc == 33 {
+        let _g: u32 = f_get(slot_loc(imm8)); let _s: u32 = f_set(dl)
+    } else if opc == 34 {
+        let _g: u32 = f_get(sl); let _s: u32 = f_set(slot_loc(imm8))
+    } else if opc == 35 {
+        // LEA_BSS: dst == 0 means r12 (the .bss base register), exactly like the x86 backend
+        let tgt_l: u32 = if dst == 0 { reg_loc(12) } else { dl }
+        let _c: u32 = f_i64c(i64(wm[10] + imm32)); let _s: u32 = f_set(tgt_l)
+    } else if opc == 36 {
+        let _c: u32 = f_i64c(i64(imm32)); let _s: u32 = f_set(dl)
+    } else if opc == 37 {
+        let _a: u32 = emit_addr_bss(imm32); let _o: u32 = wb(2, 0x29); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0); let _s: u32 = f_set(dl)
+    } else if opc == 38 {
+        let _a: u32 = emit_addr_bss(imm32); let _v: u32 = f_get(sl); let _o: u32 = wb(2, 0x37); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0)
+    } else if opc == 39 {
+        let _a: u32 = emit_addr_bss_idx(src, 3, imm32); let _o: u32 = wb(2, 0x29); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0); let _s: u32 = f_set(dl)
+    } else if opc == 40 {
+        let _a: u32 = emit_addr_bss_idx(src, 3, imm32); let _v: u32 = f_get(dl); let _o: u32 = wb(2, 0x37); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0)
+    } else if opc == 41 {
+        let _a: u32 = emit_addr_bss_idx(src, 0, imm32); let _o: u32 = wb(2, 0x31); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0); let _s: u32 = f_set(dl)
+    } else if opc == 42 {
+        let _a: u32 = emit_addr_bss_idx(src, 0, imm32); let _v: u32 = f_get(dl); let _o: u32 = wb(2, 0x3C); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0)
+    } else if opc == 49 {
+        // ARR_COPY_MEM: byte loop copying r1(7) bytes from r6(12) -> r7(13)
+        let _lp: u32 = wb(2, 0x03); let _vt: u32 = wb(2, 0x40)
+        let _g0: u32 = f_get(reg_loc(1)); let _ez: u32 = wb(2, 0x50); let _if: u32 = wb(2, 0x04); let _v2: u32 = wb(2, 0x40)
+        let _el: u32 = wb(2, 0x05)
+        let _gd: u32 = f_get(reg_loc(7)); let _wd: u32 = wb(2, 0xA7)
+        let _gs: u32 = f_get(reg_loc(6)); let _ws: u32 = wb(2, 0xA7)
+        let _ld: u32 = wb(2, 0x31); let _l1: u32 = wb(2, 0); let _l2: u32 = wb(2, 0)
+        let _st: u32 = wb(2, 0x3C); let _s1: u32 = wb(2, 0); let _s2: u32 = wb(2, 0)
+        let _id: u32 = f_get(reg_loc(7)); let _c1: u32 = f_i64c(1); let _ad: u32 = wb(2, 0x7C); let _sd: u32 = f_set(reg_loc(7))
+        let _is: u32 = f_get(reg_loc(6)); let _c2: u32 = f_i64c(1); let _as: u32 = wb(2, 0x7C); let _ss: u32 = f_set(reg_loc(6))
+        let _ic: u32 = f_get(reg_loc(1)); let _c3: u32 = f_i64c(1); let _sc: u32 = wb(2, 0x7D); let _sn: u32 = f_set(reg_loc(1))
+        let _br: u32 = wb(2, 0x0C); let _d1: u32 = wb(2, 1)
+        let _e1: u32 = wb(2, 0x0B); let _e2: u32 = wb(2, 0x0B)
+    } else if opc == 50 {
+        let _g: u32 = f_get(sl); let _o: u32 = wb(2, 0x7A); let _s: u32 = f_set(dl)
+    } else if opc == 54 {
+        // RO_LOAD_IDX8: dst = u8[imm32 + src]
+        let _g: u32 = f_get(sl); let _w: u32 = wb(2, 0xA7)
+        if imm32 != 0 { let _c: u32 = f_i32c(i64(imm32)); let _a: u32 = wb(2, 0x6A) }
+        let _o: u32 = wb(2, 0x31); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0); let _s: u32 = f_set(dl)
+    } else if opc == 55 {
+        let _a: u32 = emit_addr_bss_idx(src, 2, imm32); let _o: u32 = wb(2, 0x35); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0); let _s: u32 = f_set(dl)
+    } else if opc == 56 {
+        let _a: u32 = emit_addr_bss_idx(src, 2, imm32); let _v: u32 = f_get(dl); let _o: u32 = wb(2, 0x3E); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0)
+    } else if opc == 57 {
+        let _a: u32 = emit_addr_bss_idx(src, 1, imm32); let _o: u32 = wb(2, 0x33); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0); let _s: u32 = f_set(dl)
+    } else if opc == 58 {
+        let _a: u32 = emit_addr_bss_idx(src, 1, imm32); let _v: u32 = f_get(dl); let _o: u32 = wb(2, 0x3D); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0)
+    } else if opc == 59 {
+        let _a: u32 = emit_addr_bss(imm32); let _o: u32 = wb(2, 0x35); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0); let _s: u32 = f_set(dl)
+    } else if opc == 60 {
+        let _a: u32 = emit_addr_bss(imm32); let _v: u32 = f_get(sl); let _o: u32 = wb(2, 0x3E); let _al: u32 = wb(2, 0); let _of: u32 = wb(2, 0)
+    } else if opc == 61 {
+        // ARR_FILL_MEM: fill r1(7) bytes at r7(13) with r0(6)
+        let _lp: u32 = wb(2, 0x03); let _vt: u32 = wb(2, 0x40)
+        let _g0: u32 = f_get(reg_loc(1)); let _ez: u32 = wb(2, 0x50); let _if: u32 = wb(2, 0x04); let _v2: u32 = wb(2, 0x40)
+        let _el: u32 = wb(2, 0x05)
+        let _gd: u32 = f_get(reg_loc(7)); let _wd: u32 = wb(2, 0xA7)
+        let _gv: u32 = f_get(reg_loc(0))
+        let _st: u32 = wb(2, 0x3C); let _s1: u32 = wb(2, 0); let _s2: u32 = wb(2, 0)
+        let _id: u32 = f_get(reg_loc(7)); let _c1: u32 = f_i64c(1); let _ad: u32 = wb(2, 0x7C); let _sd: u32 = f_set(reg_loc(7))
+        let _ic: u32 = f_get(reg_loc(1)); let _c3: u32 = f_i64c(1); let _sc: u32 = wb(2, 0x7D); let _sn: u32 = f_set(reg_loc(1))
+        let _br: u32 = wb(2, 0x0C); let _d1: u32 = wb(2, 1)
+        let _e1: u32 = wb(2, 0x0B); let _e2: u32 = wb(2, 0x0B)
+    } else if opc == 72 {
+        let _d: u32 = emit_guarded_div(dl, sl, if imm8 == 1 { 0x81 } else { 0x7F })
+    } else if opc == 73 {
+        let _z: u32 = f_i64c(0); let _g: u32 = f_get(dl); let _o: u32 = wb(2, 0x7D); let _s: u32 = f_set(dl)
+    } else if opc == 74 {
+        let _a: u32 = f_get(dl); let _b: u32 = f_i64c(i64(imm8 & 63)); let _o: u32 = wb(2, 0x87); let _s: u32 = f_set(dl)
+    } else if opc == 85 or opc == 86 {
+        // UDIV_CONST / UREM_CONST: rax = dst / imm32 or dst % imm32
+        let dval: u32 = if imm32 == 0 { 1 } else { imm32 }
+        let _a: u32 = f_get(dl); let _b: u32 = f_i64c(i64(dval))
+        let _o: u32 = wb(2, if opc == 85 { 0x80 } else { 0x82 })
+        let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 130 {
+        let _g: u32 = f_get(reg_loc(7)); let _o: u32 = wb(2, 0x79); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 136 { let _f: u32 = emit_f64_bin(0xA0) }
+    else if opc == 137 { let _f: u32 = emit_f64_bin(0xA1) }
+    else if opc == 138 { let _f: u32 = emit_f64_bin(0xA2) }
+    else if opc == 139 { let _f: u32 = emit_f64_bin(0xA3) }
+    else if opc == 140 {
+        let _a: u32 = f_get(reg_loc(7)); let _ra: u32 = wb(2, 0xBF); let _sq: u32 = wb(2, 0x9F); let _r: u32 = wb(2, 0xBD); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 141 {
+        // F64_CMP: 0=NaN, 1=<, 2===, 3=>
+        let _a1: u32 = f_get(reg_loc(7)); let _r1: u32 = wb(2, 0xBF); let _b1: u32 = f_get(reg_loc(6)); let _r2: u32 = wb(2, 0xBF); let _lt: u32 = wb(2, 0x63)
+        let _i1: u32 = wb(2, 0x04); let _v1: u32 = wb(2, 0x7E); let _c1: u32 = f_i64c(1); let _e1: u32 = wb(2, 0x05)
+        let _a2: u32 = f_get(reg_loc(7)); let _r3: u32 = wb(2, 0xBF); let _b2: u32 = f_get(reg_loc(6)); let _r4: u32 = wb(2, 0xBF); let _eq: u32 = wb(2, 0x61)
+        let _i2: u32 = wb(2, 0x04); let _v2: u32 = wb(2, 0x7E); let _c2: u32 = f_i64c(2); let _e2: u32 = wb(2, 0x05)
+        let _a3: u32 = f_get(reg_loc(7)); let _r5: u32 = wb(2, 0xBF); let _b3: u32 = f_get(reg_loc(6)); let _r6: u32 = wb(2, 0xBF); let _gt: u32 = wb(2, 0x64)
+        let _i3: u32 = wb(2, 0x04); let _v3: u32 = wb(2, 0x7E); let _c3: u32 = f_i64c(3); let _e3: u32 = wb(2, 0x05); let _c0: u32 = f_i64c(0)
+        let _x1: u32 = wb(2, 0x0B); let _x2: u32 = wb(2, 0x0B); let _x3: u32 = wb(2, 0x0B); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 142 {
+        let _a: u32 = f_get(reg_loc(7)); let _cv: u32 = wb(2, 0xB9); let _r: u32 = wb(2, 0xBD); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 143 {
+        let _t: u32 = emit_float_to_i64(0)
+    } else if opc == 151 { let _f: u32 = emit_f32_bin(0x92) }
+    else if opc == 152 { let _f: u32 = emit_f32_bin(0x93) }
+    else if opc == 153 { let _f: u32 = emit_f32_bin(0x94) }
+    else if opc == 154 { let _f: u32 = emit_f32_bin(0x95) }
+    else if opc == 155 {
+        let _a: u32 = f_get(reg_loc(7)); let _wa: u32 = wb(2, 0xA7); let _ra: u32 = wb(2, 0xBE); let _sq: u32 = wb(2, 0x91); let _r: u32 = wb(2, 0xBC); let _ex: u32 = wb(2, 0xAD); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 156 {
+        let _a1: u32 = f_get(reg_loc(7)); let _w1: u32 = wb(2, 0xA7); let _r1: u32 = wb(2, 0xBE); let _b1: u32 = f_get(reg_loc(6)); let _w2: u32 = wb(2, 0xA7); let _r2: u32 = wb(2, 0xBE); let _lt: u32 = wb(2, 0x5D)
+        let _i1: u32 = wb(2, 0x04); let _v1: u32 = wb(2, 0x7E); let _c1: u32 = f_i64c(1); let _e1: u32 = wb(2, 0x05)
+        let _a2: u32 = f_get(reg_loc(7)); let _w3: u32 = wb(2, 0xA7); let _r3: u32 = wb(2, 0xBE); let _b2: u32 = f_get(reg_loc(6)); let _w4: u32 = wb(2, 0xA7); let _r4: u32 = wb(2, 0xBE); let _eq: u32 = wb(2, 0x5B)
+        let _i2: u32 = wb(2, 0x04); let _v2: u32 = wb(2, 0x7E); let _c2: u32 = f_i64c(2); let _e2: u32 = wb(2, 0x05)
+        let _a3: u32 = f_get(reg_loc(7)); let _w5: u32 = wb(2, 0xA7); let _r5: u32 = wb(2, 0xBE); let _b3: u32 = f_get(reg_loc(6)); let _w6: u32 = wb(2, 0xA7); let _r6: u32 = wb(2, 0xBE); let _gt: u32 = wb(2, 0x5E)
+        let _i3: u32 = wb(2, 0x04); let _v3: u32 = wb(2, 0x7E); let _c3: u32 = f_i64c(3); let _e3: u32 = wb(2, 0x05); let _c0: u32 = f_i64c(0)
+        let _x1: u32 = wb(2, 0x0B); let _x2: u32 = wb(2, 0x0B); let _x3: u32 = wb(2, 0x0B); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 168 {
+        let _a: u32 = f_get(reg_loc(7)); let _cv: u32 = wb(2, 0xB4); let _r: u32 = wb(2, 0xBC); let _ex: u32 = wb(2, 0xAD); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 169 {
+        let _t: u32 = emit_float_to_i64(1)
+    } else if opc == 182 {
+        let _a: u32 = f_get(reg_loc(0))
+        let _b: u32 = f_get(reg_loc(1))
+        let _o: u32 = wb(2, if imm8 == 0 { 0x86 } else if imm8 == 2 { 0x87 } else { 0x88 })
+        let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 194 {
+        let _a: u32 = f_get(reg_loc(7)); let _ra: u32 = wb(2, 0xBF); let _dm: u32 = wb(2, 0xB6); let _r: u32 = wb(2, 0xBC); let _ex: u32 = wb(2, 0xAD); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 195 {
+        let _a: u32 = f_get(reg_loc(7)); let _wa: u32 = wb(2, 0xA7); let _ra: u32 = wb(2, 0xBE); let _pr: u32 = wb(2, 0xBB); let _r: u32 = wb(2, 0xBD); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 162 or opc == 163 or opc == 164 or opc == 180 {
+        // PTR_READ_U8/U32/U64/U16: rax = zero-extended load [rdi]
+        let _a: u32 = f_addr_reg(7)
+        let _l: u32 = f_mem(if opc == 162 { 0x31 } else if opc == 163 { 0x35 } else if opc == 164 { 0x29 } else { 0x33 })
+        let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 165 or opc == 166 or opc == 167 or opc == 181 {
+        // PTR_WRITE_U8/U32/U64/U16: [rdi] = low bits of rsi; rax = 0
+        let _a: u32 = f_addr_reg(7); let _v: u32 = f_get(reg_loc(6))
+        let _st: u32 = f_mem(if opc == 165 { 0x3C } else if opc == 166 { 0x3E } else if opc == 167 { 0x37 } else { 0x3D })
+        let _z: u32 = f_i64c(0); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 170 {
+        // CPU_PAUSE: pause; xor eax, eax
+        let _z: u32 = f_i64c(0); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 193 {
+        // LEA_STK: dst = rbp - imm32 (rbp = this function's shadow frame base `fp`)
+        let _f: u32 = f_get(i32_loc(1)); let _c: u32 = f_i32c(i64(imm32)); let _sb: u32 = wb(2, 0x6B)
+        let _ex: u32 = wb(2, 0xAD); let _s: u32 = f_set(dl)
+    } else if opc == 184 {
+        // PUSH_REG src: SP -= 8 (trap on shadow-stack overflow); [SP] = src
+        let _g: u32 = f_gget(gl_sp()); let _c: u32 = f_i32c(8); let _sb: u32 = wb(2, 0x6B); let _t: u32 = f_gset(gl_sp())
+        let _g2: u32 = f_gget(gl_sp()); let _lo: u32 = f_i32c(i64(wm[20])); let _lt: u32 = wb(2, 0x49); let _tr: u32 = emit_trap_if()
+        let _g3: u32 = f_gget(gl_sp()); let _v: u32 = f_get(sl); let _st: u32 = f_mem(0x37)
+    } else if opc == 185 {
+        // ADD_RSP_IMM8: SP += imm8 (pops the caller-pushed stack ABI words after a call)
+        let _g: u32 = f_gget(gl_sp()); let _c: u32 = f_i32c(i64(imm8)); let _ad: u32 = wb(2, 0x6A); let _t: u32 = f_gset(gl_sp())
+    } else if opc == 186 {
+        // LOAD_STK_ARG: dst = [rbp + imm8] (ABI word 8 + k lives at rbp + 16 + 8k)
+        let _f: u32 = f_get(i32_loc(1)); let _c: u32 = f_i32c(i64(imm8)); let _ad: u32 = wb(2, 0x6A)
+        let _l: u32 = f_mem(0x29); let _s: u32 = f_set(dl)
+    } else if opc == 205 {
+        if imm8 < 8 {
+            let _g: u32 = f_get(reg_loc(abi_reg(u32(imm8))))
+            let _s: u32 = f_set(if src == 0 { slot_loc(dst) } else { dl })
+        } else {
+            let pdisp: u32 = 16 + (u32(imm8) - 8) * 8
+            let _f: u32 = f_get(i32_loc(1)); let _c: u32 = f_i32c(i64(pdisp)); let _ad: u32 = wb(2, 0x6A)
+            let _l: u32 = f_mem(0x29)
+            let _s: u32 = f_set(if src == 0 { slot_loc(dst) } else { dl })
+        }
+    } else if opc == 206 {
+        let arl: u32 = reg_loc(abi_reg(u32(imm8)))
+        let _g: u32 = f_get(if dst == 0 { slot_loc(u8(imm32 & 255)) } else { sl })
+        let _s: u32 = f_set(arl)
+    } else if opc == 197 {
+        // LEA_FN_RAX: rax = function value = table slot fid + 1 (slot 0 stays null)
+        let fid: u32 = (u32(dst) | ((u32(src) & 127) << 8)) & 16383
+        let _c: u32 = f_i64c(i64(fid + 1)); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 196 {
+        // CALL_IND: ABI words r7, r6, r2, r1, r8, r9, r10, r11 (r11 = target, also word 8 like x86)
+        for k in 0..8 max 8 { let _pk: u32 = f_get(reg_loc(abi_reg(k))) }
+        let _ti: u32 = f_addr_reg(11)
+        let _ci: u32 = wb(2, 0x11); let _ty: u32 = w_uleb(2, 0); let _tb: u32 = w_uleb(2, 0)
+        let _sr: u32 = f_set(reg_loc(0))
+        let _lm: u32 = emit_load_multi_ret()
+    } else if opc == 198 {
+        // TRAP_UD2: hardware runtime trap -> Wasm unreachable
+        let _tr: u32 = wb(2, 0x00)
+    } else if opc == 188 {
+        // PTR_READ_LOCAL: dst = load(sz_k=src, slot[imm8] + imm32)
+        let _g: u32 = f_get(slot_loc(imm8)); let _w: u32 = wb(2, 0xA7)
+        if imm32 != 0 { let _c: u32 = f_i32c(i64(imm32)); let _a: u32 = wb(2, 0x6A) }
+        let _l: u32 = f_mem(if src == 0 { 0x31 } else if src == 1 { 0x33 } else if src == 2 { 0x35 } else { 0x29 })
+        let _s: u32 = f_set(dl)
+    } else if opc == 189 {
+        // PTR_WRITE_LOCAL: store(sz_k=src, slot[imm8] + imm32, rax)
+        let _g: u32 = f_get(slot_loc(imm8)); let _w: u32 = wb(2, 0xA7)
+        if imm32 != 0 { let _c: u32 = f_i32c(i64(imm32)); let _a: u32 = wb(2, 0x6A) }
+        let _v: u32 = f_get(reg_loc(0))
+        let _st: u32 = f_mem(if src == 0 { 0x3C } else if src == 1 { 0x3D } else if src == 2 { 0x3E } else { 0x37 })
+    } else if opc == 190 {
+        // PTR_READ_IDX: dst = load(sz_k=src, slot[imm8] + slot[imm32 & 255])
+        let _g0: u32 = f_get(slot_loc(imm8)); let _w0: u32 = wb(2, 0xA7)
+        let _g1: u32 = f_get(slot_loc(u8(imm32 & 255))); let _w1: u32 = wb(2, 0xA7)
+        let _a: u32 = wb(2, 0x6A)
+        let _l: u32 = f_mem(if src == 0 { 0x31 } else if src == 1 { 0x33 } else if src == 2 { 0x35 } else { 0x29 })
+        let _s: u32 = f_set(dl)
+    } else if opc == 191 {
+        // CPU_HAS_AVX2: always 0 in browser Wasm
+        let _z: u32 = f_i64c(0); let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 203 {
+        // BOUNDS_CHECK: if u64(reg[dst]) >= u64(imm32) { unreachable }
+        let _g: u32 = f_get(dl); let _c: u32 = f_i64c(i64(imm32)); let _ge: u32 = wb(2, 0x5A)
+        let _tr: u32 = emit_trap_if()
+    } else if opc == 103 or opc == 131 {
+        // MUL_HI_U64 / IMUL_HI_I64: rax = rdx = high 64 bits of rax * rcx
+        let _h: u32 = emit_mulhi_u()
+        if opc == 131 {
+            // signed hi = unsigned hi - (a < 0 ? b : 0) - (b < 0 ? a : 0)
+            let _a1: u32 = f_get(reg_loc(0)); let _a2: u32 = f_i64c(63); let _a3: u32 = wb(2, 0x87)
+            let _a4: u32 = f_get(reg_loc(1)); let _a5: u32 = wb(2, 0x83); let _a6: u32 = wb(2, 0x7D)
+            let _b1: u32 = f_get(reg_loc(1)); let _b2: u32 = f_i64c(63); let _b3: u32 = wb(2, 0x87)
+            let _b4: u32 = f_get(reg_loc(0)); let _b5: u32 = wb(2, 0x83); let _b6: u32 = wb(2, 0x7D)
+        }
+        let _t: u32 = f_tee(reg_loc(0)); let _s: u32 = f_set(reg_loc(2))
+    } else if opc == 132 or opc == 133 {
+        // UDIV128_U64 / UREM128_U64: rdx:rax / rcx. Guard (rcx == 0 or rdx >= rcx): rax = 0, rdx kept.
+        // Else restoring shift-subtract division (64 steps): rax = quotient (132) or remainder (133),
+        // rdx = remainder (x86 `div rcx` side effect).
+        let _g1: u32 = f_get(reg_loc(1)); let _ez: u32 = wb(2, 0x50)
+        let _g2: u32 = f_get(reg_loc(2)); let _g3: u32 = f_get(reg_loc(1)); let _ge: u32 = wb(2, 0x5A)
+        let _or: u32 = wb(2, 0x72)
+        let _if: u32 = wb(2, 0x04); let _vt: u32 = wb(2, 0x40)
+        let _z: u32 = f_i64c(0); let _sz: u32 = f_set(reg_loc(0))
+        let _el: u32 = wb(2, 0x05)
+        let _r0: u32 = f_get(reg_loc(2)); let _r1: u32 = f_set(tmp_loc(0))   // rem = hi
+        let _l0: u32 = f_get(reg_loc(0)); let _l1: u32 = f_set(tmp_loc(1))   // lo
+        let _q0: u32 = f_i64c(0); let _q1: u32 = f_set(tmp_loc(2))           // q
+        let _n0: u32 = f_i64c(64); let _n1: u32 = f_set(tmp_loc(3))          // steps
+        let _lp: u32 = wb(2, 0x03); let _lt: u32 = wb(2, 0x40)
+        //   carry = rem >> 63 (as i32 flag, kept on the stack)
+        let _c0: u32 = f_get(tmp_loc(0)); let _c1: u32 = f_i64c(0); let _c2: u32 = wb(2, 0x53)
+        //   rem = (rem << 1) | (lo >> 63); lo <<= 1; q <<= 1
+        let _s0: u32 = f_get(tmp_loc(0)); let _s1: u32 = f_i64c(1); let _s2: u32 = wb(2, 0x86)
+        let _s3: u32 = f_get(tmp_loc(1)); let _s4: u32 = f_i64c(63); let _s5: u32 = wb(2, 0x88); let _s6: u32 = wb(2, 0x84); let _s7: u32 = f_set(tmp_loc(0))
+        let _o0: u32 = f_get(tmp_loc(1)); let _o1: u32 = f_i64c(1); let _o2: u32 = wb(2, 0x86); let _o3: u32 = f_set(tmp_loc(1))
+        let _p0: u32 = f_get(tmp_loc(2)); let _p1: u32 = f_i64c(1); let _p2: u32 = wb(2, 0x86); let _p3: u32 = f_set(tmp_loc(2))
+        //   if (carry or rem >= d) { rem -= d; q |= 1 }
+        let _d0: u32 = f_get(tmp_loc(0)); let _d1: u32 = f_get(reg_loc(1)); let _d2: u32 = wb(2, 0x5A); let _d3: u32 = wb(2, 0x72)
+        let _i0: u32 = wb(2, 0x04); let _i1: u32 = wb(2, 0x40)
+        let _u0: u32 = f_get(tmp_loc(0)); let _u1: u32 = f_get(reg_loc(1)); let _u2: u32 = wb(2, 0x7D); let _u3: u32 = f_set(tmp_loc(0))
+        let _v0: u32 = f_get(tmp_loc(2)); let _v1: u32 = f_i64c(1); let _v2: u32 = wb(2, 0x84); let _v3: u32 = f_set(tmp_loc(2))
+        let _i2: u32 = wb(2, 0x0B)
+        //   if (--steps != 0) continue
+        let _w0: u32 = f_get(tmp_loc(3)); let _w1: u32 = f_i64c(1); let _w2: u32 = wb(2, 0x7D); let _w3: u32 = f_tee(tmp_loc(3))
+        let _w4: u32 = wb(2, 0x50); let _w5: u32 = wb(2, 0x45); let _w6: u32 = wb(2, 0x0D); let _w7: u32 = w_uleb(2, 0)
+        let _le: u32 = wb(2, 0x0B)
+        let _x0: u32 = f_get(tmp_loc(if opc == 132 { 2 } else { 0 })); let _x1: u32 = f_set(reg_loc(0))
+        let _y0: u32 = f_get(tmp_loc(0)); let _y1: u32 = f_set(reg_loc(2))
+        let _en: u32 = wb(2, 0x0B)
+    } else if opc == 106 {
+        // BSWAP: imm8 == 0 -> bswap eax (zero-extends into rax), else bswap rax
+        let nby: u32 = if imm8 == 0 { 4 } else { 8 }
+        let _z: u32 = f_i64c(0)
+        for k in 0..8 max 8 {
+            if k < nby {
+                let _g: u32 = f_get(reg_loc(0)); let _c: u32 = f_i64c(i64(k * 8)); let _sh: u32 = wb(2, 0x88)
+                let _m: u32 = f_i64c(255); let _an: u32 = wb(2, 0x83)
+                let _c2: u32 = f_i64c(i64((nby - 1 - k) * 8)); let _sl: u32 = wb(2, 0x86)
+                let _or: u32 = wb(2, 0x84)
+            }
+        }
+        let _s: u32 = f_set(reg_loc(0))
+    } else if opc == 53 {
+        // CRC32Q dst, src: dst = crc32c(low32(dst), 8 bytes of src) (reflected 0x82F63B78, no
+        // inversion, upper 32 bits cleared) == 64 bit-serial steps over v = low32(dst) ^ src.
+        let _a: u32 = f_get(dl); let _m: u32 = f_i64c(0xFFFFFFFF); let _an: u32 = wb(2, 0x83)
+        let _b: u32 = f_get(sl); let _x: u32 = wb(2, 0x85); let _sv: u32 = f_set(tmp_loc(0))
+        let _n0: u32 = f_i64c(64); let _n1: u32 = f_set(tmp_loc(1))
+        let _lp: u32 = wb(2, 0x03); let _lt: u32 = wb(2, 0x40)
+        //   v = (v >> 1) ^ (0x82F63B78 & (0 - (v & 1)))
+        let _v0: u32 = f_get(tmp_loc(0)); let _v1: u32 = f_i64c(1); let _v2: u32 = wb(2, 0x88)
+        let _p0: u32 = f_i64c(0x82F63B78)
+        let _z0: u32 = f_i64c(0); let _q0: u32 = f_get(tmp_loc(0)); let _q1: u32 = f_i64c(1); let _q2: u32 = wb(2, 0x83); let _q3: u32 = wb(2, 0x7D)
+        let _pa: u32 = wb(2, 0x83); let _px: u32 = wb(2, 0x85); let _sv2: u32 = f_set(tmp_loc(0))
+        let _w0: u32 = f_get(tmp_loc(1)); let _w1: u32 = f_i64c(1); let _w2: u32 = wb(2, 0x7D); let _w3: u32 = f_tee(tmp_loc(1))
+        let _w4: u32 = wb(2, 0x50); let _w5: u32 = wb(2, 0x45); let _w6: u32 = wb(2, 0x0D); let _w7: u32 = w_uleb(2, 0)
+        let _le: u32 = wb(2, 0x0B)
+        let _r: u32 = f_get(tmp_loc(0)); let _s: u32 = f_set(dl)
+    }
+    0
+
+fn is_branch_op(opc: u8) cap(io) -> u32 =
+    if (opc >= 25 and opc <= 29) or opc == 45 or opc == 46 or (opc >= 76 and opc <= 79) { 1 } else { 0 }
+
+// Per-function pre-pass over [fs, fe): dense slot map (wm[16]), shadow-frame need (wm[17]) and
+// frame bytes (wm[18] = align16(max(FUNC_DEF stack-buffer total, max LEA_STK displacement))).
+fn scan_fn_layout(fid: u32) cap(io) -> u32 =
+    for s in 0..256 max 256 { slot_used[s] = 0; slot_map[s] = 0 }
+    let fs: u32 = fn_start[fid]
+    let fe: u32 = fn_end[fid]
+    let ioff: u32 = wm[7]
+    let has_frame: u32 = 0
+    let has_stk: u32 = 0
+    let max_disp: u32 = 0
+    let i: u32 = fs
+    loop {
+        if i >= fe { break }
+        let p: u32 = ioff + (i << 3)
+        let opc: u8 = ir_in[p]
+        if opc == 33 or opc == 34 or opc == 188 or opc == 189 { slot_used[u32(ir_in[p + 3])] = 1 }
+        else if opc == 205 {
+            if ir_in[p + 2] == 0 { slot_used[u32(ir_in[p + 1])] = 1 }
+            if ir_in[p + 3] >= 8 { has_frame = 1 }
+        }
+        else if opc == 206 {
+            if ir_in[p + 1] == 0 { slot_used[rd_u32_le(p + 4) & 255] = 1 }
+        }
+        else if opc == 190 { slot_used[u32(ir_in[p + 3])] = 1; slot_used[u32(ir_in[p + 4])] = 1 }
+        else if opc == 193 {
+            has_frame = 1; has_stk = 1
+            let d: u32 = rd_u32_le(p + 4)
+            if d > 16777216 { wm[15] = 1; return 0 }
+            if d > max_disp { max_disp = d }
+        } else if opc >= 184 and opc <= 186 { has_frame = 1 }
+        i = i + 1
+    }
+    let ns: u32 = 0
+    for s in 0..256 max 256 {
+        if slot_used[s] == 1 { slot_map[s] = ns; ns = ns + 1 }
+    }
+    // FUNC_DEF imm32 = the frontend's total stack-buffer bytes when the function has LEA_STK
+    let fd_imm: u32 = if fs >= 1 { rd_u32_le(ioff + ((fs - 1) << 3) + 4) } else { 0 }
+    let want: u32 = if has_stk == 1 and fd_imm > max_disp { fd_imm } else { max_disp }
+    let want_c: u32 = if want > 268435456 { 268435456 } else { want }
+    wm[16] = ns
+    wm[17] = has_frame
+    wm[18] = (want_c + 15) & 0xFFFFFFF0
+    0
+
+fn wasm_lbl_rd(p: u32) cap(io) -> u32 =
+    u32(ir_in[p + 4]) | (u32(ir_in[p + 5]) << 8) | (u32(ir_in[p + 6]) << 16) | (u32(ir_in[p + 7]) << 24)
+
+fn wasm_lbl_blk_r(lid: u32) cap(io) -> u32 =
+    ptr_read_u32(wasm_lbl_ptr[0] + (u64(lid) << 2))
+
+fn wasm_lbl_blk_w(lid: u32, v: u32) cap(io) -> u32 =
+    let _r: u64 = ptr_write_u32(wasm_lbl_ptr[0] + (u64(lid) << 2), v); 0
+
+fn wasm_lbl_bm_clear() cap(io) -> u32 =
+    let nb: u32 = wasm_lbl_cap[0] >> 3
+    let base: u64 = wasm_lbl_ptr[1]
+    let i: u32 = 0
+    loop {
+        if i >= nb { break }
+        let _w: u64 = ptr_write_u8(base + u64(i), 0)
+        i = i + 1
+    }
+    0
+
+fn lbl_def_mark(lid: u32) cap(io) -> u32 =
+    if lid >= wasm_lbl_cap[0] { wm[15] = 1; return 0 }
+    let bi: u64 = u64(lid >> 3)
+    let cur: u8 = ptr_read_u8(wasm_lbl_ptr[1] + bi)
+    let _w: u64 = ptr_write_u8(wasm_lbl_ptr[1] + bi, cur | (u8(1) << u8(lid & 7)))
+    0
+
+fn lbl_def_has(lid: u32) cap(io) -> u32 =
+    if lid >= wasm_lbl_cap[0] { return 0 }
+    if (ptr_read_u8(wasm_lbl_ptr[1] + u64(lid >> 3)) & (u8(1) << u8(lid & 7))) != 0 { 1 } else { 0 }
+
+// JMP_TABLE at instruction k (index in rax, `n` JMP_TABLE entries 177 follow):
+//   block D; block T_{n-1} .. block T_0; br_table [0..n-1] default n (rax out of range -> D)
+//   end T_j: pc = blk(target_j); br to the dispatch loop (depth br_loop + n - j)
+//   end D: fall through (the frontend guards the index with JAE before the table)
+fn emit_jump_table(k: u32, n: u32, br_loop: u32) cap(io) -> u32 =
+    let ioff: u32 = wm[7]
+    let j: u32 = 0
+    loop { if j > n { break }; let _b: u32 = wb(2, 0x02); let _t: u32 = wb(2, 0x40); j = j + 1 }
+    let _g: u32 = f_addr_reg(0)
+    let _bt: u32 = wb(2, 0x0E); let _bn: u32 = w_uleb(2, n)
+    j = 0
+    loop { if j >= n { break }; let _e: u32 = w_uleb(2, j); j = j + 1 }
+    let _bd: u32 = w_uleb(2, n)
+    j = 0
+    loop {
+        if j >= n { break }
+        let _en: u32 = wb(2, 0x0B)
+        let p: u32 = ioff + ((k + 1 + j) << 3)
+        let lid: u32 = wasm_lbl_rd(p)
+        if lbl_def_has(lid) == 0 { wm[15] = 1; return 0 }
+        let _cp: u32 = f_i32c(i64(wasm_lbl_blk_r(lid))); let _sp: u32 = f_set(i32_loc(0))
+        let _br: u32 = wb(2, 0x0C); let _bd2: u32 = w_uleb(2, br_loop + n - j)
+        j = j + 1
+    }
+    wb(2, 0x0B)
+
+fn emit_basic_block_body(b: u32, nb: u32, br_loop: u32) cap(io) -> u32 =
+    let ioff: u32 = wm[7]
+    let bs: u32 = blk_start[b]
+    let be: u32 = blk_end[b]
+    let k: u32 = bs
+    loop {
+        if k >= be { break }
+        let p: u32 = ioff + (k << 3)
+        let opc: u8 = ir_in[p]
+        if is_branch_op(opc) == 1 {
+            let lid: u32 = wasm_lbl_rd(p)
+            if lbl_def_has(lid) == 0 { wm[15] = 1; return 0 }
+            let tb_idx: u32 = wasm_lbl_blk_r(lid)
+            if tb_idx >= nb { wm[15] = 1; return 0 }
+            if opc == 25 {
+                let _cp: u32 = f_i32c(i64(tb_idx)); let _sp: u32 = f_set(i32_loc(0))
+                let _br: u32 = wb(2, 0x0C); let _bd: u32 = w_uleb(2, br_loop)
+            } else {
+                let _cc: u32 = emit_jcc_cond(opc)
+                let _if: u32 = wb(2, 0x04); let _vt: u32 = wb(2, 0x40)
+                let _cp: u32 = f_i32c(i64(tb_idx)); let _sp: u32 = f_set(i32_loc(0))
+                let _br: u32 = wb(2, 0x0C); let _bd: u32 = w_uleb(2, br_loop + 1)
+                let _ei: u32 = wb(2, 0x0B)
+            }
+        } else if opc == 176 {
+            // JMP_TABLE: consume the JMP_TABLE entries (177) that follow in this block
+            let span: u32 = rd_u32_le(p + 4)
+            let n: u32 = 0
+            loop {
+                if n >= span or k + 1 + n >= be { break }
+                if ir_in[ioff + ((k + 1 + n) << 3)] != 177 { break }
+                n = n + 1
+            }
+            if n == 0 or n != span { wm[15] = 1; return 0 }
+            let _jt: u32 = emit_jump_table(k, n, br_loop)
+            k = k + n
+        } else if opc == 177 {
+            wm[15] = 1; return 0
+        } else {
+            let _em: u32 = emit_insn_wasm(p)
+        }
+        k = k + 1
+    }
+    // Fallthrough to block b + 1 (or return r0 at last block)
+    if b + 1 < nb {
+        let _cp: u32 = f_i32c(i64(b + 1)); let _sp: u32 = f_set(i32_loc(0))
+        let _br: u32 = wb(2, 0x0C); let _bd: u32 = w_uleb(2, br_loop)
+    } else {
+        let _ev: u32 = emit_exit_vals(); let _rt: u32 = wb(2, 0x0F)
+    }
+    0
+
+// Emit one compiled VIR4 function body into sec_buf (tgt 1) via fn_buf (tgt 2)
+fn emit_one_func(fid: u32) cap(io) -> u32 =
+    wm[14] = 0
+    wm[16] = 0; wm[17] = 0; wm[18] = 0
+    if fn_seen[fid] != 0 { let _sl: u32 = scan_fn_layout(fid) }
+    // Local declarations: (8 non-ABI regs + NS slots + 6 aux) x i64, 3 x i32 (pc, fp, sp_entry)
+    let _ng: u32 = w_uleb(2, 2)
+    let _g1c: u32 = w_uleb(2, i32_loc(0) - wasm_nparams()); let _g1t: u32 = wb(2, 0x7E)
+    let _g2c: u32 = w_uleb(2, n_loc32());   let _g2t: u32 = wb(2, 0x7F)
+
+    if fn_seen[fid] == 0 {
+        let _z: u32 = f_i64c(0)
+        let _e: u32 = wb(2, 0x0B)
+    } else {
+        // Prologue: the 8 ABI params already are r7, r6, r2, r1, r8, r9, r10, r11; set r12 = BSS_BASE
+        let _gb: u32 = f_gget(0); let _ex: u32 = wb(2, 0xAD); let _s12: u32 = f_set(reg_loc(12)) // r12
+        if wm[17] != 0 {
+            // Shadow frame: sp_entry = SP; trap if SP < STACK_LO + 16 + frame;
+            // fp (= rbp) = sp_entry - 16 so [fp + 16 + 8k] = caller-pushed ABI word 8 + k; SP = fp - frame
+            let fr: u32 = wm[18]
+            let _a0: u32 = f_gget(gl_sp()); let _a1: u32 = f_tee(i32_loc(2))
+            let _a2: u32 = f_i32c(i64(wm[20] + 16 + fr)); let _a3: u32 = wb(2, 0x49); let _a4: u32 = emit_trap_if()
+            let _b0: u32 = f_get(i32_loc(2)); let _b1: u32 = f_i32c(16); let _b2: u32 = wb(2, 0x6B); let _b3: u32 = f_tee(i32_loc(1))
+            let _c0: u32 = f_i32c(i64(fr)); let _c1: u32 = wb(2, 0x6B); let _c2: u32 = f_gset(gl_sp())
+        }
+
+        let fs: u32 = fn_start[fid]
+        let fe: u32 = fn_end[fid]
+        let ioff: u32 = wm[7]
+
+        // Partition [fs, fe) into basic blocks split at every LABEL (op 24)
+        let max_lw: u32 = 0
+        let i0: u32 = fs
+        loop {
+            if i0 >= fe { break }
+            let p0: u32 = ioff + (i0 << 3)
+            if ir_in[p0] == 24 {
+                let l0: u32 = wasm_lbl_rd(p0)
+                if l0 + 1 > max_lw { max_lw = l0 + 1 }
+            }
+            i0 = i0 + 1
+        }
+        if wasm_lbl_ensure(if max_lw > 65536 { max_lw } else { 65536 }) == 0 { wm[15] = 1; return 0 }
+        let _cbm: u32 = wasm_lbl_bm_clear()
+        let nb: u32 = 1
+        blk_start[0] = fs
+        let i: u32 = fs
+        loop {
+            if i >= fe { break }
+            let p: u32 = ioff + (i << 3)
+            if ir_in[p] == 24 {
+                if nb >= 4095 { wm[15] = 1; break }
+                let lid: u32 = wasm_lbl_rd(p)
+                blk_end[nb - 1] = i
+                blk_start[nb] = i + 1
+                let _lw: u32 = wasm_lbl_blk_w(lid, nb)
+                _ = lbl_def_mark(lid)
+                nb = nb + 1
+            }
+            i = i + 1
+        }
+        blk_end[nb - 1] = fe
+
+        if nb == 1 {
+            // Fast path: straight-line function (0 branches, zero dispatch overhead!)
+            let k: u32 = fs
+            loop {
+                if k >= fe { break }
+                let qp: u32 = ioff + (k << 3)
+                let qop: u8 = ir_in[qp]
+                if is_branch_op(qop) == 1 or qop == 176 or qop == 177 {
+                    wm[15] = 1; break
+                }
+                let _em: u32 = emit_insn_wasm(qp)
+                k = k + 1
+            }
+            let _ev: u32 = emit_exit_vals()
+            let _en: u32 = wb(2, 0x0B)
+        } else if nb <= 64 {
+            // 1-level Structured Relooper Dispatch Loop (max depth <= 68)
+            let _lp: u32 = wb(2, 0x03); let _lt: u32 = wb(2, 0x40)
+            let b: u32 = 0
+            loop {
+                if b >= nb { break }
+                let _bk: u32 = wb(2, 0x02); let _bt: u32 = wb(2, 0x40)
+                b = b + 1
+            }
+            let _gp: u32 = f_get(i32_loc(0)) // pc
+            let _tb: u32 = wb(2, 0x0E) // br_table
+            let _tc: u32 = w_uleb(2, nb)
+            b = 0
+            loop {
+                if b >= nb { break }
+                let _ti: u32 = w_uleb(2, b)
+                b = b + 1
+            }
+            let _td: u32 = w_uleb(2, 0) // default target
+            b = 0
+            loop {
+                if b >= nb { break }
+                let _eb: u32 = wb(2, 0x0B)
+                let _bb: u32 = emit_basic_block_body(b, nb, nb - 1 - b)
+                b = b + 1
+            }
+            let _el: u32 = wb(2, 0x0B) // close loop
+            let _ev2: u32 = emit_exit_vals()
+            let _ef: u32 = wb(2, 0x0B) // close func
+        } else {
+            // 2-level Hierarchical Relooper (chunks of 64 -> max Wasm nesting depth <= 132,
+            // well under V8/SpiderMonkey/WebKit's 1000-block validation limit!)
+            let ng: u32 = (nb + 63) >> 6
+            let _lp: u32 = wb(2, 0x03); let _lt: u32 = wb(2, 0x40)
+            let g: u32 = 0
+            loop {
+                if g >= ng { break }
+                let _bk: u32 = wb(2, 0x02); let _bt: u32 = wb(2, 0x40)
+                g = g + 1
+            }
+            let _gp: u32 = f_get(i32_loc(0))
+            let _s6: u32 = f_i32c(6); let _sh: u32 = wb(2, 0x76) // pc >> 6
+            let _tb: u32 = wb(2, 0x0E); let _tc: u32 = w_uleb(2, ng)
+            g = 0
+            loop { if g >= ng { break }; let _ti: u32 = w_uleb(2, g); g = g + 1 }
+            let _td: u32 = w_uleb(2, 0)
+
+            g = 0
+            loop {
+                if g >= ng { break }
+                let _eg: u32 = wb(2, 0x0B) // close outer block g
+                let b0: u32 = g << 6
+                let rem_b: u32 = nb - b0
+                let cnt: u32 = if rem_b > 64 { 64 } else { rem_b }
+                let j: u32 = 0
+                loop {
+                    if j >= cnt { break }
+                    let _ib: u32 = wb(2, 0x02); let _it: u32 = wb(2, 0x40)
+                    j = j + 1
+                }
+                let _gp2: u32 = f_get(i32_loc(0))
+                let _m63: u32 = f_i32c(63); let _an: u32 = wb(2, 0x71) // pc & 63
+                let _itb: u32 = wb(2, 0x0E); let _itc: u32 = w_uleb(2, cnt)
+                j = 0
+                loop { if j >= cnt { break }; let _iti: u32 = w_uleb(2, j); j = j + 1 }
+                let _itd: u32 = w_uleb(2, 0)
+                j = 0
+                loop {
+                    if j >= cnt { break }
+                    let _ej: u32 = wb(2, 0x0B)
+                    let br_loop: u32 = (cnt - 1 - j) + (ng - 1 - g)
+                    let _bb: u32 = emit_basic_block_body(b0 + j, nb, br_loop)
+                    j = j + 1
+                }
+                g = g + 1
+            }
+            let _el: u32 = wb(2, 0x0B) // close loop
+            let _ev2: u32 = emit_exit_vals()
+            let _ef: u32 = wb(2, 0x0B) // close func
+        }
+    }
+
+    // Copy fn_buf with leading byte-length ULEB into sec_buf (tgt 1)
+    let flen: u32 = wm[14]
+    let _fl: u32 = w_uleb(1, flen)
+    let sp: u32 = wm[13]
+    if sp + flen <= 8388608 {
+        if flen > 0 {
+            sec_buf.copy_from(sp, fn_buf, 0, flen)
+            wm[13] = sp + flen
+        }
+    } else {
+        wm[15] = 1
+    }
+    0
+
+// Emit plain-JS convenience wrapper w{fid}(f64 x 8) -> f64 calling f{fid}(i64 x 8) -> i64.
+// VIR4 carries no parameter signedness, so no i32 extension can be right for both i32
+// (-7 needs sign-extension) and u32 (3000000000 needs zero-extension). A JS Number is
+// an f64 that holds every i8..i32 / u8..u32 value exactly (and any integer |v| <= 2^53),
+// so the wrapper takes f64 and converts losslessly:
+//   param:  i64.trunc_sat_f64_s  (NaN/undefined -> 0, fraction truncated toward 0,
+//                                 +-Inf / beyond i64 saturate; never traps)
+//   result: f64.convert_i64_s    (exact for |result| <= 2^53: signed results stay
+//                                 negative, u32 results >= 2^31 stay positive)
+// Exact 64-bit callers use f{fid}/main64 with BigInt.
+fn emit_one_wrapper(fid: u32) cap(io) -> u32 =
+    wm[14] = 0
+    let _nl: u32 = w_uleb(2, 0) // 0 extra locals
+    for k in 0..8 max 8 {
+        let _g: u32 = f_get(k)
+        let _ex: u32 = wb(2, 0xFC); let _ex2: u32 = w_uleb(2, 6) // i64.trunc_sat_f64_s
+    }
+    let _cl: u32 = wb(2, 0x10); let _fi: u32 = w_uleb(2, fid)
+    let _cv: u32 = wb(2, 0xB9) // f64.convert_i64_s
+    let _en: u32 = wb(2, 0x0B)
+
+    let flen: u32 = wm[14]
+    let _fl: u32 = w_uleb(1, flen)
+    let sp: u32 = wm[13]
+    if sp + flen <= 8388608 {
+        if flen > 0 {
+            sec_buf.copy_from(sp, fn_buf, 0, flen)
+            wm[13] = sp + flen
+        }
+    } else {
+        wm[15] = 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 6. Full `.wasm` Module Assembly
+// ---------------------------------------------------------------------------
+
+fn emit_wasm_module() cap(io) -> u32 =
+    let nf: u32 = wm[1]
+    let ef: u32 = wm[2]
+    let ro: u32 = wm[3]
+    let bp: u32 = wm[4]
+    let ro_c: u32 = if ro <= 2097152 { ro } else { 2097152 }
+    let bss_base: u32 = align64(ro_c)
+    let bss_end: u32 = bss_base + bp * 4096
+
+    // Shadow stack pre-pass: any function with a shadow frame -> reserve [STACK_LO, STACK_TOP)
+    // of 8 MiB (the Linux default native stack) + the largest single frame, 16-byte aligned.
+    let need_stk: u32 = 0
+    let max_fr: u32 = 0
+    let fi: u32 = 0
+    loop {
+        if fi >= nf { break }
+        if fn_seen[fi] != 0 {
+            let _sl: u32 = scan_fn_layout(fi)
+            if wm[17] != 0 { need_stk = 1 }
+            if wm[18] > max_fr { max_fr = wm[18] }
+        }
+        fi = fi + 1
+    }
+    let stack_lo: u32 = (bss_end + 15) & 0xFFFFFFF0
+    let stack_top: u32 = if need_stk == 1 { stack_lo + 8388608 + max_fr } else { stack_lo }
+    let total_bytes: u32 = stack_top
+    let pages: u32 = (total_bytes + 65535) >> 16
+    wm[10] = bss_base
+    wm[11] = if pages < 1 { 1 } else { pages }
+    wm[12] = 0; wm[13] = 0; wm[14] = 0
+    wm[19] = need_stk; wm[20] = stack_lo; wm[21] = stack_top; wm[22] = max_fr
+
+    // 0. Magic + version
+    for i in 0..8 max 8 { let _m: u32 = wb(0, WASM_MAGIC[i]) }
+
+    // 1. Type Section (id = 1): 2 types -> [0]: (i64 x 8)->i64, [1]: (f64 x 8)->f64
+    let _t0: u32 = w_uleb(1, 2)
+    let _f0: u32 = wb(1, 0x60); let _p0: u32 = w_uleb(1, wasm_nparams())
+    for k in 0..8 max 8 { let _a: u32 = wb(1, 0x7E) }
+    let _r0: u32 = w_uleb(1, 1); let _rt0: u32 = wb(1, 0x7E)
+    let _f1: u32 = wb(1, 0x60); let _p1: u32 = w_uleb(1, wasm_nparams())
+    for k in 0..8 max 8 { let _a: u32 = wb(1, 0x7C) }
+    let _r1: u32 = w_uleb(1, 1); let _rt1: u32 = wb(1, 0x7C)
+    let _fs1: u32 = flush_section(1)
+
+    // 2. Function Section (id = 3): nf raw i64 funcs (type 0) + nf i32 wrappers (type 1)
+    let _fc: u32 = w_uleb(1, nf * 2)
+    let i: u32 = 0
+    loop { if i >= nf { break }; let _x: u32 = w_uleb(1, 0); i = i + 1 }
+    i = 0
+    loop { if i >= nf { break }; let _x: u32 = w_uleb(1, 1); i = i + 1 }
+    let _fs3: u32 = flush_section(3)
+
+    // 2b. Table Section (id = 4): 1 funcref table, nf + 1 slots (slot 0 = null, slot fid + 1 = f{fid})
+    let _tn: u32 = w_uleb(1, 1); let _tt: u32 = wb(1, 0x70); let _tl: u32 = wb(1, 0x00); let _tm: u32 = w_uleb(1, nf + 1)
+    let _fs4: u32 = flush_section(4)
+
+    // 3. Memory Section (id = 5): 1 linear memory (min = wm[11] pages)
+    let _mc: u32 = w_uleb(1, 1); let _mf: u32 = wb(1, 0x00); let _mp: u32 = w_uleb(1, wm[11])
+    let _fs5: u32 = flush_section(5)
+
+    // 4. Global Section (id = 6): global 0 = immutable i32 BSS_BASE, globals 1..3 = mutable i64 __ret1..__ret3,
+    //    global 4 = mutable i32 shadow SP (= STACK_TOP)
+    let _gc: u32 = w_uleb(1, 5)
+    let _gt: u32 = wb(1, 0x7F); let _gm: u32 = wb(1, 0x00)
+    let _gi: u32 = wb(1, 0x41); let _gv: u32 = w_sleb64(1, i64(bss_base)); let _ge: u32 = wb(1, 0x0B)
+    for rg in 0..3 max 3 {
+        let _rgt: u32 = wb(1, 0x7E); let _rgm: u32 = wb(1, 0x01)
+        let _rgi: u32 = wb(1, 0x42); let _rgv: u32 = w_sleb64(1, 0); let _rge: u32 = wb(1, 0x0B)
+    }
+    let _st: u32 = wb(1, 0x7F); let _sm: u32 = wb(1, 0x01)
+    let _si: u32 = wb(1, 0x41); let _sv: u32 = w_sleb64(1, i64(stack_top)); let _se: u32 = wb(1, 0x0B)
+    let _fs6: u32 = flush_section(6)
+
+    // 5. Export Section (id = 7): memory, __bss_base, main, main64, f0..f{nf-1}, w0..w{nf-1}
+    let _ec: u32 = w_uleb(1, 4 + nf * 2)
+    let _e0: u32 = w_str(1, 0); let _k0: u32 = wb(1, 0x02); let _i0: u32 = w_uleb(1, 0)
+    let _e1: u32 = w_str(1, 1); let _k1: u32 = wb(1, 0x03); let _i1: u32 = w_uleb(1, 0)
+    let _e2: u32 = w_str(1, 2); let _k2: u32 = wb(1, 0x00); let _i2: u32 = w_uleb(1, nf + ef)
+    let _e3: u32 = w_str(1, 3); let _k3: u32 = wb(1, 0x00); let _i3: u32 = w_uleb(1, ef)
+    i = 0
+    loop {
+        if i >= nf { break }
+        let _efn: u32 = w_pfx_num_str(1, 102, i); let _kf: u32 = wb(1, 0x00); let _ifn: u32 = w_uleb(1, i)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= nf { break }
+        let _ewn: u32 = w_pfx_num_str(1, 119, i); let _kw: u32 = wb(1, 0x00); let _iwn: u32 = w_uleb(1, nf + i)
+        i = i + 1
+    }
+    let _fs7: u32 = flush_section(7)
+
+    // 5b. Element Section (id = 9): active segment, table 0 at offset 1 <- functions 0..nf-1
+    let _xc: u32 = w_uleb(1, 1); let _xf: u32 = w_uleb(1, 0)
+    let _xo: u32 = wb(1, 0x41); let _xv: u32 = w_sleb64(1, 1); let _xe: u32 = wb(1, 0x0B)
+    let _xn: u32 = w_uleb(1, nf)
+    i = 0
+    loop { if i >= nf { break }; let _xi: u32 = w_uleb(1, i); i = i + 1 }
+    let _fs9: u32 = flush_section(9)
+
+    // 6. Code Section (id = 10): nf compiled funcs + nf wrappers
+    let _cc: u32 = w_uleb(1, nf * 2)
+    i = 0
+    loop { if i >= nf { break }; let _ef1: u32 = emit_one_func(i); i = i + 1 }
+    i = 0
+    loop { if i >= nf { break }; let _ew1: u32 = emit_one_wrapper(i); i = i + 1 }
+    let _fs10: u32 = flush_section(10)
+
+    // 7. Data Section (id = 11): active segment for .rodata at offset 0 (if ro > 0)
+    if ro > 0 {
+        let _dc: u32 = w_uleb(1, 1)
+        let _df: u32 = w_uleb(1, 0) // memory 0 active
+        let _do: u32 = wb(1, 0x41); let _dv: u32 = w_sleb64(1, 0); let _de: u32 = wb(1, 0x0B)
+        let _dl: u32 = w_uleb(1, ro)
+        let sp: u32 = wm[13]
+        let ro_off: u32 = wm[9]
+        if sp + ro <= 8388608 and ro_off + ro <= 5242880 {
+            sec_buf.copy_from(sp, ir_in, ro_off, ro)
+            wm[13] = sp + ro
+        } else {
+            wm[15] = 1
+        }
+        let _fs11: u32 = flush_section(11)
+    }
+    wm[12]

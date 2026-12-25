@@ -1,0 +1,232 @@
+// ===========================================================================
+// Velvet Standard Library: Subprocess Execution & Sibling Resolver (`std/proc.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet subprocess runner and `/proc/self/exe` sibling resolver
+// built directly on `std/linux.vlv` (zero libc, zero allocation).
+//
+// Public API:
+//   proc_resolve_sibling(out_buf, out_cap, name) -> u32
+//     Resolves `name` relative to `/proc/self/exe`'s directory into `out_buf`
+//     (NUL-terminated). Returns length excluding trailing '\0', or 0 on error.
+//
+//   proc_run_capture(bin_path, argv_ptr, stdin_path, out_buf, out_cap, err_buf, err_cap)
+//     -> (exit_code: i64, out_len: u32, err_len: u32)
+//     Spawns `bin_path` with NUL-terminated `argv_ptr` and empty envp,
+//     optionally redirecting stdin from `stdin_path` (0 = inherit), and
+//     concurrently captures stdout/stderr via `poll(2)` (no 64 KB pipe deadlock;
+//     excess output beyond `out_cap`/`err_cap` is drained and discarded).
+//     Returns:
+//       - `(exit_code, out_len, err_len)` with exit_code in 0..255 on normal exit
+//       - `(-1, out_len, err_len)` on bad args / open / pipe / fork / wait error
+//       - `(-2, out_len, err_len)` if terminated by signal
+//     Closes all FDs on every path and retries `wait4` on EINTR (zero zombies).
+// ===========================================================================
+
+include "std/linux.vlv"
+
+fn proc_resolve_sibling(out_buf: u64, out_cap: u32, name: slice[u8]) cap(io) -> u32 =
+    if out_buf == 0 or out_cap == 0 { return 0 }
+    _ = ptr_write_u8(out_buf, 0)
+    let nlen: u64 = name.len
+    if nlen == 0 { return 0 }
+    let exe_buf: [u8; 4096]
+    let rl: i64 = sys_readlink("/proc/self/exe", ptr_of(exe_buf), 4095)
+    if rl <= 0 or rl >= 4095 { return 0 }
+    let rlen: u64 = u64(rl)
+    let dir_len: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= rlen { break }
+        if exe_buf[i] == 47 { dir_len = i + 1 }
+        i = i + 1
+    }
+    if dir_len == 0 { return 0 }
+    let cap64: u64 = u64(out_cap)
+    if dir_len >= cap64 or nlen >= cap64 - dir_len { return 0 }
+    i = 0
+    loop {
+        if i >= dir_len { break }
+        _ = ptr_write_u8(out_buf + i, u64(exe_buf[i]))
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= nlen { break }
+        let b: u8 = name[j]
+        if b == 0 {
+            _ = ptr_write_u8(out_buf, 0)
+            return 0
+        }
+        _ = ptr_write_u8(out_buf + dir_len + j, u64(b))
+        j = j + 1
+    }
+    _ = ptr_write_u8(out_buf + dir_len + nlen, 0)
+    u32(dir_len + nlen)
+
+fn proc_pollfd_set(pfds: u64, slot: u64, fd: i64, events: u64) with Inline cap(io) -> u32 =
+    let base: u64 = pfds + (slot * 8)
+    _ = ptr_write_u32(base, u32(i32(fd)))
+    _ = ptr_write_u32(base + 4, events & 65535)
+    0
+
+fn proc_pollfd_revents(pfds: u64, slot: u64) with Inline cap(io) -> u32 =
+    let base: u64 = pfds + (slot * 8)
+    u32((ptr_read_u32(base + 4) >> 16) & 65535)
+
+fn proc_drain_fd(fd: i64, dst: u64, capacity: u32, len: u32, discard: u64) with Inline cap(io) -> (u32, u32) =
+    let nr: i64 =
+        if len < capacity {
+            sys_read_buf(fd, dst, u64(len), u64(capacity - len))
+        } else {
+            sys_read_buf(fd, discard, 0, 4096)
+        }
+    if nr > 0 {
+        if len < capacity {
+            return (len + u32(nr), 1)
+        }
+        return (len, 1)
+    }
+    if nr == -4 or nr == -11 {
+        return (len, 1)
+    }
+    (len, 0)
+
+fn proc_run_capture(
+    bin_path: u64,
+    argv_ptr: u64,
+    stdin_path: u64,
+    out_buf: u64,
+    out_cap: u32,
+    err_buf: u64,
+    err_cap: u32
+) cap(io) -> (i64, u32, u32) =
+    proc_run_capture_env(bin_path, argv_ptr, 0, stdin_path, out_buf, out_cap, err_buf, err_cap)
+
+fn proc_run_capture_env(
+    bin_path: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+    stdin_path: u64,
+    out_buf: u64,
+    out_cap: u32,
+    err_buf: u64,
+    err_cap: u32
+) cap(io) -> (i64, u32, u32) =
+    if bin_path == 0 or argv_ptr == 0 { return (-1, 0, 0) }
+    if out_buf == 0 and out_cap != 0 { return (-1, 0, 0) }
+    if err_buf == 0 and err_cap != 0 { return (-1, 0, 0) }
+
+    let fd_in: i64 = -1
+    if stdin_path != 0 {
+        fd_in = sys_open_file(stdin_path, 0, 0)
+        if fd_in < 0 { return (-1, 0, 0) }
+    }
+
+    let out_pipe: [u64; 2]
+    let err_pipe: [u64; 2]
+    if sys_pipe(ptr_of(out_pipe)) != 0 {
+        if fd_in >= 0 { _ = sys_close(fd_in) }
+        return (-1, 0, 0)
+    }
+    if sys_pipe(ptr_of(err_pipe)) != 0 {
+        _ = sys_close(i64(out_pipe[0]))
+        _ = sys_close(i64(out_pipe[1]))
+        if fd_in >= 0 { _ = sys_close(fd_in) }
+        return (-1, 0, 0)
+    }
+
+    let out_r: i64 = i64(out_pipe[0])
+    let out_w: i64 = i64(out_pipe[1])
+    let err_r: i64 = i64(err_pipe[0])
+    let err_w: i64 = i64(err_pipe[1])
+
+    let envp_null: [u64; 1]
+    envp_null[0] = 0
+
+    let pid: i64 = sys_fork()
+    if pid < 0 {
+        _ = sys_close(out_r)
+        _ = sys_close(out_w)
+        _ = sys_close(err_r)
+        _ = sys_close(err_w)
+        if fd_in >= 0 { _ = sys_close(fd_in) }
+        return (-1, 0, 0)
+    }
+
+    if pid == 0 {
+        if fd_in >= 0 {
+            if fd_in != 0 {
+                if sys_dup2(fd_in, 0) < 0 { _ = sys_exit(126) }
+            }
+        }
+        if out_w != 1 {
+            if sys_dup2(out_w, 1) < 0 { _ = sys_exit(126) }
+        }
+        if err_w != 2 {
+            if sys_dup2(err_w, 2) < 0 { _ = sys_exit(126) }
+        }
+        if fd_in > 2 { _ = sys_close(fd_in) }
+        if out_r > 2 { _ = sys_close(out_r) }
+        if out_w > 2 { _ = sys_close(out_w) }
+        if err_r > 2 { _ = sys_close(err_r) }
+        if err_w > 2 { _ = sys_close(err_w) }
+        _ = sys_execve_env(bin_path, argv_ptr, if envp_ptr != 0 { envp_ptr } else { ptr_of(envp_null) })
+        _ = sys_exit(127)
+    }
+
+    if fd_in >= 0 { _ = sys_close(fd_in) }
+    _ = sys_close(out_w)
+    _ = sys_close(err_w)
+
+    let pfds: [u64; 2]
+    let discard: [u8; 4096]
+    let pfds_p: u64 = ptr_of(pfds)
+    let disc_p: u64 = ptr_of(discard)
+    let out_open: u32 = 1
+    let err_open: u32 = 1
+    let out_len: u32 = 0
+    let err_len: u32 = 0
+
+    loop {
+        if out_open == 0 and err_open == 0 { break }
+        _ = proc_pollfd_set(pfds_p, 0, if out_open != 0 { out_r } else { -1 }, if out_open != 0 { 1 } else { 0 })
+        _ = proc_pollfd_set(pfds_p, 1, if err_open != 0 { err_r } else { -1 }, if err_open != 0 { 1 } else { 0 })
+        let prc: i64 = sys_syscall(7, pfds_p, 2, -1)
+        if prc < 0 {
+            if prc == -4 { continue }
+            break
+        }
+        if out_open != 0 and proc_pollfd_revents(pfds_p, 0) != 0 {
+            let (new_olen, still_o) = proc_drain_fd(out_r, out_buf, out_cap, out_len, disc_p)
+            out_len = new_olen
+            if still_o == 0 {
+                _ = sys_close(out_r)
+                out_r = -1
+                out_open = 0
+            }
+        }
+        if err_open != 0 and proc_pollfd_revents(pfds_p, 1) != 0 {
+            let (new_elen, still_e) = proc_drain_fd(err_r, err_buf, err_cap, err_len, disc_p)
+            err_len = new_elen
+            if still_e == 0 {
+                _ = sys_close(err_r)
+                err_r = -1
+                err_open = 0
+            }
+        }
+    }
+
+    if out_r >= 0 { _ = sys_close(out_r) }
+    if err_r >= 0 { _ = sys_close(err_r) }
+
+    let wstat: [u32; 1]
+    wstat[0] = 0
+    let wr: i64 = 0
+    loop {
+        wr = sys_wait4(pid, ptr_of(wstat), 0, 0)
+        if wr != -4 { break }
+    }
+    if wr != pid { return (-1, out_len, err_len) }
+    let st: u64 = u64(wstat[0])
+    if (st & 127) != 0 { return (-2, out_len, err_len) }
+    (i64((st >> 8) & 255), out_len, err_len)

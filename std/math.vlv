@@ -1,0 +1,276 @@
+// ===========================================================================
+// Velvet Standard Library: Scalar f32 Math & Transcendentals (`std/math.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet, zero external includes, zero libc.
+// Uses Stage 70 scalar `const : f32` constants, IEEE-754 bit reinterpretation
+// (`f32_to_bits`/`bits_to_f32`), and hardware `f32_sqrt`.
+//
+// Accuracy: ~1-3e-7 max error (0-2 ULP typical) for `sin`, `cos`, `tan`,
+// `atan`, `atan2`, `asin`, `acos`, `exp2`, `exp`, `log`, `log2`, `pow`.
+// ===========================================================================
+
+const MATH_PI:         f32 = 3.14159265
+const MATH_TAU:        f32 = 6.28318531
+const MATH_HALF_PI:    f32 = 1.57079633
+const MATH_QUARTER_PI: f32 = 0.78539816
+const MATH_INV_PI:     f32 = 0.31830989
+const MATH_TWO_OVER_PI: f32 = 0.63661977
+const MATH_INV_TAU:    f32 = 0.15915494
+const MATH_LN2:        f32 = 0.69314718
+const MATH_INV_LN2:    f32 = 1.44269504
+const MATH_E:          f32 = 2.71828183
+const MATH_SQRT2:      f32 = 1.41421356
+const MATH_INV_SQRT2:  f32 = 0.70710678
+const MATH_TAN_PI8:    f32 = 0.41421356
+const MATH_DEG2RAD:    f32 = 0.01745329
+const MATH_RAD2DEG:    f32 = 57.2957795
+const MATH_EPS:        f32 = 0.000001
+
+// 3-part Cody-Waite split of pi/2 for accurate reduction across large angles.
+const MATH_HP1:        f32 = 1.5703125
+const MATH_HP2:        f32 = 0.00048351288
+const MATH_HP3:        f32 = 0.00000031391648
+
+const MATH_F32_ABS_MASK:  u32 = 0x7FFFFFFF
+const MATH_F32_EXP_MASK:  u32 = 0x7F800000
+const MATH_F32_FRAC_MASK: u32 = 0x007FFFFF
+const MATH_F32_PINF_BITS: u32 = 0x7F800000
+const MATH_F32_NINF_BITS: u32 = 0xFF800000
+const MATH_F32_QNAN_BITS: u32 = 0x7FC00000
+
+// --- Special Values & Predicates ---
+fn math_f32_pinf() with Inline -> f32 = bits_to_f32(MATH_F32_PINF_BITS)
+fn math_f32_ninf() with Inline -> f32 = bits_to_f32(MATH_F32_NINF_BITS)
+fn math_f32_nan() with Inline -> f32  = bits_to_f32(MATH_F32_QNAN_BITS)
+
+fn math_is_nan(x: f32) with Inline -> u32 =
+    if x != x { 1 } else { 0 }
+
+fn math_is_inf(x: f32) with Inline -> u32 =
+    let b: u32 = f32_to_bits(x)
+    if (b & MATH_F32_ABS_MASK) == MATH_F32_EXP_MASK { 1 } else { 0 }
+
+fn math_is_finite(x: f32) with Inline -> u32 =
+    let b: u32 = f32_to_bits(x)
+    if (b & MATH_F32_EXP_MASK) != MATH_F32_EXP_MASK { 1 } else { 0 }
+
+// --- Basic Scalar Helpers ---
+fn math_abs(x: f32) with Inline -> f32 =
+    if x < 0.0 { 0.0 - x } else { x }
+
+fn math_neg(x: f32) with Inline -> f32 =
+    0.0 - x
+
+fn math_copysign(mag: f32, sgn: f32) with Inline -> f32 =
+    let a: f32 = math_abs(mag)
+    if sgn < 0.0 { 0.0 - a } else { a }
+
+fn math_min(a: f32, b: f32) with Inline -> f32 =
+    if a < b { a } else { b }
+
+fn math_max(a: f32, b: f32) with Inline -> f32 =
+    if a > b { a } else { b }
+
+fn math_clamp(x: f32, lo: f32, hi: f32) with Inline -> f32 =
+    math_min(math_max(x, lo), hi)
+
+fn math_saturate(x: f32) with Inline -> f32 =
+    math_clamp(x, 0.0, 1.0)
+
+fn math_lerp(a: f32, b: f32, t: f32) with Inline -> f32 =
+    a + (b - a) * t
+
+fn math_smoothstep(edge0: f32, edge1: f32, x: f32) with Inline -> f32 =
+    let span: f32 = edge1 - edge0
+    let safe_span: f32 = if math_abs(span) < MATH_EPS { 1.0 } else { span }
+    let t: f32 = math_saturate((x - edge0) / safe_span)
+    if math_abs(span) < MATH_EPS { 0.0 } else { t * t * (3.0 - 2.0 * t) }
+
+fn math_deg_to_rad(deg: f32) with Inline -> f32 = deg * MATH_DEG2RAD
+fn math_rad_to_deg(rad: f32) with Inline -> f32 = rad * MATH_RAD2DEG
+
+fn math_sqrt(x: f32) with Inline -> f32 =
+    if x <= 0.0 { 0.0 } else { f32_sqrt(x) }
+
+fn math_fast_rsqrt(x: f32) with Inline -> f32 =
+    if x <= 0.0 { return 0.0 }
+    let half: f32 = 0.5 * x
+    let i: u32 = 0x5F3759DF - (f32_to_bits(x) >> 1)
+    let y: f32 = bits_to_f32(i)
+    y = y * (1.5 - half * y * y)
+    y * (1.5 - half * y * y)
+
+fn math_ldexp_f32(k: i64) with Inline -> f32 =
+    if k >= 128 { return math_f32_pinf() }
+    if k < -149 { return 0.0 }
+    if k >= -126 {
+        return bits_to_f32(u32(k + 127) << 23)
+    }
+    let sub: f32 = bits_to_f32(u32(k + 126 + 127) << 23)
+    sub * bits_to_f32(0x00800000)
+
+// --- Rounding & Wrapping ---
+fn math_trunc_i64(x: f32) with Inline -> i64 = i64(x)
+
+fn math_floor_i64(x: f32) with Inline -> i64 =
+    let t: i64 = i64(x)
+    if f32(t) > x { t - 1 } else { t }
+
+fn math_ceil_i64(x: f32) with Inline -> i64 =
+    let t: i64 = i64(x)
+    if f32(t) < x { t + 1 } else { t }
+
+fn math_round_i64(x: f32) with Inline -> i64 =
+    if x >= 0.0 { i64(x + 0.5) } else { i64(x - 0.5) }
+
+fn math_floor(x: f32) with Inline -> f32 = f32(math_floor_i64(x))
+fn math_ceil(x: f32) with Inline -> f32  = f32(math_ceil_i64(x))
+fn math_round(x: f32) with Inline -> f32 = f32(math_round_i64(x))
+fn math_fract(x: f32) with Inline -> f32 = x - math_floor(x)
+
+fn math_wrap_pi(x: f32) with Inline -> f32 =
+    let k: f32 = math_round(x * MATH_INV_TAU)
+    x - k * MATH_TAU
+
+// --- Polynomial Transcendental Cores ---
+fn math_sin_poly(r: f32) with Inline -> f32 =
+    let r2: f32 = r * r
+    r + r * r2 * (-0.16666667 + r2 * (0.0083333338 + r2 * (-0.00019841270 + r2 * 0.0000027557319)))
+
+fn math_cos_poly(r: f32) with Inline -> f32 =
+    let r2: f32 = r * r
+    1.0 + r2 * (-0.5 + r2 * (0.041666668 + r2 * (-0.0013888889 + r2 * (0.000024801587 - r2 * 0.00000027557319))))
+
+fn math_atan_poly(z: f32) with Inline -> f32 =
+    let z2: f32 = z * z
+    z + z * z2 * (-0.33333333 + z2 * (0.2 + z2 * (-0.14285714 + z2 * (0.11111111 + z2 * (-0.090909091 + z2 * (0.076923077 - z2 * 0.066666670))))))
+
+// --- Trigonometric & Inverse Trigonometric ---
+fn math_sincos(x: f32) -> (f32, f32) =
+    if math_is_finite(x) == 0 {
+        return (math_f32_nan(), math_f32_nan())
+    }
+    let k: i64 = math_round_i64(x * MATH_TWO_OVER_PI)
+    let kf: f32 = f32(k)
+    let r: f32 = ((x - kf * MATH_HP1) - kf * MATH_HP2) - kf * MATH_HP3
+    let s: f32 = math_sin_poly(r)
+    let c: f32 = math_cos_poly(r)
+    let q: i64 = k & 3
+    if q == 0 { return (s, c) }
+    if q == 1 { return (c, math_neg(s)) }
+    if q == 2 { return (math_neg(s), math_neg(c)) }
+    (math_neg(c), s)
+
+fn math_sin(x: f32) -> f32 =
+    let (s: f32, _c: f32) = math_sincos(x)
+    s
+
+fn math_cos(x: f32) -> f32 =
+    let (_s: f32, c: f32) = math_sincos(x)
+    c
+
+fn math_tan(x: f32) -> f32 =
+    let (s: f32, c: f32) = math_sincos(x)
+    if math_abs(c) < 0.00000001 {
+        return math_copysign(math_f32_pinf(), s)
+    }
+    s / c
+
+fn math_atan(x: f32) -> f32 =
+    if math_is_nan(x) != 0 { return x }
+    let neg: u32 = if x < 0.0 { 1 } else { 0 }
+    let a: f32 = math_abs(x)
+    let recip: u32 = 0
+    if a > 1.0 { a = 1.0 / a; recip = 1 }
+    let oct: u32 = 0
+    if a > MATH_TAN_PI8 { a = (a - 1.0) / (a + 1.0); oct = 1 }
+    let r: f32 = math_atan_poly(a)
+    if oct != 0 { r = r + MATH_QUARTER_PI }
+    if recip != 0 { r = MATH_HALF_PI - r }
+    if neg != 0 { math_neg(r) } else { r }
+
+fn math_atan2(y: f32, x: f32) -> f32 =
+    if math_is_nan(x) != 0 or math_is_nan(y) != 0 { return math_f32_nan() }
+    if x > 0.0 { return math_atan(y / x) }
+    if x < 0.0 {
+        if y >= 0.0 { return math_atan(y / x) + MATH_PI }
+        return math_atan(y / x) - MATH_PI
+    }
+    if y > 0.0 { return MATH_HALF_PI }
+    if y < 0.0 { return math_neg(MATH_HALF_PI) }
+    0.0
+
+fn math_asin(x: f32) -> f32 =
+    let c: f32 = math_clamp(x, -1.0, 1.0)
+    math_atan2(c, math_sqrt(1.0 - c * c))
+
+fn math_acos(x: f32) -> f32 =
+    let c: f32 = math_clamp(x, -1.0, 1.0)
+    math_atan2(math_sqrt(1.0 - c * c), c)
+
+// --- Exponential, Logarithm & Power ---
+fn math_exp2(x: f32) -> f32 =
+    if math_is_nan(x) != 0 { return x }
+    if x >= 128.0 { return math_f32_pinf() }
+    if x <= -150.0 { return 0.0 }
+    let k: i64 = math_round_i64(x)
+    let f: f32 = x - f32(k)
+    let t: f32 = f * MATH_LN2
+    let p: f32 = 0.00019841270
+    p = p * t + 0.0013888889
+    p = p * t + 0.0083333338
+    p = p * t + 0.041666668
+    p = p * t + 0.16666667
+    p = p * t + 0.5
+    p = p * t + 1.0
+    p = p * t + 1.0
+    p * math_ldexp_f32(k)
+
+fn math_exp(x: f32) -> f32 = math_exp2(x * MATH_INV_LN2)
+
+fn math_log(x: f32) -> f32 =
+    if math_is_nan(x) != 0 { return x }
+    if x < 0.0 { return math_f32_nan() }
+    if x == 0.0 { return math_f32_ninf() }
+    if math_is_inf(x) != 0 { return math_f32_pinf() }
+    let v: f32 = x
+    let e_bias: i64 = 0
+    let bits: u32 = f32_to_bits(v)
+    if (bits & MATH_F32_EXP_MASK) == 0 {
+        v = v * 16777216.0
+        e_bias = -24
+        bits = f32_to_bits(v)
+    }
+    let e: i64 = i64((bits >> 23) & 0xFF) - 127 + e_bias
+    let m: f32 = bits_to_f32((bits & MATH_F32_FRAC_MASK) | 0x3F800000)
+    if m > MATH_SQRT2 { m = m * 0.5; e = e + 1 }
+    let u: f32 = (m - 1.0) / (m + 1.0)
+    let u2: f32 = u * u
+    let p: f32 = 0.11111111
+    p = p * u2 + 0.14285714
+    p = p * u2 + 0.2
+    p = p * u2 + 0.33333333
+    let ln_m: f32 = 2.0 * (u + u * u2 * p)
+    f32(e) * MATH_LN2 + ln_m
+
+fn math_log2(x: f32) -> f32 = math_log(x) * MATH_INV_LN2
+
+fn math_pow(base: f32, p: f32) -> f32 =
+    if p == 0.0 { return 1.0 }
+    if base == 0.0 {
+        if p > 0.0 { return 0.0 }
+        return math_f32_pinf()
+    }
+    if base == 1.0 { return 1.0 }
+    if base < 0.0 { return math_f32_nan() }
+    math_exp2(p * math_log2(base))
+
+// --- Base-10 Logarithm (Wave 31, PP-104) ---
+const MATH_INV_LN10:   f32 = 0.43429448
+const MATH_LOG10_2:    f32 = 0.30103
+
+// log10(x) for f32 (~1-3e-7 relative error like `math_log`); special values
+// follow `math_log` (NaN -> NaN, x < 0 -> NaN, 0 -> -inf, +inf -> +inf).
+// For f64 (and exact results on powers of ten) use `math64_log10` in
+// `std/math64.vlv`.
+fn math_log10(x: f32) -> f32 = math_log(x) * MATH_INV_LN10

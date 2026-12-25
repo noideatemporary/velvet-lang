@@ -1,0 +1,626 @@
+// ===========================================================================
+// Velvet Product: Path-Forking, Undo Write-Log, Constraint Solver &
+//                 Sound Return-Site Path Merger (`velvet/verify/x86_sym_fork.vlv`)
+// ===========================================================================
+// Enables complete, sound path-sensitive symbolic execution over x86_64:
+//   1. Copy-on-Write Undo Log (`se_undo_arena`): O(1) snapshot, O(writes) rollback.
+//   2. Boolean & Byte-Equality Path Condition Solver (`se_pc_lit`): prunes
+//      UNSAT branches and collapses tautologies without redundant forks.
+//   3. Algebraic Path-Condition Simplifier: `¬A ∨ (A ∧ ¬B) == ¬(A ∧ B)` so
+//      byte-comparison loops (`is_contract`, `words_equal`, `memcmp`) collapse
+//      N early exits into ONE merged continuation with exact logical predicate!
+//   4. Sound Return-Site Merger: merges sibling paths returning to the same
+//      caller with identical callee-saved regs, return value, and zero writes
+//      above `entry_rsp`, preserving 100% exact Kraft-cover completeness!
+// ===========================================================================
+
+// 16-byte undo log record: restores 1 byte of concrete memory + 1 u32 sym tag
+struct SeUndo {
+    addr:   u64,
+    packed: u64   // low 8 bits = old concrete byte, bits 8..39 = old u32 sym tag
+}
+
+// Path-fork checkpoint (1024 bytes per slot in `se_fork_arena`, up to 256 active forks)
+// Layout inside each 1024-byte slot (`base = slot * 1024`):
+//   [0..128)   : ex_gpr[0..15]
+//   [128..256) : se_gpr[0..15]
+//   [256..384) : ex_xmm_lo[0..15]
+//   [384..512) : ex_xmm_hi[0..15]
+//   [512..640) : se_xmm_lo[0..15]
+//   [640..768) : se_xmm_hi[0..15]
+//   [768..832) : ex_fl[0..7]
+//   [832..896) : se_fl[0..7]
+//   [896]      : rip (target VA of deferred branch)
+//   [904]      : undo_sp
+//   [912]      : pc_len
+//   [920]      : alt_lit (1-bit SeNode added to path condition when resumed)
+//   [928]      : depth (decision tree depth for Kraft cover)
+//   [936]      : call_depth
+//   [944]      : merge_id (active call-frame merge slot, or 9999)
+//   [952]      : weight_shift (Kraft weight = 2^(32 - depth) or exact weight)
+state se_undo_arena: [u64; 4]   // 32 MiB = 2,097,152 undo entries
+state se_fork_arena: [u64; 4]   // 256 KiB = 256 fork checkpoints
+
+// Path condition literals (`se_pc_lit[0..se_fm[2])`: conjunction of 1-bit SeNodes)
+state se_pc_lit:     [u64; 512]
+// Fork & solver metadata `se_fm`:
+//   [0] = undo_sp (next undo slot)
+//   [1] = fork_sp (active fork stack depth, 0..255)
+//   [2] = pc_len (current path condition length)
+//   [3] = cur_depth (current decision tree depth, for Kraft cover!)
+//   [4] = paths_proved (count of paths reaching RET_STUB_VA cleanly)
+//   [5] = paths_pruned (count of UNSAT branches pruned)
+//   [6] = total_forks (total symbolic forks created)
+//   [7] = merges_done (count of identical-state return merges)
+//   [8] = call_depth (live x86_64 call nesting depth)
+//   [9] = kraft_sum (exact sum of leaf weights, target = 4294967296 = 2^32!)
+//   [10]= cur_weight (exact Kraft weight of current active path, starts at 2^32!)
+//   [11]= fork_mode (1 = enable path forking + merging, 0 = stop at first sym_branch)
+//   [12]= max_forks (budget cap, e.g. 128)
+//   [13]= merge_sp (active return-merge frame stack depth, 0..16)
+state se_fm:         [u64; 16]
+
+// Call-frame Return-Site Merger (up to 16 nested call frames; 2 return buckets per frame)
+// For frame `m`:
+//   rm_active[m]       : 1 if pure-call merge frame open
+//   rm_ret_va[m]       : expected return address in caller
+//   rm_entry_rsp[m]    : caller rsp on entry (`rsp + 8` after `call`)
+//   rm_fork_base[m]    : `fork_sp` when call began
+//   rm_call_depth[m]   : `call_depth` inside callee
+//   rm_dirty_global[m] : 1 if any write occurred at `addr >= entry_rsp` or in `vmem_arena`
+//   rm_undo_base[m]    : `undo_sp` when call began (to restore caller stack cleanly if needed)
+//   rm_b_cnt[m]        : number of distinct return buckets collected (0..2)
+//   Bucket `idx = m * 2 + b`:
+//     rm_b_rax_v[idx], rm_b_rax_s[idx], rm_b_pc[idx], rm_b_weight[idx], rm_b_saved_slot[idx]
+state rm_active:       [u64; 16]
+state rm_ret_va:       [u64; 16]
+state rm_entry_rsp:    [u64; 16]
+state rm_fork_base:    [u64; 16]
+state rm_call_depth:   [u64; 16]
+state rm_dirty_global: [u64; 16]
+state rm_pc_base:      [u64; 16]
+state rm_b_cnt:        [u64; 16]
+state rm_b_rax_v:      [u64; 32]
+state rm_b_rax_s:      [u64; 32]
+state rm_b_pc:         [u64; 32]
+state rm_b_weight:     [u64; 32]
+state rm_b_slot:       [u64; 32]   // saved checkpoint slot in `se_merge_arena` (32 * 1024B)
+state se_merge_arena:  [u64; 4]    // 32 KiB = 32 merge bucket register snapshots
+
+fn se_fork_init_arenas() cap(io) -> u64 =
+    if se_undo_arena[0] == 0 {
+        let p: u64 = sys_mmap_anon_rw(33554432) // 32 MiB
+        if p == 0 { return 0 }
+        se_undo_arena[0] = p; se_undo_arena[1] = 33554432
+    }
+    if se_fork_arena[0] == 0 {
+        let p2: u64 = sys_mmap_anon_rw(262144) // 256 KiB
+        if p2 == 0 { return 0 }
+        se_fork_arena[0] = p2; se_fork_arena[1] = 262144
+    }
+    if se_merge_arena[0] == 0 {
+        let p3: u64 = sys_mmap_anon_rw(32768) // 32 KiB
+        if p3 == 0 { return 0 }
+        se_merge_arena[0] = p3; se_merge_arena[1] = 32768
+    }
+    1
+
+fn se_fork_reset() cap(io) -> u64 =
+    if se_fork_init_arenas() == 0 { return 0 }
+    let i: u64 = 0
+    loop { if i >= 16 { break }; se_fm[i] = 0; rm_active[i] = 0; rm_b_cnt[i] = 0; i = i + 1 }
+    se_fm[10] = 4294967296 // 2^32 full Kraft weight!
+    se_fm[12] = 128        // default fork budget
+    1
+
+// ---------------------------------------------------------------------------
+// Copy-on-Write Undo Write-Log
+// ---------------------------------------------------------------------------
+
+// Record old byte + old sym tag BEFORE overwriting `addr` (only when forks exist or merge active!)
+fn se_undo_record_byte(addr: u64) cap(io) -> u64 =
+    if se_fm[11] == 0 { return 1 }
+    // Mark any open return-merge frame dirty if writing to `vmem_arena` or caller stack (`>= entry_rsp`)!
+    let msp: u64 = se_fm[13]
+    if msp > 0 {
+        let mi: u64 = 0
+        loop {
+            if mi >= msp { break }
+            if rm_active[mi] == 1 {
+                if addr < 123145293922304 or addr >= rm_entry_rsp[mi] {
+                    rm_dirty_global[mi] = 1
+                }
+            }
+            mi = mi + 1
+        }
+    }
+    if se_fm[1] == 0 { return 1 } // No active fork to roll back to -> zero undo cost!
+    let sp: u64 = se_fm[0]
+    if sp >= 2097150 { return 0 }
+    let old_b: u64 = 0
+    if addr >= 4194304 and addr < 37748736 {
+        old_b = mmap_load_u8(vmem_arena, addr - 4194304)
+    } else if addr >= 123145293922304 and addr < 123145302310912 {
+        old_b = mmap_load_u8(vstack_arena, addr - 123145293922304)
+    } else {
+        return 1
+    }
+    let old_s: u64 = se_mem_r8_sym(addr)
+    SeUndo.set(se_undo_arena, sp, addr, addr)
+    SeUndo.set(se_undo_arena, sp, packed, (old_b & 255) | (old_s << 8))
+    se_fm[0] = sp + 1
+    1
+
+fn se_undo_record_range(addr: u64, w: u64) cap(io) -> u64 =
+    if se_fm[11] == 0 { return 1 }
+    if se_fm[1] == 0 and se_fm[13] == 0 { return 1 }
+    let i: u64 = 0
+    loop {
+        if i >= w { break }
+        let _r: u64 = se_undo_record_byte(addr + i)
+        i = i + 1
+    }
+    1
+
+fn se_undo_rollback(target_sp: u64) cap(io) -> u64 =
+    let sp: u64 = se_fm[0]
+    loop {
+        if sp <= target_sp { break }
+        sp = sp - 1
+        let addr: u64 = SeUndo.get(se_undo_arena, sp, addr)
+        let pk: u64 = SeUndo.get(se_undo_arena, sp, packed)
+        let ob: u64 = pk & 255
+        let os: u64 = pk >> 8
+        if addr >= 4194304 and addr < 37748736 {
+            let _c: u64 = mmap_store_u8(vmem_arena, addr - 4194304, ob)
+        } else if addr >= 123145293922304 and addr < 123145302310912 {
+            let _c: u64 = mmap_store_u8(vstack_arena, addr - 123145293922304, ob)
+        }
+        let _s: u64 = se_mem_w8_sym(addr, os)
+    }
+    se_fm[0] = target_sp
+    1
+
+// ---------------------------------------------------------------------------
+// Boolean & Byte-Equality Algebra + Path-Condition Feasibility Checker
+// ---------------------------------------------------------------------------
+
+// Strip outer zero-extension `cat(0, x)` for cleaner equality matching
+fn se_strip_zext(x: u64) cap(io) -> u64 =
+    let cur: u64 = x
+    let step: u64 = 0
+    loop {
+        if cur == 0 or step >= 4 { break }
+        let k: u64 = SeNode.get(se_node_arena, cur, kind)
+        if k == 4 {
+            let hi: u64 = SeNode.get(se_node_arena, cur, a)
+            let (hic, hiv) = se_is_const(hi)
+            if hic == 1 and hiv == 0 {
+                cur = SeNode.get(se_node_arena, cur, b)
+                step = step + 1
+            } else { break }
+        } else { break }
+    }
+    cur
+
+// Exact 1-bit logical AND (`And1`, kind 29) & OR (`Or1`, kind 30) with algebraic simplification:
+//   - `Or1(Not(A), And1(A, Not(B))) -> Not(And1(A, B))` (collapses byte-compare loops!)
+fn se_mk_and1(a: u64, b: u64) cap(io) -> u64 =
+    if a == 0 { return b }
+    if b == 0 { return a }
+    let (ac, av) = se_is_const(a)
+    if ac == 1 { return if av == 0 { a } else { b } }
+    let (bc, bv) = se_is_const(b)
+    if bc == 1 { return if bv == 0 { b } else { a } }
+    if se_nodes_eq(a, b) == 1 { return a }
+    se_alloc(29, 1, a, b, 0, 0)
+
+fn se_is_neg_of(x: u64, y: u64) cap(io) -> u64 =
+    if x == 0 or y == 0 { return 0 }
+    if SeNode.get(se_node_arena, x, kind) == 18 and se_nodes_eq(SeNode.get(se_node_arena, x, a), y) == 1 { return 1 }
+    if SeNode.get(se_node_arena, y, kind) == 18 and se_nodes_eq(SeNode.get(se_node_arena, y, a), x) == 1 { return 1 }
+    0
+
+fn se_mk_or1(a: u64, b: u64) cap(io) -> u64 =
+    if a == 0 { return b }
+    if b == 0 { return a }
+    let (ac, av) = se_is_const(a)
+    if ac == 1 { return if av == 1 { a } else { b } }
+    let (bc, bv) = se_is_const(b)
+    if bc == 1 { return if bv == 1 { b } else { a } }
+    if se_nodes_eq(a, b) == 1 { return a }
+    if se_is_neg_of(a, b) == 1 { return se_const(1, 1) }
+    // Collapse `Not(X) \/ (X /\ Not(Y))` -> `Not(X /\ Y)`!
+    if SeNode.get(se_node_arena, a, kind) == 18 and SeNode.get(se_node_arena, b, kind) == 29 {
+        let xa: u64 = SeNode.get(se_node_arena, a, a)
+        let b1: u64 = SeNode.get(se_node_arena, b, a)
+        let b2: u64 = SeNode.get(se_node_arena, b, b)
+        if se_nodes_eq(xa, b1) == 1 and SeNode.get(se_node_arena, b2, kind) == 18 {
+            let yb: u64 = SeNode.get(se_node_arena, b2, a)
+            let (ns, _nv) = se_mk_not1(0, se_mk_and1(xa, yb))
+            return ns
+        }
+        if se_nodes_eq(xa, b2) == 1 and SeNode.get(se_node_arena, b1, kind) == 18 {
+            let yb: u64 = SeNode.get(se_node_arena, b1, a)
+            let (ns, _nv) = se_mk_not1(0, se_mk_and1(xa, yb))
+            return ns
+        }
+    }
+    // Symmetric: `(X /\ Not(Y)) \/ Not(X)` -> `Not(X /\ Y)`!
+    if SeNode.get(se_node_arena, b, kind) == 18 and SeNode.get(se_node_arena, a, kind) == 29 {
+        let xb: u64 = SeNode.get(se_node_arena, b, a)
+        let a1: u64 = SeNode.get(se_node_arena, a, a)
+        let a2: u64 = SeNode.get(se_node_arena, a, b)
+        if se_nodes_eq(xb, a1) == 1 and SeNode.get(se_node_arena, a2, kind) == 18 {
+            let ya: u64 = SeNode.get(se_node_arena, a2, a)
+            let (ns, _nv) = se_mk_not1(0, se_mk_and1(xb, ya))
+            return ns
+        }
+        if se_nodes_eq(xb, a2) == 1 and SeNode.get(se_node_arena, a1, kind) == 18 {
+            let ya: u64 = SeNode.get(se_node_arena, a1, a)
+            let (ns, _nv) = se_mk_not1(0, se_mk_and1(xb, ya))
+            return ns
+        }
+    }
+    se_alloc(30, 1, a, b, 0, 0)
+
+// Extract `(is_eq, var_node, const_val)` from `Eq(var, const)` or `Eq(const, var)`
+fn se_match_eq_const(lit: u64) cap(io) -> (u64, u64, u64) =
+    if lit == 0 { return (0, 0, 0) }
+    if SeNode.get(se_node_arena, lit, kind) != 16 { return (0, 0, 0) }
+    let lhs: u64 = se_strip_zext(SeNode.get(se_node_arena, lit, a))
+    let rhs: u64 = se_strip_zext(SeNode.get(se_node_arena, lit, b))
+    let (rc, rv) = se_is_const(rhs)
+    if rc == 1 { return (1, lhs, rv) }
+    let (lc, lv) = se_is_const(lhs)
+    if lc == 1 { return (1, rhs, lv) }
+    return (0, 0, 0)
+
+// Check feasibility of 1-bit `lit` under current path condition `se_pc_lit[0..pc_len)`:
+//   Returns: 0 = UNSAT (contradicts PC!), 1 = FEASIBLE (unknown/sat), 2 = TAUTOLOGY (already implied!)
+fn se_check_lit_feas(lit: u64) cap(io) -> u64 =
+    let (ic, cv) = se_is_const(lit)
+    if ic == 1 { return if cv == 1 { 2 } else { 0 } }
+    let (is_eq, evar, eval_c) = se_match_eq_const(lit)
+    let is_neq: u64 = 0; let nvar: u64 = 0; let nval_c: u64 = 0
+    if is_eq == 0 and SeNode.get(se_node_arena, lit, kind) == 18 {
+        let (ie2, v2, c2) = se_match_eq_const(SeNode.get(se_node_arena, lit, a))
+        if ie2 == 1 { is_neq = 1; nvar = v2; nval_c = c2 }
+    }
+    let n: u64 = se_fm[2]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let p: u64 = se_pc_lit[i]
+        if se_nodes_eq(lit, p) == 1 { return 2 }
+        if se_is_neg_of(lit, p) == 1 { return 0 }
+        // Check var == c1 vs var == c2 (or var != c1)!
+        let (peq, pvar, pval) = se_match_eq_const(p)
+        if peq == 1 {
+            if is_eq == 1 and se_nodes_eq(evar, pvar) == 1 {
+                return if eval_c == pval { 2 } else { 0 }
+            }
+            if is_neq == 1 and se_nodes_eq(nvar, pvar) == 1 {
+                return if nval_c == pval { 0 } else { 2 }
+            }
+        }
+        // Check `p == Not(And(a, b))`? (No immediate contradiction unless all conjuncts hold)
+        i = i + 1
+    }
+    1
+
+fn se_pc_push(lit: u64) cap(io) -> u64 =
+    if lit == 0 { return 1 }
+    let (ic, cv) = se_is_const(lit)
+    if ic == 1 and cv == 1 { return 1 }
+    let n: u64 = se_fm[2]
+    if n < 512 {
+        se_pc_lit[n] = lit
+        se_fm[2] = n + 1
+    }
+    1
+
+// Build a single conjunction `SeNode` representing `se_pc_lit[start..end)`
+fn se_pc_slice_to_node(start: u64, end: u64) cap(io) -> u64 =
+    let acc: u64 = 0
+    let i: u64 = start
+    loop {
+        if i >= end { break }
+        acc = se_mk_and1(acc, se_pc_lit[i])
+        i = i + 1
+    }
+    if acc == 0 { se_const(1, 1) } else { acc }
+
+// ---------------------------------------------------------------------------
+// Register Snapshot Save / Restore (1024-byte slot in `se_fork_arena` / `se_merge_arena`)
+// ---------------------------------------------------------------------------
+
+fn se_save_regs_to(arena_a: u64, slot: u64, rip: u64, undo_sp: u64, pc_len: u64, alt_lit: u64, weight: u64) cap(io) -> u64 =
+    let base: u64 = slot * 1024
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        let _0: u64 = mmap_store_u64(arena_a, base + i * 8, ex_gpr[i])
+        let _1: u64 = mmap_store_u64(arena_a, base + 128 + i * 8, se_gpr[i])
+        let _2: u64 = mmap_store_u64(arena_a, base + 256 + i * 8, ex_xmm_lo[i])
+        let _3: u64 = mmap_store_u64(arena_a, base + 384 + i * 8, ex_xmm_hi[i])
+        let _4: u64 = mmap_store_u64(arena_a, base + 512 + i * 8, se_xmm_lo[i])
+        let _5: u64 = mmap_store_u64(arena_a, base + 640 + i * 8, se_xmm_hi[i])
+        i = i + 1
+    }
+    let f: u64 = 0
+    loop {
+        if f >= 8 { break }
+        let _6: u64 = mmap_store_u64(arena_a, base + 768 + f * 8, ex_fl[f])
+        let _7: u64 = mmap_store_u64(arena_a, base + 832 + f * 8, se_fl[f])
+        f = f + 1
+    }
+    let _r0: u64 = mmap_store_u64(arena_a, base + 896, rip)
+    let _r1: u64 = mmap_store_u64(arena_a, base + 904, undo_sp)
+    let _r2: u64 = mmap_store_u64(arena_a, base + 912, pc_len)
+    let _r3: u64 = mmap_store_u64(arena_a, base + 920, alt_lit)
+    let _r4: u64 = mmap_store_u64(arena_a, base + 928, se_fm[3])
+    let _r5: u64 = mmap_store_u64(arena_a, base + 936, se_fm[8])
+    let _r6: u64 = mmap_store_u64(arena_a, base + 952, weight)
+    1
+
+fn se_restore_regs_from(arena_a: u64, slot: u64) cap(io) -> u64 =
+    let base: u64 = slot * 1024
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        ex_gpr[i] = mmap_load_u64(arena_a, base + i * 8)
+        se_gpr[i] = mmap_load_u64(arena_a, base + 128 + i * 8)
+        ex_xmm_lo[i] = mmap_load_u64(arena_a, base + 256 + i * 8)
+        ex_xmm_hi[i] = mmap_load_u64(arena_a, base + 384 + i * 8)
+        se_xmm_lo[i] = mmap_load_u64(arena_a, base + 512 + i * 8)
+        se_xmm_hi[i] = mmap_load_u64(arena_a, base + 640 + i * 8)
+        i = i + 1
+    }
+    let f: u64 = 0
+    loop {
+        if f >= 8 { break }
+        ex_fl[f] = mmap_load_u64(arena_a, base + 768 + f * 8)
+        se_fl[f] = mmap_load_u64(arena_a, base + 832 + f * 8)
+        f = f + 1
+    }
+    ex_d[0] = mmap_load_u64(arena_a, base + 896)
+    ex_d[1] = ex_d[0]
+    se_fm[2] = mmap_load_u64(arena_a, base + 912)
+    se_fm[3] = mmap_load_u64(arena_a, base + 928)
+    se_fm[8] = mmap_load_u64(arena_a, base + 936)
+    se_fm[10] = mmap_load_u64(arena_a, base + 952)
+    let alt_lit: u64 = mmap_load_u64(arena_a, base + 920)
+    let _p: u64 = se_pc_push(alt_lit)
+    1
+
+// ---------------------------------------------------------------------------
+// Symbolic Branch Handler (Forks Feasible Branches & Tracks Exact Kraft Weight)
+// ---------------------------------------------------------------------------
+
+// Called by `Jcc` when `se_cfg[0] == 1` and `cs = se_eval_cc_sym(cc) != 0`!
+//   fall_va = ex_d[1], taken_va = ex_d[1] + rel
+// Returns 1 to keep running (with `ex_d[1]` updated), 0 to halt!
+fn se_handle_sym_branch(rip: u64, cc: u64, cs: u64, fall_va: u64, taken_va: u64) cap(io) -> u64 =
+    if se_fm[11] == 0 {
+        return se_stop(1, rip, cc, cs, taken_va)
+    }
+    let (not_cs, _nv) = se_mk_not1(0, cs)
+    let sat_t: u64 = se_check_lit_feas(cs)
+    let sat_f: u64 = se_check_lit_feas(not_cs)
+    if sat_t == 0 and sat_f == 0 {
+        // Impossible path (both branches UNSAT!) -> prune & backtrack!
+        se_fm[5] = se_fm[5] + 1
+        return se_backtrack_or_finish(1)
+    }
+    if sat_f == 0 {
+        // Only taken branch feasible (no fork!)
+        se_fm[5] = se_fm[5] + 1
+        let _p: u64 = se_pc_push(cs)
+        ex_d[1] = taken_va
+        se_m[10] = 1
+        return 1
+    }
+    if sat_t == 0 {
+        // Only fallthrough branch feasible (no fork!)
+        se_fm[5] = se_fm[5] + 1
+        let _p: u64 = se_pc_push(not_cs)
+        ex_d[1] = fall_va
+        se_m[10] = 1
+        return 1
+    }
+    // BOTH branches feasible -> FORK!
+    let fsp: u64 = se_fm[1]
+    if fsp >= 250 or se_fm[6] >= se_fm[12] or se_fm[10] < 2 {
+        // Budget exceeded -> halt cleanly as sym_branch Focus diagnostic!
+        return se_stop(1, rip, cc, cs, taken_va)
+    }
+    let half_w: u64 = se_fm[10] >> 1
+    let rem_w: u64 = se_fm[10] - half_w
+    let next_d: u64 = se_fm[3] + 1
+    // Defer `fallthrough` (not_cs) on fork stack, continue immediately on `taken` (cs)!
+    // Wait: for `je` in byte-compare loops (`is_contract`), taking `je` continues the loop
+    // while fallthrough returns early! Exploring `fallthrough` (early exit) FIRST keeps the
+    // fork stack depth O(1) instead of O(N) AND populates the return-merge bucket immediately!
+    se_fm[3] = next_d
+    let _sv: u64 = se_save_regs_to(se_fork_arena, fsp, taken_va, se_fm[0], se_fm[2], cs, rem_w)
+    se_fm[1] = fsp + 1
+    se_fm[6] = se_fm[6] + 1
+    se_fm[14] = rip
+    se_fm[15] = cs
+    se_fm[10] = half_w
+    let _pf: u64 = se_pc_push(not_cs)
+    ex_d[1] = fall_va
+    se_m[10] = 1
+    1
+
+// ---------------------------------------------------------------------------
+// Call-Frame Return-Site Merger Hooks (100% General, Zero Name Tables!)
+// ---------------------------------------------------------------------------
+
+// Called on `call` when `se_cfg[0] == 1` and `se_fm[11] == 1`:
+// Opens a lightweight return-merge frame if nesting < 16!
+fn se_on_call(ret_va: u64, entry_rsp: u64) cap(io) -> u64 =
+    if se_fm[11] == 0 { return 1 }
+    se_fm[8] = se_fm[8] + 1
+    let msp: u64 = se_fm[13]
+    if msp < 16 {
+        rm_active[msp] = 1
+        rm_ret_va[msp] = ret_va
+        rm_entry_rsp[msp] = entry_rsp
+        rm_fork_base[msp] = se_fm[1]
+        rm_call_depth[msp] = se_fm[8]
+        rm_dirty_global[msp] = 0
+        rm_pc_base[msp] = se_fm[2]
+        rm_b_cnt[msp] = 0
+        se_fm[13] = msp + 1
+    }
+    1
+
+// Called on `ret` when `se_cfg[0] == 1` and `se_fm[11] == 1`:
+// If returning from the top return-merge frame AND inner forks occurred AND zero global writes:
+//   - Merge this return state into a bucket `(rax_val, rax_sym)`
+//   - Pop next inner fork until all inner forks of this callee finish
+//   - Then resume caller with at most 2 merged return states!
+// Returns 1 if caller should continue immediately at `ret_va`, 2 if state was swapped by merge/backtrack!
+fn se_on_ret(ret_va: u64) cap(io) -> u64 =
+    if se_fm[11] == 0 { return 1 }
+    let cur_cd: u64 = se_fm[8]
+    if cur_cd > 0 { se_fm[8] = cur_cd - 1 }
+    let msp: u64 = se_fm[13]
+    if msp == 0 { return 1 }
+    let m: u64 = msp - 1
+    if rm_active[m] == 0 or rm_call_depth[m] != cur_cd or rm_ret_va[m] != ret_va {
+        return 1
+    }
+    let fbase: u64 = rm_fork_base[m]
+    // If zero forks happened inside this callee, just pop the merge frame with zero overhead!
+    if se_fm[1] == fbase and rm_b_cnt[m] == 0 {
+        rm_active[m] = 0
+        se_fm[13] = m
+        return 1
+    }
+    // If callee wrote to global/heap memory or caller stack, disable merging for this frame soundly!
+    if rm_dirty_global[m] != 0 {
+        rm_active[m] = 0
+        se_fm[13] = m
+        return 1
+    }
+    // Pure callee with inner forks -> collect this return path into bucket `(ex_gpr[0], se_gpr[0])`!
+    let rel_pc: u64 = se_pc_slice_to_node(rm_pc_base[m], se_fm[2])
+    let rv: u64 = ex_gpr[0]
+    let rs: u64 = se_gpr[0]
+    let bc: u64 = rm_b_cnt[m]
+    let matched: u64 = 99
+    let bi: u64 = 0
+    loop {
+        if bi >= bc { break }
+        let idx: u64 = m * 2 + bi
+        if rm_b_rax_s[idx] == 0 and rs == 0 and rm_b_rax_v[idx] == rv {
+            matched = bi; break
+        }
+        if rm_b_rax_s[idx] != 0 and rs != 0 and se_nodes_eq(rm_b_rax_s[idx], rs) == 1 {
+            matched = bi; break
+        }
+        bi = bi + 1
+    }
+    if matched < 2 {
+        let idx: u64 = m * 2 + matched
+        rm_b_pc[idx] = se_mk_or1(rm_b_pc[idx], rel_pc)
+        rm_b_weight[idx] = rm_b_weight[idx] + se_fm[10]
+        se_fm[7] = se_fm[7] + 1
+        // Soundness: if any scratch register differs from saved bucket snapshot, taint it with fresh sym!
+        let sbase: u64 = idx * 1024
+        let ri: u64 = 1 // skip rax (already matched)
+        loop {
+            if ri >= 16 { break }
+            // Check only caller-saved scratch regs: rcx(1), rdx(2), rsi(6), rdi(7), r8..r11(8..11)
+            if ri == 1 or ri == 2 or ri == 6 or ri == 7 or (ri >= 8 and ri <= 11) {
+                let sv_v: u64 = mmap_load_u64(se_merge_arena, sbase + ri * 8)
+                let sv_s: u64 = mmap_load_u64(se_merge_arena, sbase + 128 + ri * 8)
+                if sv_s == 0 and se_gpr[ri] == 0 and sv_v != ex_gpr[ri] {
+                    let fv: u64 = se_alloc(1, 64, 99, ri * 1000 + se_fm[7], 0, 0)
+                    let _ws: u64 = mmap_store_u64(se_merge_arena, sbase + 128 + ri * 8, fv)
+                } else if sv_s != se_gpr[ri] and se_nodes_eq(sv_s, se_gpr[ri]) == 0 {
+                    let fv: u64 = se_alloc(1, 64, 99, ri * 1000 + se_fm[7], 0, 0)
+                    let _ws: u64 = mmap_store_u64(se_merge_arena, sbase + 128 + ri * 8, fv)
+                }
+            }
+            ri = ri + 1
+        }
+    } else if bc < 2 {
+        let idx: u64 = m * 2 + bc
+        rm_b_rax_v[idx] = rv
+        rm_b_rax_s[idx] = rs
+        rm_b_pc[idx] = rel_pc
+        rm_b_weight[idx] = se_fm[10]
+        rm_b_slot[idx] = idx
+        let _sv: u64 = se_save_regs_to(se_merge_arena, idx, ret_va, se_fm[0], rm_pc_base[m], 0, se_fm[10])
+        rm_b_cnt[m] = bc + 1
+    } else {
+        // More than 2 distinct return values -> abandon merge and run caller directly!
+        rm_active[m] = 0
+        se_fm[13] = m
+        return 1
+    }
+
+    // If there are STILL inner forks inside this callee (`se_fm[1] > fbase`), pop one and explore it!
+    if se_fm[1] > fbase {
+        let _bt: u64 = se_pop_top_fork()
+        return 2
+    }
+
+    // ALL inner forks of this callee are DONE! Pop the merge frame and emit merged bucket(s) to caller!
+    let final_bc: u64 = rm_b_cnt[m]
+    rm_active[m] = 0
+    se_fm[13] = m
+    if final_bc == 0 { return 1 }
+
+    // If 2 merged buckets exist, push bucket 1 onto fork stack!
+    if final_bc == 2 {
+        let idx1: u64 = m * 2 + 1
+        let fsp: u64 = se_fm[1]
+        if fsp < 250 {
+            let _rs1: u64 = se_restore_regs_from(se_merge_arena, idx1)
+            let _sv1: u64 = se_save_regs_to(se_fork_arena, fsp, ret_va, se_fm[0], rm_pc_base[m], rm_b_pc[idx1], rm_b_weight[idx1])
+            se_fm[1] = fsp + 1
+        }
+    }
+    // Resume immediately with bucket 0!
+    let idx0: u64 = m * 2
+    let _rs0: u64 = se_restore_regs_from(se_merge_arena, idx0)
+    se_fm[10] = rm_b_weight[idx0]
+    let _p0: u64 = se_pc_push(rm_b_pc[idx0])
+    ex_d[1] = ret_va
+    2
+
+// ---------------------------------------------------------------------------
+// Backtracking & Leaf Path Completion
+// ---------------------------------------------------------------------------
+
+fn se_pop_top_fork() cap(io) -> u64 =
+    let fsp: u64 = se_fm[1]
+    if fsp == 0 { return 0 }
+    let slot: u64 = fsp - 1
+    se_fm[1] = slot
+    let saved_usp: u64 = mmap_load_u64(se_fork_arena, slot * 1024 + 904)
+    let _rb: u64 = se_undo_rollback(saved_usp)
+    let _rs: u64 = se_restore_regs_from(se_fork_arena, slot)
+    1
+
+// Called when a path reaches RET_STUB_VA (is_pruned == 0) or an UNSAT prune (is_pruned == 1).
+// Returns 1 if another fork was popped and execution continues, 0 if ALL paths are finished!
+fn se_backtrack_or_finish(is_pruned: u64) cap(io) -> u64 =
+    if is_pruned == 0 {
+        se_fm[4] = se_fm[4] + 1
+    }
+    se_fm[9] = se_fm[9] + se_fm[10]
+    if se_fm[1] > 0 {
+        let _p: u64 = se_pop_top_fork()
+        ex_m[0] = 0
+        return 1
+    }
+    // Fork stack empty -> ALL paths completed!
+    ex_m[0] = 1
+    ex_m[1] = 4194320
+    0

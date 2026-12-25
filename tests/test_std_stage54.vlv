@@ -1,0 +1,287 @@
+// ===========================================================================
+// End-to-End Verification: Stage 54 `std/observe.vlv` (100% Pure Velvet)
+// Covers:
+//   - Declarative `with ObserveCount1U64(0)`, `with ObserveTime1U64(1)`,
+//     `with ObserveRing2U64(7)` via ordinary `modifier` + `proceed`
+//   - Exact call counts, monotonic non-zero cycle totals, non-interference
+//   - Flight-recorder ring buffer wraparound past 256 entries
+//   - Out-of-range probe ID and ring index safety
+//   - RFC 8259 JSON dump via `obs_dump_json`
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/fmt.vlv"
+include "std/json.vlv"
+include "std/observe.vlv"
+
+const PASS_MSG: [u8] = "STD_STAGE54_PASS\n"
+const EXP_COUNTERS_PREFIX: [u8] = "{\"counters\":[{\"id\":0,\"count\":3,\"cycles\":0,\"last\":23},{\"id\":1,\"count\":2,\"cycles\":"
+const EXP_RING_MID: [u8] = ",\"ring\":[{\"tag\":7,\"a0\":"
+const EXP_TAIL: [u8] = "}]}"
+
+state fh: [u64; 4]
+
+fn counted_inc(x: u64) with ObserveCount1U64(0) cap(io) -> u64 =
+    x * 2 + 3
+
+fn timed_spin(n: u64) with ObserveTime1U64(1) cap(io) -> u64 =
+    let acc: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let next: u64.wrap = acc + (i * 13 + 7)
+        acc = next
+        i = i + 1
+    }
+    acc
+
+fn ring_add_mul(a: u64, b: u64) with ObserveRing2U64(7) cap(io) -> u64 =
+    a + b * 10
+
+fn bytes_match_at(hay: u64, off: u64, needle: slice[u8]) with Inline cap(io) -> u32 =
+    let i: u64 = 0
+    let n: u64 = needle.len
+    loop {
+        if i >= n { break }
+        if ptr_read_u8(hay + off + i) != needle[i] { return 0 }
+        i = i + 1
+    }
+    1
+
+fn bytes_contains(hay: u64, hlen: u64, needle: slice[u8]) cap(io) -> u32 =
+    let nlen: u64 = needle.len
+    if nlen == 0 { return 1 }
+    if hlen < nlen { return 0 }
+    let lim: u64 = hlen - nlen
+    let off: u64 = 0
+    loop {
+        if off > lim { break }
+        if bytes_match_at(hay, off, needle) != 0 { return 1 }
+        off = off + 1
+    }
+    0
+
+// Lightweight RFC 8259 structural validator for the exact object/array/int/string subset
+// emitted by `obs_dump_json`. Verifies balanced `{}`/`[]`, quoted keys, colons, commas,
+// no trailing commas, and integer values.
+fn check_json_ws(p: u64, len: u64, pos: u64) with Inline cap(io) -> u64 =
+    let i: u64 = pos
+    loop {
+        if i >= len { break }
+        let c: u8 = ptr_read_u8(p + i)
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    i
+
+fn check_json_str(p: u64, len: u64, pos: u64) cap(io) -> (u64, u32) =
+    if pos >= len or ptr_read_u8(p + pos) != 34 { return (pos, 0) }
+    let i: u64 = pos + 1
+    loop {
+        if i >= len { return (i, 0) }
+        let c: u8 = ptr_read_u8(p + i)
+        if c == 34 { return (i + 1, 1) }
+        if c < 32 { return (i, 0) }
+        i = i + 1
+    }
+    return (i, 0)
+
+fn check_json_uint(p: u64, len: u64, pos: u64) cap(io) -> (u64, u32) =
+    if pos >= len { return (pos, 0) }
+    let c0: u8 = ptr_read_u8(p + pos)
+    if c0 < 48 or c0 > 57 { return (pos, 0) }
+    let i: u64 = pos + 1
+    if c0 == 48 {
+        if i < len {
+            let c1: u8 = ptr_read_u8(p + i)
+            if c1 >= 48 and c1 <= 57 { return (i, 0) }
+        }
+        return (i, 1)
+    }
+    loop {
+        if i >= len { break }
+        let c: u8 = ptr_read_u8(p + i)
+        if c >= 48 and c <= 57 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    return (i, 1)
+
+fn check_json_entry_obj(p: u64, len: u64, pos: u64) cap(io) -> (u64, u32) =
+    let i: u64 = check_json_ws(p, len, pos)
+    if i >= len or ptr_read_u8(p + i) != 123 { return (i, 0) }
+    i = i + 1
+    let fields: u64 = 0
+    loop {
+        let (k_end, ok_k) = check_json_str(p, len, i)
+        if ok_k == 0 { return (k_end, 0) }
+        i = k_end
+        if i >= len or ptr_read_u8(p + i) != 58 { return (i, 0) }
+        i = i + 1
+        let (v_end, ok_v) = check_json_uint(p, len, i)
+        if ok_v == 0 { return (v_end, 0) }
+        i = v_end
+        fields = fields + 1
+        if i >= len { return (i, 0) }
+        let sep: u8 = ptr_read_u8(p + i)
+        if sep == 44 {
+            i = i + 1
+        } else if sep == 125 {
+            i = i + 1
+            break
+        } else {
+            return (i, 0)
+        }
+    }
+    if fields == 4 { return (i, 1) }
+    return (i, 0)
+
+fn check_json_obj_array(p: u64, len: u64, pos: u64) cap(io) -> (u64, u64, u32) =
+    let i: u64 = pos
+    if i >= len or ptr_read_u8(p + i) != 91 { return (i, 0, 0) }
+    i = i + 1
+    let count: u64 = 0
+    if i < len and ptr_read_u8(p + i) == 93 {
+        return (i + 1, 0, 1)
+    }
+    loop {
+        let (e_end, ok_e) = check_json_entry_obj(p, len, i)
+        if ok_e == 0 { return (e_end, count, 0) }
+        i = e_end
+        count = count + 1
+        if i >= len { return (i, count, 0) }
+        let sep: u8 = ptr_read_u8(p + i)
+        if sep == 44 {
+            i = i + 1
+        } else if sep == 93 {
+            i = i + 1
+            break
+        } else {
+            return (i, count, 0)
+        }
+    }
+    return (i, count, 1)
+
+fn validate_obs_json(p: u64, len: u64, exp_counters: u64, exp_ring: u64) cap(io) -> u32 =
+    if len == 0 or ptr_read_u8(p) != 123 { return 0 }
+    let i: u64 = 1
+    let (k1_end, ok_k1) = check_json_str(p, len, i)
+    if ok_k1 == 0 { return 0 }
+    i = k1_end
+    if i >= len or ptr_read_u8(p + i) != 58 { return 0 }
+    i = i + 1
+    let (a1_end, c_cnt, ok_a1) = check_json_obj_array(p, len, i)
+    if ok_a1 == 0 or c_cnt != exp_counters { return 0 }
+    i = a1_end
+    if i >= len or ptr_read_u8(p + i) != 44 { return 0 }
+    i = i + 1
+    let (k2_end, ok_k2) = check_json_str(p, len, i)
+    if ok_k2 == 0 { return 0 }
+    i = k2_end
+    if i >= len or ptr_read_u8(p + i) != 58 { return 0 }
+    i = i + 1
+    let (a2_end, r_cnt, ok_a2) = check_json_obj_array(p, len, i)
+    if ok_a2 == 0 or r_cnt != exp_ring { return 0 }
+    i = a2_end
+    if i >= len or ptr_read_u8(p + i) != 125 { return 0 }
+    i = i + 1
+    if i == len { 1 } else { 0 }
+
+fn main() cap(io) -> i64 =
+    // 1. Reset telemetry state
+    assert(obs_reset() == 1, 1)
+    assert(obs_count(0) == 0, 2)
+    assert(obs_cycles(1) == 0, 3)
+    assert(obs_last_ret(0) == 0, 4)
+    assert(obs_ring_count() == 0, 5)
+    let (z_tag, z_a0, z_a1, z_ret) = obs_ring_get(0)
+    assert(z_tag == 0 and z_a0 == 0 and z_a1 == 0 and z_ret == 0, 6)
+
+    // Out-of-range probe ID safety
+    assert(obs_count(64) == 0, 7)
+    assert(obs_cycles(99) == 0, 8)
+    assert(obs_last_ret(100) == 0, 9)
+    assert(obs_exit(64, 0, 12345) == 12345, 10)
+    assert(obs_record_hit(64, 67890) == 67890, 11)
+
+    // 2. ObserveCount1U64(0) — exact counts & return value non-interference
+    assert(counted_inc(1) == 5, 20)
+    assert(counted_inc(4) == 11, 21)
+    assert(counted_inc(10) == 23, 22)
+    assert(obs_count(0) == 3, 23)
+    assert(obs_cycles(0) == 0, 24)
+    assert(obs_last_ret(0) == 23, 25)
+
+    // 3. ObserveTime1U64(1) — monotonic non-zero rdtsc cycles & return value non-interference
+    let r_t1: u64 = timed_spin(200)
+    assert(r_t1 == 260100, 30)
+    let c1: u64 = obs_cycles(1)
+    assert(obs_count(1) == 1, 31)
+    assert(c1 > 0, 32)
+    assert(obs_last_ret(1) == 260100, 33)
+
+    let r_t2: u64 = timed_spin(400)
+    assert(r_t2 == 1040200, 34)
+    let c2: u64 = obs_cycles(1)
+    assert(obs_count(1) == 2, 35)
+    assert(c2 > c1, 36)
+    assert(obs_last_ret(1) == 1040200, 37)
+
+    // 4. ObserveRing2U64(7) — wraparound past 256 entries (push 260 total)
+    let i: u64 = 0
+    loop {
+        if i >= 260 { break }
+        let exp: u64 = i + (i + 1) * 10
+        let got: u64 = ring_add_mul(i, i + 1)
+        assert(got == exp, 40)
+        i = i + 1
+    }
+    assert(obs_ring_count() == 256, 41)
+
+    // Oldest retained entry should be push #4: (7, 4, 5, 54)
+    let (o_tag, o_a0, o_a1, o_ret) = obs_ring_get(0)
+    assert(o_tag == 7 and o_a0 == 4 and o_a1 == 5 and o_ret == 54, 42)
+
+    // Middle entry idx=100 should be push #104: (7, 104, 105, 1154)
+    let (m_tag, m_a0, m_a1, m_ret) = obs_ring_get(100)
+    assert(m_tag == 7 and m_a0 == 104 and m_a1 == 105 and m_ret == 1154, 43)
+
+    // Newest retained entry idx=255 should be push #259: (7, 259, 260, 2859)
+    let (n_tag, n_a0, n_a1, n_ret) = obs_ring_get(255)
+    assert(n_tag == 7 and n_a0 == 259 and n_a1 == 260 and n_ret == 2859, 44)
+
+    // Out-of-bounds ring index returns zeroes
+    let (x_tag, x_a0, x_a1, x_ret) = obs_ring_get(256)
+    assert(x_tag == 0 and x_a0 == 0 and x_a1 == 0 and x_ret == 0, 45)
+
+    // 5. obs_dump_json — RFC 8259 structure + expected content
+    assert(obs_dump_json(0) == 0, 50)
+    let h: u64 = ptr_of(fh)
+    assert(fmt_init(h, 4096) == 1, 51)
+    assert(obs_dump_json(h) == 1, 52)
+    assert(fmt_overflow(h) == 0, 53)
+    let jp: u64 = fmt_ptr(h)
+    let jlen: u64 = fmt_len(h)
+    assert(jlen > 0, 54)
+    assert(validate_obs_json(jp, jlen, 2, 256) == 1, 55)
+    assert(bytes_match_at(jp, 0, slice(EXP_COUNTERS_PREFIX)) == 1, 56)
+    assert(bytes_contains(jp, jlen, slice(EXP_RING_MID)) == 1, 57)
+    assert(bytes_contains(jp, jlen, "{\"tag\":7,\"a0\":4,\"a1\":5,\"ret\":54}") == 1, 58)
+    assert(bytes_contains(jp, jlen, "{\"tag\":7,\"a0\":259,\"a1\":260,\"ret\":2859}") == 1, 59)
+    assert(bytes_match_at(jp, jlen - EXP_TAIL.len, slice(EXP_TAIL)) == 1, 60)
+
+    // Also test empty JSON dump after reset
+    assert(obs_reset() == 1, 61)
+    assert(fmt_reset(h) == 1, 62)
+    assert(obs_dump_json(h) == 1, 63)
+    assert(validate_obs_json(fmt_ptr(h), fmt_len(h), 0, 0) == 1, 64)
+    assert(bytes_match_at(fmt_ptr(h), 0, "{\"counters\":[],\"ring\":[]}") == 1, 65)
+    assert(fmt_free(h) == 1, 66)
+
+    let _w: i64 = sys_write_buf(1, PASS_MSG, 0, PASS_MSG.len)
+    0

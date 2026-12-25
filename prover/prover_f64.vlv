@@ -1,0 +1,446 @@
+// ===========================================================================
+// Velvet Phase 2C/53 Prover: Unified IEEE-754 `f32`/`f64` Directed-Rounding
+// Interval Domain (`velvet/prover/prover_f64.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Uses native SSE/SSE2 `f32`/`f64` instructions paired with Wall-1-verified
+// bit-level `f32_next_down`/`f32_next_up` (`prover_u128_howell.vlv`) and
+// `f64_next_down`/`f64_next_up` (1-ULP outward rounding) plus explicit
+// `may_nan` tracking. Zero MXCSR state mutation -> 100% thread-safe!
+// Never conflates `f32` (binary32) with `f64` (binary64): every `flt_*`
+// helper dispatches on `ty == TyKind.F32` with exact 32-bit masking.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Verified IEEE-754 `f64` Bit Classifiers & 1-ULP Outward Rounding
+// ---------------------------------------------------------------------------
+// IEEE-754 binary64 constants:
+//   SIGN_MASK = 0x8000000000000000 = 9223372036854775808
+//   ABS_MASK  = 0x7FFFFFFFFFFFFFFF = 9223372036854775807
+//   POS_INF   = 0x7FF0000000000000 = 9218868437227405312
+//   NEG_INF   = 0xFFF0000000000000 = 18442240474082181120
+//   POS_MAX   = 0x7FEFFFFFFFFFFFFF = 9218868437227405311
+//   NEG_MAX   = 0xFFEFFFFFFFFFFFFF = 18442240474082181119
+//   QNAN      = 0x7FF8000000000000 = 9221120237041090560
+//
+// IEEE-754 binary32 constants (low 32 bits of `u64`):
+//   SIGN_MASK = 0x80000000 = 2147483648
+//   ABS_MASK  = 0x7FFFFFFF = 2147483647
+//   POS_INF   = 0x7F800000 = 2139095040
+//   NEG_INF   = 0xFF800000 = 4286578688
+//   POS_MAX   = 0x7F7FFFFF = 2139095039
+//   NEG_MAX   = 0xFF7FFFFF = 4286578687
+//   QNAN      = 0x7FC00000 = 2143289344
+
+fn f64_is_nan_bits(b: u64) with TotalBool -> u64 =
+    if (b & 9223372036854775807) > 9218868437227405312 { 1 } else { 0 }
+
+fn f64_is_finite_bits(b: u64) with TotalBool -> u64 =
+    if (b & 9218868437227405312) < 9218868437227405312 { 1 } else { 0 }
+
+fn f64_is_zero_bits(b: u64) with TotalBool -> u64 =
+    if (b & 9223372036854775807) == 0 { 1 } else { 0 }
+
+fn f64_abs_bits(b: u64) -> u64 =
+    b & 9223372036854775807
+
+// Next representable IEEE-754 double strictly toward +Inf (Wall-1 verified!)
+fn f64_next_up(b: u64) with SoundF64NextUp -> u64 =
+    let ab: u64 = if b >= 9223372036854775808 { b - 9223372036854775808 } else { b }
+    if ab > 9218868437227405312 { b }
+    else if b == 9218868437227405312 { b }
+    else if ab == 0 { 1 }
+    else if b < 9223372036854775808 { b + 1 }
+    else { b - 1 }
+
+// Next representable IEEE-754 double strictly toward -Inf (Wall-1 verified!)
+fn f64_next_down(b: u64) with SoundF64NextDown -> u64 =
+    if b > 18442240474082181120 or (b < 9223372036854775808 and b > 9218868437227405312) { b }
+    else if b == 18442240474082181120 { b }
+    else if b == 0 or b == 9223372036854775808 { 9223372036854775809 }
+    else if b < 9223372036854775808 { b - 1 }
+    else { b + 1 }
+
+fn f64_lt(a: u64, b: u64) cap(io) -> u64 =
+    if f64(a) < f64(b) { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 2. Type-Dispatched IEEE-754 Primitives (`TyKind.F32` vs `TyKind.F64`)
+//    Reuses Wall-1 verified `f32_is_nan_bits`, `f32_is_finite_bits`,
+//    `f32_next_up`, and `f32_next_down` from `prover_u128_howell.vlv`.
+// ---------------------------------------------------------------------------
+
+fn flt_norm(ty: u64, b: u64) -> u64 =
+    if ty == TyKind.F32 { b & 4294967295 } else { b }
+
+fn flt_sign_mask(ty: u64) -> u64 =
+    if ty == TyKind.F32 { 2147483648 } else { 9223372036854775808 }
+
+fn flt_abs_mask(ty: u64) -> u64 =
+    if ty == TyKind.F32 { 2147483647 } else { 9223372036854775807 }
+
+fn flt_pos_inf(ty: u64) -> u64 =
+    if ty == TyKind.F32 { 2139095040 } else { 9218868437227405312 }
+
+fn flt_neg_inf(ty: u64) -> u64 =
+    if ty == TyKind.F32 { 4286578688 } else { 18442240474082181120 }
+
+fn flt_pos_max(ty: u64) -> u64 =
+    if ty == TyKind.F32 { 2139095039 } else { 9218868437227405311 }
+
+fn flt_neg_max(ty: u64) -> u64 =
+    if ty == TyKind.F32 { 4286578687 } else { 18442240474082181119 }
+
+fn flt_qnan(ty: u64) -> u64 =
+    if ty == TyKind.F32 { 2143289344 } else { 9221120237041090560 }
+
+fn flt_is_nan_bits(ty: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { f32_is_nan_bits(b & 4294967295) } else { f64_is_nan_bits(b) }
+
+fn flt_is_inf_bits(ty: u64, b: u64) -> u64 =
+    if (b & flt_abs_mask(ty)) == flt_pos_inf(ty) { 1 } else { 0 }
+
+fn flt_is_finite_bits(ty: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { f32_is_finite_bits(b & 4294967295) } else { f64_is_finite_bits(b) }
+
+fn flt_is_zero_bits(ty: u64, b: u64) -> u64 =
+    if (b & flt_abs_mask(ty)) == 0 { 1 } else { 0 }
+
+fn flt_abs_bits(ty: u64, b: u64) -> u64 =
+    b & flt_abs_mask(ty)
+
+fn flt_neg_bits(ty: u64, b: u64) -> u64 =
+    flt_norm(ty, b) ^ flt_sign_mask(ty)
+
+fn flt_next_up(ty: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { f32_next_up(b & 4294967295) } else { f64_next_up(b) }
+
+fn flt_next_down(ty: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { f32_next_down(b & 4294967295) } else { f64_next_down(b) }
+
+fn flt_le(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { (if bits_to_f32(u32(a)) <= bits_to_f32(u32(b)) { 1 } else { 0 }) }
+    else { (if f64(a) <= f64(b) { 1 } else { 0 }) }
+
+fn flt_lt(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { (if bits_to_f32(u32(a)) < bits_to_f32(u32(b)) { 1 } else { 0 }) }
+    else { f64_lt(a, b) }
+
+fn flt_ge(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { (if bits_to_f32(u32(a)) >= bits_to_f32(u32(b)) { 1 } else { 0 }) }
+    else { (if f64(a) >= f64(b) { 1 } else { 0 }) }
+
+fn flt_gt(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { (if bits_to_f32(u32(a)) > bits_to_f32(u32(b)) { 1 } else { 0 }) }
+    else { (if f64(a) > f64(b) { 1 } else { 0 }) }
+
+fn flt_eq(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { (if bits_to_f32(u32(a)) == bits_to_f32(u32(b)) { 1 } else { 0 }) }
+    else { (if f64(a) == f64(b) { 1 } else { 0 }) }
+
+fn flt_ne(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { (if bits_to_f32(u32(a)) != bits_to_f32(u32(b)) { 1 } else { 0 }) }
+    else { (if f64(a) != f64(b) { 1 } else { 0 }) }
+
+fn flt_add_b(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { u64(f32_to_bits(bits_to_f32(u32(a)) + bits_to_f32(u32(b)))) & 4294967295 }
+    else { u64(f64(a) + f64(b)) }
+
+fn flt_sub_b(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { u64(f32_to_bits(bits_to_f32(u32(a)) - bits_to_f32(u32(b)))) & 4294967295 }
+    else { u64(f64(a) - f64(b)) }
+
+fn flt_mul_b(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { u64(f32_to_bits(bits_to_f32(u32(a)) * bits_to_f32(u32(b)))) & 4294967295 }
+    else { u64(f64(a) * f64(b)) }
+
+fn flt_div_b(ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { u64(f32_to_bits(bits_to_f32(u32(a)) / bits_to_f32(u32(b)))) & 4294967295 }
+    else { u64(f64(a) / f64(b)) }
+
+fn flt_sqrt_b(ty: u64, a: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { u64(f32_to_bits(f32_sqrt(bits_to_f32(u32(a))))) & 4294967295 }
+    else { f64_sqrt(a) }
+
+fn flt_from_i64(ty: u64, x: u64) cap(io) -> u64 =
+    if ty == TyKind.F32 { u64(f32_to_bits(f32(i64(x)))) & 4294967295 }
+    else { f64_from_i64(x) }
+
+fn flt_min_bits(ty: u64, a0: u64, b0: u64) cap(io) -> u64 =
+    let a: u64 = flt_norm(ty, a0)
+    let b: u64 = flt_norm(ty, b0)
+    if flt_is_nan_bits(ty, a) == 1 or flt_is_nan_bits(ty, b) == 1 { flt_qnan(ty) }
+    else if flt_le(ty, a, b) == 1 { a }
+    else { b }
+
+fn flt_max_bits(ty: u64, a0: u64, b0: u64) cap(io) -> u64 =
+    let a: u64 = flt_norm(ty, a0)
+    let b: u64 = flt_norm(ty, b0)
+    if flt_is_nan_bits(ty, a) == 1 or flt_is_nan_bits(ty, b) == 1 { flt_qnan(ty) }
+    else if flt_ge(ty, a, b) == 1 { a }
+    else { b }
+
+// ---------------------------------------------------------------------------
+// 3. Sound Directed-Rounding Interval Arithmetic (`TyKind.F32` & `TyKind.F64`)
+//    Returns (lo_bits, hi_bits, may_nan)
+// ---------------------------------------------------------------------------
+
+fn flt_iv_top(ty: u64) -> (u64, u64, u64) =
+    return (flt_neg_inf(ty), flt_pos_inf(ty), 1)
+
+fn flt_iv_corners(ty: u64, c00: u64, c01: u64, c10: u64, c11: u64) cap(io) -> (u64, u64, u64) =
+    let mn0: u64 = flt_min_bits(ty, flt_min_bits(ty, c00, c01), flt_min_bits(ty, c10, c11))
+    let mx0: u64 = flt_max_bits(ty, flt_max_bits(ty, c00, c01), flt_max_bits(ty, c10, c11))
+    if flt_is_nan_bits(ty, mn0) == 1 or flt_is_nan_bits(ty, mx0) == 1 {
+        return flt_iv_top(ty)
+    }
+    let lo: u64 = if flt_is_finite_bits(ty, mn0) == 1 and flt_is_zero_bits(ty, mn0) == 0 { flt_next_down(ty, mn0) } else { mn0 }
+    let hi: u64 = if flt_is_finite_bits(ty, mx0) == 1 and flt_is_zero_bits(ty, mx0) == 0 { flt_next_up(ty, mx0) } else { mx0 }
+    return (lo, hi, 0)
+
+// Exact directed rounding for finite `a + b` given `s = RN(a + b)` (round_up: 0 = RTN, 1 = RTP).
+// By Dekker's FastTwoSum theorem, when `|u| >= |v|` and `u, v, s` are finite IEEE-754 floats,
+// `t = RN(s - u)` is exact (including subnormals and ±0), so the sign of `(u + v) - s` equals
+// the exact comparison of `v` against `t`. Sound under ALL IEEE-754 rounding modes for finite sums.
+fn flt_add_dir(ty: u64, a: u64, b: u64, s: u64, round_up: u64) cap(io) -> u64 =
+    if flt_is_finite_bits(ty, s) == 0 { return s }
+    if flt_is_finite_bits(ty, a) == 0 or flt_is_finite_bits(ty, b) == 0 {
+        return if round_up == 1 { flt_next_up(ty, s) } else { flt_next_down(ty, s) }
+    }
+    let u: u64 = if flt_abs_bits(ty, a) >= flt_abs_bits(ty, b) { a } else { b }
+    let v: u64 = if flt_abs_bits(ty, a) >= flt_abs_bits(ty, b) { b } else { a }
+    let t: u64 = flt_sub_b(ty, s, u)
+    if flt_is_finite_bits(ty, t) == 0 {
+        return if round_up == 1 { flt_next_up(ty, s) } else { flt_next_down(ty, s) }
+    }
+    if round_up == 1 {
+        if flt_gt(ty, v, t) == 1 { flt_next_up(ty, s) } else { s }
+    } else {
+        if flt_lt(ty, v, t) == 1 { flt_next_down(ty, s) } else { s }
+    }
+
+fn flt_iv_add(ty: u64, alo0: u64, ahi0: u64, anan: u64, blo0: u64, bhi0: u64, bnan: u64) cap(io) -> (u64, u64, u64) =
+    if anan != 0 or bnan != 0 { return flt_iv_top(ty) }
+    let alo: u64 = flt_norm(ty, alo0)
+    let ahi: u64 = flt_norm(ty, ahi0)
+    let blo: u64 = flt_norm(ty, blo0)
+    let bhi: u64 = flt_norm(ty, bhi0)
+    let rlo_raw: u64 = flt_add_b(ty, alo, blo)
+    let rhi_raw: u64 = flt_add_b(ty, ahi, bhi)
+    if flt_is_nan_bits(ty, rlo_raw) == 1 or flt_is_nan_bits(ty, rhi_raw) == 1 {
+        return flt_iv_top(ty)
+    }
+    // Check cross-infinity (+Inf + -Inf = NaN)
+    let ninf: u64 = flt_neg_inf(ty)
+    let pinf: u64 = flt_pos_inf(ty)
+    if (alo == ninf and bhi == pinf) or (ahi == pinf and blo == ninf) {
+        return flt_iv_top(ty)
+    }
+    let lo: u64 = flt_add_dir(ty, alo, blo, rlo_raw, 0)
+    let hi: u64 = flt_add_dir(ty, ahi, bhi, rhi_raw, 1)
+    return (lo, hi, 0)
+
+fn flt_iv_sub(ty: u64, alo: u64, ahi: u64, anan: u64, blo: u64, bhi: u64, bnan: u64) cap(io) -> (u64, u64, u64) =
+    flt_iv_add(ty, alo, ahi, anan, flt_neg_bits(ty, bhi), flt_neg_bits(ty, blo), bnan)
+
+fn flt_iv_mul(ty: u64, alo0: u64, ahi0: u64, anan: u64, blo0: u64, bhi0: u64, bnan: u64) cap(io) -> (u64, u64, u64) =
+    if anan != 0 or bnan != 0 { return flt_iv_top(ty) }
+    let alo: u64 = flt_norm(ty, alo0)
+    let ahi: u64 = flt_norm(ty, ahi0)
+    let blo: u64 = flt_norm(ty, blo0)
+    let bhi: u64 = flt_norm(ty, bhi0)
+    let a_has_inf: u64 = if flt_is_inf_bits(ty, alo) == 1 or flt_is_inf_bits(ty, ahi) == 1 { 1 } else { 0 }
+    let b_has_inf: u64 = if flt_is_inf_bits(ty, blo) == 1 or flt_is_inf_bits(ty, bhi) == 1 { 1 } else { 0 }
+    let a_has_z: u64 = if flt_le(ty, alo, 0) == 1 and flt_ge(ty, ahi, 0) == 1 { 1 } else { 0 }
+    let b_has_z: u64 = if flt_le(ty, blo, 0) == 1 and flt_ge(ty, bhi, 0) == 1 { 1 } else { 0 }
+    if (a_has_inf == 1 and b_has_z == 1) or (b_has_inf == 1 and a_has_z == 1) {
+        return flt_iv_top(ty)
+    }
+    flt_iv_corners(ty,
+        flt_mul_b(ty, alo, blo), flt_mul_b(ty, alo, bhi),
+        flt_mul_b(ty, ahi, blo), flt_mul_b(ty, ahi, bhi))
+
+fn flt_iv_div(ty: u64, alo0: u64, ahi0: u64, anan: u64, blo0: u64, bhi0: u64, bnan: u64) cap(io) -> (u64, u64, u64) =
+    if anan != 0 or bnan != 0 { return flt_iv_top(ty) }
+    let alo: u64 = flt_norm(ty, alo0)
+    let ahi: u64 = flt_norm(ty, ahi0)
+    let blo: u64 = flt_norm(ty, blo0)
+    let bhi: u64 = flt_norm(ty, bhi0)
+    // If divisor interval contains 0.0 -> division by zero (may produce Inf or NaN)!
+    if flt_le(ty, blo, 0) == 1 and flt_ge(ty, bhi, 0) == 1 {
+        return flt_iv_top(ty)
+    }
+    // Inf / Inf = NaN
+    let a_has_inf: u64 = if flt_is_inf_bits(ty, alo) == 1 or flt_is_inf_bits(ty, ahi) == 1 { 1 } else { 0 }
+    let b_has_inf: u64 = if flt_is_inf_bits(ty, blo) == 1 or flt_is_inf_bits(ty, bhi) == 1 { 1 } else { 0 }
+    if a_has_inf == 1 and b_has_inf == 1 {
+        return flt_iv_top(ty)
+    }
+    flt_iv_corners(ty,
+        flt_div_b(ty, alo, blo), flt_div_b(ty, alo, bhi),
+        flt_div_b(ty, ahi, blo), flt_div_b(ty, ahi, bhi))
+
+fn flt_iv_sqrt(ty: u64, alo0: u64, ahi0: u64, anan: u64) cap(io) -> (u64, u64, u64) =
+    if anan != 0 { return flt_iv_top(ty) }
+    let alo: u64 = flt_norm(ty, alo0)
+    let ahi: u64 = flt_norm(ty, ahi0)
+    if flt_lt(ty, alo, 0) == 1 {
+        // Negative input possible -> sqrt(neg) produces NaN!
+        return (0, flt_pos_inf(ty), 1)
+    }
+    let slo: u64 = flt_sqrt_b(ty, alo)
+    let shi: u64 = flt_sqrt_b(ty, ahi)
+    if flt_is_nan_bits(ty, slo) == 1 or flt_is_nan_bits(ty, shi) == 1 {
+        return flt_iv_top(ty)
+    }
+    let lo0: u64 = if flt_is_finite_bits(ty, slo) == 1 and flt_gt(ty, slo, 0) == 1 { flt_next_down(ty, slo) } else { slo }
+    let lo: u64 = if flt_lt(ty, lo0, 0) == 1 { 0 } else { lo0 }
+    let hi: u64 = if flt_is_finite_bits(ty, shi) == 1 { flt_next_up(ty, shi) } else { shi }
+    return (lo, hi, 0)
+
+fn flt_iv_abs(ty: u64, alo0: u64, ahi0: u64, anan: u64) cap(io) -> (u64, u64, u64) =
+    if anan != 0 { return (0, flt_pos_inf(ty), 1) }
+    let alo: u64 = flt_norm(ty, alo0)
+    let ahi: u64 = flt_norm(ty, ahi0)
+    if flt_ge(ty, alo, 0) == 1 {
+        return (flt_abs_bits(ty, alo), flt_abs_bits(ty, ahi), 0)
+    } else if flt_le(ty, ahi, 0) == 1 {
+        return (flt_abs_bits(ty, ahi), flt_abs_bits(ty, alo), 0)
+    } else {
+        return (0, flt_max_bits(ty, flt_abs_bits(ty, alo), flt_abs_bits(ty, ahi)), 0)
+    }
+
+fn flt_iv_neg(ty: u64, alo: u64, ahi: u64, anan: u64) -> (u64, u64, u64) =
+    return (flt_neg_bits(ty, ahi), flt_neg_bits(ty, alo), anan)
+
+// ---------------------------------------------------------------------------
+// 4. Decimal Float Literal Parser & Exact `f64`<->`f32` Bit Conversions
+// ---------------------------------------------------------------------------
+
+// Parse JSON float literal (e.g. -12.345, 0.5, 1e-3) at `in_arena[qm[12]..]` -> IEEE-754 `u64` bits
+fn in_parse_f64() cap(io) -> u64 =
+    let _ws: u64 = in_skip_ws()
+    let neg: u64 = 0
+    if in_byte(qm[12]) == 45 {
+        neg = 1
+        qm[12] = qm[12] + 1
+    }
+    let ipart: u64 = 0
+    let idigs: u64 = 0
+    loop {
+        let b: u64 = in_byte(qm[12])
+        if b < 48 or b > 57 { break }
+        if idigs < 18 { ipart = ipart * 10 + (b - 48) }
+        idigs = idigs + 1
+        qm[12] = qm[12] + 1
+    }
+    let fpart: u64 = 0
+    let fscale: u64 = 1
+    let fdigs: u64 = 0
+    if in_byte(qm[12]) == 46 {
+        qm[12] = qm[12] + 1
+        loop {
+            let b: u64 = in_byte(qm[12])
+            if b < 48 or b > 57 { break }
+            if fdigs < 15 {
+                fpart = fpart * 10 + (b - 48)
+                fscale = fscale * 10
+                fdigs = fdigs + 1
+            }
+            qm[12] = qm[12] + 1
+        }
+    }
+    let exp_neg: u64 = 0
+    let exp_v: u64 = 0
+    let eb: u64 = in_byte(qm[12])
+    if eb == 101 or eb == 69 {
+        qm[12] = qm[12] + 1
+        let sb: u64 = in_byte(qm[12])
+        if sb == 45 { exp_neg = 1; qm[12] = qm[12] + 1 }
+        else if sb == 43 { qm[12] = qm[12] + 1 }
+        loop {
+            let b: u64 = in_byte(qm[12])
+            if b < 48 or b > 57 { break }
+            if exp_v < 400 { exp_v = exp_v * 10 + (b - 48) }
+            qm[12] = qm[12] + 1
+        }
+    }
+    let v: u64 = f64_from_i64(ipart)
+    if fdigs > 0 {
+        let frac: f64 = f64_from_i64(fpart) / f64_from_i64(fscale)
+        v = u64(f64(v) + frac)
+    }
+    if exp_v > 0 {
+        let p10: f64 = f64_from_i64(10)
+        let k: u64 = 0
+        loop {
+            if k >= exp_v or k >= 310 { break }
+            v = if exp_neg == 1 { u64(f64(v) / p10) } else { u64(f64(v) * p10) }
+            k = k + 1
+        }
+    }
+    if neg == 1 { v = flt_neg_bits(TyKind.F64, v) }
+    v
+
+// Exact pure-integer IEEE-754 RNE conversion `f64 bits -> f32 bits`
+fn f64_bits_to_f32_bits(bits: u64) cap(io) -> u64 =
+    let sign: u64 = (bits >> 63) & 1
+    let exp64: u64 = (bits >> 52) & 0x7FF
+    let frac64: u64 = bits & 0x000FFFFFFFFFFFFF
+    if exp64 == 0x7FF {
+        if frac64 == 0 { return (sign << 31) | 0x7F800000 }
+        return (sign << 31) | 0x7FC00000 | (frac64 >> 29)
+    }
+    if exp64 == 0 {
+        return sign << 31
+    }
+    let exp32: i64 = (i64(exp64) - 1023) + 127
+    if exp32 >= 255 {
+        return (sign << 31) | 0x7F800000
+    }
+    if exp32 <= 0 {
+        let shift: i64 = 29 + (1 - exp32)
+        if shift >= 54 { return sign << 31 }
+        let full: u64 = 0x0010000000000000 | frac64
+        let sh_u: u64 = u64(shift)
+        let mant: u64 = full >> sh_u
+        let half: u64 = u64(1) << (sh_u - 1)
+        let rem: u64 = full & ((u64(1) << sh_u) - 1)
+        if rem > half or (rem == half and (mant & 1) == 1) { mant = mant + 1 }
+        return (sign << 31) | mant
+    }
+    let mant: u64 = frac64 >> 29
+    let rem: u64 = frac64 & 0x1FFFFFFF
+    if rem > 0x10000000 or (rem == 0x10000000 and (mant & 1) == 1) {
+        mant = mant + 1
+        if mant == 0x800000 {
+            mant = 0
+            exp32 = exp32 + 1
+            if exp32 >= 255 { return (sign << 31) | 0x7F800000 }
+        }
+    }
+    (sign << 31) | (u64(exp32) << 23) | mant
+
+// Exact lossless widening `f32 bits -> f64 bits` (preserves ±0, subnormals, normals, ±Inf, NaN)
+fn f32_bits_to_f64_bits(bits: u64) cap(io) -> u64 =
+    let b: u64 = bits & 4294967295
+    let sign: u64 = (b >> 31) & 1
+    let exp32: u64 = (b >> 23) & 0xFF
+    let frac32: u64 = b & 0x007FFFFF
+    if exp32 == 0xFF {
+        if frac32 == 0 { return (sign << 63) | 0x7FF0000000000000 }
+        return (sign << 63) | 0x7FF8000000000000 | (frac32 << 29)
+    }
+    if exp32 == 0 {
+        if frac32 == 0 { return sign << 63 }
+        let m: u64 = frac32
+        let e: i64 = -126
+        loop {
+            if (m & 0x00800000) != 0 { break }
+            m = m << 1
+            e = e - 1
+        }
+        let exp64_s: u64 = u64(e + 1023)
+        return (sign << 63) | (exp64_s << 52) | ((m & 0x007FFFFF) << 29)
+    }
+    let exp64: u64 = (exp32 - 127) + 1023
+    (sign << 63) | (exp64 << 52) | (frac32 << 29)

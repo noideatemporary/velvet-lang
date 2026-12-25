@@ -1,0 +1,2035 @@
+// ===========================================================================
+// Velvet Stage 26 Prover: 2WL CDCL + 1-UIP + Binary RUP Emitter +
+// 1..64-bit BV Blaster + McCarthy Arrays (`velvet-lang/prover/prover_cdcl.vlv`)
+// ===========================================================================
+// Pure Velvet, zero external dependencies, single lazy anonymous mmap slab
+// (40 MiB virtual, 0 B on disk).
+//
+// Soundness guarantees:
+//   - Every `PcdResult.Sat` is checked against every original clause AND by
+//     bottom-up concrete BV+Array evaluation + Ackermann consistency.
+//   - Every `PcdResult.Unsat` is checked by an independent RUP verifier using
+//     separate clause copies, watch lists, and assignment trail.
+//   - `pcd_export_rup(dst_ptr, dst_cap)` emits the exact Track A `VCRT_SEC_RUP`
+//     binary format:
+//       n_vars: u32, n_clauses: u32, n_steps: u32, reserved: u32 = 0
+//       clauses[n_clauses]: len: u16, lits: i32[len] (DIMACS signed 1-indexed)
+//       steps[n_steps]:     len: u16, lits: i32[len] (ends with len == 0)
+// ===========================================================================
+
+enum PcdResult {
+    Sat     = 0,
+    Unsat   = 1,
+    Unknown = 2,
+}
+
+enum PcdOp {
+    Const    = 0,
+    Var      = 1,
+    Add      = 2,
+    Sub      = 3,
+    Neg      = 4,
+    Mul      = 5,
+    And      = 6,
+    Or       = 7,
+    Xor      = 8,
+    Not      = 9,
+    Shl      = 10,
+    Shr      = 11,
+    Sar      = 12,
+    Eq       = 13,
+    Ne       = 14,
+    Ult      = 15,
+    Ule      = 16,
+    Slt      = 17,
+    Ite      = 18,
+    Concat   = 19,
+    Extract  = 20,
+    Zext     = 21,
+    Sext     = 22,
+    ArrBase  = 23,
+    ArrConst = 24,
+    Store    = 25,
+    Select   = 26,
+}
+
+const PCD_NONE:          u32 = 0xFFFFFFFF
+const PCD_LIT_TRUE:      u32 = 2          // var 1 positive, pinned unit [2]
+const PCD_LIT_FALSE:     u32 = 3          // var 1 negative
+const PCD_MAX_VARS:      u64 = 65536
+const PCD_MAX_CLAUSES:   u64 = 262144
+const PCD_MAX_POOL:      u64 = 2097152
+const PCD_MAX_WATCH:     u64 = 524288
+const PCD_MAX_PRF_POOL:  u64 = 1048576
+const PCD_MAX_NODES:     u64 = 4096
+const PCD_MAX_BWIRES:    u64 = 65536
+const PCD_MAX_BV_VARS:   u64 = 256
+const PCD_MAX_ASSERTS:   u64 = 1024
+const PCD_MAX_TABLES:    u64 = 16
+const PCD_MAX_TBL_LEN:   u64 = 256
+const PCD_MAX_ACK:       u64 = 256
+const PCD_MASK64:        u64 = 0xFFFFFFFFFFFFFFFF
+
+// Slab byte offsets inside 40 MiB lazy anonymous mmap
+const PCD_O_ASSIGN:      u64 = 0          // 64 KiB
+const PCD_O_PHASE:       u64 = 65536      // 64 KiB
+const PCD_O_LEVEL:       u64 = 131072     // 256 KiB
+const PCD_O_REASON:      u64 = 393216     // 256 KiB
+const PCD_O_SEEN:        u64 = 655360     // 256 KiB
+const PCD_O_ACT:         u64 = 917504     // 512 KiB
+const PCD_O_TRAIL:       u64 = 1441792    // 256 KiB
+const PCD_O_TRAIL_LIM:   u64 = 1703936    // 256 KiB
+const PCD_O_HEAP:        u64 = 1966080    // 256 KiB
+const PCD_O_HEAP_POS:    u64 = 2228224    // 256 KiB
+const PCD_O_LEARNED:     u64 = 2490368    // 256 KiB
+const PCD_O_WHD:         u64 = 2752512    // 512 KiB
+const PCD_O_CL_OFF:      u64 = 3276800    // 1 MiB
+const PCD_O_CL_LEN:      u64 = 4325376    // 1 MiB
+const PCD_O_POOL:        u64 = 5373952    // 8 MiB
+const PCD_O_WNEXT:       u64 = 13762560   // 2 MiB
+const PCD_O_WCID:        u64 = 15859712   // 2 MiB
+const PCD_O_RUP_OFF:     u64 = 17956864   // 1 MiB
+const PCD_O_RUP_LEN:     u64 = 19005440   // 1 MiB
+const PCD_O_RUP_POOL:    u64 = 20054016   // 8 MiB
+const PCD_O_RUP_ASSIGN:  u64 = 28442624   // 64 KiB
+const PCD_O_RUP_TRAIL:   u64 = 28508160   // 256 KiB
+const PCD_O_RUP_WHD:     u64 = 28770304   // 512 KiB
+const PCD_O_RUP_WNEXT:   u64 = 29294592   // 2 MiB
+const PCD_O_RUP_WCID:    u64 = 31391744   // 2 MiB
+const PCD_O_PRF_OFF:     u64 = 33488896   // 1 MiB
+const PCD_O_PRF_LEN:     u64 = 34537472   // 1 MiB
+const PCD_O_PRF_POOL:    u64 = 35586048   // 4 MiB
+const PCD_O_ND_OP:       u64 = 39780352   // 4 KiB
+const PCD_O_ND_WD:       u64 = 39784448   // 8 KiB
+const PCD_O_ND_A:        u64 = 39792640   // 16 KiB
+const PCD_O_ND_B:        u64 = 39809024   // 16 KiB
+const PCD_O_ND_C:        u64 = 39825408   // 16 KiB
+const PCD_O_ND_VAL:      u64 = 39841792   // 32 KiB
+const PCD_O_ND_WOFF:     u64 = 39874560   // 16 KiB
+const PCD_O_BWIRES:      u64 = 39890944   // 256 KiB
+const PCD_O_BV_NODE:     u64 = 40153088   // 1 KiB
+const PCD_O_BV_WOFF:     u64 = 40154112   // 1 KiB
+const PCD_O_BV_WD:       u64 = 40155136   // 512 B
+const PCD_O_MODEL:       u64 = 40155648   // 8 KiB (256 * 32 B)
+const PCD_O_ASSERTS:     u64 = 40163840   // 4 KiB
+const PCD_O_EV_VAL:      u64 = 40167936   // 128 KiB (4096 * 32 B)
+const PCD_O_TBL_DATA:    u64 = 40299008   // 32 KiB (16 * 256 * 8 B)
+const PCD_O_TBL_LEN:     u64 = 40331776   // 64 B
+const PCD_O_TBL_IW:      u64 = 40331840   // 64 B
+const PCD_O_TBL_VW:      u64 = 40331904   // 64 B
+const PCD_O_ACK_ARR:     u64 = 40331968   // 1 KiB
+const PCD_O_ACK_IDX:     u64 = 40332992   // 1 KiB
+const PCD_O_ACK_WOFF:    u64 = 40334016   // 1 KiB
+const PCD_O_ACK_WD:      u64 = 40335040   // 1 KiB
+const PCD_O_TMP_CL:      u64 = 40336064   // 16 KiB
+const PCD_O_SCR_A:       u64 = 40352448   // 1 KiB
+const PCD_O_SCR_B:       u64 = 40353472   // 1 KiB
+const PCD_O_SCR_O:       u64 = 40354496   // 1 KiB
+const PCD_O_SCR_P:       u64 = 40355520   // 1 KiB
+const PCD_O_GC_KEY:      u64 = 40356608   // 128 KiB: u64[16384]
+const PCD_O_GC_VAL:      u64 = 40487680   // 64 KiB: u32[16384]
+const PCD_O_GC_GEN:      u64 = 40553216   // 64 KiB: u32[16384]
+const PCD_GC_SLOTS:      u64 = 16384
+const PCD_SLAB_BYTES:    u64 = 41943040   // 40 MiB lazy mmap
+
+// pcd_st layout:
+//  0=n_vars, 1=n_clauses, 2=n_orig, 3=pool_len, 4=n_watch, 5=trail_len, 6=qhead,
+//  7=dl, 8=heap_sz, 9=seen_gen, 10=var_inc, 11=unsat_flag, 12=ovf_flag,
+//  13=conflicts, 14=decisions, 15=restarts, 16=rup_n_orig, 17=rup_n_cl,
+//  18=rup_pool_len, 19=rup_n_watch, 20=prf_n_steps, 21=prf_pool_len, 22=prf_ovf,
+//  23=rup_ok, 24=n_nodes, 25=n_bwires, 26=n_asserts, 27=n_tables, 28=n_ack,
+//  29=bv_ovf, 30=model_ok, 31=rup_unsat, 32=rup_tlen, 33=rup_qhead, 34=clr_hi
+state pcd_slab:   [u64; 1]
+state pcd_st:     [u64; 36]
+state pcd_gc_gen: [u32; 1]
+// Why the last pcd_sat_solve/pcd_solve returned Unknown (PCD_WHY_*; 0 = n/a).
+state pcd_why:    [u64; 1]
+const PCD_WHY_NONE:     u64 = 0
+const PCD_WHY_BUDGET:   u64 = 1   // conflict or wall-clock budget exhausted
+const PCD_WHY_CAPACITY: u64 = 2   // clause DB / BV encoding arena overflow
+const PCD_WHY_PRF_OVF:  u64 = 3   // UNSAT reached but proof log (PCD_MAX_PRF_POOL) overflowed
+const PCD_WHY_RUP_FAIL: u64 = 4   // UNSAT reached but internal RUP re-check rejected it
+const PCD_WHY_MODEL:    u64 = 5   // SAT model failed re-evaluation
+
+fn pcd_unknown(why: u64) cap(io) -> u64 =
+    pcd_why[0] = why
+    PcdResult.Unknown
+// Carry-invariant RUP lemma metadata for `x * ((2^k - 1) << tz)` vs `(x << k) - x`
+// (non-circular: only records existing blast wires/carries; lemmas are pure RUP steps).
+state pcd_ci_mul:   [u64; 8]   // [0]=ok,[1]=x_off,[2]=out_off,[3]=k,[4]=nb
+state pcd_ci_sub:   [u64; 8]   // [0]=ok,[1]=x_off,[2]=out_off,[3]=k,[4]=nb
+state pcd_ci_mc:    [u32; 256] // (m-1)*64 + j: mul adder m carry-out at bit j
+state pcd_ci_dc:    [u32; 64]  // sub carry-out at bit j
+state pcd_ci_sub_c: [u32; 64]  // scratch carries from pcd_bv_add_scr
+state pcd_ci_a:     [u32; 8]   // carry-invariant LHS bits A[0..k-1]
+state pcd_ci_b:     [u32; 8]   // carry-invariant RHS bits B[0..k-1]
+state pcd_ci_bv:    [u32; 16]  // local branch variable list for bit j
+state pcd_ci_cl:    [u32; 32]  // scratch clause buffer for RUP lemma splitting
+
+fn pcd_p(off: u64) cap(io) -> u64 = pcd_slab[0] + off
+fn pcd_ru8(off: u64, i: u64) cap(io) -> u64 = u64(ptr_read_u8(pcd_slab[0] + off + i))
+fn pcd_wu8(off: u64, i: u64, v: u64) cap(io) -> u64 = _ = ptr_write_u8(pcd_slab[0] + off + i, v); 0
+fn pcd_ru16(off: u64, i: u64) cap(io) -> u64 = u64(ptr_read_u16(pcd_slab[0] + off + i * 2))
+fn pcd_wu16(off: u64, i: u64, v: u64) cap(io) -> u64 = _ = ptr_write_u16(pcd_slab[0] + off + i * 2, v); 0
+fn pcd_ru32(off: u64, i: u64) cap(io) -> u32 = u32(ptr_read_u32(pcd_slab[0] + off + i * 4))
+fn pcd_wu32(off: u64, i: u64, v: u32) cap(io) -> u64 = _ = ptr_write_u32(pcd_slab[0] + off + i * 4, u64(v)); 0
+fn pcd_ru64(off: u64, i: u64) cap(io) -> u64 = ptr_read_u64(pcd_slab[0] + off + i * 8)
+fn pcd_wu64(off: u64, i: u64, v: u64) cap(io) -> u64 = _ = ptr_write_u64(pcd_slab[0] + off + i * 8, v); 0
+
+fn pcd_init() cap(io) -> u64 =
+    if pcd_slab[0] != 0 { return 1 }
+    let p: i64 = sys_mmap_anon_rw(PCD_SLAB_BYTES)
+    if p < 0 { return 0 }
+    pcd_slab[0] = u64(p)
+    1
+
+fn pcd_clear_u32(off: u64, n: u64, val: u32) cap(io) -> u64 =
+    let p: u64 = pcd_slab[0] + off; let i: u64 = 0
+    loop { if i >= n { break }; _ = ptr_write_u32(p + i * 4, u64(val)); i = i + 1 }; 0
+
+fn pcd_clear_u8(off: u64, n: u64, val: u64) cap(io) -> u64 =
+    let p: u64 = pcd_slab[0] + off; let i: u64 = 0
+    loop { if i >= n { break }; _ = ptr_write_u8(p + i, val); i = i + 1 }; 0
+
+fn pcd_sat_reset(n_vars_hint: u64) cap(io) -> u64 =
+    if pcd_init() == 0 { return 0 }
+    let prev: u64 = pcd_st[34]
+    let hi: u64 = if n_vars_hint > prev { n_vars_hint } else { prev }
+    let cap_v: u64 = if hi + 2 < PCD_MAX_VARS { hi + 2 } else { PCD_MAX_VARS }
+    let i: u64 = 0
+    loop { if i >= 35 { break }; pcd_st[i] = 0; i = i + 1 }
+    _ = pcd_clear_u8(PCD_O_ASSIGN, cap_v, 0)
+    _ = pcd_clear_u8(PCD_O_PHASE, cap_v, 1)
+    _ = pcd_clear_u32(PCD_O_LEVEL, cap_v, 0)
+    _ = pcd_clear_u32(PCD_O_REASON, cap_v, PCD_NONE)
+    _ = pcd_clear_u32(PCD_O_SEEN, cap_v, 0)
+    _ = pcd_clear_u32(PCD_O_HEAP_POS, cap_v, PCD_NONE)
+    _ = pcd_clear_u32(PCD_O_WHD, cap_v * 2, PCD_NONE)
+    _ = pcd_clear_u8(PCD_O_RUP_ASSIGN, cap_v, 0)
+    _ = pcd_clear_u32(PCD_O_RUP_WHD, cap_v * 2, PCD_NONE)
+    let j: u64 = 0
+    loop { if j >= cap_v { break }; _ = pcd_wu64(PCD_O_ACT, j, 0); j = j + 1 }
+    pcd_st[9] = 1; pcd_st[10] = 65536; pcd_st[34] = cap_v
+    let ng: u32 = pcd_gc_gen[0] + 1
+    if ng == 0 { _ = pcd_clear_u32(PCD_O_GC_GEN, PCD_GC_SLOTS, 0); ng = 1 }
+    pcd_gc_gen[0] = ng
+    pcd_why[0] = PCD_WHY_NONE
+    pcd_ci_mul[0] = 0; pcd_ci_sub[0] = 0
+    1
+
+fn pcd_reset() cap(io) -> u64 =
+    if pcd_sat_reset(256) == 0 { return 0 }
+    let i: u64 = 0
+    loop { if i >= PCD_MAX_BV_VARS { break }; _ = pcd_wu32(PCD_O_BV_NODE, i, PCD_NONE); _ = pcd_wu16(PCD_O_BV_WD, i, 0); i = i + 1 }
+    let v1: u32 = pcd_sat_new_var()
+    let u: [u32; 1]; u[0] = v1 << 1
+    _ = pcd_sat_add_clause(ptr_of(u), 1)
+    1
+
+// ===========================================================================
+// 1. CDCL SAT Engine (2WL BCP, 1-UIP, Phase Saving, VSIDS Heap, Restarts)
+// ===========================================================================
+fn pcd_lit_true(l: u32) cap(io) -> u64 =
+    let a: u64 = pcd_ru8(PCD_O_ASSIGN, u64(l >> 1))
+    if a == (2 - u64(l & 1)) { 1 } else { 0 }
+
+fn pcd_lit_false(l: u32) cap(io) -> u64 =
+    let a: u64 = pcd_ru8(PCD_O_ASSIGN, u64(l >> 1))
+    if a == (1 + u64(l & 1)) { 1 } else { 0 }
+
+fn pcd_heap_swap(i: u64, j: u64) cap(io) -> u64 =
+    let vi: u32 = pcd_ru32(PCD_O_HEAP, i); let vj: u32 = pcd_ru32(PCD_O_HEAP, j)
+    _ = pcd_wu32(PCD_O_HEAP, i, vj); _ = pcd_wu32(PCD_O_HEAP, j, vi)
+    _ = pcd_wu32(PCD_O_HEAP_POS, u64(vj), u32(i)); _ = pcd_wu32(PCD_O_HEAP_POS, u64(vi), u32(j)); 0
+
+fn pcd_heap_up(pos0: u64) cap(io) -> u64 =
+    let pos: u64 = pos0
+    loop {
+        if pos == 0 { break }
+        let par: u64 = (pos - 1) >> 1
+        let vp: u32 = pcd_ru32(PCD_O_HEAP, par); let vc: u32 = pcd_ru32(PCD_O_HEAP, pos)
+        if pcd_ru64(PCD_O_ACT, u64(vc)) <= pcd_ru64(PCD_O_ACT, u64(vp)) { break }
+        _ = pcd_heap_swap(pos, par); pos = par
+    }
+    0
+
+fn pcd_heap_down(pos0: u64) cap(io) -> u64 =
+    let pos: u64 = pos0; let sz: u64 = pcd_st[8]
+    loop {
+        let l: u64 = pos * 2 + 1
+        if l >= sz { break }
+        let best: u64 = l; let r: u64 = l + 1
+        if r < sz and pcd_ru64(PCD_O_ACT, u64(pcd_ru32(PCD_O_HEAP, r))) > pcd_ru64(PCD_O_ACT, u64(pcd_ru32(PCD_O_HEAP, l))) {
+            best = r
+        }
+        if pcd_ru64(PCD_O_ACT, u64(pcd_ru32(PCD_O_HEAP, best))) <= pcd_ru64(PCD_O_ACT, u64(pcd_ru32(PCD_O_HEAP, pos))) { break }
+        _ = pcd_heap_swap(pos, best); pos = best
+    }
+    0
+
+fn pcd_heap_push(v: u32) cap(io) -> u64 =
+    if pcd_ru32(PCD_O_HEAP_POS, u64(v)) != PCD_NONE { return 0 }
+    let sz: u64 = pcd_st[8]
+    _ = pcd_wu32(PCD_O_HEAP, sz, v); _ = pcd_wu32(PCD_O_HEAP_POS, u64(v), u32(sz))
+    pcd_st[8] = sz + 1; pcd_heap_up(sz)
+
+fn pcd_heap_pop() cap(io) -> u32 =
+    let sz: u64 = pcd_st[8]
+    if sz == 0 { return PCD_NONE }
+    let top: u32 = pcd_ru32(PCD_O_HEAP, 0)
+    _ = pcd_wu32(PCD_O_HEAP_POS, u64(top), PCD_NONE)
+    let nsz: u64 = sz - 1; pcd_st[8] = nsz
+    if nsz > 0 {
+        let last: u32 = pcd_ru32(PCD_O_HEAP, nsz)
+        _ = pcd_wu32(PCD_O_HEAP, 0, last); _ = pcd_wu32(PCD_O_HEAP_POS, u64(last), 0)
+        _ = pcd_heap_down(0)
+    }
+    top
+
+fn pcd_vsids_bump(v: u32) cap(io) -> u64 =
+    let nv: u64 = pcd_ru64(PCD_O_ACT, u64(v)) + pcd_st[10]
+    _ = pcd_wu64(PCD_O_ACT, u64(v), nv)
+    if nv >= (u64(1) << 56) {
+        let i: u64 = 1; let lim: u64 = pcd_st[0]
+        loop { if i > lim { break }; _ = pcd_wu64(PCD_O_ACT, i, pcd_ru64(PCD_O_ACT, i) >> 24); i = i + 1 }
+        let inc: u64 = pcd_st[10] >> 24; pcd_st[10] = if inc == 0 { 1 } else { inc }
+    }
+    let pos: u32 = pcd_ru32(PCD_O_HEAP_POS, u64(v))
+    if pos != PCD_NONE { _ = pcd_heap_up(u64(pos)) }
+    0
+
+fn pcd_sat_new_var() cap(io) -> u32 =
+    let v: u64 = pcd_st[0] + 1
+    if v >= PCD_MAX_VARS { pcd_st[12] = 1; return 1 }
+    pcd_st[0] = v
+    if v >= pcd_st[34] {
+        _ = pcd_wu8(PCD_O_ASSIGN, v, 0); _ = pcd_wu8(PCD_O_PHASE, v, 1)
+        _ = pcd_wu32(PCD_O_LEVEL, v, 0); _ = pcd_wu32(PCD_O_REASON, v, PCD_NONE)
+        _ = pcd_wu32(PCD_O_SEEN, v, 0); _ = pcd_wu64(PCD_O_ACT, v, 0)
+        _ = pcd_wu32(PCD_O_HEAP_POS, v, PCD_NONE)
+        _ = pcd_wu32(PCD_O_WHD, v * 2, PCD_NONE); _ = pcd_wu32(PCD_O_WHD, v * 2 + 1, PCD_NONE)
+        _ = pcd_wu8(PCD_O_RUP_ASSIGN, v, 0)
+        _ = pcd_wu32(PCD_O_RUP_WHD, v * 2, PCD_NONE); _ = pcd_wu32(PCD_O_RUP_WHD, v * 2 + 1, PCD_NONE)
+        pcd_st[34] = v + 1
+    }
+    _ = pcd_heap_push(u32(v))
+    u32(v)
+
+fn pcd_add_watch(lit: u32, cid: u32) cap(io) -> u64 =
+    let w: u64 = pcd_st[4]
+    if w >= PCD_MAX_WATCH { pcd_st[12] = 1; return 0 }
+    pcd_st[4] = w + 1
+    _ = pcd_wu32(PCD_O_WCID, w, cid)
+    _ = pcd_wu32(PCD_O_WNEXT, w, pcd_ru32(PCD_O_WHD, u64(lit)))
+    _ = pcd_wu32(PCD_O_WHD, u64(lit), u32(w))
+    1
+
+fn pcd_enqueue(lit: u32, reason: u32) cap(io) -> u64 =
+    let v: u64 = u64(lit >> 1); let want: u64 = 2 - u64(lit & 1)
+    let cur: u64 = pcd_ru8(PCD_O_ASSIGN, v)
+    if cur != 0 { return if cur == want { 1 } else { 0 } }
+    _ = pcd_wu8(PCD_O_ASSIGN, v, want)
+    _ = pcd_wu32(PCD_O_LEVEL, v, u32(pcd_st[7]))
+    _ = pcd_wu32(PCD_O_REASON, v, reason)
+    let tl: u64 = pcd_st[5]; _ = pcd_wu32(PCD_O_TRAIL, tl, lit); pcd_st[5] = tl + 1
+    1
+
+fn pcd_prf_push(lits_ptr: u64, len: u64) cap(io) -> u64 =
+    let s: u64 = pcd_st[20]; let pl: u64 = pcd_st[21]
+    if s >= PCD_MAX_CLAUSES or pl + len > PCD_MAX_PRF_POOL { pcd_st[22] = 1; return 0 }
+    _ = pcd_wu32(PCD_O_PRF_OFF, s, u32(pl)); _ = pcd_wu32(PCD_O_PRF_LEN, s, u32(len))
+    let i: u64 = 0
+    loop { if i >= len { break }; _ = pcd_wu32(PCD_O_PRF_POOL, pl + i, u32(ptr_read_u32(lits_ptr + i * 4))); i = i + 1 }
+    pcd_st[20] = s + 1; pcd_st[21] = pl + len; 1
+
+fn pcd_rup_orig_push(lits_ptr: u64, len: u64) cap(io) -> u64 =
+    let cid: u64 = pcd_st[16]; let pl: u64 = pcd_st[18]
+    if cid >= PCD_MAX_CLAUSES or pl + len > PCD_MAX_POOL { pcd_st[22] = 1; return 0 }
+    _ = pcd_wu32(PCD_O_RUP_OFF, cid, u32(pl)); _ = pcd_wu32(PCD_O_RUP_LEN, cid, u32(len))
+    let i: u64 = 0
+    loop { if i >= len { break }; _ = pcd_wu32(PCD_O_RUP_POOL, pl + i, u32(ptr_read_u32(lits_ptr + i * 4))); i = i + 1 }
+    pcd_st[16] = cid + 1; pcd_st[18] = pl + len; 1
+
+fn pcd_store_clause(lits_ptr: u64, len: u64, is_orig: u64) cap(io) -> u32 =
+    let cid: u64 = pcd_st[1]; let pl: u64 = pcd_st[3]
+    if cid >= PCD_MAX_CLAUSES or pl + len > PCD_MAX_POOL { pcd_st[12] = 1; return PCD_NONE }
+    _ = pcd_wu32(PCD_O_CL_OFF, cid, u32(pl)); _ = pcd_wu32(PCD_O_CL_LEN, cid, u32(len))
+    let i: u64 = 0
+    loop { if i >= len { break }; _ = pcd_wu32(PCD_O_POOL, pl + i, u32(ptr_read_u32(lits_ptr + i * 4))); i = i + 1 }
+    pcd_st[1] = cid + 1; pcd_st[3] = pl + len
+    if is_orig == 1 { pcd_st[2] = pcd_st[2] + 1 }
+    if len >= 2 {
+        _ = pcd_add_watch(u32(ptr_read_u32(lits_ptr)), u32(cid))
+        _ = pcd_add_watch(u32(ptr_read_u32(lits_ptr + 4)), u32(cid))
+    }
+    u32(cid)
+
+fn pcd_sat_add_clause(lits_ptr: u64, len: u64) cap(io) -> u64 =
+    if len > 4096 { pcd_st[12] = 1; return 0 }
+    let n: u64 = 0; let i: u64 = 0; let taut: u64 = 0
+    let tp: u64 = pcd_p(PCD_O_TMP_CL)
+    loop {
+        if i >= len { break }
+        let l: u32 = u32(ptr_read_u32(lits_ptr + i * 4))
+        let dup: u64 = 0; let j: u64 = 0
+        loop {
+            if j >= n { break }
+            let prev: u32 = pcd_ru32(PCD_O_TMP_CL, j)
+            if prev == l { dup = 1; break }
+            if prev == (l ^ 1) { taut = 1; break }
+            j = j + 1
+        }
+        if taut == 1 { return 1 }
+        if dup == 0 { _ = pcd_wu32(PCD_O_TMP_CL, n, l); n = n + 1 }
+        i = i + 1
+    }
+    _ = pcd_rup_orig_push(tp, n)
+    if n == 0 { pcd_st[11] = 1; return 1 }
+    if n == 1 {
+        let l0: u32 = pcd_ru32(PCD_O_TMP_CL, 0)
+        if pcd_enqueue(l0, PCD_NONE) == 0 { pcd_st[11] = 1 }
+        return 1
+    }
+    let cid: u32 = pcd_store_clause(tp, n, 1)
+    if cid == PCD_NONE { 0 } else { 1 }
+
+fn pcd_bcp() cap(io) -> u32 =
+    loop {
+        if pcd_st[6] >= pcd_st[5] { break }
+        let p: u32 = pcd_ru32(PCD_O_TRAIL, pcd_st[6]); pcd_st[6] = pcd_st[6] + 1
+        let fl: u32 = p ^ 1; let prev_w: u32 = PCD_NONE; let w: u32 = pcd_ru32(PCD_O_WHD, u64(fl))
+        loop {
+            if w == PCD_NONE { break }
+            let nxt_w: u32 = pcd_ru32(PCD_O_WNEXT, u64(w))
+            let cid: u32 = pcd_ru32(PCD_O_WCID, u64(w))
+            let off: u64 = u64(pcd_ru32(PCD_O_CL_OFF, u64(cid)))
+            let len: u64 = u64(pcd_ru32(PCD_O_CL_LEN, u64(cid)))
+            let w0: u32 = pcd_ru32(PCD_O_POOL, off)
+            if w0 == fl {
+                let w1: u32 = pcd_ru32(PCD_O_POOL, off + 1)
+                _ = pcd_wu32(PCD_O_POOL, off, w1); _ = pcd_wu32(PCD_O_POOL, off + 1, fl)
+            }
+            let other: u32 = pcd_ru32(PCD_O_POOL, off)
+            if pcd_lit_true(other) == 1 { prev_w = w; w = nxt_w }
+            else {
+                let found: u64 = 0; let k: u64 = 2
+                loop {
+                    if k >= len { break }
+                    let lk: u32 = pcd_ru32(PCD_O_POOL, off + k)
+                    if pcd_lit_false(lk) == 0 {
+                        _ = pcd_wu32(PCD_O_POOL, off + 1, lk); _ = pcd_wu32(PCD_O_POOL, off + k, fl)
+                        if prev_w == PCD_NONE { _ = pcd_wu32(PCD_O_WHD, u64(fl), nxt_w) }
+                        else { _ = pcd_wu32(PCD_O_WNEXT, u64(prev_w), nxt_w) }
+                        _ = pcd_wu32(PCD_O_WNEXT, u64(w), pcd_ru32(PCD_O_WHD, u64(lk)))
+                        _ = pcd_wu32(PCD_O_WHD, u64(lk), w)
+                        found = 1; break
+                    }
+                    k = k + 1
+                }
+                if found == 1 { w = nxt_w }
+                else {
+                    prev_w = w; w = nxt_w
+                    if pcd_enqueue(other, cid) == 0 { pcd_st[6] = pcd_st[5]; return cid }
+                }
+            }
+        }
+    }
+    PCD_NONE
+
+fn pcd_backtrack(target_dl: u64) cap(io) -> u64 =
+    if pcd_st[7] <= target_dl { return 0 }
+    let lim: u64 = u64(pcd_ru32(PCD_O_TRAIL_LIM, target_dl))
+    let tl: u64 = pcd_st[5]
+    loop {
+        if tl <= lim { break }
+        tl = tl - 1
+        let l: u32 = pcd_ru32(PCD_O_TRAIL, tl); let v: u32 = l >> 1
+        _ = pcd_wu8(PCD_O_PHASE, u64(v), pcd_ru8(PCD_O_ASSIGN, u64(v)))
+        _ = pcd_wu8(PCD_O_ASSIGN, u64(v), 0)
+        _ = pcd_wu32(PCD_O_LEVEL, u64(v), 0)
+        _ = pcd_wu32(PCD_O_REASON, u64(v), PCD_NONE)
+        _ = pcd_heap_push(v)
+    }
+    pcd_st[5] = lim; pcd_st[6] = lim; pcd_st[7] = target_dl; 0
+
+fn pcd_analyze(confl0: u32) cap(io) -> (u64, u64) =
+    let gen: u32 = u32(pcd_st[9] + 1); pcd_st[9] = u64(gen)
+    let dl: u64 = pcd_st[7]
+    let path_c: u64 = 0; let l_len: u64 = 1
+    let confl: u32 = confl0; let p: u32 = PCD_NONE; let idx: u64 = pcd_st[5]
+    let max_lv: u64 = 0; let max_i: u64 = 1
+    loop {
+        let off: u64 = u64(pcd_ru32(PCD_O_CL_OFF, u64(confl)))
+        let clen: u64 = u64(pcd_ru32(PCD_O_CL_LEN, u64(confl)))
+        let j: u64 = if p == PCD_NONE { 0 } else { 1 }
+        loop {
+            if j >= clen { break }
+            let q: u32 = pcd_ru32(PCD_O_POOL, off + j); let v: u32 = q >> 1
+            let vlv: u64 = u64(pcd_ru32(PCD_O_LEVEL, u64(v)))
+            if pcd_ru32(PCD_O_SEEN, u64(v)) != gen and vlv > 0 {
+                _ = pcd_wu32(PCD_O_SEEN, u64(v), gen); _ = pcd_vsids_bump(v)
+                if vlv == dl { path_c = path_c + 1 }
+                else {
+                    _ = pcd_wu32(PCD_O_LEARNED, l_len, q)
+                    if vlv > max_lv { max_lv = vlv; max_i = l_len }
+                    l_len = l_len + 1
+                }
+            }
+            j = j + 1
+        }
+        loop {
+            idx = idx - 1; p = pcd_ru32(PCD_O_TRAIL, idx)
+            if pcd_ru32(PCD_O_SEEN, u64(p >> 1)) == gen { break }
+        }
+        path_c = path_c - 1
+        if path_c == 0 { break }
+        confl = pcd_ru32(PCD_O_REASON, u64(p >> 1))
+    }
+    _ = pcd_wu32(PCD_O_LEARNED, 0, p ^ 1)
+    if l_len >= 2 and max_i != 1 {
+        let t: u32 = pcd_ru32(PCD_O_LEARNED, 1)
+        _ = pcd_wu32(PCD_O_LEARNED, 1, pcd_ru32(PCD_O_LEARNED, max_i))
+        _ = pcd_wu32(PCD_O_LEARNED, max_i, t)
+    }
+    let inc: u64 = pcd_st[10] + (pcd_st[10] >> 4)
+    pcd_st[10] = if inc >= (u64(1) << 40) { u64(1) << 40 } else { inc }
+    (l_len, max_lv)
+
+fn pcd_sat_pick_var() cap(io) -> u32 =
+    loop {
+        let v: u32 = pcd_heap_pop()
+        if v == PCD_NONE { return PCD_NONE }
+        if pcd_ru8(PCD_O_ASSIGN, u64(v)) == 0 { return v }
+    }
+    PCD_NONE
+
+fn pcd_sat_model_val(v: u32) cap(io) -> u64 =
+    let a: u64 = pcd_ru8(PCD_O_ASSIGN, u64(v))
+    if a == 2 { 1 } else { 0 }
+
+fn pcd_sat_verify_model() cap(io) -> u64 =
+    let n: u64 = pcd_st[16]; let ci: u64 = 0
+    loop {
+        if ci >= n { break }
+        let off: u64 = u64(pcd_ru32(PCD_O_RUP_OFF, ci))
+        let len: u64 = u64(pcd_ru32(PCD_O_RUP_LEN, ci))
+        let ok: u64 = 0; let j: u64 = 0
+        loop {
+            if j >= len { break }
+            if pcd_lit_true(pcd_ru32(PCD_O_RUP_POOL, off + j)) == 1 { ok = 1; break }
+            j = j + 1
+        }
+        if ok == 0 { return 0 }
+        ci = ci + 1
+    }
+    1
+
+// ===========================================================================
+// 2. Independent RUP Proof Verifier & `VCRT_SEC_RUP` Binary Emitter
+// ===========================================================================
+fn pcd_rup_lt(l: u32) cap(io) -> u64 =
+    let a: u64 = pcd_ru8(PCD_O_RUP_ASSIGN, u64(l >> 1))
+    if a == (2 - u64(l & 1)) { 1 } else { 0 }
+
+fn pcd_rup_lf(l: u32) cap(io) -> u64 =
+    let a: u64 = pcd_ru8(PCD_O_RUP_ASSIGN, u64(l >> 1))
+    if a == (1 + u64(l & 1)) { 1 } else { 0 }
+
+fn pcd_rup_watch(lit: u32, cid: u32) cap(io) -> u64 =
+    let w: u64 = pcd_st[19]
+    if w >= PCD_MAX_WATCH { pcd_st[22] = 1; return 0 }
+    pcd_st[19] = w + 1
+    _ = pcd_wu32(PCD_O_RUP_WCID, w, cid)
+    _ = pcd_wu32(PCD_O_RUP_WNEXT, w, pcd_ru32(PCD_O_RUP_WHD, u64(lit)))
+    _ = pcd_wu32(PCD_O_RUP_WHD, u64(lit), u32(w))
+    1
+
+fn pcd_rup_enq(lit: u32) cap(io) -> u64 =
+    let v: u64 = u64(lit >> 1); let want: u64 = 2 - u64(lit & 1)
+    let cur: u64 = pcd_ru8(PCD_O_RUP_ASSIGN, v)
+    if cur != 0 { return if cur == want { 1 } else { 0 } }
+    _ = pcd_wu8(PCD_O_RUP_ASSIGN, v, want)
+    let tl: u64 = pcd_st[32]; _ = pcd_wu32(PCD_O_RUP_TRAIL, tl, lit); pcd_st[32] = tl + 1
+    1
+
+fn pcd_rup_bcp() cap(io) -> u32 =
+    loop {
+        if pcd_st[33] >= pcd_st[32] { break }
+        let p: u32 = pcd_ru32(PCD_O_RUP_TRAIL, pcd_st[33]); pcd_st[33] = pcd_st[33] + 1
+        let fl: u32 = p ^ 1; let prev_w: u32 = PCD_NONE; let w: u32 = pcd_ru32(PCD_O_RUP_WHD, u64(fl))
+        loop {
+            if w == PCD_NONE { break }
+            let nxt_w: u32 = pcd_ru32(PCD_O_RUP_WNEXT, u64(w))
+            let cid: u32 = pcd_ru32(PCD_O_RUP_WCID, u64(w))
+            let off: u64 = u64(pcd_ru32(PCD_O_RUP_OFF, u64(cid)))
+            let len: u64 = u64(pcd_ru32(PCD_O_RUP_LEN, u64(cid)))
+            if pcd_ru32(PCD_O_RUP_POOL, off) == fl {
+                let w1: u32 = pcd_ru32(PCD_O_RUP_POOL, off + 1)
+                _ = pcd_wu32(PCD_O_RUP_POOL, off, w1); _ = pcd_wu32(PCD_O_RUP_POOL, off + 1, fl)
+            }
+            let other: u32 = pcd_ru32(PCD_O_RUP_POOL, off)
+            if pcd_rup_lt(other) == 1 { prev_w = w; w = nxt_w }
+            else {
+                let found: u64 = 0; let k: u64 = 2
+                loop {
+                    if k >= len { break }
+                    let lk: u32 = pcd_ru32(PCD_O_RUP_POOL, off + k)
+                    if pcd_rup_lf(lk) == 0 {
+                        _ = pcd_wu32(PCD_O_RUP_POOL, off + 1, lk); _ = pcd_wu32(PCD_O_RUP_POOL, off + k, fl)
+                        if prev_w == PCD_NONE { _ = pcd_wu32(PCD_O_RUP_WHD, u64(fl), nxt_w) }
+                        else { _ = pcd_wu32(PCD_O_RUP_WNEXT, u64(prev_w), nxt_w) }
+                        _ = pcd_wu32(PCD_O_RUP_WNEXT, u64(w), pcd_ru32(PCD_O_RUP_WHD, u64(lk)))
+                        _ = pcd_wu32(PCD_O_RUP_WHD, u64(lk), w)
+                        found = 1; break
+                    }
+                    k = k + 1
+                }
+                if found == 1 { w = nxt_w }
+                else {
+                    prev_w = w; w = nxt_w
+                    if pcd_rup_enq(other) == 0 { pcd_st[33] = pcd_st[32]; return cid }
+                }
+            }
+        }
+    }
+    PCD_NONE
+
+fn pcd_rup_undo(saved: u64) cap(io) -> u64 =
+    let tl: u64 = pcd_st[32]
+    loop {
+        if tl <= saved { break }
+        tl = tl - 1
+        let l: u32 = pcd_ru32(PCD_O_RUP_TRAIL, tl)
+        _ = pcd_wu8(PCD_O_RUP_ASSIGN, u64(l >> 1), 0)
+    }
+    pcd_st[32] = saved; pcd_st[33] = saved; 0
+
+fn pcd_rup_add_verified(p_off: u64, len: u64) cap(io) -> u64 =
+    let u0: u64 = 0; let sat: u64 = 0; let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let l: u32 = pcd_ru32(PCD_O_PRF_POOL, p_off + i)
+        if pcd_rup_lt(l) == 1 { sat = 1; break }
+        if pcd_rup_lf(l) == 0 { _ = pcd_wu32(PCD_O_TMP_CL, u0, l); u0 = u0 + 1 }
+        i = i + 1
+    }
+    if sat == 1 { return 1 }
+    if u0 == 0 { pcd_st[31] = 1; return 1 }
+    if u0 == 1 {
+        if pcd_rup_enq(pcd_ru32(PCD_O_TMP_CL, 0)) == 0 or pcd_rup_bcp() != PCD_NONE { pcd_st[31] = 1 }
+        return 1
+    }
+    let cid: u64 = pcd_st[17]; let pl: u64 = pcd_st[18]
+    if cid >= PCD_MAX_CLAUSES or pl + u0 > PCD_MAX_POOL { pcd_st[22] = 1; return 0 }
+    _ = pcd_wu32(PCD_O_RUP_OFF, cid, u32(pl)); _ = pcd_wu32(PCD_O_RUP_LEN, cid, u32(u0))
+    let k: u64 = 0
+    loop { if k >= u0 { break }; _ = pcd_wu32(PCD_O_RUP_POOL, pl + k, pcd_ru32(PCD_O_TMP_CL, k)); k = k + 1 }
+    pcd_st[17] = cid + 1; pcd_st[18] = pl + u0
+    _ = pcd_rup_watch(pcd_ru32(PCD_O_TMP_CL, 0), u32(cid))
+    _ = pcd_rup_watch(pcd_ru32(PCD_O_TMP_CL, 1), u32(cid))
+    1
+
+fn pcd_verify_rup() cap(io) -> u64 =
+    if pcd_st[22] != 0 { pcd_st[23] = 0; return 0 }
+    let nv: u64 = pcd_st[0] + 1
+    _ = pcd_clear_u8(PCD_O_RUP_ASSIGN, nv, 0)
+    _ = pcd_clear_u32(PCD_O_RUP_WHD, nv * 2, PCD_NONE)
+    pcd_st[17] = pcd_st[16]; pcd_st[19] = 0; pcd_st[31] = 0; pcd_st[32] = 0; pcd_st[33] = 0
+    let ci: u64 = 0; let n_orig: u64 = pcd_st[16]
+    loop {
+        if ci >= n_orig { break }
+        let off: u64 = u64(pcd_ru32(PCD_O_RUP_OFF, ci))
+        let len: u64 = u64(pcd_ru32(PCD_O_RUP_LEN, ci))
+        if len == 0 { pcd_st[31] = 1 }
+        else if len == 1 { if pcd_rup_enq(pcd_ru32(PCD_O_RUP_POOL, off)) == 0 { pcd_st[31] = 1 } }
+        else {
+            _ = pcd_rup_watch(pcd_ru32(PCD_O_RUP_POOL, off), u32(ci))
+            _ = pcd_rup_watch(pcd_ru32(PCD_O_RUP_POOL, off + 1), u32(ci))
+        }
+        ci = ci + 1
+    }
+    if pcd_st[31] == 0 and pcd_rup_bcp() != PCD_NONE { pcd_st[31] = 1 }
+    let si: u64 = 0; let n_prf: u64 = pcd_st[20]
+    loop {
+        if si >= n_prf { break }
+        let poff: u64 = u64(pcd_ru32(PCD_O_PRF_OFF, si))
+        let plen: u64 = u64(pcd_ru32(PCD_O_PRF_LEN, si))
+        if pcd_st[31] == 1 {
+            if plen == 0 { pcd_st[23] = 1; return 1 }
+            si = si + 1
+        } else {
+            let saved: u64 = pcd_st[32]
+            let confl: u64 = 0; let j: u64 = 0
+            loop {
+                if j >= plen { break }
+                let l: u32 = pcd_ru32(PCD_O_PRF_POOL, poff + j)
+                if pcd_rup_enq(l ^ 1) == 0 { confl = 1; break }
+                j = j + 1
+            }
+            if confl == 0 and pcd_rup_bcp() != PCD_NONE { confl = 1 }
+            _ = pcd_rup_undo(saved)
+            if confl == 0 { pcd_st[23] = 0; return 0 }
+            if plen == 0 { pcd_st[23] = 1; return 1 }
+            if pcd_rup_add_verified(poff, plen) == 0 { pcd_st[23] = 0; return 0 }
+            si = si + 1
+        }
+    }
+    pcd_st[23] = if pcd_st[31] == 1 { 1 } else { 0 }
+    pcd_st[23]
+
+// Convert internal literal `(var << 1) | neg` to DIMACS signed i32 word.
+fn pcd_lit_to_dimacs(lit: u32) cap(io) -> u32 =
+    let v: u32 = lit >> 1
+    let nv: u32.wrap = 0 - v
+    if (lit & 1) == 0 { v } else { nv }
+
+// Export exact Track A `VCRT_SEC_RUP` binary payload when UNSAT & RUP-verified:
+//   n_vars: u32, n_clauses: u32, n_steps: u32, reserved: u32 = 0
+//   clauses[n_clauses]: len: u16, lits: i32[len]
+//   steps[n_steps]:     len: u16, lits: i32[len] (ends with len == 0)
+// Returns written byte length, or 0 if not UNSAT / buffer too small.
+fn pcd_export_rup(dst_ptr: u64, dst_cap: u64) cap(io) -> u64 =
+    if pcd_st[23] != 1 or pcd_st[22] != 0 or dst_ptr == 0 or dst_cap < 18 { return 0 }
+    let n_vars: u64 = pcd_st[0]
+    let n_cl: u64 = pcd_st[16]
+    let n_prf_all: u64 = pcd_st[20]
+    // Find terminating empty-clause step (inclusive)
+    let n_steps: u64 = 0; let found_empty: u64 = 0; let si: u64 = 0
+    loop {
+        if si >= n_prf_all { break }
+        let plen: u64 = u64(pcd_ru32(PCD_O_PRF_LEN, si))
+        if plen > 65535 { return 0 }
+        n_steps = si + 1
+        if plen == 0 { found_empty = 1; break }
+        si = si + 1
+    }
+    if found_empty == 0 { return 0 }
+    let pos: u64 = 16
+    let ci: u64 = 0
+    loop {
+        if ci >= n_cl { break }
+        let off: u64 = u64(pcd_ru32(PCD_O_RUP_OFF, ci))
+        let len: u64 = u64(pcd_ru32(PCD_O_RUP_LEN, ci))
+        if len > 65535 or pos + 2 + len * 4 > dst_cap { return 0 }
+        _ = ptr_write_u16(dst_ptr + pos, len); pos = pos + 2
+        let j: u64 = 0
+        loop {
+            if j >= len { break }
+            let dlit: u32 = pcd_lit_to_dimacs(pcd_ru32(PCD_O_RUP_POOL, off + j))
+            _ = ptr_write_u32(dst_ptr + pos, u64(dlit)); pos = pos + 4
+            j = j + 1
+        }
+        ci = ci + 1
+    }
+    si = 0
+    loop {
+        if si >= n_steps { break }
+        let off: u64 = u64(pcd_ru32(PCD_O_PRF_OFF, si))
+        let len: u64 = u64(pcd_ru32(PCD_O_PRF_LEN, si))
+        if pos + 2 + len * 4 > dst_cap { return 0 }
+        _ = ptr_write_u16(dst_ptr + pos, len); pos = pos + 2
+        let j: u64 = 0
+        loop {
+            if j >= len { break }
+            let dlit: u32 = pcd_lit_to_dimacs(pcd_ru32(PCD_O_PRF_POOL, off + j))
+            _ = ptr_write_u32(dst_ptr + pos, u64(dlit)); pos = pos + 4
+            j = j + 1
+        }
+        si = si + 1
+    }
+    _ = ptr_write_u32(dst_ptr, n_vars)
+    _ = ptr_write_u32(dst_ptr + 4, n_cl)
+    _ = ptr_write_u32(dst_ptr + 8, n_steps)
+    _ = ptr_write_u32(dst_ptr + 12, 0)
+    pos
+
+// Exact byte size pcd_export_rup would need for the current UNSAT proof, or 0
+// when the proof is not exportable at all (not RUP-verified, proof-log overflow,
+// a clause/step longer than 65535 literals, or no terminating empty step).
+fn pcd_rup_export_size() cap(io) -> u64 =
+    if pcd_st[23] != 1 or pcd_st[22] != 0 { return 0 }
+    let n_cl: u64 = pcd_st[16]
+    let n_prf_all: u64 = pcd_st[20]
+    let total: u64 = 16
+    let ci: u64 = 0
+    loop {
+        if ci >= n_cl { break }
+        let len: u64 = u64(pcd_ru32(PCD_O_RUP_LEN, ci))
+        if len > 65535 { return 0 }
+        total = total + 2 + len * 4
+        ci = ci + 1
+    }
+    let si: u64 = 0
+    loop {
+        if si >= n_prf_all { break }
+        let plen: u64 = u64(pcd_ru32(PCD_O_PRF_LEN, si))
+        if plen > 65535 { return 0 }
+        total = total + 2 + plen * 4
+        if plen == 0 { return total }
+        si = si + 1
+    }
+    0
+
+fn pcd_sat_finish_unsat() cap(io) -> u64 =
+    let empty_p: u64 = pcd_p(PCD_O_TMP_CL)
+    _ = pcd_prf_push(empty_p, 0)
+    if pcd_verify_rup() == 1 { return PcdResult.Unsat }
+    pcd_unknown(if pcd_st[22] != 0 { PCD_WHY_PRF_OVF } else { PCD_WHY_RUP_FAIL })
+
+fn pcd_sat_solve(max_conflicts: u64, max_ms: i64) cap(io) -> u64 =
+    if pcd_st[12] != 0 { return pcd_unknown(PCD_WHY_CAPACITY) }
+    if pcd_st[11] != 0 { return pcd_sat_finish_unsat() }
+    let t0: i64 = if max_ms > 0 { sys_clock_gettime_ms() } else { 0 }
+    if pcd_bcp() != PCD_NONE { return pcd_sat_finish_unsat() }
+    let r_lim: u64 = 64; let r_cnt: u64 = 0
+    loop {
+        if pcd_st[12] != 0 { return pcd_unknown(PCD_WHY_CAPACITY) }
+        let confl: u32 = pcd_bcp()
+        if confl != PCD_NONE {
+            pcd_st[13] = pcd_st[13] + 1; r_cnt = r_cnt + 1
+            if pcd_st[7] == 0 { return pcd_sat_finish_unsat() }
+            if max_conflicts > 0 and pcd_st[13] > max_conflicts { return pcd_unknown(PCD_WHY_BUDGET) }
+            if max_ms > 0 and (pcd_st[13] & 63) == 0 and sys_clock_gettime_ms() - t0 >= max_ms {
+                return pcd_unknown(PCD_WHY_BUDGET)
+            }
+            let (l_len: u64, bt: u64) = pcd_analyze(confl)
+            _ = pcd_prf_push(pcd_p(PCD_O_LEARNED), l_len)
+            _ = pcd_backtrack(bt)
+            let uip: u32 = pcd_ru32(PCD_O_LEARNED, 0)
+            if l_len == 1 {
+                if pcd_enqueue(uip, PCD_NONE) == 0 { return pcd_sat_finish_unsat() }
+            } else {
+                let lcid: u32 = pcd_store_clause(pcd_p(PCD_O_LEARNED), l_len, 0)
+                if lcid == PCD_NONE { return pcd_unknown(PCD_WHY_CAPACITY) }
+                _ = pcd_enqueue(uip, lcid)
+            }
+            if r_cnt >= r_lim {
+                r_cnt = 0; pcd_st[15] = pcd_st[15] + 1
+                let nr: u64 = r_lim + (r_lim >> 1)
+                r_lim = if nr > 65536 { 65536 } else { nr }
+                _ = pcd_backtrack(0)
+            }
+        } else {
+            let v: u32 = pcd_sat_pick_var()
+            if v == PCD_NONE {
+                return if pcd_sat_verify_model() == 1 { PcdResult.Sat } else { pcd_unknown(PCD_WHY_MODEL) }
+            }
+            let dl: u64 = pcd_st[7]
+            _ = pcd_wu32(PCD_O_TRAIL_LIM, dl, u32(pcd_st[5]))
+            pcd_st[7] = dl + 1; pcd_st[14] = pcd_st[14] + 1
+            let ph: u64 = pcd_ru8(PCD_O_PHASE, u64(v))
+            let pbit: u32 = if ph == 2 { 0 } else { 1 }
+            _ = pcd_enqueue((v << 1) | pbit, PCD_NONE)
+        }
+    }
+    PcdResult.Unknown
+
+// ===========================================================================
+// 3. Tseitin Gate Primitives (constant-folding + direct majority carry gate)
+// ===========================================================================
+fn pcd_c3(a: u32, b: u32, c: u32) cap(io) -> u64 =
+    let t: [u32; 3]; t[0] = a; t[1] = b; t[2] = c; pcd_sat_add_clause(ptr_of(t), 3)
+
+fn pcd_c2(a: u32, b: u32) cap(io) -> u64 =
+    let t: [u32; 2]; t[0] = a; t[1] = b; pcd_sat_add_clause(ptr_of(t), 2)
+
+fn pcd_c1(a: u32) cap(io) -> u64 =
+    let t: [u32; 1]; t[0] = a; pcd_sat_add_clause(ptr_of(t), 1)
+
+fn pcd_gc_hash(k: u64) -> u64 =
+    let h: u64.wrap = k * 11400714819323198485
+    (h >> 32) & (PCD_GC_SLOTS - 1)
+
+fn pcd_gc_key2(tag: u64, a: u32, b: u32) -> u64 =
+    let x: u64 = if a <= b { u64(a) } else { u64(b) }
+    let y: u64 = if a <= b { u64(b) } else { u64(a) }
+    tag | (x << 3) | (y << 20)
+
+fn pcd_gc_key3(tag: u64, a: u32, b: u32, c: u32) -> u64 =
+    let x: u32 = a; let y: u32 = b; let z: u32 = c
+    if x > y { let t: u32 = x; x = y; y = t }
+    if y > z { let t: u32 = y; y = z; z = t }
+    if x > y { let t: u32 = x; x = y; y = t }
+    tag | (u64(x) << 3) | (u64(y) << 20) | (u64(z) << 37)
+
+fn pcd_gc_get(k: u64) cap(io) -> u32 =
+    let g: u32 = pcd_gc_gen[0]
+    let idx: u64 = pcd_gc_hash(k)
+    let p: u64 = 0
+    loop {
+        if p >= PCD_GC_SLOTS { return PCD_NONE }
+        if pcd_ru32(PCD_O_GC_GEN, idx) != g { return PCD_NONE }
+        if pcd_ru64(PCD_O_GC_KEY, idx) == k { return pcd_ru32(PCD_O_GC_VAL, idx) }
+        idx = (idx + 1) & (PCD_GC_SLOTS - 1)
+        p = p + 1
+    }
+    PCD_NONE
+
+fn pcd_gc_put(k: u64, v: u32) cap(io) -> u64 =
+    let g: u32 = pcd_gc_gen[0]
+    let idx: u64 = pcd_gc_hash(k)
+    let p: u64 = 0
+    loop {
+        if p >= PCD_GC_SLOTS { return 0 }
+        if pcd_ru32(PCD_O_GC_GEN, idx) != g or pcd_ru64(PCD_O_GC_KEY, idx) == k {
+            _ = pcd_wu32(PCD_O_GC_GEN, idx, g)
+            _ = pcd_wu64(PCD_O_GC_KEY, idx, k)
+            _ = pcd_wu32(PCD_O_GC_VAL, idx, v)
+            return 1
+        }
+        idx = (idx + 1) & (PCD_GC_SLOTS - 1)
+        p = p + 1
+    }
+    0
+
+fn pcd_g_and(a: u32, b: u32) cap(io) -> u32 =
+    if a == PCD_LIT_FALSE or b == PCD_LIT_FALSE { return PCD_LIT_FALSE }
+    if a == PCD_LIT_TRUE { return b }
+    if b == PCD_LIT_TRUE { return a }
+    if a == b { return a }
+    if a == (b ^ 1) { return PCD_LIT_FALSE }
+    let k: u64 = pcd_gc_key2(1, a, b)
+    let hit: u32 = pcd_gc_get(k)
+    if hit != PCD_NONE { return hit }
+    let o: u32 = pcd_sat_new_var() << 1
+    _ = pcd_c2(o ^ 1, a); _ = pcd_c2(o ^ 1, b); _ = pcd_c3(o, a ^ 1, b ^ 1)
+    _ = pcd_gc_put(k, o); o
+
+fn pcd_g_or(a: u32, b: u32) cap(io) -> u32 =
+    if a == PCD_LIT_TRUE or b == PCD_LIT_TRUE { return PCD_LIT_TRUE }
+    if a == PCD_LIT_FALSE { return b }
+    if b == PCD_LIT_FALSE { return a }
+    if a == b { return a }
+    if a == (b ^ 1) { return PCD_LIT_TRUE }
+    let k: u64 = pcd_gc_key2(2, a, b)
+    let hit: u32 = pcd_gc_get(k)
+    if hit != PCD_NONE { return hit }
+    let o: u32 = pcd_sat_new_var() << 1
+    _ = pcd_c2(o, a ^ 1); _ = pcd_c2(o, b ^ 1); _ = pcd_c3(o ^ 1, a, b)
+    _ = pcd_gc_put(k, o); o
+
+fn pcd_g_xor(a: u32, b: u32) cap(io) -> u32 =
+    if a == PCD_LIT_FALSE { return b }
+    if a == PCD_LIT_TRUE { return b ^ 1 }
+    if b == PCD_LIT_FALSE { return a }
+    if b == PCD_LIT_TRUE { return a ^ 1 }
+    if a == b { return PCD_LIT_FALSE }
+    if a == (b ^ 1) { return PCD_LIT_TRUE }
+    let k: u64 = pcd_gc_key2(3, a, b)
+    let hit: u32 = pcd_gc_get(k)
+    if hit != PCD_NONE { return hit }
+    let o: u32 = pcd_sat_new_var() << 1
+    _ = pcd_c3(o ^ 1, a ^ 1, b ^ 1); _ = pcd_c3(o ^ 1, a, b)
+    _ = pcd_c3(o, a ^ 1, b); _ = pcd_c3(o, a, b ^ 1)
+    _ = pcd_gc_put(k, o); o
+
+fn pcd_g_maj(a: u32, b: u32, c: u32) cap(io) -> u32 =
+    if a == b or a == c { return a }
+    if b == c { return b }
+    if a == (b ^ 1) { return c }
+    if a == (c ^ 1) { return b }
+    if b == (c ^ 1) { return a }
+    if a == PCD_LIT_FALSE { return pcd_g_and(b, c) }
+    if a == PCD_LIT_TRUE { return pcd_g_or(b, c) }
+    if b == PCD_LIT_FALSE { return pcd_g_and(a, c) }
+    if b == PCD_LIT_TRUE { return pcd_g_or(a, c) }
+    if c == PCD_LIT_FALSE { return pcd_g_and(a, b) }
+    if c == PCD_LIT_TRUE { return pcd_g_or(a, b) }
+    let k: u64 = pcd_gc_key3(4, a, b, c)
+    let hit: u32 = pcd_gc_get(k)
+    if hit != PCD_NONE { return hit }
+    let o: u32 = pcd_sat_new_var() << 1
+    _ = pcd_c3(o ^ 1, a, b); _ = pcd_c3(o ^ 1, a, c); _ = pcd_c3(o ^ 1, b, c)
+    _ = pcd_c3(o, a ^ 1, b ^ 1); _ = pcd_c3(o, a ^ 1, c ^ 1); _ = pcd_c3(o, b ^ 1, c ^ 1)
+    _ = pcd_gc_put(k, o); o
+
+fn pcd_g_ite(c: u32, t: u32, f: u32) cap(io) -> u32 =
+    if c == PCD_LIT_TRUE { return t }
+    if c == PCD_LIT_FALSE { return f }
+    if t == f { return t }
+    if t == PCD_LIT_TRUE and f == PCD_LIT_FALSE { return c }
+    if t == PCD_LIT_FALSE and f == PCD_LIT_TRUE { return c ^ 1 }
+    if t == PCD_LIT_TRUE { return pcd_g_or(c, f) }
+    if t == PCD_LIT_FALSE { return pcd_g_and(c ^ 1, f) }
+    if f == PCD_LIT_TRUE { return pcd_g_or(c ^ 1, t) }
+    if f == PCD_LIT_FALSE { return pcd_g_and(c, t) }
+    let o: u32 = pcd_sat_new_var() << 1
+    _ = pcd_c3(c ^ 1, t ^ 1, o); _ = pcd_c3(c ^ 1, t, o ^ 1)
+    _ = pcd_c3(c, f ^ 1, o); _ = pcd_c3(c, f, o ^ 1)
+    _ = pcd_c3(t ^ 1, f ^ 1, o); _ = pcd_c3(t, f, o ^ 1); o
+
+fn pcd_g_fa(a: u32, b: u32, c: u32) cap(io) -> (u32, u32) =
+    (pcd_g_xor(pcd_g_xor(a, b), c), pcd_g_maj(a, b, c))
+
+// ===========================================================================
+// 4. BV + McCarthy Array AST Builder (1..64-bit mul, up to 256-bit add/logic)
+// ===========================================================================
+fn pcd_nd_new(op: u64, wd: u64, a: u32, b: u32, c: u32, val: u64) cap(io) -> u32 =
+    let id: u64 = pcd_st[24]
+    if id >= PCD_MAX_NODES { pcd_st[29] = 1; return 0 }
+    pcd_st[24] = id + 1
+    _ = pcd_wu8(PCD_O_ND_OP, id, op); _ = pcd_wu16(PCD_O_ND_WD, id, wd)
+    _ = pcd_wu32(PCD_O_ND_A, id, a); _ = pcd_wu32(PCD_O_ND_B, id, b); _ = pcd_wu32(PCD_O_ND_C, id, c)
+    _ = pcd_wu64(PCD_O_ND_VAL, id, val); _ = pcd_wu32(PCD_O_ND_WOFF, id, PCD_NONE)
+    u32(id)
+
+fn pcd_nd_op(id: u32) cap(io) -> u64 = pcd_ru8(PCD_O_ND_OP, u64(id))
+fn pcd_nd_wd(id: u32) cap(io) -> u64 = pcd_ru16(PCD_O_ND_WD, u64(id))
+fn pcd_nd_a(id: u32) cap(io) -> u32 = pcd_ru32(PCD_O_ND_A, u64(id))
+fn pcd_nd_b(id: u32) cap(io) -> u32 = pcd_ru32(PCD_O_ND_B, u64(id))
+fn pcd_nd_c(id: u32) cap(io) -> u32 = pcd_ru32(PCD_O_ND_C, u64(id))
+fn pcd_nd_val(id: u32) cap(io) -> u64 = pcd_ru64(PCD_O_ND_VAL, u64(id))
+
+fn pcd_const(val: u64, w: u64) cap(io) -> u32 =
+    let m: u64 = if w >= 64 { PCD_MASK64 } else { (u64(1) << w) - 1 }
+    pcd_nd_new(PcdOp.Const, w, 0, 0, 0, val & m)
+
+fn pcd_concat(hi: u32, lo: u32) cap(io) -> u32 =
+    pcd_nd_new(PcdOp.Concat, pcd_nd_wd(hi) + pcd_nd_wd(lo), hi, lo, 0, 0)
+
+fn pcd_const_u256(l0: u64, l1: u64, l2: u64, l3: u64, w: u64) cap(io) -> u32 =
+    if w <= 64 { return pcd_const(l0, w) }
+    let n: u32 = pcd_const(l0, 64)
+    if w > 64 { let w1: u64 = if w >= 128 { 64 } else { w - 64 }; n = pcd_concat(pcd_const(l1, w1), n) }
+    if w > 128 { let w2: u64 = if w >= 192 { 64 } else { w - 128 }; n = pcd_concat(pcd_const(l2, w2), n) }
+    if w > 192 { let w3: u64 = if w >= 256 { 64 } else { w - 192 }; n = pcd_concat(pcd_const(l3, w3), n) }
+    n
+
+fn pcd_var(id: u32, w: u64) cap(io) -> u32 =
+    if u64(id) >= PCD_MAX_BV_VARS or w == 0 or w > 256 { pcd_st[29] = 1; return 0 }
+    let cur: u32 = pcd_ru32(PCD_O_BV_NODE, u64(id))
+    if cur != PCD_NONE {
+        if pcd_ru16(PCD_O_BV_WD, u64(id)) != w { pcd_st[29] = 1; return 0 }
+        return cur
+    }
+    let n: u32 = pcd_nd_new(PcdOp.Var, w, 0, 0, 0, u64(id))
+    _ = pcd_wu32(PCD_O_BV_NODE, u64(id), n); _ = pcd_wu16(PCD_O_BV_WD, u64(id), w)
+    n
+
+fn pcd_add(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Add, pcd_nd_wd(a), a, b, 0, 0)
+fn pcd_sub(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Sub, pcd_nd_wd(a), a, b, 0, 0)
+fn pcd_neg(a: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Neg, pcd_nd_wd(a), a, 0, 0, 0)
+fn pcd_mul(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Mul, pcd_nd_wd(a), a, b, 0, 0)
+fn pcd_and(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.And, pcd_nd_wd(a), a, b, 0, 0)
+fn pcd_or(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Or, pcd_nd_wd(a), a, b, 0, 0)
+fn pcd_xor(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Xor, pcd_nd_wd(a), a, b, 0, 0)
+fn pcd_not(a: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Not, pcd_nd_wd(a), a, 0, 0, 0)
+fn pcd_shl(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Shl, pcd_nd_wd(a), a, b, 0, 0)
+fn pcd_shr(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Shr, pcd_nd_wd(a), a, b, 0, 0)
+fn pcd_sar(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Sar, pcd_nd_wd(a), a, b, 0, 0)
+fn pcd_eq(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Eq, 1, a, b, 0, 0)
+fn pcd_ne(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Ne, 1, a, b, 0, 0)
+fn pcd_ult(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Ult, 1, a, b, 0, 0)
+fn pcd_ule(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Ule, 1, a, b, 0, 0)
+fn pcd_ugt(a: u32, b: u32) cap(io) -> u32 = pcd_ult(b, a)
+fn pcd_uge(a: u32, b: u32) cap(io) -> u32 = pcd_ule(b, a)
+fn pcd_slt(a: u32, b: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Slt, 1, a, b, 0, 0)
+fn pcd_sle(a: u32, b: u32) cap(io) -> u32 = pcd_not(pcd_slt(b, a))
+fn pcd_sgt(a: u32, b: u32) cap(io) -> u32 = pcd_slt(b, a)
+fn pcd_ite(c: u32, t: u32, f: u32) cap(io) -> u32 = pcd_nd_new(PcdOp.Ite, pcd_nd_wd(t), c, t, f, 0)
+fn pcd_extract(x: u32, hi: u64, lo: u64) cap(io) -> u32 = pcd_nd_new(PcdOp.Extract, hi - lo + 1, x, 0, 0, lo)
+fn pcd_byteof(x: u32, bi: u64) cap(io) -> u32 = pcd_extract(x, bi * 8 + 7, bi * 8)
+fn pcd_zext(x: u32, new_w: u64) cap(io) -> u32 = pcd_nd_new(PcdOp.Zext, new_w, x, 0, 0, 0)
+fn pcd_sext(x: u32, new_w: u64) cap(io) -> u32 = pcd_nd_new(PcdOp.Sext, new_w, x, 0, 0, 0)
+
+fn pcd_arr_base(arr_id: u32, idx_w: u64, val_w: u64) cap(io) -> u32 =
+    pcd_nd_new(PcdOp.ArrBase, val_w, u32(idx_w), 0, 0, u64(arr_id))
+
+fn pcd_arr_const(data_ptr: u64, len: u64, idx_w: u64, val_w: u64) cap(io) -> u32 =
+    let tid: u64 = pcd_st[27]
+    if tid >= PCD_MAX_TABLES or len > PCD_MAX_TBL_LEN { pcd_st[29] = 1; return 0 }
+    pcd_st[27] = tid + 1
+    _ = pcd_wu32(PCD_O_TBL_LEN, tid, u32(len))
+    _ = pcd_wu32(PCD_O_TBL_IW, tid, u32(idx_w))
+    _ = pcd_wu32(PCD_O_TBL_VW, tid, u32(val_w))
+    let m: u64 = if val_w >= 64 { PCD_MASK64 } else { (u64(1) << val_w) - 1 }
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        _ = pcd_wu64(PCD_O_TBL_DATA, tid * PCD_MAX_TBL_LEN + i, ptr_read_u64(data_ptr + i * 8) & m)
+        i = i + 1
+    }
+    pcd_nd_new(PcdOp.ArrConst, val_w, u32(idx_w), 0, 0, tid)
+
+fn pcd_store(arr: u32, idx: u32, val: u32) cap(io) -> u32 =
+    pcd_nd_new(PcdOp.Store, pcd_nd_wd(arr), arr, idx, val, 0)
+
+fn pcd_select(arr: u32, idx: u32) cap(io) -> u32 =
+    pcd_nd_new(PcdOp.Select, pcd_nd_wd(arr), arr, idx, 0, 0)
+
+fn pcd_assert(cond: u32) cap(io) -> u64 =
+    let n: u64 = pcd_st[26]
+    if n >= PCD_MAX_ASSERTS or pcd_nd_wd(cond) != 1 { pcd_st[29] = 1; return 0 }
+    _ = pcd_wu32(PCD_O_ASSERTS, n, cond); pcd_st[26] = n + 1; 1
+
+// ===========================================================================
+// 5. Bit-Blaster + Eager McCarthy Array / Ackermann Lowering
+// ===========================================================================
+fn pcd_alloc_wires(w: u64) cap(io) -> u32 =
+    let off: u64 = pcd_st[25]
+    if off + w > PCD_MAX_BWIRES { pcd_st[29] = 1; return PCD_NONE }
+    pcd_st[25] = off + w; u32(off)
+
+fn pcd_wire_at(id: u32, i: u64) cap(io) -> u32 =
+    let wo: u64 = u64(pcd_ru32(PCD_O_ND_WOFF, u64(id)))
+    pcd_ru32(PCD_O_BWIRES, wo + i)
+
+fn pcd_bv_eq_w(ao: u64, bo: u64, w: u64) cap(io) -> u32 =
+    let acc: u32 = PCD_LIT_TRUE; let i: u64 = 0
+    loop {
+        if i >= w { break }
+        let eq_i: u32 = pcd_g_xor(pcd_ru32(PCD_O_BWIRES, ao + i), pcd_ru32(PCD_O_BWIRES, bo + i)) ^ 1
+        acc = pcd_g_and(acc, eq_i)
+        if acc == PCD_LIT_FALSE { return PCD_LIT_FALSE }
+        i = i + 1
+    }
+    acc
+
+fn pcd_bv_add_scr(ao: u64, bo: u64, w: u64, cin0: u32, inv_b: u64) cap(io) -> u32 =
+    let c: u32 = cin0; let i: u64 = 0
+    loop {
+        if i >= w { break }
+        let bi: u32 = pcd_ru32(PCD_O_BWIRES, bo + i)
+        if inv_b == 1 { bi = bi ^ 1 }
+        let (s: u32, co: u32) = pcd_g_fa(pcd_ru32(PCD_O_BWIRES, ao + i), bi, c)
+        if i < 64 { pcd_ci_sub_c[i] = co }
+        _ = pcd_wu32(PCD_O_SCR_O, i, s); c = co; i = i + 1
+    }
+    c
+
+fn pcd_is_const_bits(wo: u64, w: u64) cap(io) -> (u64, u64) =
+    let v: u64 = 0; let i: u64 = 0
+    loop {
+        if i >= w { break }
+        let l: u32 = pcd_ru32(PCD_O_BWIRES, wo + i)
+        if l != PCD_LIT_TRUE and l != PCD_LIT_FALSE { return (0, 0) }
+        if l == PCD_LIT_TRUE and i < 64 { v = v | (u64(1) << i) }
+        i = i + 1
+    }
+    (1, v)
+
+fn pcd_blast_shift_w(op: u64, ao: u64, bo: u64, bw: u64, w: u64, out_off: u64) cap(io) -> u64 =
+    let is_l: u64 = if op == PcdOp.Shl { 1 } else { 0 }
+    let fill: u32 = if op == PcdOp.Sar { pcd_ru32(PCD_O_BWIRES, ao + w - 1) } else { PCD_LIT_FALSE }
+    let (bc: u64, sv: u64) = pcd_is_const_bits(bo, bw)
+    if bc == 1 and bw <= 63 {
+        let j: u64 = 0
+        loop {
+            if j >= w { break }
+            let src: u32 = fill
+            if sv < w {
+                if is_l == 1 { src = if j >= sv { pcd_ru32(PCD_O_BWIRES, ao + j - sv) } else { PCD_LIT_FALSE } }
+                else { src = if j + sv < w { pcd_ru32(PCD_O_BWIRES, ao + j + sv) } else { fill } }
+            }
+            _ = pcd_wu32(PCD_O_BWIRES, out_off + j, src); j = j + 1
+        }
+        return 1
+    }
+    let i: u64 = 0
+    loop { if i >= w { break }; _ = pcd_wu32(PCD_O_SCR_A, i, pcd_ru32(PCD_O_BWIRES, ao + i)); i = i + 1 }
+    let sh: u64 = 1; let k: u64 = 0
+    loop {
+        if sh >= w or k >= bw { break }
+        let bit: u32 = pcd_ru32(PCD_O_BWIRES, bo + k)
+        if bit != PCD_LIT_FALSE {
+            let j: u64 = 0
+            loop {
+                if j >= w { break }
+                let cur: u32 = pcd_ru32(PCD_O_SCR_A, j)
+                let src: u32 = if is_l == 1 {
+                    if j >= sh { pcd_ru32(PCD_O_SCR_A, j - sh) } else { PCD_LIT_FALSE }
+                } else {
+                    if j + sh < w { pcd_ru32(PCD_O_SCR_A, j + sh) } else { fill }
+                }
+                _ = pcd_wu32(PCD_O_SCR_B, j, pcd_g_ite(bit, src, cur)); j = j + 1
+            }
+            j = 0
+            loop { if j >= w { break }; _ = pcd_wu32(PCD_O_SCR_A, j, pcd_ru32(PCD_O_SCR_B, j)); j = j + 1 }
+        }
+        sh = sh << 1; k = k + 1
+    }
+    let hi_nz: u32 = PCD_LIT_FALSE
+    loop { if k >= bw { break }; hi_nz = pcd_g_or(hi_nz, pcd_ru32(PCD_O_BWIRES, bo + k)); k = k + 1 }
+    i = 0
+    loop {
+        if i >= w { break }
+        _ = pcd_wu32(PCD_O_BWIRES, out_off + i, pcd_g_ite(hi_nz, fill, pcd_ru32(PCD_O_SCR_A, i)))
+        i = i + 1
+    }
+    1
+
+fn pcd_blast_mul(ao0: u64, bo0: u64, w: u64, out_off: u64) cap(io) -> u64 =
+    if w > 64 { pcd_st[29] = 1; return 0 }
+    let na: u64 = 0
+    let nb: u64 = 0
+    let ci: u64 = 0
+    loop {
+        if ci >= w { break }
+        if pcd_ru32(PCD_O_BWIRES, ao0 + ci) != PCD_LIT_FALSE { na = na + 1 }
+        if pcd_ru32(PCD_O_BWIRES, bo0 + ci) != PCD_LIT_FALSE { nb = nb + 1 }
+        ci = ci + 1
+    }
+    let ao: u64 = if na < nb { bo0 } else if nb < na { ao0 } else if ao0 <= bo0 { ao0 } else { bo0 }
+    let bo: u64 = if na < nb { ao0 } else if nb < na { bo0 } else if ao0 <= bo0 { bo0 } else { ao0 }
+    let rec_ci: u64 = 0; let ci_tz: u64 = 0; let ci_k: u64 = 0; let ci_nb: u64 = 0
+    if pcd_ci_mul[0] == 0 and w >= 2 and w <= 64 {
+        let (bc: u64, cv: u64) = pcd_is_const_bits(bo, w)
+        if bc == 1 and cv >= 3 {
+            let d: u64 = cv
+            loop { if (d & 1) != 0 { break }; d = d >> 1; ci_tz = ci_tz + 1 }
+            let d1: u64.wrap = d + 1
+            if (d & d1) == 0 {
+                let t: u64 = d
+                loop { if t == 0 { break }; ci_k = ci_k + 1; t = t >> 1 }
+                if ci_k >= 2 and ci_k <= 4 and ci_tz + ci_k <= w {
+                    rec_ci = 1; ci_nb = w - ci_tz
+                    let zi: u64 = 0
+                    loop { if zi >= (ci_k - 1) * 64 { break }; pcd_ci_mc[zi] = PCD_LIT_FALSE; zi = zi + 1 }
+                }
+            }
+        }
+    }
+    let j: u64 = 0
+    loop { if j >= w { break }; _ = pcd_wu32(PCD_O_SCR_A, j, PCD_LIT_FALSE); j = j + 1 }
+    let i: u64 = 0
+    loop {
+        if i >= w { break }
+        let bi: u32 = pcd_ru32(PCD_O_BWIRES, bo + i)
+        if bi != PCD_LIT_FALSE {
+            let c: u32 = PCD_LIT_FALSE; let k: u64 = 0
+            loop {
+                if i + k >= w { break }
+                let pp: u32 = pcd_g_and(pcd_ru32(PCD_O_BWIRES, ao + k), bi)
+                let (s: u32, co: u32) = pcd_g_fa(pcd_ru32(PCD_O_SCR_A, i + k), pp, c)
+                if rec_ci == 1 and i > ci_tz and i < ci_tz + ci_k { pcd_ci_mc[(i - ci_tz - 1) * 64 + (i - ci_tz) + k] = co }
+                _ = pcd_wu32(PCD_O_SCR_A, i + k, s); c = co; k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    j = 0
+    if rec_ci == 1 {
+        pcd_ci_mul[0] = 1; pcd_ci_mul[1] = ao; pcd_ci_mul[2] = out_off + ci_tz; pcd_ci_mul[3] = ci_k; pcd_ci_mul[4] = ci_nb
+    }
+    loop { if j >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_off + j, pcd_ru32(PCD_O_SCR_A, j)); j = j + 1 }
+    1
+
+fn pcd_blast_select(arr0: u32, idx_nd: u32, out_off: u64, vw: u64) cap(io) -> u64 =
+    let io: u64 = u64(pcd_ru32(PCD_O_ND_WOFF, u64(idx_nd)))
+    let iw: u64 = pcd_nd_wd(idx_nd)
+    let depth: u64 = 0; let cur: u32 = arr0
+    loop {
+        if pcd_nd_op(cur) != PcdOp.Store { break }
+        if depth >= 64 { pcd_st[29] = 1; return 0 }
+        _ = pcd_wu32(PCD_O_SCR_P, depth, cur); depth = depth + 1; cur = pcd_nd_a(cur)
+    }
+    let b_op: u64 = pcd_nd_op(cur)
+    if b_op == PcdOp.ArrConst {
+        let tid: u64 = pcd_nd_val(cur)
+        let tlen: u64 = u64(pcd_ru32(PCD_O_TBL_LEN, tid))
+        let j: u64 = 0
+        loop { if j >= vw { break }; _ = pcd_wu32(PCD_O_SCR_A, j, PCD_LIT_FALSE); j = j + 1 }
+        let k: u64 = 0
+        loop {
+            if k >= tlen { break }
+            let eq: u32 = PCD_LIT_TRUE; let bi: u64 = 0
+            loop {
+                if bi >= iw { break }
+                let kb: u64 = if bi < 64 { (k >> bi) & 1 } else { 0 }
+                let l: u32 = pcd_ru32(PCD_O_BWIRES, io + bi)
+                eq = pcd_g_and(eq, if kb == 1 { l } else { l ^ 1 })
+                if eq == PCD_LIT_FALSE { break }
+                bi = bi + 1
+            }
+            if eq != PCD_LIT_FALSE {
+                let tv: u64 = pcd_ru64(PCD_O_TBL_DATA, tid * PCD_MAX_TBL_LEN + k)
+                j = 0
+                loop {
+                    if j >= vw { break }
+                    let tb: u32 = if j < 64 and ((tv >> j) & 1) == 1 { PCD_LIT_TRUE } else { PCD_LIT_FALSE }
+                    _ = pcd_wu32(PCD_O_SCR_A, j, pcd_g_ite(eq, tb, pcd_ru32(PCD_O_SCR_A, j)))
+                    j = j + 1
+                }
+            }
+            k = k + 1
+        }
+    } else if b_op == PcdOp.ArrBase {
+        let j: u64 = 0
+        loop { if j >= vw { break }; _ = pcd_wu32(PCD_O_SCR_A, j, pcd_sat_new_var() << 1); j = j + 1 }
+        let ai: u64 = pcd_st[28]
+        if ai >= PCD_MAX_ACK { pcd_st[29] = 1; return 0 }
+        pcd_st[28] = ai + 1
+        _ = pcd_wu32(PCD_O_ACK_ARR, ai, u32(pcd_nd_val(cur)))
+        _ = pcd_wu32(PCD_O_ACK_IDX, ai, idx_nd)
+        _ = pcd_wu32(PCD_O_ACK_WD, ai, u32(vw))
+        let bo_save: u32 = pcd_alloc_wires(vw)
+        if bo_save == PCD_NONE { return 0 }
+        j = 0
+        loop { if j >= vw { break }; _ = pcd_wu32(PCD_O_BWIRES, u64(bo_save) + j, pcd_ru32(PCD_O_SCR_A, j)); j = j + 1 }
+        _ = pcd_wu32(PCD_O_ACK_WOFF, ai, bo_save)
+    } else {
+        pcd_st[29] = 1; return 0
+    }
+    let d: u64 = depth
+    loop {
+        if d == 0 { break }
+        d = d - 1
+        let sn: u32 = pcd_ru32(PCD_O_SCR_P, d)
+        let si_o: u64 = u64(pcd_ru32(PCD_O_ND_WOFF, u64(pcd_nd_b(sn))))
+        let sv_o: u64 = u64(pcd_ru32(PCD_O_ND_WOFF, u64(pcd_nd_c(sn))))
+        let eq: u32 = pcd_bv_eq_w(io, si_o, iw)
+        let j: u64 = 0
+        loop {
+            if j >= vw { break }
+            _ = pcd_wu32(PCD_O_SCR_A, j, pcd_g_ite(eq, pcd_ru32(PCD_O_BWIRES, sv_o + j), pcd_ru32(PCD_O_SCR_A, j)))
+            j = j + 1
+        }
+    }
+    let j: u64 = 0
+    loop { if j >= vw { break }; _ = pcd_wu32(PCD_O_BWIRES, out_off + j, pcd_ru32(PCD_O_SCR_A, j)); j = j + 1 }
+    1
+
+fn pcd_blast_all() cap(io) -> u64 =
+    let n: u64 = pcd_st[24]; let id: u64 = 0
+    loop {
+        if id >= n { break }
+        if pcd_st[29] != 0 or pcd_st[12] != 0 { return 0 }
+        let nid: u32 = u32(id); let op: u64 = pcd_nd_op(nid); let w: u64 = pcd_nd_wd(nid)
+        if op == PcdOp.ArrBase or op == PcdOp.ArrConst or op == PcdOp.Store { id = id + 1 }
+        else {
+            let oo: u32 = pcd_alloc_wires(w)
+            if oo == PCD_NONE { return 0 }
+            _ = pcd_wu32(PCD_O_ND_WOFF, id, oo)
+            let out_o: u64 = u64(oo)
+            let a: u32 = pcd_nd_a(nid); let b: u32 = pcd_nd_b(nid); let c: u32 = pcd_nd_c(nid)
+            let ao: u64 = u64(pcd_ru32(PCD_O_ND_WOFF, u64(a)))
+            let bo: u64 = u64(pcd_ru32(PCD_O_ND_WOFF, u64(b)))
+            let co: u64 = u64(pcd_ru32(PCD_O_ND_WOFF, u64(c)))
+            if op == PcdOp.Const {
+                let v: u64 = pcd_nd_val(nid); let i: u64 = 0
+                loop {
+                    if i >= w { break }
+                    let l: u32 = if i < 64 and ((v >> i) & 1) == 1 { PCD_LIT_TRUE } else { PCD_LIT_FALSE }
+                    _ = pcd_wu32(PCD_O_BWIRES, out_o + i, l); i = i + 1
+                }
+            } else if op == PcdOp.Var {
+                let vid: u64 = pcd_nd_val(nid); _ = pcd_wu32(PCD_O_BV_WOFF, vid, oo)
+                let i: u64 = 0
+                loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_sat_new_var() << 1); i = i + 1 }
+            } else if op == PcdOp.Add {
+                _ = pcd_bv_add_scr(ao, bo, w, PCD_LIT_FALSE, 0)
+                let i: u64 = 0; loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_ru32(PCD_O_SCR_O, i)); i = i + 1 }
+            } else if op == PcdOp.Sub {
+                _ = pcd_bv_add_scr(ao, bo, w, PCD_LIT_TRUE, 1)
+                let i: u64 = 0; loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_ru32(PCD_O_SCR_O, i)); i = i + 1 }
+                _ = pcd_ci_record_sub(ao, bo, w, out_o)
+            } else if op == PcdOp.Neg {
+                let cry: u32 = PCD_LIT_TRUE; let i: u64 = 0
+                loop {
+                    if i >= w { break }
+                    let (s: u32, nc: u32) = pcd_g_fa(pcd_ru32(PCD_O_BWIRES, ao + i) ^ 1, cry, PCD_LIT_FALSE)
+                    _ = pcd_wu32(PCD_O_BWIRES, out_o + i, s); cry = nc; i = i + 1
+                }
+            } else if op == PcdOp.Mul {
+                if pcd_blast_mul(ao, bo, w, out_o) == 0 { return 0 }
+            } else if op == PcdOp.And {
+                let i: u64 = 0; loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_g_and(pcd_ru32(PCD_O_BWIRES, ao + i), pcd_ru32(PCD_O_BWIRES, bo + i))); i = i + 1 }
+            } else if op == PcdOp.Or {
+                let i: u64 = 0; loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_g_or(pcd_ru32(PCD_O_BWIRES, ao + i), pcd_ru32(PCD_O_BWIRES, bo + i))); i = i + 1 }
+            } else if op == PcdOp.Xor {
+                let i: u64 = 0; loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_g_xor(pcd_ru32(PCD_O_BWIRES, ao + i), pcd_ru32(PCD_O_BWIRES, bo + i))); i = i + 1 }
+            } else if op == PcdOp.Not {
+                let i: u64 = 0; loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_ru32(PCD_O_BWIRES, ao + i) ^ 1); i = i + 1 }
+            } else if op == PcdOp.Shl or op == PcdOp.Shr or op == PcdOp.Sar {
+                _ = pcd_blast_shift_w(op, ao, bo, pcd_nd_wd(b), w, out_o)
+            } else if op == PcdOp.Eq or op == PcdOp.Ne {
+                let eq: u32 = pcd_bv_eq_w(ao, bo, pcd_nd_wd(a))
+                _ = pcd_wu32(PCD_O_BWIRES, out_o, if op == PcdOp.Eq { eq } else { eq ^ 1 })
+            } else if op == PcdOp.Ult {
+                let cout: u32 = pcd_bv_add_scr(ao, bo, pcd_nd_wd(a), PCD_LIT_TRUE, 1)
+                _ = pcd_wu32(PCD_O_BWIRES, out_o, cout ^ 1)
+            } else if op == PcdOp.Ule {
+                let cout: u32 = pcd_bv_add_scr(bo, ao, pcd_nd_wd(a), PCD_LIT_TRUE, 1)
+                _ = pcd_wu32(PCD_O_BWIRES, out_o, cout)
+            } else if op == PcdOp.Slt {
+                let aw: u64 = pcd_nd_wd(a); let c: u32 = PCD_LIT_TRUE; let i: u64 = 0
+                loop {
+                    if i >= aw { break }
+                    let al: u32 = pcd_ru32(PCD_O_BWIRES, ao + i); let bl: u32 = pcd_ru32(PCD_O_BWIRES, bo + i)
+                    if i == aw - 1 { al = al ^ 1; bl = bl ^ 1 }
+                    let (_s: u32, nc: u32) = pcd_g_fa(al, bl ^ 1, c); c = nc; i = i + 1
+                }
+                _ = pcd_wu32(PCD_O_BWIRES, out_o, c ^ 1)
+            } else if op == PcdOp.Ite {
+                let cl: u32 = pcd_ru32(PCD_O_BWIRES, ao); let i: u64 = 0
+                loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_g_ite(cl, pcd_ru32(PCD_O_BWIRES, bo + i), pcd_ru32(PCD_O_BWIRES, co + i))); i = i + 1 }
+            } else if op == PcdOp.Concat {
+                let lw: u64 = pcd_nd_wd(b); let hw: u64 = pcd_nd_wd(a); let i: u64 = 0
+                loop { if i >= lw { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_ru32(PCD_O_BWIRES, bo + i)); i = i + 1 }
+                i = 0; loop { if i >= hw { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + lw + i, pcd_ru32(PCD_O_BWIRES, ao + i)); i = i + 1 }
+            } else if op == PcdOp.Extract {
+                let lo: u64 = pcd_nd_val(nid); let i: u64 = 0
+                loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, pcd_ru32(PCD_O_BWIRES, ao + lo + i)); i = i + 1 }
+            } else if op == PcdOp.Zext or op == PcdOp.Sext {
+                let aw: u64 = pcd_nd_wd(a)
+                let fill: u32 = if op == PcdOp.Sext { pcd_ru32(PCD_O_BWIRES, ao + aw - 1) } else { PCD_LIT_FALSE }
+                let i: u64 = 0
+                loop { if i >= w { break }; _ = pcd_wu32(PCD_O_BWIRES, out_o + i, if i < aw { pcd_ru32(PCD_O_BWIRES, ao + i) } else { fill }); i = i + 1 }
+            } else if op == PcdOp.Select {
+                if pcd_blast_select(a, b, out_o, w) == 0 { return 0 }
+            } else { pcd_st[29] = 1; return 0 }
+            id = id + 1
+        }
+    }
+    let na: u64 = pcd_st[28]; let i: u64 = 0
+    loop {
+        if i >= na { break }
+        let ai: u32 = pcd_ru32(PCD_O_ACK_ARR, i)
+        let ii: u32 = pcd_ru32(PCD_O_ACK_IDX, i)
+        let oi: u64 = u64(pcd_ru32(PCD_O_ACK_WOFF, i))
+        let wi: u64 = u64(pcd_ru32(PCD_O_ACK_WD, i))
+        let j: u64 = i + 1
+        loop {
+            if j >= na { break }
+            if pcd_ru32(PCD_O_ACK_ARR, j) == ai {
+                let ij: u32 = pcd_ru32(PCD_O_ACK_IDX, j)
+                let oj: u64 = u64(pcd_ru32(PCD_O_ACK_WOFF, j))
+                let eqi: u32 = pcd_bv_eq_w(u64(pcd_ru32(PCD_O_ND_WOFF, u64(ii))), u64(pcd_ru32(PCD_O_ND_WOFF, u64(ij))), pcd_nd_wd(ii))
+                let eqo: u32 = pcd_bv_eq_w(oi, oj, wi)
+                _ = pcd_c2(eqi ^ 1, eqo)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let nas: u64 = pcd_st[26]; i = 0
+    loop {
+        if i >= nas { break }
+        _ = pcd_c1(pcd_wire_at(pcd_ru32(PCD_O_ASSERTS, i), 0))
+        i = i + 1
+    }
+    if pcd_st[29] == 0 and pcd_st[12] == 0 { 1 } else { 0 }
+
+// ===========================================================================
+// 6. Concrete 256-bit Evaluator & Independent Model Extractor/Verifier
+// ===========================================================================
+fn pcd_model_limb(var_id: u32, limb: u64) cap(io) -> u64 =
+    if u64(var_id) >= PCD_MAX_BV_VARS or limb >= 4 { 0 }
+    else { pcd_ru64(PCD_O_MODEL, u64(var_id) * 4 + limb) }
+
+fn pcd_model_u64(var_id: u32) cap(io) -> u64 = pcd_model_limb(var_id, 0)
+
+fn pcd_ev_p(id: u32) cap(io) -> u64 = pcd_p(PCD_O_EV_VAL) + u64(id) * 32
+fn pcd_ev_limb(id: u32, l: u64) cap(io) -> u64 = ptr_read_u64(pcd_ev_p(id) + l * 8)
+
+fn pcd_ev_set(id: u32, l0: u64, l1: u64, l2: u64, l3: u64, w: u64) cap(io) -> u64 =
+    let p: u64 = pcd_ev_p(id); let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let x: u64 = if i == 0 { l0 } else if i == 1 { l1 } else if i == 2 { l2 } else { l3 }
+        let lo: u64 = i * 64
+        let m: u64 = if w <= lo { 0 } else if w >= lo + 64 { PCD_MASK64 } else { (u64(1) << (w - lo)) - 1 }
+        _ = ptr_write_u64(p + i * 8, x & m); i = i + 1
+    }
+    l0
+
+fn pcd_ev_eq(a: u32, b: u32) cap(io) -> u64 =
+    if pcd_ev_limb(a, 0) == pcd_ev_limb(b, 0) and pcd_ev_limb(a, 1) == pcd_ev_limb(b, 1)
+       and pcd_ev_limb(a, 2) == pcd_ev_limb(b, 2) and pcd_ev_limb(a, 3) == pcd_ev_limb(b, 3) { 1 } else { 0 }
+
+fn pcd_ev_ult(a: u32, b: u32) cap(io) -> u64 =
+    let i: u64 = 4
+    loop {
+        if i == 0 { break }; i = i - 1
+        let av: u64 = pcd_ev_limb(a, i); let bv: u64 = pcd_ev_limb(b, i)
+        if av < bv { return 1 }; if av > bv { return 0 }
+    }
+    0
+
+fn pcd_ev_bit(id: u32, bi: u64) cap(io) -> u64 =
+    if bi >= 256 { 0 } else { (pcd_ev_limb(id, bi >> 6) >> (bi & 63)) & 1 }
+
+fn pcd_ev_setbit(dst: u32, bi: u64, bval: u64) cap(io) -> u64 =
+    if bval == 0 { return 0 }
+    let p: u64 = pcd_ev_p(dst) + (bi >> 6) * 8
+    _ = ptr_write_u64(p, ptr_read_u64(p) | (u64(1) << (bi & 63))); 0
+
+fn pcd_ev_read_wires(woff: u64, w: u64) cap(io) -> (u64, u64, u64, u64) =
+    let l0: u64 = 0; let l1: u64 = 0; let l2: u64 = 0; let l3: u64 = 0; let i: u64 = 0
+    loop {
+        if i >= w { break }
+        let lit: u32 = pcd_ru32(PCD_O_BWIRES, woff + i)
+        let bv: u64 = if pcd_lit_true(lit) == 1 { 1 } else { 0 }
+        if bv == 1 {
+            let bit: u64 = u64(1) << (i & 63)
+            if i < 64 { l0 = l0 | bit } else if i < 128 { l1 = l1 | bit }
+            else if i < 192 { l2 = l2 | bit } else { l3 = l3 | bit }
+        }
+        i = i + 1
+    }
+    (l0, l1, l2, l3)
+
+fn pcd_extract_model() cap(io) -> u64 =
+    let v: u64 = 0
+    loop {
+        if v >= PCD_MAX_BV_VARS { break }
+        let nd: u32 = pcd_ru32(PCD_O_BV_NODE, v)
+        if nd != PCD_NONE {
+            let wo: u64 = u64(pcd_ru32(PCD_O_BV_WOFF, v))
+            let w: u64 = pcd_ru16(PCD_O_BV_WD, v)
+            let (l0: u64, l1: u64, l2: u64, l3: u64) = pcd_ev_read_wires(wo, w)
+            _ = pcd_wu64(PCD_O_MODEL, v * 4 + 0, l0); _ = pcd_wu64(PCD_O_MODEL, v * 4 + 1, l1)
+            _ = pcd_wu64(PCD_O_MODEL, v * 4 + 2, l2); _ = pcd_wu64(PCD_O_MODEL, v * 4 + 3, l3)
+        }
+        v = v + 1
+    }
+    1
+
+fn pcd_eval_verify() cap(io) -> u64 =
+    let na: u64 = pcd_st[28]
+    let n: u64 = pcd_st[24]; let id: u64 = 0
+    loop {
+        if id >= n { break }
+        let nid: u32 = u32(id); let op: u64 = pcd_nd_op(nid); let w: u64 = pcd_nd_wd(nid)
+        let a: u32 = pcd_nd_a(nid); let b: u32 = pcd_nd_b(nid); let c: u32 = pcd_nd_c(nid)
+        if op == PcdOp.Const {
+            _ = pcd_ev_set(nid, pcd_nd_val(nid), 0, 0, 0, w)
+        } else if op == PcdOp.Var {
+            let vid: u64 = pcd_nd_val(nid)
+            _ = pcd_ev_set(nid, pcd_ru64(PCD_O_MODEL, vid * 4), pcd_ru64(PCD_O_MODEL, vid * 4 + 1),
+                           pcd_ru64(PCD_O_MODEL, vid * 4 + 2), pcd_ru64(PCD_O_MODEL, vid * 4 + 3), w)
+        } else if op == PcdOp.Add or op == PcdOp.Sub {
+            let is_s: u64 = if op == PcdOp.Sub { 1 } else { 0 }
+            let cry: u64 = is_s; let i: u64 = 0
+            _ = pcd_ev_set(nid, 0, 0, 0, 0, w)
+            loop {
+                if i >= 4 { break }
+                let av: u64 = pcd_ev_limb(a, i)
+                let bv: u64 = if is_s == 1 { pcd_ev_limb(b, i) ^ PCD_MASK64 } else { pcd_ev_limb(b, i) }
+                let t: u64.wrap = av + bv; let c1: u64 = if t < av { 1 } else { 0 }
+                let s: u64.wrap = t + cry; let c2: u64 = if s < t { 1 } else { 0 }
+                _ = ptr_write_u64(pcd_ev_p(nid) + i * 8, s); cry = c1 | c2; i = i + 1
+            }
+            _ = pcd_ev_set(nid, pcd_ev_limb(nid, 0), pcd_ev_limb(nid, 1), pcd_ev_limb(nid, 2), pcd_ev_limb(nid, 3), w)
+        } else if op == PcdOp.Neg {
+            let cry: u64 = 1; let i: u64 = 0
+            loop {
+                if i >= 4 { break }
+                let av: u64 = pcd_ev_limb(a, i) ^ PCD_MASK64
+                let s: u64.wrap = av + cry; cry = if s < av { 1 } else { 0 }
+                _ = ptr_write_u64(pcd_ev_p(nid) + i * 8, s); i = i + 1
+            }
+            _ = pcd_ev_set(nid, pcd_ev_limb(nid, 0), pcd_ev_limb(nid, 1), pcd_ev_limb(nid, 2), pcd_ev_limb(nid, 3), w)
+        } else if op == PcdOp.Mul {
+            let p: u64.wrap = pcd_ev_limb(a, 0) * pcd_ev_limb(b, 0)
+            _ = pcd_ev_set(nid, p, 0, 0, 0, w)
+        } else if op == PcdOp.And {
+            _ = pcd_ev_set(nid, pcd_ev_limb(a, 0) & pcd_ev_limb(b, 0), pcd_ev_limb(a, 1) & pcd_ev_limb(b, 1),
+                           pcd_ev_limb(a, 2) & pcd_ev_limb(b, 2), pcd_ev_limb(a, 3) & pcd_ev_limb(b, 3), w)
+        } else if op == PcdOp.Or {
+            _ = pcd_ev_set(nid, pcd_ev_limb(a, 0) | pcd_ev_limb(b, 0), pcd_ev_limb(a, 1) | pcd_ev_limb(b, 1),
+                           pcd_ev_limb(a, 2) | pcd_ev_limb(b, 2), pcd_ev_limb(a, 3) | pcd_ev_limb(b, 3), w)
+        } else if op == PcdOp.Xor {
+            _ = pcd_ev_set(nid, pcd_ev_limb(a, 0) ^ pcd_ev_limb(b, 0), pcd_ev_limb(a, 1) ^ pcd_ev_limb(b, 1),
+                           pcd_ev_limb(a, 2) ^ pcd_ev_limb(b, 2), pcd_ev_limb(a, 3) ^ pcd_ev_limb(b, 3), w)
+        } else if op == PcdOp.Not {
+            _ = pcd_ev_set(nid, pcd_ev_limb(a, 0) ^ PCD_MASK64, pcd_ev_limb(a, 1) ^ PCD_MASK64,
+                           pcd_ev_limb(a, 2) ^ PCD_MASK64, pcd_ev_limb(a, 3) ^ PCD_MASK64, w)
+        } else if op == PcdOp.Shl or op == PcdOp.Shr or op == PcdOp.Sar {
+            let over: u64 = if pcd_ev_limb(b, 1) != 0 or pcd_ev_limb(b, 2) != 0 or pcd_ev_limb(b, 3) != 0 { 1 } else { 0 }
+            let sh: u64 = pcd_ev_limb(b, 0)
+            let fill: u64 = if op == PcdOp.Sar { pcd_ev_bit(a, w - 1) } else { 0 }
+            _ = pcd_ev_set(nid, 0, 0, 0, 0, w)
+            let bi: u64 = 0
+            loop {
+                if bi >= w { break }
+                let bv: u64 = fill
+                if over == 0 and sh < w {
+                    if op == PcdOp.Shl { bv = if bi >= sh { pcd_ev_bit(a, bi - sh) } else { 0 } }
+                    else { bv = if bi + sh < w { pcd_ev_bit(a, bi + sh) } else { fill } }
+                }
+                _ = pcd_ev_setbit(nid, bi, bv); bi = bi + 1
+            }
+        } else if op == PcdOp.Eq { _ = pcd_ev_set(nid, pcd_ev_eq(a, b), 0, 0, 0, 1) }
+        else if op == PcdOp.Ne { _ = pcd_ev_set(nid, 1 - pcd_ev_eq(a, b), 0, 0, 0, 1) }
+        else if op == PcdOp.Ult { _ = pcd_ev_set(nid, pcd_ev_ult(a, b), 0, 0, 0, 1) }
+        else if op == PcdOp.Ule { _ = pcd_ev_set(nid, 1 - pcd_ev_ult(b, a), 0, 0, 0, 1) }
+        else if op == PcdOp.Slt {
+            let aw: u64 = pcd_nd_wd(a); let sa: u64 = pcd_ev_bit(a, aw - 1); let sb: u64 = pcd_ev_bit(b, aw - 1)
+            let r: u64 = if sa != sb { sa } else { pcd_ev_ult(a, b) }
+            _ = pcd_ev_set(nid, r, 0, 0, 0, 1)
+        } else if op == PcdOp.Ite {
+            let src: u32 = if pcd_ev_limb(a, 0) != 0 { b } else { c }
+            _ = pcd_ev_set(nid, pcd_ev_limb(src, 0), pcd_ev_limb(src, 1), pcd_ev_limb(src, 2), pcd_ev_limb(src, 3), w)
+        } else if op == PcdOp.Concat {
+            let lw: u64 = pcd_nd_wd(b); let hw: u64 = pcd_nd_wd(a); let bi: u64 = 0
+            _ = pcd_ev_set(nid, 0, 0, 0, 0, w)
+            loop { if bi >= lw { break }; _ = pcd_ev_setbit(nid, bi, pcd_ev_bit(b, bi)); bi = bi + 1 }
+            bi = 0; loop { if bi >= hw { break }; _ = pcd_ev_setbit(nid, lw + bi, pcd_ev_bit(a, bi)); bi = bi + 1 }
+        } else if op == PcdOp.Extract {
+            let lo: u64 = pcd_nd_val(nid); let bi: u64 = 0
+            _ = pcd_ev_set(nid, 0, 0, 0, 0, w)
+            loop { if bi >= w { break }; _ = pcd_ev_setbit(nid, bi, pcd_ev_bit(a, lo + bi)); bi = bi + 1 }
+        } else if op == PcdOp.Zext or op == PcdOp.Sext {
+            let aw: u64 = pcd_nd_wd(a); let fill: u64 = if op == PcdOp.Sext { pcd_ev_bit(a, aw - 1) } else { 0 }
+            let bi: u64 = 0; _ = pcd_ev_set(nid, 0, 0, 0, 0, w)
+            loop { if bi >= w { break }; _ = pcd_ev_setbit(nid, bi, if bi < aw { pcd_ev_bit(a, bi) } else { fill }); bi = bi + 1 }
+        } else if op == PcdOp.Select {
+            let cur: u32 = a; let hit: u64 = 0
+            loop {
+                if pcd_nd_op(cur) != PcdOp.Store { break }
+                if pcd_ev_eq(b, pcd_nd_b(cur)) == 1 {
+                    let vn: u32 = pcd_nd_c(cur)
+                    _ = pcd_ev_set(nid, pcd_ev_limb(vn, 0), pcd_ev_limb(vn, 1), pcd_ev_limb(vn, 2), pcd_ev_limb(vn, 3), w)
+                    hit = 1; break
+                }
+                cur = pcd_nd_a(cur)
+            }
+            if hit == 0 {
+                if pcd_nd_op(cur) == PcdOp.ArrConst {
+                    let tid: u64 = pcd_nd_val(cur); let tlen: u64 = u64(pcd_ru32(PCD_O_TBL_LEN, tid))
+                    let hi_nz: u64 = pcd_ev_limb(b, 1) | pcd_ev_limb(b, 2) | pcd_ev_limb(b, 3)
+                    let iv: u64 = pcd_ev_limb(b, 0)
+                    let tv: u64 = if hi_nz == 0 and iv < tlen { pcd_ru64(PCD_O_TBL_DATA, tid * PCD_MAX_TBL_LEN + iv) } else { 0 }
+                    _ = pcd_ev_set(nid, tv, 0, 0, 0, w)
+                } else {
+                    let wo: u64 = u64(pcd_ru32(PCD_O_ND_WOFF, id))
+                    let (l0: u64, l1: u64, l2: u64, l3: u64) = pcd_ev_read_wires(wo, w)
+                    _ = pcd_ev_set(nid, l0, l1, l2, l3, w)
+                }
+            }
+        }
+        id = id + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= na { break }
+        let ai: u32 = pcd_ru32(PCD_O_ACK_ARR, i); let ii: u32 = pcd_ru32(PCD_O_ACK_IDX, i)
+        let wi: u64 = u64(pcd_ru32(PCD_O_ACK_WD, i))
+        let (li0: u64, li1: u64, li2: u64, li3: u64) = pcd_ev_read_wires(u64(pcd_ru32(PCD_O_ACK_WOFF, i)), wi)
+        let j: u64 = i + 1
+        loop {
+            if j >= na { break }
+            if pcd_ru32(PCD_O_ACK_ARR, j) == ai and pcd_ev_eq(ii, pcd_ru32(PCD_O_ACK_IDX, j)) == 1 {
+                let (lj0: u64, lj1: u64, lj2: u64, lj3: u64) = pcd_ev_read_wires(u64(pcd_ru32(PCD_O_ACK_WOFF, j)), wi)
+                if li0 != lj0 or li1 != lj1 or li2 != lj2 or li3 != lj3 { return 0 }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let nas: u64 = pcd_st[26]; i = 0
+    loop {
+        if i >= nas { break }
+        if pcd_ev_limb(pcd_ru32(PCD_O_ASSERTS, i), 0) != 1 { return 0 }
+        i = i + 1
+    }
+    1
+
+fn pcd_ci_record_sub(ao: u64, bo: u64, w: u64, out_o: u64) cap(io) -> u64 =
+    if pcd_ci_sub[0] != 0 or w < 2 or w > 64 { return 0 }
+    let tz: u64 = 0
+    loop {
+        if tz >= w or pcd_ru32(PCD_O_BWIRES, bo + tz) != PCD_LIT_FALSE { break }
+        tz = tz + 1
+    }
+    if tz >= w { return 0 }
+    let hi: u64 = 0
+    loop {
+        if hi >= w or pcd_ru32(PCD_O_BWIRES, ao + hi) != PCD_LIT_FALSE { break }
+        hi = hi + 1
+    }
+    if hi <= tz { return 0 }
+    let k: u64 = hi - tz
+    if k < 2 or k > 4 or hi >= w { return 0 }
+    let j: u64 = 0
+    loop {
+        if hi + j >= w { break }
+        if pcd_ru32(PCD_O_BWIRES, ao + hi + j) != pcd_ru32(PCD_O_BWIRES, bo + tz + j) { return 0 }
+        j = j + 1
+    }
+    let nb: u64 = w - tz
+    j = 0
+    loop {
+        if j >= nb { break }
+        pcd_ci_dc[j] = pcd_ci_sub_c[tz + j]
+        j = j + 1
+    }
+    pcd_ci_sub[0] = 1
+    pcd_ci_sub[1] = bo + tz
+    pcd_ci_sub[2] = out_o + tz
+    pcd_ci_sub[3] = k
+    pcd_ci_sub[4] = nb
+    1
+
+fn pcd_ci_popcnt(m: u64) -> u64 = (m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) + ((m >> 3) & 1)
+
+fn pcd_ci_add_bvar(nb: u64, lit: u32) cap(io) -> u64 =
+    let v: u32 = lit >> 1
+    if v <= 1 or nb >= 16 { return nb }
+    let i: u64 = 0
+    loop {
+        if i >= nb { break }
+        if pcd_ci_bv[i] == v { return nb }
+        i = i + 1
+    }
+    pcd_ci_bv[nb] = v
+    nb + 1
+
+fn pcd_ci_split(clen: u64, nb: u64, idx: u64) cap(io) -> u64 =
+    if pcd_st[22] != 0 or pcd_st[12] != 0 or clen >= 30 { return 0 }
+    let k: u64 = idx
+    loop {
+        if k >= nb { break }
+        if pcd_ru8(PCD_O_ASSIGN, u64(pcd_ci_bv[k])) == 0 { break }
+        k = k + 1
+    }
+    if k >= nb { return 0 }
+    let v: u32 = pcd_ci_bv[k]
+    let l_pos: u32 = v << 1
+    let l_neg: u32 = l_pos ^ 1
+    let dl: u64 = pcd_st[7]
+    // Branch 0: decide v = TRUE (proving C v ~v)
+    _ = pcd_wu32(PCD_O_TRAIL_LIM, dl, u32(pcd_st[5]))
+    pcd_st[7] = dl + 1
+    pcd_ci_cl[clen] = l_neg
+    let c0: u64 = 0
+    if pcd_enqueue(l_pos, PCD_NONE) == 0 { c0 = 1 }
+    else if pcd_bcp() != PCD_NONE { c0 = 1 }
+    if c0 == 1 {
+        if pcd_prf_push(ptr_of(pcd_ci_cl), clen + 1) == 0 { _ = pcd_backtrack(dl); return 0 }
+    } else {
+        if pcd_ci_split(clen + 1, nb, k + 1) == 0 { _ = pcd_backtrack(dl); return 0 }
+    }
+    _ = pcd_backtrack(dl)
+    // Branch 1: decide v = FALSE (proving C v v; if immediately RUP, no need to emit C v v)
+    _ = pcd_wu32(PCD_O_TRAIL_LIM, dl, u32(pcd_st[5]))
+    pcd_st[7] = dl + 1
+    pcd_ci_cl[clen] = l_pos
+    let c1: u64 = 0
+    if pcd_enqueue(l_neg, PCD_NONE) == 0 { c1 = 1 }
+    else if pcd_bcp() != PCD_NONE { c1 = 1 }
+    if c1 == 0 {
+        if pcd_ci_split(clen + 1, nb, k + 1) == 0 { _ = pcd_backtrack(dl); return 0 }
+    }
+    _ = pcd_backtrack(dl)
+    // Now C itself is RUP (C v ~v forces ~v; Branch 1 conflicts).
+    pcd_prf_push(ptr_of(pcd_ci_cl), clen)
+
+fn pcd_ci_prove_clause(raw_len: u64, nb: u64) cap(io) -> u64 =
+    if pcd_st[11] != 0 or pcd_st[12] != 0 or pcd_st[22] != 0 { return 0 }
+    // Simplify against DL-0 assignments and deduplicate.
+    let n: u64 = 0; let i: u64 = 0
+    loop {
+        if i >= raw_len { break }
+        let l: u32 = pcd_ci_cl[i]
+        if pcd_lit_true(l) == 1 { return 1 }
+        if pcd_lit_false(l) == 0 {
+            let dup: u64 = 0; let j: u64 = 0
+            loop {
+                if j >= n { break }
+                let p: u32 = pcd_ci_cl[j]
+                if p == l { dup = 1; break }
+                if p == (l ^ 1) { return 1 }
+                j = j + 1
+            }
+            if dup == 0 { pcd_ci_cl[n] = l; n = n + 1 }
+        }
+        i = i + 1
+    }
+    if n == 0 { pcd_st[11] = 1; return 1 }
+    // Test if C is already RUP at DL 0.
+    _ = pcd_wu32(PCD_O_TRAIL_LIM, 0, u32(pcd_st[5]))
+    pcd_st[7] = 1
+    let confl: u64 = 0; i = 0
+    loop {
+        if i >= n { break }
+        if pcd_enqueue(pcd_ci_cl[i] ^ 1, PCD_NONE) == 0 { confl = 1; break }
+        i = i + 1
+    }
+    if confl == 0 and pcd_bcp() != PCD_NONE { confl = 1 }
+    let ok: u64 = 0
+    if confl == 1 {
+        _ = pcd_backtrack(0)
+        ok = pcd_prf_push(ptr_of(pcd_ci_cl), n)
+    } else {
+        ok = pcd_ci_split(n, nb, 0)
+        _ = pcd_backtrack(0)
+    }
+    if ok == 0 { return 0 }
+    if n == 1 {
+        if pcd_enqueue(pcd_ci_cl[0], PCD_NONE) == 0 or pcd_bcp() != PCD_NONE { pcd_st[11] = 1 }
+        return 1
+    }
+    if pcd_store_clause(ptr_of(pcd_ci_cl), n, 0) == PCD_NONE { return 0 }
+    1
+
+fn pcd_emit_carry_inv_lemmas() cap(io) -> u64 =
+    if pcd_ci_mul[0] == 0 or pcd_ci_sub[0] == 0 { return 0 }
+    let k: u64 = pcd_ci_mul[3]
+    let nb: u64 = pcd_ci_mul[4]
+    if pcd_ci_sub[3] != k or pcd_ci_sub[4] < nb { return 0 }
+    let mx: u64 = pcd_ci_mul[1]
+    let sx: u64 = pcd_ci_sub[1]
+    let j: u64 = 0
+    loop {
+        if j >= nb { break }
+        if pcd_ru32(PCD_O_BWIRES, mx + j) != pcd_ru32(PCD_O_BWIRES, sx + j) { return 0 }
+        j = j + 1
+    }
+    if pcd_bcp() != PCD_NONE { pcd_st[11] = 1; return 1 }
+    let mo: u64 = pcd_ci_mul[2]
+    let so: u64 = pcd_ci_sub[2]
+    let full_mask: u64 = u64(1) << k
+    j = 0
+    loop {
+        if j >= nb or pcd_st[11] != 0 or pcd_st[12] != 0 or pcd_st[22] != 0 { break }
+        // Build ordered local branch variable list for bit j:
+        // x[j], x[j-1], c1[j-1], x[j-2], c2[j-1], ..., x[j-k], d[j-1]
+        let nbv: u64 = 0
+        nbv = pcd_ci_add_bvar(nbv, pcd_ru32(PCD_O_BWIRES, mx + j))
+        let m: u64 = 1
+        loop {
+            if m >= k { break }
+            if j >= m { nbv = pcd_ci_add_bvar(nbv, pcd_ru32(PCD_O_BWIRES, mx + j - m)) }
+            if j >= 1 { nbv = pcd_ci_add_bvar(nbv, pcd_ci_mc[(m - 1) * 64 + j - 1]) }
+            m = m + 1
+        }
+        if j >= k { nbv = pcd_ci_add_bvar(nbv, pcd_ru32(PCD_O_BWIRES, mx + j - k)) }
+        if j >= 1 { nbv = pcd_ci_add_bvar(nbv, pcd_ci_dc[j - 1]) }
+        // 1. Prove output bit equivalence: m_out[j] == s_out[j]
+        let ml: u32 = pcd_ru32(PCD_O_BWIRES, mo + j)
+        let sl: u32 = pcd_ru32(PCD_O_BWIRES, so + j)
+        if ml != sl {
+            pcd_ci_cl[0] = ml ^ 1; pcd_ci_cl[1] = sl
+            if pcd_ci_prove_clause(2, nbv) == 0 { return 0 }
+            pcd_ci_cl[0] = ml; pcd_ci_cl[1] = sl ^ 1
+            if pcd_ci_prove_clause(2, nbv) == 0 { return 0 }
+        }
+        // 2. Prove inductive carry invariant I(j): popcount(A) == popcount(B)
+        if j + 1 < nb {
+            m = 0
+            loop {
+                if m >= k - 1 { break }
+                pcd_ci_a[m] = pcd_ci_mc[m * 64 + j]
+                m = m + 1
+            }
+            pcd_ci_a[k - 1] = pcd_ci_dc[j] ^ 1
+            m = 0
+            loop {
+                if m >= k { break }
+                pcd_ci_b[m] = if j >= m { pcd_ru32(PCD_O_BWIRES, mx + j - m) } else { PCD_LIT_FALSE }
+                m = m + 1
+            }
+            let ma: u64 = 1
+            loop {
+                if ma >= full_mask { break }
+                let pa: u64 = pcd_ci_popcnt(ma)
+                let need_b: u64 = k - pa + 1
+                let mb: u64 = 1
+                loop {
+                    if mb >= full_mask { break }
+                    if pcd_ci_popcnt(mb) == need_b {
+                        // popcount(A) <= popcount(B): (OR_{p in ma} ~A[p]) v (OR_{q in mb} B[q])
+                        let cl: u64 = 0; let b: u64 = 0
+                        loop {
+                            if b >= k { break }
+                            if ((ma >> b) & 1) == 1 { pcd_ci_cl[cl] = pcd_ci_a[b] ^ 1; cl = cl + 1 }
+                            b = b + 1
+                        }
+                        b = 0
+                        loop {
+                            if b >= k { break }
+                            if ((mb >> b) & 1) == 1 { pcd_ci_cl[cl] = pcd_ci_b[b]; cl = cl + 1 }
+                            b = b + 1
+                        }
+                        if pcd_ci_prove_clause(cl, nbv) == 0 { return 0 }
+                        // popcount(B) <= popcount(A): (OR_{p in ma} ~B[p]) v (OR_{q in mb} A[q])
+                        cl = 0; b = 0
+                        loop {
+                            if b >= k { break }
+                            if ((ma >> b) & 1) == 1 { pcd_ci_cl[cl] = pcd_ci_b[b] ^ 1; cl = cl + 1 }
+                            b = b + 1
+                        }
+                        b = 0
+                        loop {
+                            if b >= k { break }
+                            if ((mb >> b) & 1) == 1 { pcd_ci_cl[cl] = pcd_ci_a[b]; cl = cl + 1 }
+                            b = b + 1
+                        }
+                        if pcd_ci_prove_clause(cl, nbv) == 0 { return 0 }
+                    }
+                    mb = mb + 1
+                }
+                ma = ma + 1
+            }
+        }
+        j = j + 1
+    }
+    1
+
+fn pcd_solve(max_conflicts: u64, max_ms: i64) cap(io) -> u64 =
+    if pcd_st[29] != 0 or pcd_st[12] != 0 { return pcd_unknown(PCD_WHY_CAPACITY) }
+    if pcd_blast_all() == 0 { return pcd_unknown(PCD_WHY_CAPACITY) }
+    _ = pcd_emit_carry_inv_lemmas()
+    let r: u64 = pcd_sat_solve(max_conflicts, max_ms)
+    if r == PcdResult.Sat {
+        _ = pcd_extract_model()
+        if pcd_eval_verify() == 1 { pcd_st[30] = 1; return PcdResult.Sat }
+        pcd_st[30] = 0; return pcd_unknown(PCD_WHY_MODEL)
+    }
+    r
+
+// ---- Stats accessors ----
+fn pcd_stat_vars() cap(io) -> u64 = pcd_st[0]
+fn pcd_stat_clauses() cap(io) -> u64 = pcd_st[1]
+fn pcd_stat_conflicts() cap(io) -> u64 = pcd_st[13]
+fn pcd_stat_decisions() cap(io) -> u64 = pcd_st[14]
+fn pcd_stat_restarts() cap(io) -> u64 = pcd_st[15]
+fn pcd_stat_proof_steps() cap(io) -> u64 = pcd_st[20]
+fn pcd_stat_rup_ok() cap(io) -> u64 = pcd_st[23]
+fn pcd_stat_why() cap(io) -> u64 = pcd_why[0]
+
+// ===========================================================================
+// 7. Standalone `VCRT_SEC_RUP` Independent Replay Verifier (for self-test)
+// ===========================================================================
+fn pcd_replay_rup_blob(blob: u64, blen: u64) cap(io) -> u64 =
+    if blen < 18 { return 0 }
+    let nv: u64 = u64(ptr_read_u32(blob))
+    let nc: u64 = u64(ptr_read_u32(blob + 4))
+    let ns: u64 = u64(ptr_read_u32(blob + 8))
+    let rsv: u64 = u64(ptr_read_u32(blob + 12))
+    if rsv != 0 or nv == 0 or nv >= PCD_MAX_VARS or nc > PCD_MAX_CLAUSES or ns == 0 or ns > PCD_MAX_CLAUSES { return 0 }
+    // Reset independent RUP checker slab fields and load strictly from binary blob!
+    _ = pcd_clear_u8(PCD_O_RUP_ASSIGN, nv + 2, 0)
+    _ = pcd_clear_u32(PCD_O_RUP_WHD, (nv + 2) * 2, PCD_NONE)
+    pcd_st[16] = 0; pcd_st[17] = 0; pcd_st[18] = 0; pcd_st[19] = 0
+    pcd_st[20] = 0; pcd_st[21] = 0; pcd_st[22] = 0; pcd_st[31] = 0; pcd_st[32] = 0; pcd_st[33] = 0
+    let pos: u64 = 16
+    let ci: u64 = 0
+    loop {
+        if ci >= nc { break }
+        if pos + 2 > blen { return 0 }
+        let clen: u64 = u64(ptr_read_u16(blob + pos)); pos = pos + 2
+        if pos + clen * 4 > blen or clen > 4096 { return 0 }
+        let j: u64 = 0
+        loop {
+            if j >= clen { break }
+            let dlit: i32 = i32(ptr_read_u32(blob + pos)); pos = pos + 4
+            if dlit == 0 { return 0 }
+            let v: u32 = if dlit > 0 { u32(dlit) } else { u32(0 - dlit) }
+            if u64(v) == 0 or u64(v) > nv { return 0 }
+            let ilit: u32 = (v << 1) | (if dlit < 0 { 1 } else { 0 })
+            _ = pcd_wu32(PCD_O_TMP_CL, j, ilit)
+            j = j + 1
+        }
+        _ = pcd_rup_orig_push(pcd_p(PCD_O_TMP_CL), clen)
+        ci = ci + 1
+    }
+    let last_len: u64 = 1
+    let si: u64 = 0
+    loop {
+        if si >= ns { break }
+        if pos + 2 > blen { return 0 }
+        let slen: u64 = u64(ptr_read_u16(blob + pos)); pos = pos + 2
+        if pos + slen * 4 > blen or slen > 4096 { return 0 }
+        let j: u64 = 0
+        loop {
+            if j >= slen { break }
+            let dlit: i32 = i32(ptr_read_u32(blob + pos)); pos = pos + 4
+            if dlit == 0 { return 0 }
+            let v: u32 = if dlit > 0 { u32(dlit) } else { u32(0 - dlit) }
+            if u64(v) == 0 or u64(v) > nv { return 0 }
+            let ilit: u32 = (v << 1) | (if dlit < 0 { 1 } else { 0 })
+            _ = pcd_wu32(PCD_O_TMP_CL, j, ilit)
+            j = j + 1
+        }
+        _ = pcd_prf_push(pcd_p(PCD_O_TMP_CL), slen)
+        last_len = slen
+        si = si + 1
+    }
+    if pos != blen or last_len != 0 { return 0 }
+    pcd_st[0] = nv
+    pcd_verify_rup()
+
+// ===========================================================================
+// 8. Built-in Self-Test (`0` = all pass, nonzero = failing check code)
+// ===========================================================================
+fn pcd_self_test() cap(io) -> u64 =
+    if pcd_init() == 0 { return 100 }
+    let rbuf: i64 = sys_mmap_anon_rw(4194304)
+    if rbuf < 0 { return 199 }
+    let rp: u64 = u64(rbuf)
+    // (1) SAT witness: nonlinear 16-bit factoring x * y == 143
+    _ = pcd_reset()
+    let x: u32 = pcd_var(0, 16); let y: u32 = pcd_var(1, 16)
+    _ = pcd_assert(pcd_eq(pcd_mul(x, y), pcd_const(143, 16)))
+    _ = pcd_assert(pcd_ugt(x, pcd_const(1, 16))); _ = pcd_assert(pcd_ugt(y, pcd_const(1, 16)))
+    _ = pcd_assert(pcd_ult(x, pcd_const(143, 16))); _ = pcd_assert(pcd_ult(y, pcd_const(143, 16)))
+    if pcd_solve(200000, 5000) != PcdResult.Sat { return 101 }
+    let xv: u64 = pcd_model_u64(0); let yv: u64 = pcd_model_u64(1)
+    if (xv * yv) != 143 or xv <= 1 or yv <= 1 { return 102 }
+
+    // (2) UNSAT + VCRT_SEC_RUP export & replay: u64 `v == v + 1`
+    _ = pcd_reset()
+    let v64: u32 = pcd_var(0, 64)
+    _ = pcd_assert(pcd_eq(v64, pcd_add(v64, pcd_const(1, 64))))
+    if pcd_solve(50000, 2000) != PcdResult.Unsat or pcd_stat_rup_ok() != 1 { return 103 }
+    let n1: u64 = pcd_export_rup(rp, 4194304)
+    if n1 == 0 or pcd_replay_rup_blob(rp, n1) != 1 { return 104 }
+
+    // (3) UNSAT + RUP replay: `(uint8)(a*b) != (uint8)(b*a)` commutativity
+    _ = pcd_reset()
+    let a8: u32 = pcd_var(0, 8); let b8: u32 = pcd_var(1, 8)
+    _ = pcd_assert(pcd_ne(pcd_mul(a8, b8), pcd_mul(b8, a8)))
+    if pcd_solve(200000, 5000) != PcdResult.Unsat or pcd_stat_rup_ok() != 1 { return 105 }
+    let n2: u64 = pcd_export_rup(rp, 4194304)
+    if n2 == 0 or pcd_replay_rup_blob(rp, n2) != 1 { return 106 }
+
+    // (3b) Non-trivial nonlinear UNSAT + multi-step RUP replay: 8-bit prime 13
+    _ = pcd_reset()
+    let p8: u32 = pcd_var(0, 8); let q8: u32 = pcd_var(1, 8)
+    _ = pcd_assert(pcd_eq(pcd_mul(p8, q8), pcd_const(13, 8)))
+    _ = pcd_assert(pcd_ugt(p8, pcd_const(1, 8))); _ = pcd_assert(pcd_ugt(q8, pcd_const(1, 8)))
+    _ = pcd_assert(pcd_ult(p8, pcd_const(13, 8))); _ = pcd_assert(pcd_ult(q8, pcd_const(13, 8)))
+    if pcd_solve(200000, 5000) != PcdResult.Unsat or pcd_stat_rup_ok() != 1 { return 114 }
+    let n2b: u64 = pcd_export_rup(rp, 4194304)
+    if n2b == 0 or pcd_replay_rup_blob(rp, n2b) != 1 { return 115 }
+
+    // (4) McCarthy array read-over-write same index: select(store(a, i, v), i) != v => UNSAT + RUP
+    _ = pcd_reset()
+    let ar1: u32 = pcd_arr_base(0, 8, 8)
+    let i1: u32 = pcd_var(0, 8); let v1: u32 = pcd_var(1, 8)
+    let st1: u32 = pcd_store(ar1, i1, v1)
+    _ = pcd_assert(pcd_ne(pcd_select(st1, i1), v1))
+    if pcd_solve(20000, 2000) != PcdResult.Unsat or pcd_stat_rup_ok() != 1 { return 107 }
+    let n3: u64 = pcd_export_rup(rp, 4194304)
+    if n3 == 0 or pcd_replay_rup_blob(rp, n3) != 1 { return 108 }
+
+    // (5) McCarthy array read-over-write different index: i != j => select(store(a, i, v), j) == select(a, j)
+    _ = pcd_reset()
+    let ar2: u32 = pcd_arr_base(0, 8, 8)
+    let i2: u32 = pcd_var(0, 8); let j2: u32 = pcd_var(1, 8); let v2: u32 = pcd_var(2, 8)
+    let st2: u32 = pcd_store(ar2, i2, v2)
+    _ = pcd_assert(pcd_ne(i2, j2))
+    _ = pcd_assert(pcd_ne(pcd_select(st2, j2), pcd_select(ar2, j2)))
+    if pcd_solve(20000, 2000) != PcdResult.Unsat or pcd_stat_rup_ok() != 1 { return 109 }
+    let n4: u64 = pcd_export_rup(rp, 4194304)
+    if n4 == 0 or pcd_replay_rup_blob(rp, n4) != 1 { return 110 }
+
+    // (6) Tampered RUP proof blob must be rejected!
+    _ = pcd_sat_reset(8)
+    let va: u32 = pcd_sat_new_var(); let vb: u32 = pcd_sat_new_var()
+    let c2: [u32; 2]
+    c2[0] = va << 1; c2[1] = vb << 1; _ = pcd_sat_add_clause(ptr_of(c2), 2)
+    c2[0] = (va << 1) | 1; c2[1] = vb << 1; _ = pcd_sat_add_clause(ptr_of(c2), 2)
+    c2[0] = va << 1; c2[1] = (vb << 1) | 1; _ = pcd_sat_add_clause(ptr_of(c2), 2)
+    c2[0] = (va << 1) | 1; c2[1] = (vb << 1) | 1; _ = pcd_sat_add_clause(ptr_of(c2), 2)
+    if pcd_sat_solve(1000, 1000) != PcdResult.Unsat or pcd_stat_rup_ok() != 1 { return 111 }
+    let n5: u64 = pcd_export_rup(rp, 4194304)
+    if n5 == 0 or pcd_replay_rup_blob(rp, n5) != 1 { return 112 }
+    // Flip a proof clause into bogus early empty clause
+    _ = pcd_wu32(PCD_O_PRF_LEN, 0, 0); pcd_st[20] = 1
+    if pcd_verify_rup() != 0 { return 113 }
+    _ = sys_munmap(rp, 4194304)
+    0

@@ -1,0 +1,407 @@
+// ===========================================================================
+// Velvet Phase 3B: Function CFG Recovery & Loop-Header Classification
+// (`velvet/prover/prover_x86_cfg.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Recovers basic blocks, control-flow edges, call targets, and back-edge loop
+// headers for any x86_64 ELF64 function using our law-verified decoder.
+// ===========================================================================
+
+struct CfgBlock {
+    start_va: u64,
+    end_va: u64,
+    insn_start: u64,
+    insn_count: u64,
+    succ0: u64,
+    succ1: u64,
+    term_op: u64,
+    term_cc: u64,
+    is_loop_hdr: u64,
+    back_src: u64
+}
+
+state cfg_blk_arena: [u64; 4]
+
+// CFG metadata:
+//   cfg_m[0] = n_blocks (max 512)
+//   cfg_m[1] = n_insns  (decoded instructions in dec_arena, max 4096)
+//   cfg_m[2] = entry_va
+//   cfg_m[3] = func_end_va
+//   cfg_m[4] = n_callees (direct call targets found)
+//   cfg_m[5] = n_loops   (loop headers detected)
+//   cfg_m[6] = has_indirect_jmp (1 if unresolved indirect jmp seen)
+//   cfg_m[7] = has_invalid_op   (1 if unsupported opcode encountered)
+//   cfg_m[8] = is_plt_stub      (1 if function is a .plt GOT trampoline)
+//   cfg_m[9] = n_jtbl_cases     (jump-table targets resolved from .rodata)
+state cfg_m: [u64; 16]
+
+// Worklist, direct callee target list, and resolved jump-table targets
+state cfg_wl:        [u64; 512]
+state cfg_callees:   [u64; 64]
+state cfg_jtbl_tgts: [u64; 32]
+state cfg_jtbl_blk:  [u64; 2]  // [0]=block with jump table, [1]=count of targets
+
+// ---------------------------------------------------------------------------
+// Wall-1 Verified Pure CFG Bounds & Terminator Helpers
+// ---------------------------------------------------------------------------
+
+modifier SoundCfgWindow() {
+    ensures result <= 1
+    law inside_bounds(va: u64, lo: u64, hi: u64)
+        requires proceed(va, lo, hi) == 1
+        : va >= lo and va < hi
+    law empty_rejected(va: u64, lo: u64)
+        : proceed(va, lo, lo) == 0
+    witness can_accept(va: u64, lo: u64, hi: u64):
+        proceed(va, lo, hi) == 1
+    witness can_reject(va: u64, lo: u64, hi: u64):
+        proceed(va, lo, hi) == 0
+}
+
+fn cfg_addr_in_window(va: u64, lo: u64, hi: u64) with SoundCfgWindow -> u64 =
+    if va >= lo and va < hi { 1 } else { 0 }
+
+fn x86_is_block_term(opk: u64) with TotalBool -> u64 =
+    if opk == X86Op.Jmp or opk == X86Op.Jcc or opk == X86Op.Ret
+       or opk == X86Op.Ud2 or opk == X86Op.Int3 or opk == X86Op.Invalid
+    { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// CFG Arena & Block Table Operations
+// ---------------------------------------------------------------------------
+
+fn cfg_init_arena() cap(io) -> u64 =
+    if cfg_blk_arena[0] == 0 {
+        let p: u64 = sys_mmap_anon_rw(65536) // up to 800 CfgBlocks (80 bytes each)
+        cfg_blk_arena[0] = p; cfg_blk_arena[1] = 65536
+        if p != 0 { 1 } else { 0 }
+    } else {
+        1
+    }
+
+fn cfg_find_block_by_va(va: u64) cap(io) -> u64 =
+    let nb: u64 = cfg_m[0]
+    let i: u64 = 0
+    loop {
+        if i >= nb { break }
+        if CfgBlock.get(cfg_blk_arena, i, start_va) == va { return i }
+        i = i + 1
+    }
+    9999
+
+fn cfg_add_callee(va: u64) cap(io) -> u64 =
+    let nc: u64 = cfg_m[4]
+    let i: u64 = 0
+    loop {
+        if i >= nc { break }
+        if cfg_callees[i] == va { return i }
+        i = i + 1
+    }
+    if nc < 64 {
+        cfg_callees[nc] = va
+        cfg_m[4] = nc + 1
+        nc
+    } else {
+        64
+    }
+
+// Discover block leaders (Pass 1) then decode each block's instructions & link edges (Pass 2)
+state cfg_leaders: [u64; 512]
+state cfg_n_leaders: [u64; 2]
+
+fn cfg_add_leader(va: u64) cap(io) -> u64 =
+    let n: u64 = cfg_n_leaders[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if cfg_leaders[i] == va { return 0 }
+        i = i + 1
+    }
+    if n < 512 {
+        cfg_leaders[n] = va
+        cfg_n_leaders[0] = n + 1
+        1
+    } else {
+        0
+    }
+
+fn cfg_has_leader(va: u64) cap(io) -> u64 =
+    let n: u64 = cfg_n_leaders[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if cfg_leaders[i] == va { return 1 }
+        i = i + 1
+    }
+    0
+
+// Sort leaders ascending (keeping entry_va as block 0 if it's the smallest, which is standard;
+// if entry_va is not smallest, swap it to index 0 after sorting the tail!)
+fn cfg_sort_leaders(entry_va: u64) cap(io) -> u64 =
+    let n: u64 = cfg_n_leaders[0]
+    if n <= 1 { return 1 }
+    // Ensure entry_va is at index 0
+    let ei: u64 = 0
+    loop {
+        if ei >= n { break }
+        if cfg_leaders[ei] == entry_va {
+            let tmp: u64 = cfg_leaders[0]
+            cfg_leaders[0] = entry_va
+            cfg_leaders[ei] = tmp
+            break
+        }
+        ei = ei + 1
+    }
+    // Insertion sort indices 1..n-1 ascending
+    let i: u64 = 2
+    loop {
+        if i >= n { break }
+        let key: u64 = cfg_leaders[i]
+        let j: u64 = i
+        loop {
+            if j <= 1 { break }
+            if cfg_leaders[j - 1] > key {
+                cfg_leaders[j] = cfg_leaders[j - 1]
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        cfg_leaders[j] = key
+        i = i + 1
+    }
+    1
+
+// Determine safe upper virtual-address window for a function symbol
+fn cfg_compute_func_window(entry_va: u64, sym_size: u64) cap(io) -> u64 =
+    let av: u64 = elf_vaddr_avail(entry_va)
+    if sym_size > 0 and sym_size <= av {
+        return entry_va + sym_size
+    }
+    // Stripped or size==0 symbol: bound by next symbol's vaddr or +8192 bytes
+    let max_span: u64 = if av < 8192 { av } else { 8192 }
+    let best: u64 = entry_va + max_span
+    let ns: u64 = elf_m[4]
+    let i: u64 = 0
+    loop {
+        if i >= ns { break }
+        let sva: u64 = ElfSym.get(elf_sym_arena, i, vaddr)
+        if sva > entry_va and sva < best { best = sva }
+        i = i + 1
+    }
+    best
+
+// Build complete CFG for function starting at `entry_va` (with optional `sym_size`)
+fn cfg_build_function(entry_va: u64, sym_size: u64) cap(io) -> u64 =
+    if cfg_init_arena() == 0 or dec_init_arena() == 0 { return 0 }
+    cfg_m[0] = 0; cfg_m[1] = 0; cfg_m[2] = entry_va
+    cfg_m[4] = 0; cfg_m[5] = 0; cfg_m[6] = 0; cfg_m[7] = 0
+    cfg_m[8] = 0; cfg_m[9] = 0
+    cfg_n_leaders[0] = 0
+    cfg_jtbl_blk[0] = 9999; cfg_jtbl_blk[1] = 0
+
+    let win_end: u64 = cfg_compute_func_window(entry_va, sym_size)
+    cfg_m[3] = win_end
+    if win_end <= entry_va { return 0 }
+
+    // Pass 1: Worklist BFS to discover all reachable block leader addresses
+    let _l0: u64 = cfg_add_leader(entry_va)
+    cfg_wl[0] = entry_va
+    let wl_head: u64 = 0
+    let wl_tail: u64 = 1
+    let steps: u64 = 0
+    loop {
+        if wl_head >= wl_tail or steps >= 512 { break }
+        steps = steps + 1
+        let va: u64 = cfg_wl[wl_head]
+        wl_head = wl_head + 1
+        let ic: u64 = 0
+        let last_cmp_imm: u64 = 0
+        let last_lea_va: u64 = 0
+        loop {
+            if cfg_addr_in_window(va, entry_va, win_end) == 0 or ic >= 512 { break }
+            let fo: u64 = elf_vaddr_to_off(va)
+            let av: u64 = elf_vaddr_avail(va)
+            if fo >= elf_m[1] or av == 0 { break }
+            let ilen: u64 = x86_decode_at(va, fo, av)
+            if ilen == 0 { break }
+            let opk: u64 = dec_cur[2]
+            let next_va: u64 = va + ilen
+            ic = ic + 1
+
+            if opk == X86Op.Cmp and dec_cur[7] == X86Kind.Imm {
+                let iv: u64 = dec_cur[9]
+                if iv > 0 and iv <= 31 { last_cmp_imm = iv }
+            } else if opk == X86Op.Lea and dec_cur[10] == 16 {
+                last_lea_va = next_va + dec_cur[13]
+            }
+
+            if opk == X86Op.Call and dec_cur[5] == X86Kind.Rel {
+                let _ac: u64 = cfg_add_callee(dec_cur[9])
+            } else if opk == X86Op.Jmp {
+                if dec_cur[5] == X86Kind.Rel {
+                    let tgt: u64 = dec_cur[9]
+                    if cfg_addr_in_window(tgt, entry_va, win_end) == 1 {
+                        if cfg_add_leader(tgt) == 1 and wl_tail < 512 {
+                            cfg_wl[wl_tail] = tgt
+                            wl_tail = wl_tail + 1
+                        }
+                    }
+                } else if dec_cur[5] == X86Kind.Mem and dec_cur[10] == 16 and ic <= 3 and va == entry_va or (dec_cur[5] == X86Kind.Mem and dec_cur[10] == 16 and ic <= 2) {
+                    // Recognized .plt GOT stub (`endbr64; jmp [rip+disp]`)!
+                    cfg_m[8] = 1
+                } else if dec_cur[5] == X86Kind.Mem and dec_cur[12] == 8 and last_cmp_imm > 0 and last_cmp_imm <= 31 {
+                    // Try resolving bounded .rodata switch jump table `[table + idx*8]`!
+                    let tbl_va: u64 = if dec_cur[10] == 17 { dec_cur[13] } else { last_lea_va }
+                    if tbl_va != 0 and elf_vaddr_is_ro(tbl_va) == 1 {
+                        let resolved: u64 = 0
+                        let ci: u64 = 0
+                        loop {
+                            if ci > last_cmp_imm or ci >= 32 { break }
+                            let ctgt: u64 = elf_read_va_u64(tbl_va + ci * 8)
+                            if cfg_addr_in_window(ctgt, entry_va, win_end) == 1 {
+                                cfg_jtbl_tgts[resolved] = ctgt
+                                resolved = resolved + 1
+                                if cfg_add_leader(ctgt) == 1 and wl_tail < 512 {
+                                    cfg_wl[wl_tail] = ctgt
+                                    wl_tail = wl_tail + 1
+                                }
+                            }
+                            ci = ci + 1
+                        }
+                        if resolved > 0 {
+                            cfg_m[9] = resolved
+                        } else {
+                            cfg_m[6] = 1
+                        }
+                    } else {
+                        cfg_m[6] = 1
+                    }
+                } else {
+                    cfg_m[6] = 1
+                }
+                break
+            } else if opk == X86Op.Jcc and dec_cur[5] == X86Kind.Rel {
+                let tgt: u64 = dec_cur[9]
+                if cfg_addr_in_window(tgt, entry_va, win_end) == 1 {
+                    if cfg_add_leader(tgt) == 1 and wl_tail < 512 {
+                        cfg_wl[wl_tail] = tgt
+                        wl_tail = wl_tail + 1
+                    }
+                }
+                if cfg_addr_in_window(next_va, entry_va, win_end) == 1 {
+                    if cfg_add_leader(next_va) == 1 and wl_tail < 512 {
+                        cfg_wl[wl_tail] = next_va
+                        wl_tail = wl_tail + 1
+                    }
+                }
+                break
+            } else if opk == X86Op.Ret or opk == X86Op.Ud2 or opk == X86Op.Int3 or opk == X86Op.Invalid {
+                if opk == X86Op.Invalid { cfg_m[7] = 1 }
+                break
+            }
+
+            va = next_va
+            if cfg_has_leader(va) == 1 { break }
+        }
+    }
+
+    let _sr: u64 = cfg_sort_leaders(entry_va)
+    let nb: u64 = cfg_n_leaders[0]
+    cfg_m[0] = nb
+
+    // Pass 2: Materialize each basic block's instructions in `dec_arena`
+    let bi: u64 = 0
+    loop {
+        if bi >= nb { break }
+        let bstart: u64 = cfg_leaders[bi]
+        let is_start: u64 = cfg_m[1]
+        let va: u64 = bstart
+        let term_op: u64 = X86Op.Nop
+        let term_cc: u64 = 0
+        let term_tgt: u64 = 0
+        let term_kind: u64 = X86Kind.None
+        let ic: u64 = 0
+        loop {
+            if cfg_addr_in_window(va, entry_va, win_end) == 0 or ic >= 512 or cfg_m[1] >= 4096 { break }
+            if ic > 0 and cfg_has_leader(va) == 1 { break }
+            let fo: u64 = elf_vaddr_to_off(va)
+            let av: u64 = elf_vaddr_avail(va)
+            if fo >= elf_m[1] or av == 0 { break }
+            let ilen: u64 = x86_decode_at(va, fo, av)
+            if ilen == 0 { break }
+            let slot: u64 = cfg_m[1]
+            let _st: u64 = dec_store_slot(slot)
+            cfg_m[1] = slot + 1
+            ic = ic + 1
+            term_op = dec_cur[2]
+            term_cc = dec_cur[3]
+            term_tgt = dec_cur[9]
+            term_kind = dec_cur[5]
+            va = va + ilen
+            if x86_is_block_term(term_op) == 1 { break }
+        }
+
+        CfgBlock.set(cfg_blk_arena, bi, start_va, bstart)
+        CfgBlock.set(cfg_blk_arena, bi, end_va, va)
+        CfgBlock.set(cfg_blk_arena, bi, insn_start, is_start)
+        CfgBlock.set(cfg_blk_arena, bi, insn_count, ic)
+        CfgBlock.set(cfg_blk_arena, bi, term_op, term_op)
+        CfgBlock.set(cfg_blk_arena, bi, term_cc, term_cc)
+        CfgBlock.set(cfg_blk_arena, bi, succ0, 9999)
+        CfgBlock.set(cfg_blk_arena, bi, succ1, 9999)
+        CfgBlock.set(cfg_blk_arena, bi, is_loop_hdr, 0)
+        CfgBlock.set(cfg_blk_arena, bi, back_src, 9999)
+        bi = bi + 1
+    }
+
+    // Pass 3: Resolve block successor indices & detect back-edge loop headers
+    let b2: u64 = 0
+    loop {
+        if b2 >= nb { break }
+        let ic2: u64 = CfgBlock.get(cfg_blk_arena, b2, insn_count)
+        if ic2 > 0 {
+            let last_slot: u64 = CfgBlock.get(cfg_blk_arena, b2, insn_start) + ic2 - 1
+            let top: u64 = X86Insn.get(dec_arena, last_slot, op)
+            let tkd: u64 = X86Insn.get(dec_arena, last_slot, dst_kind)
+            let ttgt: u64 = X86Insn.get(dec_arena, last_slot, imm)
+            let bend: u64 = CfgBlock.get(cfg_blk_arena, b2, end_va)
+
+            if top == X86Op.Jmp {
+                if tkd == X86Kind.Rel {
+                    let s0: u64 = cfg_find_block_by_va(ttgt)
+                    CfgBlock.set(cfg_blk_arena, b2, succ0, s0)
+                    if s0 < nb and s0 <= b2 {
+                        if CfgBlock.get(cfg_blk_arena, s0, is_loop_hdr) == 0 {
+                            CfgBlock.set(cfg_blk_arena, s0, is_loop_hdr, 1)
+                            CfgBlock.set(cfg_blk_arena, s0, back_src, b2)
+                            cfg_m[5] = cfg_m[5] + 1
+                        }
+                    }
+                }
+            } else if top == X86Op.Jcc {
+                let s_fall: u64 = cfg_find_block_by_va(bend)
+                let s_take: u64 = if tkd == X86Kind.Rel { cfg_find_block_by_va(ttgt) } else { 9999 }
+                CfgBlock.set(cfg_blk_arena, b2, succ0, s_fall)
+                CfgBlock.set(cfg_blk_arena, b2, succ1, s_take)
+                if s_take < nb and s_take <= b2 {
+                    if CfgBlock.get(cfg_blk_arena, s_take, is_loop_hdr) == 0 {
+                        CfgBlock.set(cfg_blk_arena, s_take, is_loop_hdr, 1)
+                        CfgBlock.set(cfg_blk_arena, s_take, back_src, b2)
+                        cfg_m[5] = cfg_m[5] + 1
+                    }
+                }
+            } else if x86_is_block_term(top) == 0 {
+                let s_fall: u64 = cfg_find_block_by_va(bend)
+                CfgBlock.set(cfg_blk_arena, b2, succ0, s_fall)
+                if s_fall < nb and s_fall <= b2 {
+                    if CfgBlock.get(cfg_blk_arena, s_fall, is_loop_hdr) == 0 {
+                        CfgBlock.set(cfg_blk_arena, s_fall, is_loop_hdr, 1)
+                        CfgBlock.set(cfg_blk_arena, s_fall, back_src, b2)
+                        cfg_m[5] = cfg_m[5] + 1
+                    }
+                }
+            }
+        }
+        b2 = b2 + 1
+    }
+    nb

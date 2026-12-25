@@ -1,0 +1,2992 @@
+// ===========================================================================
+// Pure-Velvet, Zero-OpenSSL, Zero-Libc RFC 8446 TLS 1.3 + Linux kTLS Server
+// (`velvet_tls13_ktls.vlv`)
+// ===========================================================================
+// Build: `velvetc crypto/velvet_tls13_ktls.vlv -o <out> --allow-cap`.
+// Self-test: `<out> --self-test <cert.pem> <key.pem> <dataset.json>`.
+//
+// Features:
+//   - Wall 1: the pure helpers' `ensures` contracts and `law` checks are proved
+//     by velvetc. The cap(io) handshake/record/HTTP code has no compiler bounds
+//     checks; its bounds were audited by hand.
+//   - Constant-time by construction (manual audit, NOT compiler-checked):
+//     SHA-256, X25519 (5x51-bit, `mul_hi_u64`, branch-free ladder), AES-128-GCM
+//     (AES-NI + constant-time GF(2^128); key expansion uses an arithmetic
+//     S-box, no secret-indexed tables), RSA-2048-PSS-SHA256 CRT Montgomery
+//     modexp, and tag/finished comparisons. Only `ct_eq_sha_plain` and
+//     `ct_eq_gcm_tag` still carry `.secret` types: the current Wall-2 checker
+//     rejects any `.secret` store to memory, so buffer-based primitives cannot
+//     be typed `.secret`. Its taint tracking also drops taint for assignments
+//     inside `if`/`loop`/`for` blocks, so even those two are manually audited.
+//   - Every RSA-CRT signature is re-verified (`s^65537 mod n == em`) before it is
+//     sent, so a faulty CRT half cannot leak the key (Bellcore attack).
+//   - Startup PEM/DER loader for X.509 cert + PKCS#8 / PKCS#1 RSA-2048 key.
+//   - RFC 8446 TLS 1.3 (`TLS_AES_128_GCM_SHA256` 0x1301 + X25519 + ALPN
+//     `http/1.1`), rejecting TLS <= 1.2 & weak ciphers with fatal TLS Alert.
+//   - Linux kTLS TX/RX offload (`TCP_ULP="tls"`, `TLS_TX=1`, `TLS_RX=2`,
+//     `TLS_RX_EXPECT_NO_PAD=4`) -> kernel handles all HTTP/1.1 bulk crypto!
+//   - Persistent HTTP/1.1 keep-alive server supporting:
+//       * GET  /json/{count}?m={m} (exact HttpArena dataset.json)
+//       * POST /echo               (Content-Length & Transfer-Encoding: chunked)
+//       * GET  /baseline11         (fast 200 OK)
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Read-Only `.rodata` Constants, Crypto Tables, Paths & Test Vectors
+// ---------------------------------------------------------------------------
+
+include "std/linux.vlv"
+
+const TLS_ULP: [u8; 4] = "tls\u0000"
+
+const PATH_CERT_1: [u8; 18] = "/certs/server.crt\u0000"
+const PATH_CERT_2: [u8; 32] = "/tmp/HttpArena/certs/server.crt\u0000"
+const PATH_KEY_1:  [u8; 18] = "/certs/server.key\u0000"
+const PATH_KEY_2:  [u8; 32] = "/tmp/HttpArena/certs/server.key\u0000"
+const PATH_DATA_1: [u8; 19] = "/data/dataset.json\u0000"
+const PATH_DATA_2: [u8; 33] = "/tmp/HttpArena/data/dataset.json\u0000"
+
+const ARG_SELFTEST: [u8; 11] = "--self-test"
+
+// SHA-256 initial hash values H0..H7 (big-endian bytes, FIPS 180-4 §5.3.3)
+const SHA256_IV_BE: [u8; 32] = [
+    0x6a, 0x09, 0xe6, 0x67, 0xbb, 0x67, 0xae, 0x85,
+    0x3c, 0x6e, 0xf3, 0x72, 0xa5, 0x4f, 0xf5, 0x3a,
+    0x51, 0x0e, 0x52, 0x7f, 0x9b, 0x05, 0x68, 0x8c,
+    0x1f, 0x83, 0xd9, 0xab, 0x5b, 0xe0, 0xcd, 0x19
+]
+
+// SHA-256 round constants K[0..63] (big-endian bytes, FIPS 180-4 §4.2.2)
+const SHA256_K_BE: [u8; 256] = [
+    0x42, 0x8a, 0x2f, 0x98, 0x71, 0x37, 0x44, 0x91, 0xb5, 0xc0, 0xfb, 0xcf, 0xe9, 0xb5, 0xdb, 0xa5,
+    0x39, 0x56, 0xc2, 0x5b, 0x59, 0xf1, 0x11, 0xf1, 0x92, 0x3f, 0x82, 0xa4, 0xab, 0x1c, 0x5e, 0xd5,
+    0xd8, 0x07, 0xaa, 0x98, 0x12, 0x83, 0x5b, 0x01, 0x24, 0x31, 0x85, 0xbe, 0x55, 0x0c, 0x7d, 0xc3,
+    0x72, 0xbe, 0x5d, 0x74, 0x80, 0xde, 0xb1, 0xfe, 0x9b, 0xdc, 0x06, 0xa7, 0xc1, 0x9b, 0xf1, 0x74,
+    0xe4, 0x9b, 0x69, 0xc1, 0xef, 0xbe, 0x47, 0x86, 0x0f, 0xc1, 0x9d, 0xc6, 0x24, 0x0c, 0xa1, 0xcc,
+    0x2d, 0xe9, 0x2c, 0x6f, 0x4a, 0x74, 0x84, 0xaa, 0x5c, 0xb0, 0xa9, 0xdc, 0x76, 0xf9, 0x88, 0xda,
+    0x98, 0x3e, 0x51, 0x52, 0xa8, 0x31, 0xc6, 0x6d, 0xb0, 0x03, 0x27, 0xc8, 0xbf, 0x59, 0x7f, 0xc7,
+    0xc6, 0xe0, 0x0b, 0xf3, 0xd5, 0xa7, 0x91, 0x47, 0x06, 0xca, 0x63, 0x51, 0x14, 0x29, 0x29, 0x67,
+    0x27, 0xb7, 0x0a, 0x85, 0x2e, 0x1b, 0x21, 0x38, 0x4d, 0x2c, 0x6d, 0xfc, 0x53, 0x38, 0x0d, 0x13,
+    0x65, 0x0a, 0x73, 0x54, 0x76, 0x6a, 0x0a, 0xbb, 0x81, 0xc2, 0xc9, 0x2e, 0x92, 0x72, 0x2c, 0x85,
+    0xa2, 0xbf, 0xe8, 0xa1, 0xa8, 0x1a, 0x66, 0x4b, 0xc2, 0x4b, 0x8b, 0x70, 0xc7, 0x6c, 0x51, 0xa3,
+    0xd1, 0x92, 0xe8, 0x19, 0xd6, 0x99, 0x06, 0x24, 0xf4, 0x0e, 0x35, 0x85, 0x10, 0x6a, 0xa0, 0x70,
+    0x19, 0xa4, 0xc1, 0x16, 0x1e, 0x37, 0x6c, 0x08, 0x27, 0x48, 0x77, 0x4c, 0x34, 0xb0, 0xbc, 0xb5,
+    0x39, 0x1c, 0x0c, 0xb3, 0x4e, 0xd8, 0xaa, 0x4a, 0x5b, 0x9c, 0xca, 0x4f, 0x68, 0x2e, 0x6f, 0xf3,
+    0x74, 0x8f, 0x82, 0xee, 0x78, 0xa5, 0x63, 0x6f, 0x84, 0xc8, 0x78, 0x14, 0x8c, 0xc7, 0x02, 0x08,
+    0x90, 0xbe, 0xff, 0xfa, 0xa4, 0x50, 0x6c, 0xeb, 0xbe, 0xf9, 0xa3, 0xf7, 0xc6, 0x71, 0x78, 0xf2
+]
+
+// AES-128 Rcon & S-box (FIPS 197)
+const AES_RCON: [u8; 10] = [
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36
+]
+
+const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16
+]
+
+// TLS 1.3 HKDF labels (packed: off/len table)
+//   0: "derived"      (off=0,  len=7)
+//   1: "c hs traffic" (off=7,  len=12)
+//   2: "s hs traffic" (off=19, len=12)
+//   3: "c ap traffic" (off=31, len=12)
+//   4: "s ap traffic" (off=43, len=12)
+//   5: "key"          (off=55, len=3)
+//   6: "iv"           (off=58, len=2)
+//   7: "finished"     (off=60, len=8)
+const TLS13_PFX: [u8; 6]  = "tls13 "
+const TLS13_LBL: [u8; 68] = "derivedc hs traffics hs trafficc ap traffics ap traffickeyivfinished"
+const TLS13_LOFF: [u8; 8] = [0, 7, 19, 31, 43, 55, 58, 60]
+const TLS13_LLEN: [u8; 8] = [7, 12, 12, 12, 12, 3, 2, 8]
+
+const CV_CTX_STR: [u8; 34] = "TLS 1.3, server CertificateVerify\u0000"
+const ALPN_H1:    [u8; 8]  = "http/1.1"
+const CCS_REC:    [u8; 6]  = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01]
+const ALERT_PVER: [u8; 7]  = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46]
+const ALERT_HSF:  [u8; 7]  = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]
+const PEM_BEGIN:  [u8; 10] = "-----BEGIN"
+const PEM_END:    [u8; 8]  = "-----END"
+
+// Self-Test Vectors (FIPS 180-4, RFC 8448, RFC 7748, NIST SP 800-38D TC3 & TC4)
+const TV_ABC: [u8; 3] = "abc"
+const TV_SHA_ABC: [u8; 32] = [
+    0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+    0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+]
+const TV_HKDF_DERIVED: [u8; 32] = [
+    0x6f, 0x26, 0x15, 0xa1, 0x08, 0xc7, 0x02, 0xc5, 0x67, 0x8f, 0x54, 0xfc, 0x9d, 0xba, 0xb6, 0x97,
+    0x16, 0xc0, 0x76, 0x18, 0x9c, 0x48, 0x25, 0x0c, 0xeb, 0xea, 0xc3, 0x57, 0x6c, 0x36, 0x11, 0xba
+]
+const TV_X_K: [u8; 32] = [
+    0xa5, 0x46, 0xe3, 0x6b, 0xf0, 0x52, 0x7c, 0x9d, 0x3b, 0x16, 0x15, 0x4b, 0x82, 0x46, 0x5e, 0xdd,
+    0x62, 0x14, 0x4c, 0x0a, 0xc1, 0xfc, 0x5a, 0x18, 0x50, 0x6a, 0x22, 0x44, 0xba, 0x44, 0x9a, 0xc4
+]
+const TV_X_U: [u8; 32] = [
+    0xe6, 0xdb, 0x68, 0x67, 0x58, 0x30, 0x30, 0xdb, 0x35, 0x94, 0xc1, 0xa4, 0x24, 0xb1, 0x5f, 0x7c,
+    0x72, 0x66, 0x24, 0xec, 0x26, 0xb3, 0x35, 0x3b, 0x10, 0xa9, 0x03, 0xa6, 0xd0, 0xab, 0x1c, 0x4c
+]
+const TV_X_EXP: [u8; 32] = [
+    0xc3, 0xda, 0x55, 0x37, 0x9d, 0xe9, 0xc6, 0x90, 0x8e, 0x94, 0xea, 0x4d, 0xf2, 0x8d, 0x08, 0x4f,
+    0x32, 0xec, 0xcf, 0x03, 0x49, 0x1c, 0x71, 0xf7, 0x54, 0xb4, 0x07, 0x55, 0x77, 0xa2, 0x85, 0x52
+]
+const TV_X_ALICE_K: [u8; 32] = [
+    0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45,
+    0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a
+]
+const TV_X_ALICE_PUB: [u8; 32] = [
+    0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54, 0x74, 0x8b, 0x7d, 0xdc, 0xb4, 0x3e, 0xf7, 0x5a,
+    0x0d, 0xbf, 0x3a, 0x0d, 0x26, 0x38, 0x1a, 0xf4, 0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b, 0x4e, 0x6a
+]
+const TV_GCM_K: [u8; 16] = [
+    0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08
+]
+const TV_GCM_IV: [u8; 12] = [
+    0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88
+]
+const TV_GCM_AAD4: [u8; 20] = [
+    0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef,
+    0xab, 0xad, 0xda, 0xd2
+]
+const TV_GCM_PT3: [u8; 64] = [
+    0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5, 0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26, 0x9a,
+    0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda, 0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31, 0x8a, 0x72,
+    0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53, 0x2f, 0xcf, 0x0e, 0x24, 0x49, 0xa6, 0xb5, 0x25,
+    0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57, 0xba, 0x63, 0x7b, 0x39, 0x1a, 0xaf, 0xd2, 0x55
+]
+const TV_GCM_CT3: [u8; 64] = [
+    0x42, 0x83, 0x1e, 0xc2, 0x21, 0x77, 0x74, 0x24, 0x4b, 0x72, 0x21, 0xb7, 0x84, 0xd0, 0xd4, 0x9c,
+    0xe3, 0xaa, 0x21, 0x2f, 0x2c, 0x02, 0xa4, 0xe0, 0x35, 0xc1, 0x7e, 0x23, 0x29, 0xac, 0xa1, 0x2e,
+    0x21, 0xd5, 0x14, 0xb2, 0x54, 0x66, 0x93, 0x1c, 0x7d, 0x8f, 0x6a, 0x5a, 0xac, 0x84, 0xaa, 0x05,
+    0x1b, 0xa3, 0x0b, 0x39, 0x6a, 0x0a, 0xac, 0x97, 0x3d, 0x58, 0xe0, 0x91, 0x47, 0x3f, 0x59, 0x85
+]
+const TV_GCM_TAG3: [u8; 16] = [
+    0x4d, 0x5c, 0x2a, 0xf3, 0x27, 0xcd, 0x64, 0xa6, 0x2c, 0xf3, 0x5a, 0xbd, 0x2b, 0xa6, 0xfa, 0xb4
+]
+const TV_GCM_TAG4: [u8; 16] = [
+    0x5b, 0xc9, 0x4f, 0xbc, 0x32, 0x21, 0xa5, 0xdb, 0x94, 0xfa, 0xe9, 0x5a, 0xe7, 0x12, 0x1a, 0x47
+]
+
+// HTTP/1.1 & JSON fragments
+const H_100:      [u8; 25] = "HTTP/1.1 100 Continue\r\n\r\n"
+const H_200_JSON: [u8; 65] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+const H_200_BIN:  [u8; 73] = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+const H_200_TXT:  [u8; 59] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+const H_404:      [u8; 54] = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found"
+const H_CONN_CLS: [u8; 19] = "\r\nConnection: close"
+const H_CRLF2:    [u8; 4]  = "\r\n\r\n"
+const JSON_PRE:   [u8; 10] = "{\"items\":["
+const JSON_TOT:   [u8; 9]  = ",\"total\":"
+const JSON_SUF:   [u8; 10] = "],\"count\":"
+const K_PRICE:    [u8; 7]  = "\"price\""
+const K_QTY:      [u8; 10] = "\"quantity\""
+const PAT_CL:     [u8; 15] = "content-length:"
+const PAT_TE:     [u8; 18] = "transfer-encoding:"
+const PAT_CHUNK:  [u8; 7]  = "chunked"
+const PAT_CONN:   [u8; 11] = "connection:"
+const PAT_CLOSE:  [u8; 5]  = "close"
+const PAT_EXP:    [u8; 7]  = "expect:"
+const PAT_100C:   [u8; 12] = "100-continue"
+const R_JSON:     [u8; 6]  = "/json/"
+const R_ECHO:     [u8; 5]  = "/echo"
+const R_BASE:     [u8; 11] = "/baseline11"
+const LOG_ST_OK:  [u8; 48] = "VELVET_TLS13_KTLS_SELFTEST_PASS sha/hkdf/x25519/"
+const LOG_ST_OK2: [u8; 24] = "aesgcm/rsa2048_crt_ok=1\n"
+const LOG_RDY:    [u8; 29] = "VELVET_TLS13_KTLS_READY port="
+const LOG_KTLS:   [u8; 25] = "KTLS_ATTACH_OK tx=0 rx=0\n"
+const LOG_FAIL:   [u8; 28] = "VELVET_TLS13_KTLS_INIT_FAIL\n"
+
+// ---------------------------------------------------------------------------
+// 1. Global `.bss` Buffers (0 bytes on disk! ~1.0 MB total)
+// ---------------------------------------------------------------------------
+
+state arg_buf:   [u8; 256].align(64)
+state path_buf:  [u8; 256].align(64)
+state rev_dig:   [u8; 24].align(64)
+state log_buf:   [u8; 256].align(64)
+
+// Cert & Key DER + RSA-2048 BigInt Slab (16 slots x 32 u64 limbs = 512 u64s)
+// Slots: 0=n, 1=n_r2, 2=p, 3=q, 4=dp, 5=dq, 6=qinv, 7=p_r2, 8=q_r2,
+//        9=em, 10=m1, 11=m2, 12=acc, 13=prod, 14=tmp/base, 15=sig
+state pem_raw:   [u8; 8192].align(64)
+state cert_der:  [u8; 4096].align(64)
+state key_der:   [u8; 4096].align(64)
+state bn:        [u64; 512].align(64)
+state bn_t:      [u64; 36].align(64)
+state bn_u:      [u64; 32].align(64)
+// meta: [0]=cert_len, [1]=n_n0inv, [2]=p_n0inv, [3]=q_n0inv,
+//       [4]=ds_count, [5]=port, [6]=tr_len, [7]=sid_len,
+//       [8]=has_alpn_h1, [9]=ktls_tx_rc, [10]=ktls_rx_rc, [11]=der_pos, [12]=der_len
+state meta:      [u64; 16].align(64)
+
+// PSS & CertVerify scratch
+state pss_em:    [u8; 256].align(64)
+state pss_salt:  [u8; 32].align(64)
+state pss_h:     [u8; 32].align(64)
+state cv_msg:    [u8; 144].align(64)
+state sig_bytes: [u8; 256].align(64)
+
+// SHA-256 / HMAC / HKDF
+state sha_k:     [u32; 64].align(64)
+state sha_w:     [u32; 64].align(64)
+state sha_st:    [u32; 8].align(64)
+state sha_in:    [u8; 8192].align(64)
+state sha_out:   [u8; 32].align(64)
+state hmac_k:    [u8; 64].align(64)
+state hmac_m:    [u8; 256].align(64)
+state hkdf_lbl:  [u8; 128].align(64)
+
+// X25519 5x51-bit Field Element Slab (16 slots x 5 limbs = 80 u64s)
+state fe:        [u64; 80].align(64)
+state x_scalar:  [u8; 32].align(64)
+state x_u:       [u8; 32].align(64)
+state x_out:     [u8; 32].align(64)
+
+// AES-128-GCM
+state aes_rk:    [u8; 256].align(64).secret
+state aes_blk:   [u8; 64].align(64)
+state gcm_st:    [u64; 4].align(64)
+state gcm_j0:    [u8; 16].align(64)
+state gcm_tag:   [u8; 16].align(64)
+state gcm_aad:   [u8; 32].align(64)
+
+// TLS 1.3 Handshake & kTLS
+state transcript:[u8; 8192].align(64)
+state hs_rec:    [u8; 8192].align(64)
+state hs_plain:  [u8; 8192].align(64)
+state hs_flight: [u8; 12288].align(64)
+state tls_keys:  [u8; 512].align(64)
+state tls_pub:   [u8; 192].align(64)
+state ktls_info: [u8; 64].align(64)
+
+// Dataset & HTTP/1.1 Keep-Alive Buffers
+state ds_raw:    [u8; 16384].align(64)
+state ds_items:  [u8; 16384].align(64)
+state item_off:  [u32; 64].align(64)
+state item_len:  [u32; 64].align(64)
+state item_pq:   [u64; 64].align(64)
+state http_rx:   [u8; 327680].align(64)
+state http_body: [u8; 262144].align(64)
+state http_tx:   [u8; 327680].align(64)
+
+// ---------------------------------------------------------------------------
+// 2. Wall 1 Proved Pure Helpers & Safety Laws
+// ---------------------------------------------------------------------------
+
+fn decode_port(p: u32) -> u32
+    ensures result >= 1 and result <= 65535
+=
+    if p == 0 { 8081 }
+    else if p > 65535 { 65535 }
+    else { p }
+
+fn clamp_json_count(c: u32) -> u32
+    ensures result >= 1 and result <= 50
+=
+    if c == 0 { 1 }
+    else if c > 50 { 50 }
+    else { c }
+
+fn aes_round_off(r: u32 in 0..=10) -> u32
+    ensures result <= 160
+=
+    r * 16
+
+fn tls_rec_total_len(inner_len: u32 in 1..=16384) -> u32
+    ensures result >= 22 and result <= 16405
+=
+    5 + inner_len + 16
+
+fn ktls_info_size() -> u32
+    ensures result == 40
+=
+    2 + 2 + 8 + 16 + 4 + 8
+
+fn pss_db_len() -> u32
+    ensures result == 223
+=
+    256 - 32 - 1
+
+fn b64_val_safe(c: u8) -> u8
+    ensures result <= 65
+=
+    if c >= 65 and c <= 90 { c - 65 }
+    else if c >= 97 and c <= 122 { (c - 97) + 26 }
+    else if c >= 48 and c <= 57 { (c - 48) + 52 }
+    else if c == 43 { 62 }
+    else if c == 47 { 63 }
+    else if c == 61 { 64 }
+    else { 65 }
+
+fn hex_val_safe(c: u8) -> u8
+    ensures result <= 16
+=
+    if c >= 48 and c <= 57 { c - 48 }
+    else if c >= 65 and c <= 70 { (c - 65) + 10 }
+    else if c >= 97 and c <= 102 { (c - 97) + 10 }
+    else { 16 }
+
+law port_oob(p: u32):
+    not (decode_port(p) == 0 or decode_port(p) > 65535)
+
+law json_count_oob(c: u32):
+    not (clamp_json_count(c) < 1 or clamp_json_count(c) > 50)
+
+law aes_rk_oob(r: u32 in 0..=10):
+    not (aes_round_off(r) + 16 > 176)
+
+law tls_rec_oob(n: u32 in 1..=16384):
+    not (tls_rec_total_len(n) > 16405)
+
+law b64_oob(c: u8):
+    not (b64_val_safe(c) > 65)
+
+law hex_oob(c: u8):
+    not (hex_val_safe(c) > 16)
+
+// ---------------------------------------------------------------------------
+// 3. Constant-Time Bitwise Primitives (manually audited; see header)
+// ---------------------------------------------------------------------------
+
+// Branchless unsigned 64-bit addition carry bit (returns 0 or 1)
+fn ct_add_carry(a: u64, b: u64, s: u64) with Inline -> u64 =
+    let ns: u64.wrap = s ^ 0xFFFFFFFFFFFFFFFF
+    ((a & b) | ((a | b) & ns)) >> 63
+
+// Branchless unsigned 64-bit subtraction borrow bit (returns 0 or 1)
+fn ct_sub_borrow(a: u64, b: u64, d: u64) with Inline -> u64 =
+    let na: u64.wrap = a ^ 0xFFFFFFFFFFFFFFFF
+    let nx: u64.wrap = (a ^ b) ^ 0xFFFFFFFFFFFFFFFF
+    ((na & b) | (nx & d)) >> 63
+
+// Branchless 32-bit right rotation
+fn rotr32_ct(x: u32, n: u32 in 1..=31) with Inline -> u32 =
+    let x32: u32.wrap = x & 0xFFFFFFFF
+    let r: u32.wrap = ((x32 >> n) | (x32 << (32 - n))) & 0xFFFFFFFF
+    r
+
+// Constant-time byte comparison of sha_out[0..32] vs hs_plain[off..off+32]
+fn ct_eq_sha_plain(off: u32) -> u64 =
+    let diff: u64.wrap.secret = 0
+    for i in 0..32 max 32 {
+        let a: u64.secret = u64(sha_out[i])
+        let b: u64.secret = u64(hs_plain[off + i])
+        diff = diff | (a ^ b)
+    }
+    let nz: u64.wrap.secret = (diff | (0 - diff)) >> 63
+    declassify_ct(1 - nz)
+
+// Constant-time 16-byte GCM tag comparison of gcm_tag[0..16] vs hs_rec[off..off+16]
+fn ct_eq_gcm_tag(off: u32) -> u64 =
+    let diff: u64.wrap.secret = 0
+    for i in 0..16 max 16 {
+        let a: u64.secret = u64(gcm_tag[i])
+        let b: u64.secret = u64(hs_rec[off + i])
+        diff = diff | (a ^ b)
+    }
+    let nz: u64.wrap.secret = (diff | (0 - diff)) >> 63
+    declassify_ct(1 - nz)
+
+// ---------------------------------------------------------------------------
+// 4. Pure-Velvet `.secret` SHA-256, HMAC-SHA256 & RFC 8446 HKDF
+// ---------------------------------------------------------------------------
+
+fn sha256_init_tables() -> u32 =
+    for i in 0..64 max 64 {
+        let o: u32 = i * 4
+        let v: u32.wrap = (u32(SHA256_K_BE[o]) << 24) | (u32(SHA256_K_BE[o + 1]) << 16) | (u32(SHA256_K_BE[o + 2]) << 8) | u32(SHA256_K_BE[o + 3])
+        sha_k[i] = v
+    }
+    0
+
+// Compress one 64-byte block at sha_in[blk_off..blk_off+64] into sha_st[0..7]
+fn sha256_compress(blk_off: u32) -> u32 =
+    for i in 0..16 max 16 {
+        let o: u32 = blk_off + (i * 4)
+        let wv: u32.wrap = (u32(sha_in[o]) << 24) | (u32(sha_in[o + 1]) << 16) | (u32(sha_in[o + 2]) << 8) | u32(sha_in[o + 3])
+        sha_w[i] = wv
+    }
+    for i in 16..64 max 48 {
+        let w15: u32.wrap = sha_w[i - 15] & 0xFFFFFFFF
+        let w2:  u32.wrap = sha_w[i - 2] & 0xFFFFFFFF
+        let s0:  u32.wrap = (rotr32_ct(w15, 7) ^ rotr32_ct(w15, 18) ^ (w15 >> 3)) & 0xFFFFFFFF
+        let s1:  u32.wrap = (rotr32_ct(w2, 17) ^ rotr32_ct(w2, 19) ^ (w2 >> 10)) & 0xFFFFFFFF
+        let nw:  u32.wrap = (sha_w[i - 16] + s0 + sha_w[i - 7] + s1) & 0xFFFFFFFF
+        sha_w[i] = nw
+    }
+    let a: u32.wrap = sha_st[0] & 0xFFFFFFFF
+    let b: u32.wrap = sha_st[1] & 0xFFFFFFFF
+    let c: u32.wrap = sha_st[2] & 0xFFFFFFFF
+    let d: u32.wrap = sha_st[3] & 0xFFFFFFFF
+    let e: u32.wrap = sha_st[4] & 0xFFFFFFFF
+    let f: u32.wrap = sha_st[5] & 0xFFFFFFFF
+    let g: u32.wrap = sha_st[6] & 0xFFFFFFFF
+    let h: u32.wrap = sha_st[7] & 0xFFFFFFFF
+
+    for i in 0..64 max 64 {
+        let S1:  u32.wrap = (rotr32_ct(e, 6) ^ rotr32_ct(e, 11) ^ rotr32_ct(e, 25)) & 0xFFFFFFFF
+        let ch:  u32.wrap = ((e & f) ^ ((e ^ 0xFFFFFFFF) & g)) & 0xFFFFFFFF
+        let t1:  u32.wrap = (h + S1 + ch + sha_k[i] + sha_w[i]) & 0xFFFFFFFF
+        let S0:  u32.wrap = (rotr32_ct(a, 2) ^ rotr32_ct(a, 13) ^ rotr32_ct(a, 22)) & 0xFFFFFFFF
+        let maj: u32.wrap = ((a & b) ^ (a & c) ^ (b & c)) & 0xFFFFFFFF
+        let t2:  u32.wrap = (S0 + maj) & 0xFFFFFFFF
+        h = g
+        g = f
+        f = e
+        e = (d + t1) & 0xFFFFFFFF
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) & 0xFFFFFFFF
+    }
+
+    sha_st[0] = (sha_st[0] + a) & 0xFFFFFFFF
+    sha_st[1] = (sha_st[1] + b) & 0xFFFFFFFF
+    sha_st[2] = (sha_st[2] + c) & 0xFFFFFFFF
+    sha_st[3] = (sha_st[3] + d) & 0xFFFFFFFF
+    sha_st[4] = (sha_st[4] + e) & 0xFFFFFFFF
+    sha_st[5] = (sha_st[5] + f) & 0xFFFFFFFF
+    sha_st[6] = (sha_st[6] + g) & 0xFFFFFFFF
+    sha_st[7] = (sha_st[7] + h) & 0xFFFFFFFF
+    0
+
+// Hash sha_in[0..msg_len] (msg_len <= 8000) -> sha_out[0..32]
+fn sha256_run(msg_len: u32) cap(io) -> u32 =
+    for i in 0..8 max 8 {
+        let o: u32 = i * 4
+        let iv: u32.wrap = (u32(SHA256_IV_BE[o]) << 24) | (u32(SHA256_IV_BE[o + 1]) << 16) | (u32(SHA256_IV_BE[o + 2]) << 8) | u32(SHA256_IV_BE[o + 3])
+        sha_st[i] = iv
+    }
+    let mlen: u32 = if msg_len <= 8000 { msg_len } else { 8000 }
+    sha_in[mlen] = 0x80
+    let pad_pos: u32 = mlen + 1
+    let rem: u32 = pad_pos % 64
+    let zcnt: u32 = if rem <= 56 { 56 - rem } else { 120 - rem }
+    let k: u32 = 0
+    loop {
+        if k >= zcnt { break }
+        sha_in[pad_pos + k] = 0
+        k = k + 1
+    }
+    let len_off: u32 = pad_pos + zcnt
+    let bit_len: u64 = u64(mlen) << 3
+    for j in 0..8 max 8 {
+        let sh: u64 = u64((7 - j) * 8)
+        sha_in[len_off + j] = u8((bit_len >> sh) & 255)
+    }
+    let total: u32 = len_off + 8
+    let off: u32 = 0
+    loop {
+        if off >= total { break }
+        let _c: u32 = sha256_compress(off)
+        off = off + 64
+    }
+    for i in 0..8 max 8 {
+        let v: u32 = sha_st[i]
+        let o: u32 = i * 4
+        sha_out[o]     = u8((v >> 24) & 255)
+        sha_out[o + 1] = u8((v >> 16) & 255)
+        sha_out[o + 2] = u8((v >> 8) & 255)
+        sha_out[o + 3] = u8(v & 255)
+    }
+    0
+
+// HMAC-SHA256 using hmac_k[0..klen] (klen <= 64) and hmac_m[0..mlen] (mlen <= 256) -> sha_out[0..32]
+fn hmac_sha256(klen: u32, mlen: u32) cap(io) -> u32 =
+    let kl: u32 = if klen <= 64 { klen } else { 64 }
+    let ml: u32 = if mlen <= 256 { mlen } else { 256 }
+    for i in 0..64 max 64 {
+        let kb: u8 = if i < kl { hmac_k[i] } else { 0 }
+        sha_in[i] = kb ^ 0x36
+    }
+    sha_in.copy_from(64, hmac_m, 0, ml)
+    let _r1: u32 = sha256_run(64 + ml)
+    for i in 0..64 max 64 {
+        let kb: u8 = if i < kl { hmac_k[i] } else { 0 }
+        sha_in[i] = kb ^ 0x5c
+    }
+    sha_in.copy_from(64, sha_out, 0, 32)
+    let _r2: u32 = sha256_run(96)
+    0
+
+// HKDF-Extract(salt_off_in_tls_keys, ikm_off_in_tls_keys, dst_off_in_tls_keys)
+// Special: salt_off == 999 -> 32 zero bytes; ikm_off == 999 -> 32 zero bytes
+fn hkdf_extract(salt_off: u32, ikm_off: u32, dst_off: u32) cap(io) -> u32 =
+    if salt_off == 999 {
+        hmac_k.fill(0, 32, 0)
+    } else {
+        hmac_k.copy_from(0, tls_keys, salt_off, 32)
+    }
+    if ikm_off == 999 {
+        hmac_m.fill(0, 32, 0)
+    } else {
+        hmac_m.copy_from(0, tls_keys, ikm_off, 32)
+    }
+    let _h: u32 = hmac_sha256(32, 32)
+    tls_keys.copy_from(dst_off, sha_out, 0, 32)
+    0
+
+// HKDF-Expand-Label(secret_off in tls_keys, lbl_id 0..7, ctx_src: 0=empty, 1=sha_out(32B), 2=tls_pub+160(empty_sha256), 3=tls_keys+480(th_sfin), out_len <= 32, dst_off in tls_keys)
+fn hkdf_expand_label(sec_off: u32, lbl_id: u32, ctx_src: u32, out_len: u32, dst_off: u32) cap(io) -> u32 =
+    let lid: u32 = if lbl_id < 8 { lbl_id } else { 0 }
+    let loff: u32 = u32(TLS13_LOFF[lid])
+    let llen: u32 = u32(TLS13_LLEN[lid])
+    let ctx_len: u32 = if ctx_src == 0 { 0 } else { 32 }
+    hmac_m[0] = u8((out_len >> 8) & 255)
+    hmac_m[1] = u8(out_len & 255)
+    hmac_m[2] = u8(6 + llen)
+    hmac_m.copy_from(3, TLS13_PFX, 0, 6)
+    hmac_m.copy_from(9, TLS13_LBL, loff, llen)
+    let p: u32 = 9 + llen
+    hmac_m[p] = u8(ctx_len)
+    p = p + 1
+    if ctx_src == 1 {
+        hmac_m.copy_from(p, sha_out, 0, 32)
+    } else if ctx_src == 2 {
+        hmac_m.copy_from(p, tls_pub, 160, 32)
+    } else if ctx_src == 3 {
+        hmac_m.copy_from(p, tls_keys, 480, 32)
+    }
+    p = p + ctx_len
+    hmac_m[p] = 1
+    p = p + 1
+    hmac_k.copy_from(0, tls_keys, sec_off, 32)
+    let _h: u32 = hmac_sha256(32, p)
+    tls_keys.copy_from(dst_off, sha_out, 0, out_len)
+    0
+
+// ---------------------------------------------------------------------------
+// 5. Pure-Velvet `.secret` X25519 (RFC 7748, 5x51-bit Limbs + `mul_hi_u64`)
+// ---------------------------------------------------------------------------
+
+fn fe_copy(dst: u32, src: u32) -> u32 =
+    let db: u32 = dst * 5
+    let sb: u32 = src * 5
+    for i in 0..5 max 5 {
+        fe[db + i] = fe[sb + i]
+    }
+    0
+
+fn fe_zero(dst: u32) -> u32 =
+    let db: u32 = dst * 5
+    for i in 0..5 max 5 { fe[db + i] = 0 }
+    0
+
+fn fe_one(dst: u32) -> u32 =
+    let _z: u32 = fe_zero(dst)
+    fe[dst * 5] = 1
+    0
+
+fn fe_carry(slot: u32) -> u32 =
+    let b: u32 = slot * 5
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    let r0: u64.wrap = fe[b]
+    let r1: u64.wrap = fe[b + 1]
+    let r2: u64.wrap = fe[b + 2]
+    let r3: u64.wrap = fe[b + 3]
+    let r4: u64.wrap = fe[b + 4]
+    let c: u64.wrap = r0 >> 51
+    r0 = r0 & mask51; r1 = r1 + c
+    c = r1 >> 51; r1 = r1 & mask51; r2 = r2 + c
+    c = r2 >> 51; r2 = r2 & mask51; r3 = r3 + c
+    c = r3 >> 51; r3 = r3 & mask51; r4 = r4 + c
+    c = r4 >> 51; r4 = r4 & mask51; r0 = r0 + (c * 19)
+    c = r0 >> 51; r0 = r0 & mask51; r1 = r1 + c
+    fe[b]     = r0
+    fe[b + 1] = r1
+    fe[b + 2] = r2
+    fe[b + 3] = r3
+    fe[b + 4] = r4
+    0
+
+fn fe_add(dst: u32, a: u32, b: u32) -> u32 =
+    let db: u32 = dst * 5
+    let ab: u32 = a * 5
+    let bb: u32 = b * 5
+    for i in 0..5 max 5 {
+        let av: u64.wrap = fe[ab + i]
+        let bv: u64.wrap = fe[bb + i]
+        fe[db + i] = av + bv
+    }
+    fe_carry(dst)
+
+// dst = a - b (mod 2^255 - 19), biased by 4*p to guarantee non-negative
+fn fe_sub(dst: u32, a: u32, b: u32) -> u32 =
+    let db: u32 = dst * 5
+    let ab: u32 = a * 5
+    let bb: u32 = b * 5
+    let r0: u64.wrap = (fe[ab]     + 0x1FFFFFFFFFFFB4) - fe[bb]
+    let r1: u64.wrap = (fe[ab + 1] + 0x1FFFFFFFFFFFFC) - fe[bb + 1]
+    let r2: u64.wrap = (fe[ab + 2] + 0x1FFFFFFFFFFFFC) - fe[bb + 2]
+    let r3: u64.wrap = (fe[ab + 3] + 0x1FFFFFFFFFFFFC) - fe[bb + 3]
+    let r4: u64.wrap = (fe[ab + 4] + 0x1FFFFFFFFFFFFC) - fe[bb + 4]
+    fe[db]     = r0
+    fe[db + 1] = r1
+    fe[db + 2] = r2
+    fe[db + 3] = r3
+    fe[db + 4] = r4
+    fe_carry(dst)
+
+// Constant-time conditional swap of slots a and b
+fn fe_cswap(a: u32, b: u32, swap: u64) -> u32 =
+    let ab: u32 = a * 5
+    let bb: u32 = b * 5
+    let mask: u64.wrap = 0 - (swap & 1)
+    for i in 0..5 max 5 {
+        let va: u64.wrap = fe[ab + i]
+        let vb: u64.wrap = fe[bb + i]
+        let d:  u64.wrap = mask & (va ^ vb)
+        fe[ab + i] = va ^ d
+        fe[bb + i] = vb ^ d
+    }
+    0
+
+// Constant-time field multiply dst = a * b mod (2^255 - 19) using mul_hi_u64
+fn fe_mul(dst: u32, a: u32, b: u32) -> u32 =
+    let ab: u32 = a * 5
+    let bb: u32 = b * 5
+    let db: u32 = dst * 5
+    let a0: u64.wrap = fe[ab]
+    let a1: u64.wrap = fe[ab + 1]
+    let a2: u64.wrap = fe[ab + 2]
+    let a3: u64.wrap = fe[ab + 3]
+    let a4: u64.wrap = fe[ab + 4]
+    let b0: u64.wrap = fe[bb]
+    let b1: u64.wrap = fe[bb + 1]
+    let b2: u64.wrap = fe[bb + 2]
+    let b3: u64.wrap = fe[bb + 3]
+    let b4: u64.wrap = fe[bb + 4]
+    let b1_19: u64.wrap = b1 * 19
+    let b2_19: u64.wrap = b2 * 19
+    let b3_19: u64.wrap = b3 * 19
+    let b4_19: u64.wrap = b4 * 19
+
+    // t0 = a0*b0 + a1*b4_19 + a2*b3_19 + a3*b2_19 + a4*b1_19
+    let t0l: u64.wrap = a0 * b0
+    let t0h: u64.wrap = mul_hi_u64(a0, b0)
+    let pl: u64.wrap = a1 * b4_19; let ph: u64.wrap = mul_hi_u64(a1, b4_19)
+    let nl: u64.wrap = t0l + pl; t0h = t0h + ph + ct_add_carry(t0l, pl, nl); t0l = nl
+    pl = a2 * b3_19; ph = mul_hi_u64(a2, b3_19)
+    nl = t0l + pl; t0h = t0h + ph + ct_add_carry(t0l, pl, nl); t0l = nl
+    pl = a3 * b2_19; ph = mul_hi_u64(a3, b2_19)
+    nl = t0l + pl; t0h = t0h + ph + ct_add_carry(t0l, pl, nl); t0l = nl
+    pl = a4 * b1_19; ph = mul_hi_u64(a4, b1_19)
+    nl = t0l + pl; t0h = t0h + ph + ct_add_carry(t0l, pl, nl); t0l = nl
+
+    // t1 = a0*b1 + a1*b0 + a2*b4_19 + a3*b3_19 + a4*b2_19
+    let t1l: u64.wrap = a0 * b1
+    let t1h: u64.wrap = mul_hi_u64(a0, b1)
+    pl = a1 * b0; ph = mul_hi_u64(a1, b0)
+    nl = t1l + pl; t1h = t1h + ph + ct_add_carry(t1l, pl, nl); t1l = nl
+    pl = a2 * b4_19; ph = mul_hi_u64(a2, b4_19)
+    nl = t1l + pl; t1h = t1h + ph + ct_add_carry(t1l, pl, nl); t1l = nl
+    pl = a3 * b3_19; ph = mul_hi_u64(a3, b3_19)
+    nl = t1l + pl; t1h = t1h + ph + ct_add_carry(t1l, pl, nl); t1l = nl
+    pl = a4 * b2_19; ph = mul_hi_u64(a4, b2_19)
+    nl = t1l + pl; t1h = t1h + ph + ct_add_carry(t1l, pl, nl); t1l = nl
+
+    // t2 = a0*b2 + a1*b1 + a2*b0 + a3*b4_19 + a4*b3_19
+    let t2l: u64.wrap = a0 * b2
+    let t2h: u64.wrap = mul_hi_u64(a0, b2)
+    pl = a1 * b1; ph = mul_hi_u64(a1, b1)
+    nl = t2l + pl; t2h = t2h + ph + ct_add_carry(t2l, pl, nl); t2l = nl
+    pl = a2 * b0; ph = mul_hi_u64(a2, b0)
+    nl = t2l + pl; t2h = t2h + ph + ct_add_carry(t2l, pl, nl); t2l = nl
+    pl = a3 * b4_19; ph = mul_hi_u64(a3, b4_19)
+    nl = t2l + pl; t2h = t2h + ph + ct_add_carry(t2l, pl, nl); t2l = nl
+    pl = a4 * b3_19; ph = mul_hi_u64(a4, b3_19)
+    nl = t2l + pl; t2h = t2h + ph + ct_add_carry(t2l, pl, nl); t2l = nl
+
+    // t3 = a0*b3 + a1*b2 + a2*b1 + a3*b0 + a4*b4_19
+    let t3l: u64.wrap = a0 * b3
+    let t3h: u64.wrap = mul_hi_u64(a0, b3)
+    pl = a1 * b2; ph = mul_hi_u64(a1, b2)
+    nl = t3l + pl; t3h = t3h + ph + ct_add_carry(t3l, pl, nl); t3l = nl
+    pl = a2 * b1; ph = mul_hi_u64(a2, b1)
+    nl = t3l + pl; t3h = t3h + ph + ct_add_carry(t3l, pl, nl); t3l = nl
+    pl = a3 * b0; ph = mul_hi_u64(a3, b0)
+    nl = t3l + pl; t3h = t3h + ph + ct_add_carry(t3l, pl, nl); t3l = nl
+    pl = a4 * b4_19; ph = mul_hi_u64(a4, b4_19)
+    nl = t3l + pl; t3h = t3h + ph + ct_add_carry(t3l, pl, nl); t3l = nl
+
+    // t4 = a0*b4 + a1*b3 + a2*b2 + a3*b1 + a4*b0
+    let t4l: u64.wrap = a0 * b4
+    let t4h: u64.wrap = mul_hi_u64(a0, b4)
+    pl = a1 * b3; ph = mul_hi_u64(a1, b3)
+    nl = t4l + pl; t4h = t4h + ph + ct_add_carry(t4l, pl, nl); t4l = nl
+    pl = a2 * b2; ph = mul_hi_u64(a2, b2)
+    nl = t4l + pl; t4h = t4h + ph + ct_add_carry(t4l, pl, nl); t4l = nl
+    pl = a3 * b1; ph = mul_hi_u64(a3, b1)
+    nl = t4l + pl; t4h = t4h + ph + ct_add_carry(t4l, pl, nl); t4l = nl
+    pl = a4 * b0; ph = mul_hi_u64(a4, b0)
+    nl = t4l + pl; t4h = t4h + ph + ct_add_carry(t4l, pl, nl); t4l = nl
+
+    // Carry chain (128-bit -> 51-bit limbs)
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    let r0: u64.wrap = t0l & mask51
+    let c0: u64.wrap = (t0l >> 51) | (t0h << 13)
+    nl = t1l + c0; t1h = t1h + ct_add_carry(t1l, c0, nl); t1l = nl
+    let r1: u64.wrap = t1l & mask51
+    let c1: u64.wrap = (t1l >> 51) | (t1h << 13)
+    nl = t2l + c1; t2h = t2h + ct_add_carry(t2l, c1, nl); t2l = nl
+    let r2: u64.wrap = t2l & mask51
+    let c2: u64.wrap = (t2l >> 51) | (t2h << 13)
+    nl = t3l + c2; t3h = t3h + ct_add_carry(t3l, c2, nl); t3l = nl
+    let r3: u64.wrap = t3l & mask51
+    let c3: u64.wrap = (t3l >> 51) | (t3h << 13)
+    nl = t4l + c3; t4h = t4h + ct_add_carry(t4l, c3, nl); t4l = nl
+    let r4: u64.wrap = t4l & mask51
+    let c4: u64.wrap = (t4l >> 51) | (t4h << 13)
+    r0 = r0 + (c4 * 19)
+    let c5: u64.wrap = r0 >> 51
+    r0 = r0 & mask51
+    r1 = r1 + c5
+    fe[db]     = r0
+    fe[db + 1] = r1
+    fe[db + 2] = r2
+    fe[db + 3] = r3
+    fe[db + 4] = r4
+    0
+
+fn fe_sq(dst: u32, a: u32) -> u32 =
+    fe_mul(dst, a, a)
+
+fn fe_mul121665(dst: u32, a: u32) -> u32 =
+    let ab: u32 = a * 5
+    let db: u32 = dst * 5
+    let k: u64 = 121665
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    let c: u64.wrap = 0
+    for i in 0..5 max 5 {
+        let v:  u64.wrap = fe[ab + i]
+        let pl: u64.wrap = v * k
+        let ph: u64.wrap = mul_hi_u64(v, k)
+        let nl: u64.wrap = pl + c
+        let nh: u64.wrap = ph + ct_add_carry(pl, c, nl)
+        fe[db + i] = nl & mask51
+        c = (nl >> 51) | (nh << 13)
+    }
+    fe[db] = fe[db] + (c * 19)
+    fe_carry(dst)
+
+fn fe_sq_n(dst: u32, n: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        let _s: u32 = fe_sq(dst, dst)
+        i = i + 1
+    }
+    0
+
+// Invert slot z -> dst = z^(2^255 - 21) mod p (uses scratch slots 10, 11, 12, 13)
+fn fe_inv(dst: u32, z: u32) cap(io) -> u32 =
+    let _0: u32 = fe_sq(10, z)         // z2 = z^2
+    let _1: u32 = fe_sq(11, 10)        // z4
+    let _2: u32 = fe_sq(11, 11)        // z8
+    let _3: u32 = fe_mul(11, 11, z)    // z9 = z^9
+    let _4: u32 = fe_mul(10, 11, 10)   // z11 = z^11
+    let _5: u32 = fe_sq(12, 10)        // z22
+    let _6: u32 = fe_mul(11, 12, 11)   // z_5_0 = z^(2^5 - 1)
+    let _7: u32 = fe_copy(12, 11)
+    let _8: u32 = fe_sq_n(12, 5)
+    let _9: u32 = fe_mul(11, 12, 11)   // z_10_0 = z^(2^10 - 1)
+    let _a: u32 = fe_copy(12, 11)
+    let _b: u32 = fe_sq_n(12, 10)
+    let _c: u32 = fe_mul(12, 12, 11)   // z_20_0
+    let _d: u32 = fe_copy(13, 12)
+    let _e: u32 = fe_sq_n(13, 20)
+    let _f: u32 = fe_mul(13, 13, 12)   // z_40_0
+    let _g: u32 = fe_sq_n(13, 10)
+    let _h: u32 = fe_mul(11, 13, 11)   // z_50_0
+    let _i: u32 = fe_copy(12, 11)
+    let _j: u32 = fe_sq_n(12, 50)
+    let _k: u32 = fe_mul(12, 12, 11)   // z_100_0
+    let _l: u32 = fe_copy(13, 12)
+    let _m: u32 = fe_sq_n(13, 100)
+    let _n: u32 = fe_mul(13, 13, 12)   // z_200_0
+    let _o: u32 = fe_sq_n(13, 50)
+    let _p: u32 = fe_mul(13, 13, 11)   // z_250_0
+    let _q: u32 = fe_sq_n(13, 5)
+    fe_mul(dst, 13, 10)                // z^(2^255 - 21)
+
+// Load 32-byte little-endian u-coordinate from x_u[0..32] into fe slot `dst`
+fn fe_from_u_bytes(dst: u32) -> u32 =
+    let db: u32 = dst * 5
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    // Read 4 little-endian u64 words from x_u[0..32], masking bit 255
+    let w0: u64 = 0; let w1: u64 = 0; let w2: u64 = 0; let w3: u64 = 0
+    for i in 0..8 max 8 {
+        let sh: u64 = u64(i * 8)
+        w0 = w0 | (u64(x_u[i]) << sh)
+        w1 = w1 | (u64(x_u[8 + i]) << sh)
+        w2 = w2 | (u64(x_u[16 + i]) << sh)
+        let b3: u8 = if i == 7 { (x_u[24 + i] & 127) } else { x_u[24 + i] }
+        w3 = w3 | (u64(b3) << sh)
+    }
+    fe[db]     = w0 & mask51
+    fe[db + 1] = ((w0 >> 51) | (w1 << 13)) & mask51
+    fe[db + 2] = ((w1 >> 38) | (w2 << 26)) & mask51
+    fe[db + 3] = ((w2 >> 25) | (w3 << 39)) & mask51
+    fe[db + 4] = (w3 >> 12) & mask51
+    0
+
+// Canonical reduction mod (2^255 - 19) & serialize slot `src` -> x_out[0..32]
+fn fe_to_out_bytes(src: u32) -> u32 =
+    let _c1: u32 = fe_carry(src)
+    let _c2: u32 = fe_carry(src)
+    let sb: u32 = src * 5
+    let mask51: u64 = 0x7FFFFFFFFFFFF
+    let r0: u64.wrap = fe[sb]
+    let r1: u64.wrap = fe[sb + 1]
+    let r2: u64.wrap = fe[sb + 2]
+    let r3: u64.wrap = fe[sb + 3]
+    let r4: u64.wrap = fe[sb + 4]
+    // q = 1 iff r >= 2^255 - 19
+    let q: u64.wrap = (r0 + 19) >> 51
+    q = (r1 + q) >> 51
+    q = (r2 + q) >> 51
+    q = (r3 + q) >> 51
+    q = (r4 + q) >> 51
+    r0 = r0 + (19 * q)
+    let cc: u64.wrap = r0 >> 51; r0 = r0 & mask51; r1 = r1 + cc
+    cc = r1 >> 51; r1 = r1 & mask51; r2 = r2 + cc
+    cc = r2 >> 51; r2 = r2 & mask51; r3 = r3 + cc
+    cc = r3 >> 51; r3 = r3 & mask51; r4 = r4 + cc
+    r4 = r4 & mask51
+
+    // Pack 5x51-bit -> 4x64-bit -> 32 little-endian bytes
+    let w0: u64.wrap = r0 | (r1 << 51)
+    let w1: u64.wrap = (r1 >> 13) | (r2 << 38)
+    let w2: u64.wrap = (r2 >> 26) | (r3 << 25)
+    let w3: u64.wrap = (r3 >> 39) | (r4 << 12)
+    for i in 0..8 max 8 {
+        let sh: u64 = u64(i * 8)
+        x_out[i]      = u8((w0 >> sh) & 255)
+        x_out[8 + i]  = u8((w1 >> sh) & 255)
+        x_out[16 + i] = u8((w2 >> sh) & 255)
+        x_out[24 + i] = u8((w3 >> sh) & 255)
+    }
+    0
+
+// RFC 7748 X25519 scalar multiplication: x_out = X25519(x_scalar, x_u)
+// Slots: 0=x1, 1=x2, 2=z2, 3=x3, 4=z3, 5=A, 6=AA, 7=B, 8=BB, 9=E, 10..13=inv/tmp
+fn x25519_scalarmult() cap(io) -> u32 =
+    // Clamp scalar in-place per RFC 7748 §5
+    x_scalar[0]  = x_scalar[0] & 248
+    x_scalar[31] = (x_scalar[31] & 127) | 64
+    let _u: u32 = fe_from_u_bytes(0) // x1 = u
+    let _1: u32 = fe_one(1)          // x2 = 1
+    let _2: u32 = fe_zero(2)         // z2 = 0
+    let _3: u32 = fe_copy(3, 0)      // x3 = u
+    let _4: u32 = fe_one(4)          // z3 = 1
+
+    let swap: u64.wrap = 0
+    let t: u32 = 255
+    loop {
+        if t == 0 { break }
+        t = t - 1
+        let byte_i: u32 = t >> 3
+        let bit_i:  u32 = t & 7
+        let sb: u64 = u64(x_scalar[byte_i])
+        let kt: u64.wrap = (sb >> u64(bit_i)) & 1
+        swap = swap ^ kt
+        let _s1: u32 = fe_cswap(1, 3, swap)
+        let _s2: u32 = fe_cswap(2, 4, swap)
+        swap = kt
+
+        // Montgomery ladder step (RFC 7748 §5):
+        // A = x2 + z2; AA = A^2; B = x2 - z2; BB = B^2; E = AA - BB
+        // C = x3 + z3 (slot 10); D = x3 - z3 (slot 11)
+        // DA = D * A (slot 12); CB = C * B (slot 13)
+        // x3 = (DA + CB)^2; z3 = x1 * (DA - CB)^2
+        // x2 = AA * BB; z2 = E * (AA + a24 * E)
+        let _a0: u32 = fe_add(5, 1, 2)
+        let _a1: u32 = fe_sq(6, 5)
+        let _a2: u32 = fe_sub(7, 1, 2)
+        let _a3: u32 = fe_sq(8, 7)
+        let _a4: u32 = fe_sub(9, 6, 8)
+        let _a5: u32 = fe_add(10, 3, 4)
+        let _a6: u32 = fe_sub(11, 3, 4)
+        let _a7: u32 = fe_mul(12, 11, 5)
+        let _a8: u32 = fe_mul(13, 10, 7)
+        let _a9: u32 = fe_add(3, 12, 13)
+        let _aa: u32 = fe_sq(3, 3)
+        let _ab: u32 = fe_sub(4, 12, 13)
+        let _ac: u32 = fe_sq(4, 4)
+        let _ad: u32 = fe_mul(4, 4, 0)
+        let _ae: u32 = fe_mul(1, 6, 8)
+        let _af: u32 = fe_mul121665(10, 9)
+        let _ag: u32 = fe_add(10, 6, 10)
+        let _ah: u32 = fe_mul(2, 9, 10)
+    }
+    let _f1: u32 = fe_cswap(1, 3, swap)
+    let _f2: u32 = fe_cswap(2, 4, swap)
+    let _iv: u32 = fe_inv(14, 2)
+    let _rs: u32 = fe_mul(1, 1, 14)
+    fe_to_out_bytes(1)
+
+// ---------------------------------------------------------------------------
+// 6. Pure-Velvet Hardware AES-NI + Constant-Time `.secret` AES-128-GCM
+// ---------------------------------------------------------------------------
+
+// Expand 16-byte key from `aes_rk[0..16]` into 11 round keys at `aes_rk[0..176]`
+// Constant-time GF(2^8) multiply mod x^8+x^4+x^3+x+1 (FIPS 197 §4.2): 8 masked
+// shift-and-add steps, no secret-dependent branch or memory index.
+fn gf8_mul(a: u32.secret, b: u32.secret) with Inline -> u32.secret =
+    let p: u32.wrap.secret = 0
+    let x: u32.wrap.secret = a & 255
+    let y: u32.wrap.secret = b & 255
+    for i in 0..8 max 8 {
+        let m: u32.wrap.secret = 0 - (y & 1)
+        p = p ^ (x & m)
+        let hm: u32.wrap.secret = 0 - ((x >> 7) & 1)
+        x = ((x << 1) & 255) ^ (0x1B & hm)
+        y = y >> 1
+    }
+    p & 255
+
+// Constant-time AES S-box (FIPS 197 §5.1.1): inverse x^254 in GF(2^8) + affine map.
+// Replaces the secret-indexed `AES_SBOX[key_byte]` lookup in the key schedule
+// (cache-timing leak of the traffic key on every record). Branch-free and
+// table-free by construction; the `.secret` types document intent, but Wall 2
+// does not track taint through the `for` loop in gf8_mul (checker gap).
+fn aes_sbox_ct(v: u32.secret) -> u32.secret =
+    let x:   u32.secret = v & 255
+    let x2:  u32.secret = gf8_mul(x, x)
+    let x4:  u32.secret = gf8_mul(x2, x2)
+    let x8:  u32.secret = gf8_mul(x4, x4)
+    let x16: u32.secret = gf8_mul(x8, x8)
+    let x32: u32.secret = gf8_mul(x16, x16)
+    let x64: u32.secret = gf8_mul(x32, x32)
+    let x128: u32.secret = gf8_mul(x64, x64)
+    let t6:  u32.secret = gf8_mul(x2, x4)
+    let t14: u32.secret = gf8_mul(t6, x8)
+    let t30: u32.secret = gf8_mul(t14, x16)
+    let t62: u32.secret = gf8_mul(t30, x32)
+    let t126: u32.secret = gf8_mul(t62, x64)
+    let inv: u32.secret = gf8_mul(t126, x128)
+    let r1: u32.secret = ((inv << 1) | (inv >> 7)) & 255
+    let r2: u32.secret = ((inv << 2) | (inv >> 6)) & 255
+    let r3: u32.secret = ((inv << 3) | (inv >> 5)) & 255
+    let r4: u32.secret = ((inv << 4) | (inv >> 4)) & 255
+    let out: u32.secret = inv ^ r1 ^ r2 ^ r3 ^ r4 ^ 0x63
+    out
+
+fn aes128_expand_rk() -> u32 =
+    for r in 1..11 max 10 {
+        let off:  u32 = r * 16
+        let prev: u32 = off - 16
+        let last: u32 = off - 4
+        let t0: u8.secret = u8(aes_sbox_ct(u32(aes_rk[last + 1]))) ^ AES_RCON[r - 1]
+        let t1: u8.secret = u8(aes_sbox_ct(u32(aes_rk[last + 2])))
+        let t2: u8.secret = u8(aes_sbox_ct(u32(aes_rk[last + 3])))
+        let t3: u8.secret = u8(aes_sbox_ct(u32(aes_rk[last])))
+        aes_rk[off]     = aes_rk[prev]     ^ t0
+        aes_rk[off + 1] = aes_rk[prev + 1] ^ t1
+        aes_rk[off + 2] = aes_rk[prev + 2] ^ t2
+        aes_rk[off + 3] = aes_rk[prev + 3] ^ t3
+        for j in 4..16 max 12 {
+            aes_rk[off + j] = aes_rk[prev + j] ^ aes_rk[off + j - 4]
+        }
+    }
+    0
+
+// Load big-endian u64 from aes_blk[off..off+8]
+fn load_be64_aes(off: u32) -> u64 =
+    let v: u64 = 0
+    for i in 0..8 max 8 {
+        v = (v << 8) | u64(aes_blk[off + i])
+    }
+    v
+
+// Constant-time GF(2^128) multiply: gcm_st[2..3] = gcm_st[2..3] * gcm_st[0..1]
+// Uses NIST SP 800-38D §6.3 Algorithm 1 (100% branchless, .secret-safe)
+fn ghash_mul_ct() -> u32 =
+    let x_hi: u64.wrap = gcm_st[2]
+    let x_lo: u64.wrap = gcm_st[3]
+    let v_hi: u64.wrap = gcm_st[0]
+    let v_lo: u64.wrap = gcm_st[1]
+    let z_hi: u64.wrap = 0
+    let z_lo: u64.wrap = 0
+
+    for i in 0..64 max 64 {
+        let bit:  u64.wrap = (x_hi >> u64(63 - i)) & 1
+        let mask: u64.wrap = 0 - bit
+        z_hi = z_hi ^ (v_hi & mask)
+        z_lo = z_lo ^ (v_lo & mask)
+        let lsb:   u64.wrap = v_lo & 1
+        let rmask: u64.wrap = 0 - lsb
+        v_lo = (v_lo >> 1) | ((v_hi & 1) << 63)
+        v_hi = (v_hi >> 1) ^ (0xE100000000000000 & rmask)
+    }
+    for i in 0..64 max 64 {
+        let bit:  u64.wrap = (x_lo >> u64(63 - i)) & 1
+        let mask: u64.wrap = 0 - bit
+        z_hi = z_hi ^ (v_hi & mask)
+        z_lo = z_lo ^ (v_lo & mask)
+        let lsb:   u64.wrap = v_lo & 1
+        let rmask: u64.wrap = 0 - lsb
+        v_lo = (v_lo >> 1) | ((v_hi & 1) << 63)
+        v_hi = (v_hi >> 1) ^ (0xE100000000000000 & rmask)
+    }
+    gcm_st[2] = z_hi
+    gcm_st[3] = z_lo
+    0
+
+// XOR a 16-byte block in aes_blk[0..16] into gcm_st[2..3] and multiply by H
+fn ghash_update_blk() -> u32 =
+    let bh: u64.wrap = load_be64_aes(0)
+    let bl: u64.wrap = load_be64_aes(8)
+    gcm_st[2] = gcm_st[2] ^ bh
+    gcm_st[3] = gcm_st[3] ^ bl
+    ghash_mul_ct()
+
+// Setup GCM key (already in aes_rk[0..16]) and 12-byte IV (already in gcm_j0[0..12])
+fn gcm_init_state() -> u32 =
+    let _e: u32 = aes128_expand_rk()
+    aes_blk.fill(0, 16, 0)
+    let _h: u64 = aes128_enc_block(aes_rk, 0, aes_blk, 0)
+    gcm_st[0] = load_be64_aes(0)
+    gcm_st[1] = load_be64_aes(8)
+    gcm_st[2] = 0
+    gcm_st[3] = 0
+    gcm_j0[12] = 0; gcm_j0[13] = 0; gcm_j0[14] = 0; gcm_j0[15] = 1
+    0
+
+// Feed gcm_aad[0..aad_len] (aad_len <= 32) into GHASH
+fn gcm_feed_aad(aad_len: u32) cap(io) -> u32 =
+    let pos: u32 = 0
+    loop {
+        if pos >= aad_len { break }
+        aes_blk.fill(0, 16, 0)
+        let take: u32 = if aad_len - pos >= 16 { 16 } else { aad_len - pos }
+        aes_blk.copy_from(0, gcm_aad, pos, take)
+        let _u: u32 = ghash_update_blk()
+        pos = pos + 16
+    }
+    0
+
+// Finalize GHASH with (aad_len, ct_len) and XOR AES_K(J0) -> gcm_tag[0..16]
+fn gcm_finish_tag(aad_len: u32, ct_len: u32) -> u32 =
+    let abits: u64 = u64(aad_len) << 3
+    let cbits: u64 = u64(ct_len) << 3
+    gcm_st[2] = gcm_st[2] ^ abits
+    gcm_st[3] = gcm_st[3] ^ cbits
+    let _m: u32 = ghash_mul_ct()
+    aes_blk.copy_from(0, gcm_j0, 0, 16)
+    let _e: u64 = aes128_enc_block(aes_rk, 0, aes_blk, 0)
+    let th: u64.wrap = gcm_st[2] ^ load_be64_aes(0)
+    let tl: u64.wrap = gcm_st[3] ^ load_be64_aes(8)
+    for i in 0..8 max 8 {
+        let sh: u64 = u64((7 - i) * 8)
+        gcm_tag[i]     = u8((th >> sh) & 255)
+        gcm_tag[8 + i] = u8((tl >> sh) & 255)
+    }
+    0
+
+// AES-128-GCM Encrypt or Decrypt in-place on `hs_plain[0..len]`
+// mode=0: encrypt (plaintext -> ciphertext, GHASH ciphertext)
+// mode=1: decrypt (ciphertext -> plaintext, GHASH ciphertext)
+fn aes128_gcm_crypt(mode: u32, aad_len: u32, data_len: u32) cap(io) -> u32 =
+    let _i: u32 = gcm_init_state()
+    let _a: u32 = gcm_feed_aad(aad_len)
+    let ctr: u32 = 2
+    let pos: u32 = 0
+    loop {
+        if pos >= data_len { break }
+        let take: u32 = if data_len - pos >= 16 { 16 } else { data_len - pos }
+        // If decrypt, GHASH ciphertext block before overwriting
+        if mode == 1 {
+            aes_blk.fill(0, 16, 0)
+            aes_blk.copy_from(0, hs_plain, pos, take)
+            let _g1: u32 = ghash_update_blk()
+        }
+        // Encrypt counter block
+        aes_blk.copy_from(0, gcm_j0, 0, 12)
+        aes_blk[12] = u8((ctr >> 24) & 255)
+        aes_blk[13] = u8((ctr >> 16) & 255)
+        aes_blk[14] = u8((ctr >> 8) & 255)
+        aes_blk[15] = u8(ctr & 255)
+        let _ec: u64 = aes128_enc_block(aes_rk, 0, aes_blk, 0)
+        let k: u32 = 0
+        loop {
+            if k >= take { break }
+            hs_plain[pos + k] = hs_plain[pos + k] ^ aes_blk[k]
+            k = k + 1
+        }
+        // If encrypt, GHASH ciphertext block after XOR
+        if mode == 0 {
+            aes_blk.fill(0, 16, 0)
+            aes_blk.copy_from(0, hs_plain, pos, take)
+            let _g0: u32 = ghash_update_blk()
+        }
+        ctr = ctr + 1
+        pos = pos + 16
+    }
+    gcm_finish_tag(aad_len, data_len)
+
+// ---------------------------------------------------------------------------
+// 7. Pure-Velvet `.secret` RSA-2048-PSS-SHA256 CRT Montgomery Engine
+// ---------------------------------------------------------------------------
+
+// Compute -mod0^(-1) mod 2^64 (mod0 must be odd)
+fn mont_n0inv(mod0: u64) -> u64 =
+    let inv: u64.wrap = 1
+    for k in 0..6 max 6 {
+        let t: u64.wrap = 2 - (mod0 * inv)
+        inv = inv * t
+    }
+    0 - inv
+
+// Compute R^2 mod m into bn[dst_s*32 .. +nl] where R = 2^(64*nl)
+fn mont_precompute_r2(nl: u32, dst_s: u32, mod_s: u32) cap(io) -> u32 =
+    let db: u32 = dst_s * 32
+    let mb: u32 = mod_s * 32
+    for i in 0..32 max 32 { bn[db + i] = 0 }
+    bn[db] = 1
+    let bits: u32 = nl * 128
+    let step: u32 = 0
+    loop {
+        if step >= bits { break }
+        // Double bn[db..db+nl]
+        let carry: u64 = 0
+        let i: u32 = 0
+        loop {
+            if i >= nl { break }
+            let v: u64 = bn[db + i]
+            bn[db + i] = (v << 1) | carry
+            carry = v >> 63
+            i = i + 1
+        }
+        // Subtract mod if carry != 0 or bn >= mod
+        let brw: u64 = 0
+        i = 0
+        loop {
+            if i >= nl { break }
+            let av: u64 = bn[db + i]
+            let mv: u64 = bn[mb + i]
+            let d1: u64.wrap = av - mv
+            let b1: u64 = if av < mv { 1 } else { 0 }
+            let d2: u64.wrap = d1 - brw
+            let b2: u64 = if d1 < brw { 1 } else { 0 }
+            bn_u[i] = d2
+            brw = b1 | b2
+            i = i + 1
+        }
+        if carry != 0 or brw == 0 {
+            i = 0
+            loop {
+                if i >= nl { break }
+                bn[db + i] = bn_u[i]
+                i = i + 1
+            }
+        }
+        step = step + 1
+    }
+    0
+
+// Constant-time CIOS Montgomery Multiplication (`mul_hi_u64`, .secret-safe):
+// bn[dst_s*32 .. +nl] = a * b * R^(-1) mod m  (nl = 16 or 32)
+fn mont_mul(nl: u32, dst_s: u32, a_s: u32, b_s: u32, mod_s: u32, n0inv: u64) cap(io) -> u32 =
+    let db: u32 = dst_s * 32
+    let ab: u32 = a_s * 32
+    let bb: u32 = b_s * 32
+    let mb: u32 = mod_s * 32
+    for z in 0..36 max 36 { bn_t[z] = 0 }
+
+    let i: u32 = 0
+    loop {
+        if i >= nl { break }
+        let ai: u64.wrap = bn[ab + i]
+        let carry: u64.wrap = 0
+        let j: u32 = 0
+        loop {
+            if j >= nl { break }
+            let bj: u64.wrap = bn[bb + j]
+            let tj: u64.wrap = bn_t[j]
+            let pl: u64.wrap = ai * bj
+            let ph: u64.wrap = mul_hi_u64(ai, bj)
+            let s1: u64.wrap = pl + tj
+            ph = ph + ct_add_carry(pl, tj, s1)
+            let s2: u64.wrap = s1 + carry
+            ph = ph + ct_add_carry(s1, carry, s2)
+            bn_t[j] = s2
+            carry = ph
+            j = j + 1
+        }
+        let tn: u64.wrap = bn_t[nl]
+        let sn: u64.wrap = tn + carry
+        bn_t[nl]     = sn
+        bn_t[nl + 1] = ct_add_carry(tn, carry, sn)
+
+        // Montgomery reduction step
+        let t0: u64.wrap = bn_t[0]
+        let m:  u64.wrap = t0 * n0inv
+        let m0: u64.wrap = bn[mb]
+        let rl: u64.wrap = m * m0
+        let rh: u64.wrap = mul_hi_u64(m, m0)
+        let rs: u64.wrap = rl + t0
+        carry = rh + ct_add_carry(rl, t0, rs)
+
+        j = 1
+        loop {
+            if j >= nl { break }
+            let mj: u64.wrap = bn[mb + j]
+            let tj: u64.wrap = bn_t[j]
+            let ql: u64.wrap = m * mj
+            let qh: u64.wrap = mul_hi_u64(m, mj)
+            let u1: u64.wrap = ql + tj
+            qh = qh + ct_add_carry(ql, tj, u1)
+            let u2: u64.wrap = u1 + carry
+            qh = qh + ct_add_carry(u1, carry, u2)
+            bn_t[j - 1] = u2
+            carry = qh
+            j = j + 1
+        }
+        let tnl: u64.wrap = bn_t[nl]
+        let f1:  u64.wrap = tnl + carry
+        let fc:  u64.wrap = ct_add_carry(tnl, carry, f1)
+        bn_t[nl - 1] = f1
+        bn_t[nl]     = bn_t[nl + 1] + fc
+        bn_t[nl + 1] = 0
+        i = i + 1
+    }
+
+    // Constant-time conditional subtraction: bn_u = bn_t - mod
+    let brw: u64.wrap = 0
+    i = 0
+    loop {
+        if i >= nl { break }
+        let av: u64.wrap = bn_t[i]
+        let mv: u64.wrap = bn[mb + i]
+        let d1: u64.wrap = av - mv
+        let b1: u64.wrap = ct_sub_borrow(av, mv, d1)
+        let d2: u64.wrap = d1 - brw
+        let b2: u64.wrap = ct_sub_borrow(d1, brw, d2)
+        bn_u[i] = d2
+        brw = b1 | b2
+        i = i + 1
+    }
+    let t_hi: u64.wrap = bn_t[nl]
+    let use_u: u64.wrap = (t_hi | (1 ^ brw)) & 1
+    let mask:  u64.wrap = 0 - use_u
+    i = 0
+    loop {
+        if i >= nl { break }
+        let tv: u64.wrap = bn_t[i]
+        let uv: u64.wrap = bn_u[i]
+        bn[db + i] = tv ^ (mask & (tv ^ uv))
+        i = i + 1
+    }
+    0
+
+// Constant-time 1024-bit modular exponentiation (nl=16):
+// bn[dst_s] = (bn[base_mont_s] / R) ^ bn[exp_s] mod bn[mod_s]  (in normal domain!)
+// Uses scratch slots 12 (acc), 13 (prod)
+fn mont_exp_1024_ct(dst_s: u32, base_mont_s: u32, exp_s: u32, mod_s: u32, r2_s: u32, n0inv: u64) cap(io) -> u32 =
+    let eb: u32 = exp_s * 32
+    // acc = 1 in Montgomery domain = mont_mul(1, r2)
+    for k in 0..16 max 16 { bn[12 * 32 + k] = 0 }
+    bn[12 * 32] = 1
+    let _i1: u32 = mont_mul(16, 12, 12, r2_s, mod_s, n0inv)
+
+    // Constant-time square-and-multiply from bit 1023 down to 0
+    let w: u32 = 16
+    loop {
+        if w == 0 { break }
+        w = w - 1
+        let ew: u64.wrap = bn[eb + w]
+        let bit_i: u32 = 64
+        loop {
+            if bit_i == 0 { break }
+            bit_i = bit_i - 1
+            let _sq: u32 = mont_mul(16, 12, 12, 12, mod_s, n0inv)
+            let _mp: u32 = mont_mul(16, 13, 12, base_mont_s, mod_s, n0inv)
+            let bit:  u64.wrap = (ew >> u64(bit_i)) & 1
+            let mask: u64.wrap = 0 - bit
+            for k in 0..16 max 16 {
+                let a0: u64.wrap = bn[12 * 32 + k]
+                let a1: u64.wrap = bn[13 * 32 + k]
+                bn[12 * 32 + k] = a0 ^ (mask & (a0 ^ a1))
+            }
+        }
+    }
+    // Convert out of Montgomery domain: dst = mont_mul(acc, 1)
+    for k in 0..16 max 16 { bn[13 * 32 + k] = 0 }
+    bn[13 * 32] = 1
+    mont_mul(16, dst_s, 12, 13, mod_s, n0inv)
+
+// Reduce 2048-bit bn[9] (em) into Montgomery domain mod 1024-bit bn[mod_s] -> bn[14]
+fn reduce_em_to_mont(mod_s: u32, r2_s: u32, n0inv: u64) cap(io) -> u32 =
+    let mb: u32 = mod_s * 32
+    // Slot 12 = em_lo (limbs 0..15), Slot 13 = em_hi (limbs 16..31)
+    for i in 0..16 max 16 {
+        bn[12 * 32 + i] = bn[9 * 32 + i]
+        bn[13 * 32 + i] = bn[9 * 32 + 16 + i]
+    }
+    // em_lo_mont = mont_mul(em_lo, r2) = em_lo * R mod m
+    let _l: u32 = mont_mul(16, 12, 12, r2_s, mod_s, n0inv)
+    // em_hi_mont = mont_mul(mont_mul(em_hi, r2), r2) = em_hi * R^2 mod m
+    let _h1: u32 = mont_mul(16, 13, 13, r2_s, mod_s, n0inv)
+    let _h2: u32 = mont_mul(16, 13, 13, r2_s, mod_s, n0inv)
+    // bn[14] = (bn[12] + bn[13]) mod m (constant-time)
+    let carry: u64.wrap = 0
+    for i in 0..16 max 16 {
+        let a: u64.wrap = bn[12 * 32 + i]
+        let b: u64.wrap = bn[13 * 32 + i]
+        let s1: u64.wrap = a + b
+        let c1: u64.wrap = ct_add_carry(a, b, s1)
+        let s2: u64.wrap = s1 + carry
+        let c2: u64.wrap = ct_add_carry(s1, carry, s2)
+        bn_t[i] = s2
+        carry = c1 | c2
+    }
+    let brw: u64.wrap = 0
+    for i in 0..16 max 16 {
+        let av: u64.wrap = bn_t[i]
+        let mv: u64.wrap = bn[mb + i]
+        let d1: u64.wrap = av - mv
+        let b1: u64.wrap = ct_sub_borrow(av, mv, d1)
+        let d2: u64.wrap = d1 - brw
+        let b2: u64.wrap = ct_sub_borrow(d1, brw, d2)
+        bn_u[i] = d2
+        brw = b1 | b2
+    }
+    let use_u: u64.wrap = (carry | (1 ^ brw)) & 1
+    let mask:  u64.wrap = 0 - use_u
+    for i in 0..16 max 16 {
+        let tv: u64.wrap = bn_t[i]
+        let uv: u64.wrap = bn_u[i]
+        bn[14 * 32 + i] = tv ^ (mask & (tv ^ uv))
+    }
+    0
+
+// Sign 256-byte big-endian `pss_em[0..256]` via RSA-2048 CRT -> `sig_bytes[0..256]` & `bn[15]`
+fn rsa2048_sign_crt() cap(io) -> u32 =
+    // Load pss_em (256B big-endian) into bn[9] (32 little-endian u64 limbs)
+    for i in 0..32 max 32 {
+        let bo: u32 = (31 - i) * 8
+        let w: u64 = 0
+        for j in 0..8 max 8 {
+            w = (w << 8) | u64(pss_em[bo + j])
+        }
+        bn[9 * 32 + i] = w
+    }
+    let p_n0: u64 = meta[2]
+    let q_n0: u64 = meta[3]
+    // m1 (slot 10) = em^dp mod p
+    let _rp: u32 = reduce_em_to_mont(2, 7, p_n0)
+    let _e1: u32 = mont_exp_1024_ct(10, 14, 4, 2, 7, p_n0)
+    // m2 (slot 11) = em^dq mod q
+    let _rq: u32 = reduce_em_to_mont(3, 8, q_n0)
+    let _e2: u32 = mont_exp_1024_ct(11, 14, 5, 3, 8, q_n0)
+
+    // Reduce m2 mod p -> slot 14: mont_mul(mont_mul(m2, p_r2, p), 1, p)
+    let _r1: u32 = mont_mul(16, 14, 11, 7, 2, p_n0)
+    for k in 0..16 max 16 { bn[13 * 32 + k] = 0 }
+    bn[13 * 32] = 1
+    let _r2: u32 = mont_mul(16, 14, 14, 13, 2, p_n0)
+
+    // diff (slot 12) = (m1 - m2_mod_p) mod p (constant-time)
+    let brw: u64.wrap = 0
+    for i in 0..16 max 16 {
+        let a: u64.wrap = bn[10 * 32 + i]
+        let b: u64.wrap = bn[14 * 32 + i]
+        let d1: u64.wrap = a - b
+        let b1: u64.wrap = ct_sub_borrow(a, b, d1)
+        let d2: u64.wrap = d1 - brw
+        let b2: u64.wrap = ct_sub_borrow(d1, brw, d2)
+        bn_t[i] = d2
+        brw = b1 | b2
+    }
+    let add_mask: u64.wrap = 0 - brw
+    let carry: u64.wrap = 0
+    for i in 0..16 max 16 {
+        let tv: u64.wrap = bn_t[i]
+        let pv: u64.wrap = bn[2 * 32 + i] & add_mask
+        let s1: u64.wrap = tv + pv
+        let c1: u64.wrap = ct_add_carry(tv, pv, s1)
+        let s2: u64.wrap = s1 + carry
+        let c2: u64.wrap = ct_add_carry(s1, carry, s2)
+        bn[12 * 32 + i] = s2
+        carry = c1 | c2
+    }
+
+    // h (slot 14) = diff * qinv mod p = mont_mul(mont_mul(diff, p_r2, p), qinv, p)
+    let _h1: u32 = mont_mul(16, 14, 12, 7, 2, p_n0)
+    let _h2: u32 = mont_mul(16, 14, 14, 6, 2, p_n0)
+
+    // sig (slot 15, 32 limbs) = m2 + h * q (schoolbook 16x16 -> 32)
+    for i in 0..16 max 16 { bn[15 * 32 + i] = bn[11 * 32 + i] }
+    for i in 16..32 max 16 { bn[15 * 32 + i] = 0 }
+    for i in 0..16 max 16 {
+        let hi: u64.wrap = bn[14 * 32 + i]
+        let c:  u64.wrap = 0
+        for j in 0..16 max 16 {
+            let qj: u64.wrap = bn[3 * 32 + j]
+            let sv: u64.wrap = bn[15 * 32 + i + j]
+            let pl: u64.wrap = hi * qj
+            let ph: u64.wrap = mul_hi_u64(hi, qj)
+            let s1: u64.wrap = pl + sv
+            ph = ph + ct_add_carry(pl, sv, s1)
+            let s2: u64.wrap = s1 + c
+            ph = ph + ct_add_carry(s1, c, s2)
+            bn[15 * 32 + i + j] = s2
+            c = ph
+        }
+        let sv2: u64.wrap = bn[15 * 32 + i + 16]
+        let s3:  u64.wrap = sv2 + c
+        bn[15 * 32 + i + 16] = s3
+    }
+
+    // Serialize bn[15] (32 limbs LE) -> sig_bytes[0..256] (big-endian)
+    for i in 0..32 max 32 {
+        let w: u64 = bn[15 * 32 + i]
+        let bo: u32 = (31 - i) * 8
+        for j in 0..8 max 8 {
+            let sh: u64 = u64((7 - j) * 8)
+            sig_bytes[bo + j] = u8((w >> sh) & 255)
+        }
+    }
+    0
+
+// Self-verify RSA-2048 signature: check bn[15]^65537 mod bn[0] == bn[9]
+fn rsa2048_verify_e65537() cap(io) -> u32 =
+    let n0: u64 = meta[1]
+    // slot 14 = sig in Mont domain = mont_mul(32, sig, n_r2, n)
+    let _m0: u32 = mont_mul(32, 14, 15, 1, 0, n0)
+    // slot 12 = sig_mont^(2^16) via 16 squarings
+    for i in 0..32 max 32 { bn[12 * 32 + i] = bn[14 * 32 + i] }
+    for s in 0..16 max 16 {
+        let _sq: u32 = mont_mul(32, 12, 12, 12, 0, n0)
+    }
+    // slot 12 = sig_mont^(65537) = slot12 * sig_mont
+    let _m1: u32 = mont_mul(32, 12, 12, 14, 0, n0)
+    // Convert out of Mont domain: mont_mul(32, slot12, 1)
+    for i in 0..32 max 32 { bn[13 * 32 + i] = 0 }
+    bn[13 * 32] = 1
+    let _m2: u32 = mont_mul(32, 12, 12, 13, 0, n0)
+    let ok: u32 = 1
+    for i in 0..32 max 32 {
+        if bn[12 * 32 + i] != bn[9 * 32 + i] { ok = 0 }
+    }
+    ok
+
+// EMSA-PSS-ENCODE (RFC 8017 §9.1.1, SHA-256, sLen=32, emBits=2047)
+// Input: mHash in sha_out[0..32], 32-byte salt already in pss_salt[0..32]
+// Output: 256-byte EM in pss_em[0..256]
+fn emsa_pss_encode() cap(io) -> u32 =
+    // M' = 0x00*8 || mHash(32) || salt(32) = 72 bytes
+    sha_in.fill(0, 8, 0)
+    sha_in.copy_from(8, sha_out, 0, 32)
+    sha_in.copy_from(40, pss_salt, 0, 32)
+    let _h: u32 = sha256_run(72)
+    pss_h.copy_from(0, sha_out, 0, 32)
+
+    // DB (223 bytes) in pss_em[0..223]: 0x00*190 || 0x01 || salt(32)
+    pss_em.fill(0, 190, 0)
+    pss_em[190] = 1
+    pss_em.copy_from(191, pss_salt, 0, 32)
+
+    // XOR DB with MGF1-SHA256(H, 223): 7 blocks (counter 0..6)
+    for c in 0..7 max 7 {
+        sha_in.copy_from(0, pss_h, 0, 32)
+        sha_in[32] = 0; sha_in[33] = 0; sha_in[34] = 0; sha_in[35] = u8(c)
+        let _mg: u32 = sha256_run(36)
+        let base: u32 = c * 32
+        let lim: u32 = if base + 32 <= 223 { 32 } else { 223 - base }
+        let j: u32 = 0
+        loop {
+            if j >= lim { break }
+            pss_em[base + j] = pss_em[base + j] ^ sha_out[j]
+            j = j + 1
+        }
+    }
+    pss_em[0] = pss_em[0] & 0x7F
+    pss_em.copy_from(223, pss_h, 0, 32)
+    pss_em[255] = 0xBC
+    0
+
+// ---------------------------------------------------------------------------
+// 8. PEM / ASN.1 DER Certificate & RSA Private Key Loader (PKCS#8 & PKCS#1)
+// ---------------------------------------------------------------------------
+
+fn read_file_to_pem(use_arg: u32, sel: u32) cap(io) -> i64 =
+    let fd: i64 = -1
+    if use_arg == 1 {
+        fd = sys_open_file(path_buf, 0, 0)
+    } else if sel == 0 {
+        fd = sys_open_file(PATH_CERT_1, 0, 0)
+        if fd < 0 { fd = sys_open_file(PATH_CERT_2, 0, 0) }
+    } else if sel == 1 {
+        fd = sys_open_file(PATH_KEY_1, 0, 0)
+        if fd < 0 { fd = sys_open_file(PATH_KEY_2, 0, 0) }
+    }
+    let res: i64 = -1
+    if fd >= 0 {
+        let total: u32 = 0
+        loop {
+            if total >= 8192 { break }
+            let n: i64 = sys_pread_buf(fd, pem_raw, total, 8192 - total, u64(total))
+            if n <= 0 { break }
+            total = total + u32(n)
+        }
+        let _c: i64 = sys_close(fd)
+        res = i64(total)
+    }
+    res
+
+// Decode PEM from pem_raw[0..plen] into dst_sel (0=cert_der, 1=key_der), returns DER len
+fn pem_decode(plen: u32, dst_sel: u32) cap(io) -> u32 =
+    // Find "-----BEGIN" then skip to newline
+    let pos: u32 = 0
+    let found: u32 = 0
+    loop {
+        if pos + 10 >= plen or found == 1 { break }
+        let eq: u32 = 1
+        for k in 0..10 max 10 {
+            if pem_raw[pos + k] != PEM_BEGIN[k] { eq = 0 }
+        }
+        if eq == 1 { found = 1 } else { pos = pos + 1 }
+    }
+    loop {
+        if pos >= plen { break }
+        let ch: u8 = pem_raw[pos]
+        pos = pos + 1
+        if ch == 10 { break }
+    }
+    let out_len: u32 = 0
+    let acc: u32 = 0
+    let bits: u32 = 0
+    loop {
+        if pos >= plen { break }
+        // Stop at "-----END"
+        if pos + 8 <= plen and pem_raw[pos] == 45 and pem_raw[pos + 1] == 45 and pem_raw[pos + 5] == 69 {
+            break
+        }
+        let v: u8 = b64_val_safe(pem_raw[pos])
+        pos = pos + 1
+        if v < 64 {
+            acc = (acc << 6) | u32(v)
+            bits = bits + 6
+            if bits >= 8 {
+                bits = bits - 8
+                let b: u8 = u8((acc >> bits) & 255)
+                if out_len < 4096 {
+                    if dst_sel == 0 { cert_der[out_len] = b }
+                    else { key_der[out_len] = b }
+                    out_len = out_len + 1
+                }
+            }
+        }
+    }
+    out_len
+
+// Parse ASN.1 DER TLV header at key_der[meta[11]..]: expects tag `want_tag`
+// Updates meta[11] to value start, stores value length in meta[12]. Returns 1 if ok.
+fn der_expect(want_tag: u8, max_len: u32) cap(io) -> u32 =
+    let p: u32 = u32(meta[11])
+    let ok: u32 = 0
+    if p + 2 <= max_len and key_der[p] == want_tag {
+        let lb: u8 = key_der[p + 1]
+        p = p + 2
+        if (lb & 0x80) == 0 {
+            meta[11] = u64(p)
+            meta[12] = u64(lb)
+            ok = 1
+        } else {
+            let nl: u32 = u32(lb & 0x7F)
+            if nl >= 1 and nl <= 4 and p + nl <= max_len {
+                let vlen: u32 = 0
+                let k: u32 = 0
+                loop {
+                    if k >= nl { break }
+                    vlen = (vlen << 8) | u32(key_der[p + k])
+                    k = k + 1
+                }
+                meta[11] = u64(p + nl)
+                meta[12] = u64(vlen)
+                ok = 1
+            }
+        }
+    }
+    ok
+
+// Read DER INTEGER into bn[slot*32 .. +max_limbs] (strip leading 0x00, load BE -> LE limbs)
+fn der_read_int_to_bn(slot: u32, max_limbs: u32, der_total: u32) cap(io) -> u32 =
+    let ok: u32 = der_expect(0x02, der_total)
+    if ok == 1 {
+        let p: u32 = u32(meta[11])
+        let vl: u32 = u32(meta[12])
+        let end_p: u32 = p + vl
+        // Skip leading 0x00 sign byte(s)
+        loop {
+            if vl <= 1 or key_der[p] != 0 { break }
+            p = p + 1
+            vl = vl - 1
+        }
+        let base: u32 = slot * 32
+        for i in 0..32 max 32 { bn[base + i] = 0 }
+        let max_bytes: u32 = max_limbs * 8
+        if vl <= max_bytes {
+            let idx: u32 = 0
+            loop {
+                if idx >= vl { break }
+                let b: u8 = key_der[end_p - 1 - idx]
+                let limb_i: u32 = idx >> 3
+                let sh: u64 = u64((idx & 7) * 8)
+                bn[base + limb_i] = bn[base + limb_i] | (u64(b) << sh)
+                idx = idx + 1
+            }
+        } else {
+            ok = 0
+        }
+        meta[11] = u64(end_p)
+    }
+    ok
+
+// Parse RSA-2048 private key (handles BOTH PKCS#8 PrivateKeyInfo and PKCS#1 RSAPrivateKey)
+fn parse_rsa_key_der(dlen: u32) cap(io) -> u32 =
+    meta[11] = 0
+    let ok: u32 = der_expect(0x30, dlen) // outer SEQUENCE
+    if ok == 1 {
+        ok = der_expect(0x02, dlen) // version INTEGER
+        if ok == 1 {
+            meta[11] = meta[11] + meta[12] // skip version value
+            let p: u32 = u32(meta[11])
+            // If next tag is 0x30 (AlgorithmIdentifier), unwrap PKCS#8!
+            if p < dlen and key_der[p] == 0x30 {
+                ok = der_expect(0x30, dlen)
+                if ok == 1 {
+                    meta[11] = meta[11] + meta[12] // skip AlgorithmIdentifier
+                    ok = der_expect(0x04, dlen)    // OCTET STRING wrapping PKCS#1
+                    if ok == 1 {
+                        ok = der_expect(0x30, dlen) // inner RSAPrivateKey SEQUENCE
+                        if ok == 1 {
+                            ok = der_expect(0x02, dlen) // inner version
+                            if ok == 1 { meta[11] = meta[11] + meta[12] }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ok == 1 { ok = der_read_int_to_bn(0, 32, dlen) }  // n (slot 0)
+    if ok == 1 { ok = der_read_int_to_bn(14, 32, dlen) } // e (skip)
+    if ok == 1 { ok = der_read_int_to_bn(14, 32, dlen) } // d (skip)
+    if ok == 1 { ok = der_read_int_to_bn(2, 16, dlen) }  // p (slot 2)
+    if ok == 1 { ok = der_read_int_to_bn(3, 16, dlen) }  // q (slot 3)
+    if ok == 1 { ok = der_read_int_to_bn(4, 16, dlen) }  // dp (slot 4)
+    if ok == 1 { ok = der_read_int_to_bn(5, 16, dlen) }  // dq (slot 5)
+    if ok == 1 { ok = der_read_int_to_bn(6, 16, dlen) }  // qinv (slot 6)
+    if ok == 1 {
+        // Precompute Montgomery constants once at startup!
+        meta[1] = mont_n0inv(bn[0])       // n_n0inv
+        meta[2] = mont_n0inv(bn[2 * 32])  // p_n0inv
+        meta[3] = mont_n0inv(bn[3 * 32])  // q_n0inv
+        let _r0: u32 = mont_precompute_r2(32, 1, 0) // n_r2 -> slot 1
+        let _r1: u32 = mont_precompute_r2(16, 7, 2) // p_r2 -> slot 7
+        let _r2: u32 = mont_precompute_r2(16, 8, 3) // q_r2 -> slot 8
+    }
+    ok
+
+// ---------------------------------------------------------------------------
+// 9. Dataset Loader (`/data/dataset.json` or `/tmp/HttpArena/data/dataset.json`)
+// ---------------------------------------------------------------------------
+
+fn ds_match_key(pos: u32, rlen: u32, kind: u32) -> u32 =
+    let klen: u32 = if kind == 0 { 7 } else { 10 }
+    let ok: u32 = 0
+    if pos + klen <= rlen {
+        ok = 1
+        for i in 0..10 max 10 {
+            if i < klen {
+                let want: u8 = if kind == 0 { K_PRICE[i] } else { K_QTY[i] }
+                if ds_raw[pos + i] != want { ok = 0 }
+            }
+        }
+    }
+    ok
+
+fn ds_parse_uint(start: u32, rlen: u32) cap(io) -> u64 =
+    let p: u32 = start
+    loop {
+        if p >= rlen { break }
+        let ch: u8 = ds_raw[p]
+        if ch >= 48 and ch <= 57 { break }
+        p = p + 1
+    }
+    let v: u64 = 0
+    loop {
+        if p >= rlen { break }
+        let ch: u8 = ds_raw[p]
+        if ch >= 48 and ch <= 57 {
+            v = (v * 10) + u64(ch - 48)
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    v
+
+fn load_dataset(use_arg: u32) cap(io) -> u32 =
+    let fd: i64 = -1
+    if use_arg == 1 {
+        fd = sys_open_file(path_buf, 0, 0)
+    } else {
+        fd = sys_open_file(PATH_DATA_1, 0, 0)
+        if fd < 0 { fd = sys_open_file(PATH_DATA_2, 0, 0) }
+    }
+    let count: u32 = 0
+    if fd >= 0 {
+        let rlen: u32 = 0
+        loop {
+            if rlen >= 16384 { break }
+            let n: i64 = sys_pread_buf(fd, ds_raw, rlen, 16384 - rlen, u64(rlen))
+            if n <= 0 { break }
+            rlen = rlen + u32(n)
+        }
+        let _c: i64 = sys_close(fd)
+
+        let p: u32 = 0
+        let out_p: u32 = 0
+        let depth: u32 = 0
+        let in_str: u32 = 0
+        let esc: u32 = 0
+        let cur_start: u32 = 0
+        let cur_price: u64 = 0
+        let cur_qty: u64 = 0
+
+        loop {
+            if p >= rlen or count >= 50 { break }
+            let ch: u8 = ds_raw[p]
+            if in_str == 1 {
+                if depth >= 1 and out_p < 16380 {
+                    ds_items[out_p] = ch
+                    out_p = out_p + 1
+                }
+                if esc == 1 {
+                    esc = 0
+                } else if ch == 92 {
+                    esc = 1
+                } else if ch == 34 {
+                    in_str = 0
+                }
+                p = p + 1
+            } else {
+                if ch == 34 {
+                    // Check for "price" or "quantity" key at item top level (depth == 1)
+                    if depth == 1 {
+                        if ds_match_key(p, rlen, 0) == 1 {
+                            cur_price = ds_parse_uint(p + 7, rlen)
+                        } else if ds_match_key(p, rlen, 1) == 1 {
+                            cur_qty = ds_parse_uint(p + 10, rlen)
+                        }
+                    }
+                    in_str = 1
+                    if depth >= 1 and out_p < 16380 {
+                        ds_items[out_p] = ch
+                        out_p = out_p + 1
+                    }
+                } else if ch == 123 {
+                    if depth == 0 {
+                        cur_start = out_p
+                        cur_price = 0
+                        cur_qty = 0
+                    }
+                    depth = depth + 1
+                    if out_p < 16380 {
+                        ds_items[out_p] = ch
+                        out_p = out_p + 1
+                    }
+                } else if ch == 125 {
+                    if depth == 1 {
+                        // Closing brace of top-level item: omit '}' so we can append ,"total":N}
+                        item_off[count] = cur_start
+                        item_len[count] = out_p - cur_start
+                        item_pq[count]  = cur_price * cur_qty
+                        count = count + 1
+                        depth = 0
+                    } else if depth > 1 {
+                        depth = depth - 1
+                        if out_p < 16380 {
+                            ds_items[out_p] = ch
+                            out_p = out_p + 1
+                        }
+                    }
+                } else if ch != 32 and ch != 9 and ch != 10 and ch != 13 {
+                    if depth >= 1 and out_p < 16380 {
+                        ds_items[out_p] = ch
+                        out_p = out_p + 1
+                    }
+                }
+                p = p + 1
+            }
+        }
+    }
+    meta[4] = u64(count)
+    count
+
+// ---------------------------------------------------------------------------
+// 10. Startup Crypto Self-Test Suite (SHA-256, HKDF, X25519, AES-GCM, RSA CRT)
+// ---------------------------------------------------------------------------
+
+fn run_crypto_selftests() cap(io) -> u32 =
+    let ok: u32 = 1
+
+    // 1. Precompute SHA256("") into tls_pub[160..192] & verify SHA256("abc")
+    let _s0: u32 = sha256_run(0)
+    tls_pub.copy_from(160, sha_out, 0, 32)
+    sha_in.copy_from(0, TV_ABC, 0, 3)
+    let _s1: u32 = sha256_run(3)
+    for i in 0..32 max 32 {
+        if sha_out[i] != TV_SHA_ABC[i] { ok = 0 }
+    }
+
+    // 2. RFC 8448 HKDF early_secret & Derive-Secret(early, "derived", "")
+    let _k1: u32 = hkdf_extract(999, 999, 0)
+    let _k2: u32 = hkdf_expand_label(0, 0, 2, 32, 32)
+    for i in 0..32 max 32 {
+        if tls_keys[32 + i] != TV_HKDF_DERIVED[i] { ok = 0 }
+    }
+
+    // 3. RFC 7748 §6.1 X25519 general vector & Alice basepoint vector
+    x_scalar.copy_from(0, TV_X_K, 0, 32)
+    x_u.copy_from(0, TV_X_U, 0, 32)
+    let _x1: u32 = x25519_scalarmult()
+    for i in 0..32 max 32 {
+        if x_out[i] != TV_X_EXP[i] { ok = 0 }
+    }
+    x_scalar.copy_from(0, TV_X_ALICE_K, 0, 32)
+    x_u.fill(0, 32, 0)
+    x_u[0] = 9
+    let _x2: u32 = x25519_scalarmult()
+    for i in 0..32 max 32 {
+        if x_out[i] != TV_X_ALICE_PUB[i] { ok = 0 }
+    }
+
+    // 3b. Constant-time S-box == FIPS 197 S-box table for all 256 inputs
+    let sbox_diff: u32.wrap.secret = 0
+    for sx in 0..256 max 256 {
+        sbox_diff = sbox_diff | (aes_sbox_ct(sx) ^ u32(AES_SBOX[sx]))
+    }
+    if declassify_ct((sbox_diff | (0 - sbox_diff)) >> 31) != 0 { ok = 0 }
+
+    // 4. NIST SP 800-38D AES-128-GCM Test Case 3 (0B AAD, 64B PT) & roundtrip
+    aes_rk.copy_from(0, TV_GCM_K, 0, 16)
+    gcm_j0.copy_from(0, TV_GCM_IV, 0, 12)
+    hs_plain.copy_from(0, TV_GCM_PT3, 0, 64)
+    let _g3: u32 = aes128_gcm_crypt(0, 0, 64)
+    for i in 0..64 max 64 {
+        if hs_plain[i] != TV_GCM_CT3[i] { ok = 0 }
+    }
+    for i in 0..16 max 16 {
+        if gcm_tag[i] != TV_GCM_TAG3[i] { ok = 0 }
+    }
+    let _g3d: u32 = aes128_gcm_crypt(1, 0, 64)
+    for i in 0..64 max 64 {
+        if hs_plain[i] != TV_GCM_PT3[i] { ok = 0 }
+    }
+    for i in 0..16 max 16 {
+        if gcm_tag[i] != TV_GCM_TAG3[i] { ok = 0 }
+    }
+
+    // 5. NIST SP 800-38D AES-128-GCM Test Case 4 (20B AAD, 60B partial PT)
+    aes_rk.copy_from(0, TV_GCM_K, 0, 16)
+    gcm_j0.copy_from(0, TV_GCM_IV, 0, 12)
+    gcm_aad.copy_from(0, TV_GCM_AAD4, 0, 20)
+    hs_plain.copy_from(0, TV_GCM_PT3, 0, 60)
+    let _g4: u32 = aes128_gcm_crypt(0, 20, 60)
+    for i in 0..60 max 60 {
+        if hs_plain[i] != TV_GCM_CT3[i] { ok = 0 }
+    }
+    for i in 0..16 max 16 {
+        if gcm_tag[i] != TV_GCM_TAG4[i] { ok = 0 }
+    }
+
+    // 6. RSA-2048-PSS-SHA256 CRT sign + e=65537 public verify on loaded server.key!
+    sha_in.copy_from(0, TV_ABC, 0, 3)
+    let _sh: u32 = sha256_run(3)
+    let _rn: i64 = sys_getrandom(pss_salt, 0, 32)
+    let _pe: u32 = emsa_pss_encode()
+    let _rs: u32 = rsa2048_sign_crt()
+    let rv: u32 = rsa2048_verify_e65537()
+    if rv != 1 { ok = 0 }
+
+    ok
+
+// ---------------------------------------------------------------------------
+// 11. Socket Exact I/O Helpers
+// ---------------------------------------------------------------------------
+
+// Read exact `need` bytes into hs_rec[off..off+need]. Returns 1 if ok, 0 on EOF/err.
+fn read_exact_hs(fd: i64, off: u32, need: u32) cap(io) -> u32 =
+    let got: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if got >= need { break }
+        let n: i64 = sys_read_buf(fd, hs_rec, off + got, need - got)
+        if n > 0 {
+            got = got + u32(n)
+        } else if n == -4 {
+            // EINTR: retry
+        } else {
+            ok = 0
+            break
+        }
+    }
+    ok
+
+// Write all `len` bytes from sel (0=hs_flight, 1=http_tx, 2=ALERT_PVER, 3=ALERT_HSF, 4=H_100)
+fn write_all_fd(fd: i64, sel: u32, off: u32, len: u32) cap(io) -> u32 =
+    let sent: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if sent >= len { break }
+        let n: i64 =
+            if sel == 0 { sys_write_buf(fd, hs_flight, off + sent, len - sent) }
+            else if sel == 1 { sys_write_buf(fd, http_tx, off + sent, len - sent) }
+            else if sel == 2 { sys_write_buf(fd, ALERT_PVER, off + sent, len - sent) }
+            else if sel == 3 { sys_write_buf(fd, ALERT_HSF, off + sent, len - sent) }
+            else { sys_write_buf(fd, H_100, off + sent, len - sent) }
+        if n > 0 {
+            sent = sent + u32(n)
+        } else if n == -4 {
+            // EINTR
+        } else {
+            ok = 0
+            break
+        }
+    }
+    ok
+
+fn read_be16_hs(p: u32) -> u32 =
+    if p <= 8190 { (u32(hs_rec[p]) << 8) | u32(hs_rec[p + 1]) } else { 0 }
+
+fn read_be24_hs(p: u32) -> u32 =
+    if p <= 8189 { (u32(hs_rec[p]) << 16) | (u32(hs_rec[p + 1]) << 8) | u32(hs_rec[p + 2]) } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 12. RFC 8446 TLS 1.3 Server Handshake + Linux kTLS Attach
+// ---------------------------------------------------------------------------
+
+fn append_transcript_hs(off: u32, len: u32) -> u32 =
+    let tl: u32 = u32(meta[6])
+    if tl + len <= 8192 {
+        transcript.copy_from(tl, hs_rec, off, len)
+        meta[6] = u64(tl + len)
+    }
+    0
+
+fn append_transcript_plain(off: u32, len: u32) -> u32 =
+    let tl: u32 = u32(meta[6])
+    if tl + len <= 8192 {
+        transcript.copy_from(tl, hs_plain, off, len)
+        meta[6] = u64(tl + len)
+    }
+    0
+
+fn hash_transcript() cap(io) -> u32 =
+    let tl: u32 = u32(meta[6])
+    sha_in.copy_from(0, transcript, 0, tl)
+    sha256_run(tl)
+
+// Full RFC 8446 TLS 1.3 handshake + kTLS TX/RX attachment. Returns 1 on success.
+fn tls13_handshake_and_ktls(cfd: i64) cap(io) -> u32 =
+    meta[6] = 0
+    meta[7] = 0
+    meta[8] = 0
+    let ok: u32 = 1
+    let rlen: u32 = 0
+    let ch_len: u32 = 0
+    let sid_len: u32 = 0
+    let has_1301: u32 = 0
+    let has_tls13: u32 = 0
+    let has_x25519: u32 = 0
+    let has_alpn: u32 = 0
+
+    // 1. Read ClientHello record header (5 bytes)
+    if read_exact_hs(cfd, 0, 5) == 0 {
+        ok = 0
+    } else if hs_rec[0] != 0x16 {
+        let _al: u32 = write_all_fd(cfd, 2, 0, 7)
+        ok = 0
+    } else {
+        rlen = read_be16_hs(3)
+        if rlen < 42 or rlen > 8000 {
+            let _al: u32 = write_all_fd(cfd, 3, 0, 7)
+            ok = 0
+        } else if read_exact_hs(cfd, 5, rlen) == 0 {
+            ok = 0
+        } else if hs_rec[5] != 0x01 {
+            let _al: u32 = write_all_fd(cfd, 3, 0, 7)
+            ok = 0
+        } else {
+            ch_len = read_be24_hs(6)
+            if ch_len + 4 > rlen {
+                let _al: u32 = write_all_fd(cfd, 3, 0, 7)
+                ok = 0
+            }
+        }
+    }
+
+    // 2. Parse ClientHello (offset 9 = body start)
+    if ok == 1 {
+        let _t0: u32 = append_transcript_hs(5, ch_len + 4)
+        let p: u32 = 9
+        let ch_end: u32 = 9 + ch_len
+        if p + 35 > ch_end {
+            let _a: u32 = write_all_fd(cfd, 3, 0, 7)
+            ok = 0
+        } else {
+            p = p + 34
+            sid_len = u32(hs_rec[p])
+            p = p + 1
+            if sid_len > 32 or p + sid_len + 2 > ch_end {
+                let _a: u32 = write_all_fd(cfd, 3, 0, 7)
+                ok = 0
+            } else {
+                if sid_len > 0 { tls_pub.copy_from(0, hs_rec, p, sid_len) }
+                meta[7] = u64(sid_len)
+                p = p + sid_len
+
+                let cs_len: u32 = read_be16_hs(p)
+                p = p + 2
+                if p + cs_len + 1 > ch_end {
+                    let _a: u32 = write_all_fd(cfd, 3, 0, 7)
+                    ok = 0
+                } else {
+                    let ci: u32 = 0
+                    loop {
+                        if ci + 1 >= cs_len { break }
+                        if hs_rec[p + ci] == 0x13 and hs_rec[p + ci + 1] == 0x01 { has_1301 = 1 }
+                        ci = ci + 2
+                    }
+                    p = p + cs_len
+                    let cm_len: u32 = u32(hs_rec[p])
+                    p = p + 1 + cm_len
+
+                    if p + 2 <= ch_end {
+                        let exts_len: u32 = read_be16_hs(p)
+                        p = p + 2
+                        let exts_end: u32 = if p + exts_len <= ch_end { p + exts_len } else { ch_end }
+                        loop {
+                            if p + 4 > exts_end { break }
+                            let etype: u32 = read_be16_hs(p)
+                            let elen:  u32 = read_be16_hs(p + 2)
+                            p = p + 4
+                            if p + elen > exts_end { break }
+                            if etype == 0x002b and elen >= 3 {
+                                let vlen: u32 = u32(hs_rec[p])
+                                let vi: u32 = 0
+                                loop {
+                                    if vi + 1 >= vlen or 1 + vi + 1 >= elen { break }
+                                    if hs_rec[p + 1 + vi] == 0x03 and hs_rec[p + 2 + vi] == 0x04 { has_tls13 = 1 }
+                                    vi = vi + 2
+                                }
+                            } else if etype == 0x0033 and elen >= 6 {
+                                let ktot: u32 = read_be16_hs(p)
+                                let kp: u32 = p + 2
+                                let kend: u32 = if kp + ktot <= p + elen { kp + ktot } else { p + elen }
+                                loop {
+                                    if kp + 4 > kend { break }
+                                    let grp: u32 = read_be16_hs(kp)
+                                    let kl:  u32 = read_be16_hs(kp + 2)
+                                    kp = kp + 4
+                                    if kp + kl > kend { break }
+                                    if grp == 0x001d and kl == 32 {
+                                        tls_pub.copy_from(32, hs_rec, kp, 32)
+                                        has_x25519 = 1
+                                    }
+                                    kp = kp + kl
+                                }
+                            } else if etype == 0x0010 and elen >= 4 {
+                                let atot: u32 = read_be16_hs(p)
+                                let ap: u32 = p + 2
+                                let aend: u32 = if ap + atot <= p + elen { ap + atot } else { p + elen }
+                                loop {
+                                    if ap >= aend { break }
+                                    let pl: u32 = u32(hs_rec[ap])
+                                    ap = ap + 1
+                                    if ap + pl > aend { break }
+                                    if pl == 8 {
+                                        let m: u32 = 1
+                                        for k in 0..8 max 8 {
+                                            if hs_rec[ap + k] != ALPN_H1[k] { m = 0 }
+                                        }
+                                        if m == 1 { has_alpn = 1 }
+                                    }
+                                    ap = ap + pl
+                                }
+                            }
+                            p = p + elen
+                        }
+                    }
+                    meta[8] = u64(has_alpn)
+                    if has_tls13 == 0 {
+                        let _al: u32 = write_all_fd(cfd, 2, 0, 7)
+                        ok = 0
+                    } else if has_1301 == 0 or has_x25519 == 0 {
+                        let _al: u32 = write_all_fd(cfd, 3, 0, 7)
+                        ok = 0
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Ephemeral X25519 keygen + shared secret
+    if ok == 1 {
+        if sys_getrandom(tls_pub, 64, 64) != 64 {
+            ok = 0
+        } else {
+            x_scalar.copy_from(0, tls_pub, 96, 32)
+            x_u.fill(0, 32, 0)
+            x_u[0] = 9
+            let _xp: u32 = x25519_scalarmult()
+            tls_pub.copy_from(128, x_out, 0, 32)
+
+            x_scalar.copy_from(0, tls_pub, 96, 32)
+            x_u.copy_from(0, tls_pub, 32, 32)
+            let _xs: u32 = x25519_scalarmult()
+            let ss_nz: u64 = 0
+            for i in 0..32 max 32 { ss_nz = ss_nz | u64(x_out[i]) }
+            if ss_nz == 0 {
+                let _al: u32 = write_all_fd(cfd, 3, 0, 7)
+                ok = 0
+            } else {
+                tls_keys.copy_from(64, x_out, 0, 32)
+            }
+        }
+    }
+
+    // 4-7. Build & Send ServerHello + CCS + Encrypted(EE || Cert || CV || SFin)
+    if ok == 1 {
+        let sh_body_len: u32 = 2 + 32 + 1 + sid_len + 2 + 1 + 2 + 46
+        let sh_hs_len:   u32 = 4 + sh_body_len
+        hs_flight[0] = 0x16; hs_flight[1] = 0x03; hs_flight[2] = 0x03
+        hs_flight[3] = u8((sh_hs_len >> 8) & 255)
+        hs_flight[4] = u8(sh_hs_len & 255)
+        let fp: u32 = 5
+        hs_flight[fp] = 0x02; hs_flight[fp + 1] = 0
+        hs_flight[fp + 2] = u8((sh_body_len >> 8) & 255)
+        hs_flight[fp + 3] = u8(sh_body_len & 255)
+        fp = fp + 4
+        hs_flight[fp] = 0x03; hs_flight[fp + 1] = 0x03; fp = fp + 2
+        hs_flight.copy_from(fp, tls_pub, 64, 32); fp = fp + 32
+        hs_flight[fp] = u8(sid_len); fp = fp + 1
+        if sid_len > 0 { hs_flight.copy_from(fp, tls_pub, 0, sid_len); fp = fp + sid_len }
+        hs_flight[fp] = 0x13; hs_flight[fp + 1] = 0x01; hs_flight[fp + 2] = 0x00; fp = fp + 3
+        hs_flight[fp] = 0x00; hs_flight[fp + 1] = 46; fp = fp + 2
+        hs_flight[fp] = 0x00; hs_flight[fp + 1] = 0x2b; hs_flight[fp + 2] = 0x00; hs_flight[fp + 3] = 0x02
+        hs_flight[fp + 4] = 0x03; hs_flight[fp + 5] = 0x04; fp = fp + 6
+        hs_flight[fp] = 0x00; hs_flight[fp + 1] = 0x33; hs_flight[fp + 2] = 0x00; hs_flight[fp + 3] = 0x24
+        hs_flight[fp + 4] = 0x00; hs_flight[fp + 5] = 0x1d; hs_flight[fp + 6] = 0x00; hs_flight[fp + 7] = 0x20
+        fp = fp + 8
+        hs_flight.copy_from(fp, tls_pub, 128, 32); fp = fp + 32
+
+        let tl_sh: u32 = u32(meta[6])
+        transcript.copy_from(tl_sh, hs_flight, 5, sh_hs_len)
+        meta[6] = u64(tl_sh + sh_hs_len)
+
+        hs_flight.copy_from(fp, CCS_REC, 0, 6); fp = fp + 6
+
+        // 5. Derive Handshake Traffic Secrets (preserve Hash(CH||SH) in tls_keys[480..512]!)
+        let _h0: u32 = hkdf_extract(32, 64, 96)
+        let _h1: u32 = hash_transcript()
+        tls_keys.copy_from(480, sha_out, 0, 32)
+        let _h2: u32 = hkdf_expand_label(96, 1, 3, 32, 128)  // c_hs_secret
+        let _h3: u32 = hkdf_expand_label(96, 2, 3, 32, 160)  // s_hs_secret
+        let _h4: u32 = hkdf_expand_label(160, 5, 0, 16, 192) // s_hs_key
+        let _h5: u32 = hkdf_expand_label(160, 6, 0, 12, 208) // s_hs_iv
+        let _h6: u32 = hkdf_expand_label(128, 5, 0, 16, 224) // c_hs_key
+        let _h7: u32 = hkdf_expand_label(128, 6, 0, 12, 240) // c_hs_iv
+        let _h8: u32 = hkdf_expand_label(160, 7, 0, 32, 256) // s_fin_key
+        let _h9: u32 = hkdf_expand_label(128, 7, 0, 32, 288) // c_fin_key
+
+        // 6. Build Encrypted Flight Plaintext in hs_plain[0..]
+        let pp: u32 = 0
+        if has_alpn == 1 {
+            hs_plain[0] = 0x08; hs_plain[1] = 0; hs_plain[2] = 0; hs_plain[3] = 17
+            hs_plain[4] = 0; hs_plain[5] = 15
+            hs_plain[6] = 0x00; hs_plain[7] = 0x10; hs_plain[8] = 0x00; hs_plain[9] = 11
+            hs_plain[10] = 0x00; hs_plain[11] = 9; hs_plain[12] = 8
+            hs_plain.copy_from(13, ALPN_H1, 0, 8)
+            pp = 21
+        } else {
+            hs_plain[0] = 0x08; hs_plain[1] = 0; hs_plain[2] = 0; hs_plain[3] = 2
+            hs_plain[4] = 0; hs_plain[5] = 0
+            pp = 6
+        }
+        let _tee: u32 = append_transcript_plain(0, pp)
+
+        let cert_start: u32 = pp
+        let clen: u32 = u32(meta[0])
+        let cbody: u32 = 9 + clen
+        let clist: u32 = 5 + clen
+        hs_plain[pp]     = 0x0b
+        hs_plain[pp + 1] = u8((cbody >> 16) & 255)
+        hs_plain[pp + 2] = u8((cbody >> 8) & 255)
+        hs_plain[pp + 3] = u8(cbody & 255)
+        hs_plain[pp + 4] = 0x00
+        hs_plain[pp + 5] = u8((clist >> 16) & 255)
+        hs_plain[pp + 6] = u8((clist >> 8) & 255)
+        hs_plain[pp + 7] = u8(clist & 255)
+        hs_plain[pp + 8] = u8((clen >> 16) & 255)
+        hs_plain[pp + 9] = u8((clen >> 8) & 255)
+        hs_plain[pp + 10] = u8(clen & 255)
+        pp = pp + 11
+        hs_plain.copy_from(pp, cert_der, 0, clen)
+        pp = pp + clen
+        hs_plain[pp] = 0; hs_plain[pp + 1] = 0
+        pp = pp + 2
+        let _tct: u32 = append_transcript_plain(cert_start, pp - cert_start)
+
+        let _thc: u32 = hash_transcript()
+        cv_msg.fill(0, 64, 0x20)
+        cv_msg.copy_from(64, CV_CTX_STR, 0, 34)
+        cv_msg.copy_from(98, sha_out, 0, 32)
+        sha_in.copy_from(0, cv_msg, 0, 130)
+        let _mh: u32 = sha256_run(130)
+        if sys_getrandom(pss_salt, 0, 32) != 32 {
+            ok = 0
+        } else {
+            let _pe: u32 = emsa_pss_encode()
+            let _rs: u32 = rsa2048_sign_crt()
+            // RSA-CRT fault countermeasure (Bellcore/Lenstra): a signature with one faulty
+            // CRT half reveals p = gcd(s^e - m, n). Verify s^65537 == EM before sending it.
+            if rsa2048_verify_e65537() != 1 { ok = 0 }
+
+            let cv_start: u32 = pp
+            hs_plain[pp] = 0x0f; hs_plain[pp + 1] = 0x00; hs_plain[pp + 2] = 0x01; hs_plain[pp + 3] = 0x04
+            hs_plain[pp + 4] = 0x08; hs_plain[pp + 5] = 0x04
+            hs_plain[pp + 6] = 0x01; hs_plain[pp + 7] = 0x00
+            pp = pp + 8
+            hs_plain.copy_from(pp, sig_bytes, 0, 256)
+            pp = pp + 256
+            let _tcv: u32 = append_transcript_plain(cv_start, 264)
+
+            let _thv: u32 = hash_transcript()
+            hmac_k.copy_from(0, tls_keys, 256, 32)
+            hmac_m.copy_from(0, sha_out, 0, 32)
+            let _sf: u32 = hmac_sha256(32, 32)
+            let sf_start: u32 = pp
+            hs_plain[pp] = 0x14; hs_plain[pp + 1] = 0; hs_plain[pp + 2] = 0; hs_plain[pp + 3] = 32
+            hs_plain.copy_from(pp + 4, sha_out, 0, 32)
+            pp = pp + 36
+            let _tsf: u32 = append_transcript_plain(sf_start, 36)
+
+            // Save Hash(CH..SFin) in tls_keys[480..512]
+            let _ths: u32 = hash_transcript()
+            tls_keys.copy_from(480, sha_out, 0, 32)
+
+            // Encrypt Server Flight with s_hs_key, s_hs_iv (seq=0)
+            hs_plain[pp] = 0x16
+            let inner_len: u32 = pp + 1
+            let ct_len: u32 = inner_len + 16
+            gcm_aad[0] = 0x17; gcm_aad[1] = 0x03; gcm_aad[2] = 0x03
+            gcm_aad[3] = u8((ct_len >> 8) & 255)
+            gcm_aad[4] = u8(ct_len & 255)
+            aes_rk.copy_from(0, tls_keys, 192, 16)
+            gcm_j0.copy_from(0, tls_keys, 208, 12)
+            let _en: u32 = aes128_gcm_crypt(0, 5, inner_len)
+
+            hs_flight.copy_from(fp, gcm_aad, 0, 5); fp = fp + 5
+            hs_flight.copy_from(fp, hs_plain, 0, inner_len); fp = fp + inner_len
+            hs_flight.copy_from(fp, gcm_tag, 0, 16); fp = fp + 16
+            if ok == 1 {
+                if write_all_fd(cfd, 0, 0, fp) == 0 { ok = 0 }
+            }
+        }
+    }
+
+    // 8. Read Client Flight: skip optional CCS (0x14), decrypt & verify Client Finished (0x17)
+    if ok == 1 {
+        let cfin_ok: u32 = 0
+        let recs: u32 = 0
+        loop {
+            if cfin_ok == 1 or ok == 0 or recs >= 4 { break }
+            recs = recs + 1
+            if read_exact_hs(cfd, 0, 5) == 0 {
+                ok = 0
+            } else {
+                let rt: u8 = hs_rec[0]
+                let rl: u32 = read_be16_hs(3)
+                if rl > 8000 {
+                    ok = 0
+                } else if rl > 0 and read_exact_hs(cfd, 5, rl) == 0 {
+                    ok = 0
+                } else if rt == 0x14 {
+                    // ChangeCipherSpec: ignore per RFC 8446 §5
+                } else if rt == 0x17 {
+                    if rl < 17 {
+                        ok = 0
+                    } else {
+                        let cl: u32 = rl - 16
+                        gcm_aad.copy_from(0, hs_rec, 0, 5)
+                        hs_plain.copy_from(0, hs_rec, 5, cl)
+                        aes_rk.copy_from(0, tls_keys, 224, 16)
+                        gcm_j0.copy_from(0, tls_keys, 240, 12)
+                        let _de: u32 = aes128_gcm_crypt(1, 5, cl)
+                        if ct_eq_gcm_tag(5 + cl) != 1 {
+                            ok = 0
+                        } else {
+                            let il: u32 = cl
+                            loop {
+                                if il == 0 { break }
+                                if hs_plain[il - 1] != 0 { break }
+                                il = il - 1
+                            }
+                            if il < 37 or hs_plain[il - 1] != 0x16 {
+                                ok = 0
+                            } else if hs_plain[0] != 0x14 or hs_plain[1] != 0 or hs_plain[2] != 0 or hs_plain[3] != 32 {
+                                ok = 0
+                            } else {
+                                hmac_k.copy_from(0, tls_keys, 288, 32)
+                                hmac_m.copy_from(0, tls_keys, 480, 32)
+                                let _cf: u32 = hmac_sha256(32, 32)
+                                if ct_eq_sha_plain(4) != 1 {
+                                    ok = 0
+                                } else {
+                                    cfin_ok = 1
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ok = 0
+                }
+            }
+        }
+        if cfin_ok == 0 { ok = 0 }
+    }
+
+    // 9-10. Derive Application Traffic Secrets & Attach Linux kTLS
+    if ok == 1 {
+        let _a0: u32 = hkdf_expand_label(96, 0, 2, 32, 320)
+        let _a1: u32 = hkdf_extract(320, 999, 320)
+        let _a2: u32 = hkdf_expand_label(320, 3, 3, 32, 352)
+        let _a3: u32 = hkdf_expand_label(320, 4, 3, 32, 384)
+        let _a4: u32 = hkdf_expand_label(352, 5, 0, 16, 416)
+        let _a5: u32 = hkdf_expand_label(352, 6, 0, 12, 432)
+        let _a6: u32 = hkdf_expand_label(384, 5, 0, 16, 448)
+        let _a7: u32 = hkdf_expand_label(384, 6, 0, 12, 464)
+
+        let ulp_rc: i64 = sys_setsockopt_buf(cfd, 6, 31, TLS_ULP, 0, 3)
+        if ulp_rc != 0 {
+            ok = 0
+        } else {
+            ktls_info.fill(0, 64, 0)
+            ktls_info[0] = 0x04; ktls_info[1] = 0x03
+            ktls_info[2] = 51;   ktls_info[3] = 0
+            ktls_info.copy_from(4,  tls_keys, 468, 8)
+            ktls_info.copy_from(12, tls_keys, 448, 16)
+            ktls_info.copy_from(28, tls_keys, 464, 4)
+            let tx_rc: i64 = sys_setsockopt_buf(cfd, 282, 1, ktls_info, 0, ktls_info_size())
+            meta[9] = u64(tx_rc)
+            if tx_rc != 0 {
+                ok = 0
+            } else {
+                ktls_info.fill(0, 64, 0)
+                ktls_info[0] = 0x04; ktls_info[1] = 0x03
+                ktls_info[2] = 51;   ktls_info[3] = 0
+                ktls_info.copy_from(4,  tls_keys, 436, 8)
+                ktls_info.copy_from(12, tls_keys, 416, 16)
+                ktls_info.copy_from(28, tls_keys, 432, 4)
+                let rx_rc: i64 = sys_setsockopt_buf(cfd, 282, 2, ktls_info, 0, ktls_info_size())
+                meta[10] = u64(rx_rc)
+                if rx_rc != 0 {
+                    ok = 0
+                } else {
+                    ktls_info.fill(0, 8, 0)
+                    ktls_info[0] = 1
+                    let _np: i64 = sys_setsockopt_buf(cfd, 282, 4, ktls_info, 0, 4)
+                }
+            }
+        }
+    }
+    ok
+
+// ---------------------------------------------------------------------------
+// 13. HTTP/1.1 Keep-Alive Handler over Live Linux kTLS Socket
+// ---------------------------------------------------------------------------
+
+fn fmt_u64_tx(pos: u32, val: u64) -> u32 =
+    let cur: u64 = val
+    let n: u32 = 0
+    for k in 0..20 max 20 {
+        if k == 0 or cur > 0 {
+            let q: u64 = cur / 10
+            let rem: u64 = cur % 10
+            rev_dig[n] = u8(rem + 48)
+            cur = q
+            n = n + 1
+        }
+    }
+    let nd: u32 = if n == 0 { 1 } else { n }
+    for j in 0..20 max 20 {
+        if j < nd {
+            http_tx[pos + j] = rev_dig[(nd - 1) - j]
+        }
+    }
+    pos + nd
+
+fn fmt_u64_log(pos: u32, val: u64) -> u32 =
+    let cur: u64 = val
+    let n: u32 = 0
+    for k in 0..20 max 20 {
+        if k == 0 or cur > 0 {
+            let q: u64 = cur / 10
+            let rem: u64 = cur % 10
+            rev_dig[n] = u8(rem + 48)
+            cur = q
+            n = n + 1
+        }
+    }
+    let nd: u32 = if n == 0 { 1 } else { n }
+    for j in 0..20 max 20 {
+        if j < nd {
+            log_buf[pos + j] = rev_dig[(nd - 1) - j]
+        }
+    }
+    pos + nd
+
+fn ci_match_rx(off: u32, pat_id: u32) -> u32 =
+    let plen: u32 =
+        if pat_id == 0 { 15 }
+        else if pat_id == 1 { 18 }
+        else if pat_id == 2 { 7 }
+        else if pat_id == 3 { 11 }
+        else if pat_id == 4 { 5 }
+        else if pat_id == 5 { 7 }
+        else { 12 }
+    let eq: u32 = 1
+    for i in 0..18 max 18 {
+        if i < plen {
+            let b: u8 = http_rx[off + i]
+            let nb: u8 = if b >= 65 and b <= 90 { b + 32 } else { b }
+            let w: u8 =
+                if pat_id == 0 { PAT_CL[i] }
+                else if pat_id == 1 { PAT_TE[i] }
+                else if pat_id == 2 { PAT_CHUNK[i] }
+                else if pat_id == 3 { PAT_CONN[i] }
+                else if pat_id == 4 { PAT_CLOSE[i] }
+                else if pat_id == 5 { PAT_EXP[i] }
+                else { PAT_100C[i] }
+            if nb != w { eq = 0 }
+        }
+    }
+    eq
+
+fn match_route_rx(off: u32, r_id: u32) -> u32 =
+    let rlen: u32 = if r_id == 0 { 6 } else if r_id == 1 { 5 } else { 11 }
+    let eq: u32 = 1
+    for i in 0..11 max 11 {
+        if i < rlen {
+            let w: u8 = if r_id == 0 { R_JSON[i] } else if r_id == 1 { R_ECHO[i] } else { R_BASE[i] }
+            if http_rx[off + i] != w { eq = 0 }
+        }
+    }
+    eq
+
+// Build GET /json/{count}?m={m} body into http_body[0..] and return body_len
+fn build_json_body(req_cnt: u32, m_val: u64) cap(io) -> u32 =
+    let ds_n: u32 = u32(meta[4])
+    let cnt: u32 = clamp_json_count(req_cnt)
+    if ds_n > 0 and cnt > ds_n { cnt = ds_n }
+    http_body.copy_from(0, JSON_PRE, 0, 10)
+    let bp: u32 = 10
+    let i: u32 = 0
+    loop {
+        if i >= cnt { break }
+        if i > 0 {
+            http_body[bp] = 44 // ','
+            bp = bp + 1
+        }
+        let ioff: u32 = item_off[i]
+        let ilen: u32 = item_len[i]
+        http_body.copy_from(bp, ds_items, ioff, ilen)
+        bp = bp + ilen
+        http_body.copy_from(bp, JSON_TOT, 0, 9)
+        bp = bp + 9
+        let tot: u64 = item_pq[i] * m_val
+        let cur: u64 = tot
+        let nd: u32 = 0
+        for k in 0..20 max 20 {
+            if k == 0 or cur > 0 {
+                rev_dig[nd] = u8((cur % 10) + 48)
+                cur = cur / 10
+                nd = nd + 1
+            }
+        }
+        for j in 0..20 max 20 {
+            if j < nd {
+                http_body[bp + j] = rev_dig[(nd - 1) - j]
+            }
+        }
+        bp = bp + nd
+        http_body[bp] = 125 // '}'
+        bp = bp + 1
+        i = i + 1
+    }
+    http_body.copy_from(bp, JSON_SUF, 0, 10)
+    bp = bp + 10
+    // Format count
+    let ccur: u64 = u64(cnt)
+    let cnd: u32 = 0
+    for k in 0..4 max 4 {
+        if k == 0 or ccur > 0 {
+            rev_dig[cnd] = u8((ccur % 10) + 48)
+            ccur = ccur / 10
+            cnd = cnd + 1
+        }
+    }
+    for j in 0..4 max 4 {
+        if j < cnd {
+            http_body[bp + j] = rev_dig[(cnd - 1) - j]
+        }
+    }
+    bp = bp + cnd
+    http_body[bp] = 125 // '}'
+    bp + 1
+
+// Send HTTP/1.1 200 response with header template `kind` (0=json, 1=bin, 2=txt) & body in http_body[0..blen]
+fn send_http_200(cfd: i64, kind: u32, blen: u32, want_close: u32) cap(io) -> u32 =
+    let tp: u32 = 0
+    if kind == 0 {
+        http_tx.copy_from(0, H_200_JSON, 0, 65); tp = 65
+    } else if kind == 1 {
+        http_tx.copy_from(0, H_200_BIN, 0, 73); tp = 73
+    } else {
+        http_tx.copy_from(0, H_200_TXT, 0, 59); tp = 59
+    }
+    tp = fmt_u64_tx(tp, u64(blen))
+    if want_close == 1 {
+        http_tx.copy_from(tp, H_CONN_CLS, 0, 19); tp = tp + 19
+    }
+    http_tx.copy_from(tp, H_CRLF2, 0, 4); tp = tp + 4
+    if blen > 0 {
+        http_tx.copy_from(tp, http_body, 0, blen)
+        tp = tp + blen
+    }
+    write_all_fd(cfd, 1, 0, tp)
+
+// Ensure at least `need` bytes are present in http_rx[0..rx_len], reading from kTLS socket
+fn http_ensure_rx(cfd: i64, cur_len: u32, need: u32) cap(io) -> i64 =
+    let rlen: u32 = cur_len
+    let ok: u32 = 1
+    loop {
+        if rlen >= need { break }
+        if rlen >= 327680 { ok = 0; break }
+        let n: i64 = sys_read_buf(cfd, http_rx, rlen, 327680 - rlen)
+        if n > 0 {
+            rlen = rlen + u32(n)
+        } else if n == -4 {
+            // EINTR
+        } else {
+            ok = 0
+            break
+        }
+    }
+    if ok == 1 { i64(rlen) } else { -1 }
+
+// Persistent HTTP/1.1 Keep-Alive connection loop over live kTLS fd
+fn serve_ktls_http11(cfd: i64) cap(io) -> u32 =
+    let rx_len: u32 = 0
+    let alive: u32 = 1
+    loop {
+        if alive == 0 { break }
+        // 1. Read until "\r\n\r\n" header terminator
+        let hdr_end: u32 = 999999
+        loop {
+            if rx_len >= 4 {
+                let lim: u32 = rx_len - 3
+                let p: u32 = 0
+                loop {
+                    if p >= lim { break }
+                    if http_rx[p] == 13 and http_rx[p + 1] == 10 and http_rx[p + 2] == 13 and http_rx[p + 3] == 10 {
+                        hdr_end = p
+                        break
+                    }
+                    p = p + 1
+                }
+            }
+            if hdr_end != 999999 { break }
+            if rx_len >= 16384 { alive = 0; break }
+            let n: i64 = sys_read_buf(cfd, http_rx, rx_len, 327680 - rx_len)
+            if n > 0 {
+                rx_len = rx_len + u32(n)
+            } else if n == -4 {
+                // EINTR
+            } else {
+                alive = 0
+                break
+            }
+        }
+        if alive == 0 { break }
+        let body_start: u32 = hdr_end + 4
+
+        // 2. Parse request line: METHOD SP PATH SP HTTP/1.x
+        let sp1: u32 = 0
+        loop {
+            if sp1 >= hdr_end or http_rx[sp1] == 32 { break }
+            sp1 = sp1 + 1
+        }
+        let path_start: u32 = if sp1 + 1 < hdr_end { sp1 + 1 } else { hdr_end }
+        let path_end: u32 = path_start
+        loop {
+            if path_end >= hdr_end or http_rx[path_end] == 32 or http_rx[path_end] == 13 { break }
+            path_end = path_end + 1
+        }
+        let is_post: u32 = if sp1 == 4 and http_rx[0] == 80 and http_rx[1] == 79 { 1 } else { 0 }
+
+        // 3. Scan headers for Content-Length, Transfer-Encoding: chunked, Connection: close, Expect: 100-continue
+        let content_len: u32 = 0
+        let is_chunked: u32 = 0
+        let want_close: u32 = 0
+        let want_100: u32 = 0
+        let lp: u32 = 0
+        loop {
+            if lp >= hdr_end { break }
+            if http_rx[lp] == 10 { lp = lp + 1; break }
+            lp = lp + 1
+        }
+        loop {
+            if lp >= hdr_end { break }
+            let lend: u32 = lp
+            loop {
+                if lend >= hdr_end or http_rx[lend] == 13 or http_rx[lend] == 10 { break }
+                lend = lend + 1
+            }
+            if lp + 15 <= lend and ci_match_rx(lp, 0) == 1 {
+                let vp: u32 = lp + 15
+                loop {
+                    if vp >= lend or (http_rx[vp] != 32 and http_rx[vp] != 9) { break }
+                    vp = vp + 1
+                }
+                let cl: u32 = 0
+                loop {
+                    if vp >= lend { break }
+                    let dc: u8 = http_rx[vp]
+                    if dc >= 48 and dc <= 57 {
+                        if cl < 262144 { cl = (cl * 10) + u32(dc - 48) }
+                        vp = vp + 1
+                    } else { break }
+                }
+                content_len = cl
+            } else if lp + 18 <= lend and ci_match_rx(lp, 1) == 1 {
+                let vp: u32 = lp + 18
+                loop {
+                    if vp + 7 > lend { break }
+                    if ci_match_rx(vp, 2) == 1 { is_chunked = 1; break }
+                    vp = vp + 1
+                }
+            } else if lp + 11 <= lend and ci_match_rx(lp, 3) == 1 {
+                let vp: u32 = lp + 11
+                loop {
+                    if vp + 5 > lend { break }
+                    if ci_match_rx(vp, 4) == 1 { want_close = 1; break }
+                    vp = vp + 1
+                }
+            } else if lp + 7 <= lend and ci_match_rx(lp, 5) == 1 {
+                let vp: u32 = lp + 7
+                loop {
+                    if vp + 12 > lend { break }
+                    if ci_match_rx(vp, 6) == 1 { want_100 = 1; break }
+                    vp = vp + 1
+                }
+            }
+            lp = lend
+            loop {
+                if lp >= hdr_end { break }
+                let c: u8 = http_rx[lp]
+                lp = lp + 1
+                if c == 10 { break }
+            }
+        }
+
+        // Send 100 Continue if requested by client (e.g. curl large POST)
+        if want_100 == 1 {
+            if write_all_fd(cfd, 4, 0, 25) == 0 { alive = 0; break }
+        }
+
+        // 4. Read Request Body (chunked or Content-Length) -> http_body[0..body_len]
+        let body_len: u32 = 0
+        let consumed: u32 = body_start
+        if is_chunked == 1 {
+            let cp: u32 = body_start
+            let done_chk: u32 = 0
+            loop {
+                if done_chk == 1 or alive == 0 { break }
+                let crlf: u32 = 999999
+                loop {
+                    let q: u32 = cp
+                    loop {
+                        if q + 1 >= rx_len { break }
+                        if http_rx[q] == 13 and http_rx[q + 1] == 10 { crlf = q; break }
+                        q = q + 1
+                    }
+                    if crlf != 999999 { break }
+                    let nr: i64 = http_ensure_rx(cfd, rx_len, rx_len + 1)
+                    if nr < 0 { alive = 0; break }
+                    rx_len = u32(nr)
+                }
+                if alive == 0 { break }
+                let csz: u32 = 0
+                let hp: u32 = cp
+                loop {
+                    if hp >= crlf { break }
+                    let hv: u8 = hex_val_safe(http_rx[hp])
+                    if hv < 16 {
+                        // Saturate instead of overflowing: any size > 0x0FFFFFFF is rejected below
+                        if csz > 0x0FFFFFFF { csz = 0xFFFFFFFF } else { csz = (csz << 4) | u32(hv) }
+                        hp = hp + 1
+                    } else {
+                        break
+                    }
+                }
+                cp = crlf + 2
+                if csz == 0 {
+                    let nr0: i64 = http_ensure_rx(cfd, rx_len, cp + 2)
+                    if nr0 < 0 { alive = 0; break }
+                    rx_len = u32(nr0)
+                    cp = cp + 2
+                    done_chk = 1
+                } else {
+                    // `csz > 262144` first: the sum must not be relied on (u32 overflow)
+                    if csz > 262144 or body_len + csz > 262144 { alive = 0; break }
+                    let need_end: u32 = cp + csz + 2
+                    let nr1: i64 = http_ensure_rx(cfd, rx_len, need_end)
+                    if nr1 < 0 { alive = 0; break }
+                    rx_len = u32(nr1)
+                    http_body.copy_from(body_len, http_rx, cp, csz)
+                    body_len = body_len + csz
+                    cp = need_end
+                }
+            }
+            consumed = cp
+        } else if content_len > 0 {
+            if content_len > 262144 {
+                alive = 0
+            } else {
+                let need_tot: u32 = body_start + content_len
+                let nr: i64 = http_ensure_rx(cfd, rx_len, need_tot)
+                if nr < 0 {
+                    alive = 0
+                } else {
+                    rx_len = u32(nr)
+                    http_body.copy_from(0, http_rx, body_start, content_len)
+                    body_len = content_len
+                    consumed = need_tot
+                }
+            }
+        }
+        if alive == 0 { break }
+
+        // 5. Route Dispatch
+        let path_len: u32 = path_end - path_start
+        if is_post == 1 and path_len >= 5 and match_route_rx(path_start, 1) == 1 {
+            if send_http_200(cfd, 1, body_len, want_close) == 0 { alive = 0; break }
+        } else if path_len >= 6 and match_route_rx(path_start, 0) == 1 {
+            let qp: u32 = path_start + 6
+            let cnt: u32 = 0
+            loop {
+                if qp >= path_end { break }
+                let dc: u8 = http_rx[qp]
+                if dc >= 48 and dc <= 57 {
+                    cnt = (cnt * 10) + u32(dc - 48)
+                    qp = qp + 1
+                } else { break }
+            }
+            let m_val: u64 = 1
+            loop {
+                if qp + 2 >= path_end { break }
+                if (http_rx[qp] == 63 or http_rx[qp] == 38) and http_rx[qp + 1] == 109 and http_rx[qp + 2] == 61 {
+                    let mp: u32 = qp + 3
+                    let mv: u64 = 0
+                    let digs: u32 = 0
+                    loop {
+                        if mp >= path_end { break }
+                        let dc: u8 = http_rx[mp]
+                        if dc >= 48 and dc <= 57 {
+                            mv = (mv * 10) + u64(dc - 48)
+                            digs = digs + 1
+                            mp = mp + 1
+                        } else { break }
+                    }
+                    if digs > 0 { m_val = mv }
+                    break
+                }
+                qp = qp + 1
+            }
+            let jlen: u32 = build_json_body(cnt, m_val)
+            if send_http_200(cfd, 0, jlen, want_close) == 0 { alive = 0; break }
+        } else if path_len >= 11 and match_route_rx(path_start, 2) == 1 {
+            http_body[0] = 79; http_body[1] = 75
+            if send_http_200(cfd, 2, 2, want_close) == 0 { alive = 0; break }
+        } else {
+            http_tx.copy_from(0, H_404, 0, 54)
+            if write_all_fd(cfd, 1, 0, 54) == 0 { alive = 0; break }
+        }
+
+        if want_close == 1 { alive = 0; break }
+
+        if consumed < rx_len {
+            let rem: u32 = rx_len - consumed
+            let si: u32 = 0
+            loop {
+                if si >= rem { break }
+                http_rx[si] = http_rx[consumed + si]
+                si = si + 1
+            }
+            rx_len = rem
+        } else {
+            rx_len = 0
+        }
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 14. Entry Point (`main`): Startup Init, Self-Test, Listen & Double-Fork
+// ---------------------------------------------------------------------------
+
+fn parse_dec_arg(alen: u32) cap(io) -> u32 =
+    let v: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= alen { break }
+        let c: u8 = arg_buf[i]
+        if c >= 48 and c <= 57 {
+            v = (v * 10) + u32(c - 48)
+        }
+        i = i + 1
+    }
+    v
+
+fn main() cap(io) -> i64 =
+    let _st: u32 = sha256_init_tables()
+    let rc: i64 = 0
+
+    // Parse CLI argv[1]: "--self-test" or optional port (default 8081)
+    let self_test_only: u32 = 0
+    let port: u32 = 8081
+    let a1_len: i64 = sys_argv_copy(1, arg_buf, 256)
+    if a1_len > 0 {
+        if a1_len == 11 {
+            let eq: u32 = 1
+            for k in 0..11 max 11 {
+                if arg_buf[k] != ARG_SELFTEST[k] { eq = 0 }
+            }
+            if eq == 1 { self_test_only = 1 }
+        }
+        if self_test_only == 0 {
+            port = decode_port(parse_dec_arg(u32(a1_len)))
+        }
+    }
+    meta[5] = u64(port)
+
+    // Load certificate (argv[2] override or /certs/server.crt -> /tmp/HttpArena/certs/server.crt)
+    let a2_len: i64 = sys_argv_copy(2, path_buf, 256)
+    let cpem_len: i64 = read_file_to_pem(if a2_len > 0 { 1 } else { 0 }, 0)
+    if cpem_len <= 0 {
+        rc = 1
+    } else {
+        let cder_len: u32 = pem_decode(u32(cpem_len), 0)
+        if cder_len < 100 { rc = 2 } else { meta[0] = u64(cder_len) }
+    }
+
+    // Load private key (argv[3] override or /certs/server.key -> /tmp/HttpArena/certs/server.key)
+    if rc == 0 {
+        let a3_len: i64 = sys_argv_copy(3, path_buf, 256)
+        let kpem_len: i64 = read_file_to_pem(if a3_len > 0 { 1 } else { 0 }, 1)
+        if kpem_len <= 0 {
+            rc = 3
+        } else {
+            let kder_len: u32 = pem_decode(u32(kpem_len), 1)
+            if kder_len < 100 or parse_rsa_key_der(kder_len) != 1 { rc = 4 }
+        }
+    }
+
+    // Load dataset.json (argv[4] override or /data/dataset.json -> /tmp/HttpArena/data/dataset.json)
+    if rc == 0 {
+        let a4_len: i64 = sys_argv_copy(4, path_buf, 256)
+        let ds_cnt: u32 = load_dataset(if a4_len > 0 { 1 } else { 0 })
+        if ds_cnt == 0 { rc = 5 }
+    }
+
+    // Run full pure-Velvet crypto self-tests + RSA-2048 CRT e=65537 verify!
+    if rc == 0 {
+        if run_crypto_selftests() != 1 {
+            rc = 6
+        } else {
+            let _w1: i64 = sys_write_buf(1, LOG_ST_OK, 0, 48)
+            let _w2: i64 = sys_write_buf(1, LOG_ST_OK2, 0, 24)
+        }
+    }
+
+    if rc != 0 {
+        let _wf: i64 = sys_write_buf(2, LOG_FAIL, 0, 28)
+    } else if self_test_only == 0 {
+        // Create TCP listener on 0.0.0.0:port
+        let sfd: i64 = sys_socket(2, 1, 0)
+        if sfd < 0 {
+            rc = 7
+        } else {
+            let _ro: i64 = sys_setsockopt_reuseaddr(sfd)
+            let _rp: i64 = sys_setsockopt_reuseport(sfd)
+            if sys_bind_ipv4(sfd, 0, u16(port)) != 0 {
+                let _cs: i64 = sys_close(sfd)
+                rc = 8
+            } else if sys_listen(sfd, 128) != 0 {
+                let _cs: i64 = sys_close(sfd)
+                rc = 9
+            } else {
+                log_buf.copy_from(0, LOG_RDY, 0, 29)
+                let lp: u32 = fmt_u64_log(29, u64(port))
+                log_buf[lp] = 10
+                let _wr: i64 = sys_write_buf(1, log_buf, 0, lp + 1)
+
+                // Accept loop with double-fork (full concurrency, zero zombies, SIGPIPE isolated!)
+                loop {
+                    let cfd: i64 = sys_accept(sfd)
+                    if cfd >= 0 {
+                        let pid1: i64 = sys_fork()
+                        if pid1 == 0 {
+                            let _cs1: i64 = sys_close(sfd)
+                            let pid2: i64 = sys_fork()
+                            if pid2 == 0 {
+                                let _nd: i64 = sys_setsockopt_nodelay(cfd)
+                                if tls13_handshake_and_ktls(cfd) == 1 {
+                                    let _wk: i64 = sys_write_buf(2, LOG_KTLS, 0, 25)
+                                    let _sv: u32 = serve_ktls_http11(cfd)
+                                }
+                                let _cc2: i64 = sys_close(cfd)
+                                sys_exit(0)
+                            }
+                            sys_exit(0)
+                        } else if pid1 > 0 {
+                            let _cc1: i64 = sys_close(cfd)
+                            let _wp: i64 = sys_waitpid(pid1)
+                        } else {
+                            let _cc3: i64 = sys_close(cfd)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rc

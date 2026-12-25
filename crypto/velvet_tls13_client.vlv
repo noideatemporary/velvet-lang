@@ -1,0 +1,163 @@
+// ===========================================================================
+// Pure-Velvet, Zero-OpenSSL, Zero-Libc RFC 8446 TLS 1.3 Client + HTTPS CLI
+// (`velvet_tls13_client.vlv`)
+// ===========================================================================
+// Reusable library lives in `velvet_tls13_client_lib.vlv` (which includes
+// Wall-1 proved `velvet_tls13_client_guardrails.vlv`). Web apps (`adoptuj`,
+// `kmspraha`, `konvokace`) can `include "../../crypto/velvet_tls13_client_lib.vlv"`
+// cleanly with ZERO symbol collisions.
+//
+// !! SECURITY: the client does NOT authenticate the server (no certificate
+// !! chain validation and no CertificateVerify signature check), so any active
+// !! network attacker can impersonate the server. Use only on trusted paths.
+//
+// Build: `velvetc crypto/velvet_tls13_client.vlv -o <out> --allow-cap`.
+// Standalone CLI Usage:
+//   ./velvet_tls13_client --self-test
+//   ./velvet_tls13_client <ip_a.b.c.d> <port> <sni_host> <path> [method] [body] [auth_hdr]
+// ===========================================================================
+
+include "velvet_tls13_client_lib.vlv"
+
+const CLI_ARG_ST:   [u8; 11] = "--self-test"
+const CLI_DEF_GET:  [u8; 3]  = "GET"
+const CLI_ST_PASS:  [u8; 69] = "VELVET_TLS13_CLIENT_SELFTEST_PASS sha256/stream/hkdf/x25519/aesgcm=1\n"
+const CLI_ST_FAIL:  [u8; 34] = "VELVET_TLS13_CLIENT_SELFTEST_FAIL\n"
+const CLI_USAGE:    [u8; 86] = "Usage: velvet_tls13_client <ipv4> <port> <sni_host> <path> [method] [body] [auth_hdr]\n"
+const CLI_ERR_PFX:  [u8; 29] = "VELVET_TLS13_CLIENT_ERR code="
+const CLI_ERR_ALR:  [u8; 7]  = " alert="
+const CLI_NL:       [u8; 1]  = "\n"
+
+state cli_err_buf:  [u8; 128].align(64)
+
+fn cli_parse_u32(len: u32) cap(io) -> u32 =
+    let v: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= len { break }
+        let c: u8 = tlsc_arg_tmp[i]
+        if c >= 48 and c <= 57 {
+            v = (v * 10) + u32(c - 48)
+        }
+        i = i + 1
+    }
+    v
+
+fn cli_fmt_i64_err(pos: u32, val: i64) -> u32 =
+    let p: u32 = pos
+    let av: u64 = 0
+    if val < 0 {
+        cli_err_buf[p] = 45 // '-'
+        p = p + 1
+        av = u64(0 - val)
+    } else {
+        av = u64(val)
+    }
+    let cur: u64 = av
+    let n: u32 = 0
+    for k in 0..20 max 20 {
+        if k == 0 or cur > 0 {
+            tlsc_num_tmp[n] = u8((cur % 10) + 48)
+            cur = cur / 10
+            n = n + 1
+        }
+    }
+    let nd: u32 = if n == 0 { 1 } else { n }
+    for j in 0..20 max 20 {
+        if j < nd {
+            cli_err_buf[p + j] = tlsc_num_tmp[(nd - 1) - j]
+        }
+    }
+    p + nd
+
+fn cli_write_stdout_all(sel: u32, len: u32) cap(io) -> u32 =
+    let sent: u32 = 0
+    loop {
+        if sent >= len { break }
+        let n: i64 =
+            if sel == 0 { sys_write_buf(1, tlsc_http_resp, sent, len - sent) }
+            else { sys_write_buf(1, tlsc_resp_body, sent, len - sent) }
+        if n > 0 {
+            sent = sent + u32(n)
+        } else if n == -4 {
+            // EINTR
+        } else {
+            break
+        }
+    }
+    0
+
+fn main() cap(io) -> i64 =
+    let _in: u32 = tls13_client_init()
+    let a1_len: i64 = sys_argv_copy(1, tlsc_arg_tmp, 256)
+    if a1_len <= 0 {
+        let _u: i64 = sys_write_buf(2, CLI_USAGE, 0, 86)
+        1
+    } else {
+        // Check --self-test
+        let is_st: u32 = 0
+        if a1_len == 11 {
+            is_st = 1
+            for k in 0..11 max 11 {
+                if tlsc_arg_tmp[k] != CLI_ARG_ST[k] { is_st = 0 }
+            }
+        }
+        if is_st == 1 {
+            if tls13_client_selftest() == 1 {
+                let _ok: i64 = sys_write_buf(1, CLI_ST_PASS, 0, 69)
+                0
+            } else {
+                let _fl: i64 = sys_write_buf(2, CLI_ST_FAIL, 0, 34)
+                1
+            }
+        } else {
+            // Parse argv[1] = IPv4, argv[2] = port, argv[3] = sni_host, argv[4] = path
+            let ip_res: i64 = tlsc_parse_ipv4_arg(u32(a1_len))
+            let a2_len: i64 = sys_argv_copy(2, tlsc_arg_tmp, 256)
+            let port: u32 = if a2_len > 0 { tlsc_decode_port(cli_parse_u32(u32(a2_len))) } else { 443 }
+            let a3_len: i64 = sys_argv_copy(3, tlsc_sni, 256)
+            let a4_len: i64 = sys_argv_copy(4, tlsc_path, 512)
+
+            if ip_res < 0 or a3_len <= 0 or a4_len <= 0 {
+                let _u: i64 = sys_write_buf(2, CLI_USAGE, 0, 86)
+                2
+            } else {
+                // Optional argv[5] = method (default GET), argv[6] = body, argv[7] = auth_hdr
+                let a5_len: i64 = sys_argv_copy(5, tlsc_method, 16)
+                let mlen: u32 = 0
+                if a5_len > 0 {
+                    mlen = u32(a5_len)
+                } else {
+                    tlsc_method.copy_from(0, CLI_DEF_GET, 0, 3)
+                    mlen = 3
+                }
+                let a6_len: i64 = sys_argv_copy(6, tlsc_req_body, 32768)
+                let blen: u32 = if a6_len > 0 { u32(a6_len) } else { 0 }
+                let a7_len: i64 = sys_argv_copy(7, tlsc_auth, 512)
+                let alen: u32 = if a7_len > 0 { u32(a7_len) } else { 0 }
+
+                let status: i64 = https_request(u32(ip_res), u16(port), u32(a3_len), mlen, u32(a4_len), alen, blen)
+                if status >= 100 {
+                    // Print response headers + decoded body
+                    let hdr_end: u32 = u32(tlsc_meta[2])
+                    let tot_len: u32 = u32(tlsc_meta[1])
+                    let hdr_write: u32 = if hdr_end + 4 <= tot_len { hdr_end + 4 } else { tot_len }
+                    let _wh: u32 = cli_write_stdout_all(0, hdr_write)
+                    let body_len: u32 = u32(tlsc_meta[3])
+                    if body_len > 0 {
+                        let _wb: u32 = cli_write_stdout_all(1, body_len)
+                    }
+                    let _nl: i64 = sys_write_buf(1, CLI_NL, 0, 1)
+                    0
+                } else {
+                    cli_err_buf.copy_from(0, CLI_ERR_PFX, 0, 29)
+                    let ep: u32 = cli_fmt_i64_err(29, status)
+                    cli_err_buf.copy_from(ep, CLI_ERR_ALR, 0, 7); ep = ep + 7
+                    ep = cli_fmt_i64_err(ep, i64(tlsc_meta[10]))
+                    cli_err_buf[ep] = 10; ep = ep + 1
+                    let _we: i64 = sys_write_buf(2, cli_err_buf, 0, ep)
+                    1
+                }
+            }
+        }
+    }

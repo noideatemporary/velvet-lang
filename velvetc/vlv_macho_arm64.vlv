@@ -1,0 +1,1627 @@
+// ===========================================================================
+// Pure-Velvet `VIR4` -> Apple Silicon (arm64) Mach-O 64-bit Executable Backend
+// (`vlv_macho_arm64.vlv`) — 100% Velvet. Zero C, zero Python, zero ld64,
+// zero codesign at emit time.
+// ===========================================================================
+// stdin : VIR4 binary module from `vlv_frontend 1`
+// stdout: MH_EXECUTE arm64 Mach-O, 16 KB page-aligned, ad-hoc linker-signed
+//
+// File layout (every segment fileoff / vmaddr is a multiple of 0x4000):
+//   [0x0000 ..)            mach_header_64 + load commands
+//   [code_off ..)          __TEXT,__text   (entry stub + every VIR4 function)
+//   [ro_off ..)            __TEXT,__const  (VIR4 .rodata, read-only)
+//   [le_off = 16K-aligned) __LINKEDIT: chained-fixups header (no fixups),
+//                          empty symtab/strtab, then the embedded signature:
+//                          SuperBlob(0xFADE0CC0) -> CodeDirectory(0xFADE0C02)
+//                          with one SHA-256 per 4 KB page of [0, codeLimit).
+//   __DATA,__bss is S_ZEROFILL (filesize 0), sized from the VIR4 bss_pages.
+//
+// Register model: VIR4 register r (0..15, x86-64 GPR numbering) lives in
+// arm64 x<r>. x16/x17 are emitter scratch, x18 (platform register) is never
+// touched, x19..x28 are never touched (dyld's callee-saved state survives),
+// x29/x30 are the frame/link registers, v0..v2/v16 are FP/SIMD scratch.
+// VIR4 calling convention is kept verbatim: words 1..8 in r7,r6,r2,r1,r8,r9,
+// r10,r11 -> x7,x6,x2,x1,x8,x9,x10,x11; words 9.. are PUSH_REG'd (op 184) and
+// read back with LOAD_STK_ARG (op 186); result r0 -> x0, multi-return in
+// x2/x8/x9. Every function saves x3,x12..x15 (the x86-64 callee-saved set the
+// IR relies on) and points x12 at __bss.
+//
+// Stack (Darwin arm64 faults on a misaligned sp base): sp is a multiple of 16
+// at every instruction boundary. An x86 8-byte `push` becomes a 16-byte
+// `str x, [sp, #-16]!`, so LOAD_STK_ARG disp d maps to [x29 + 2d - 16] and
+// ADD_RSP_IMM8 n to `add sp, sp, #2n`. The emitter tracks the pushed depth
+// statically and fails closed (exit 5) if control flow crosses a push window.
+//
+// Syscalls (op 16, nr = compile-time imm32):
+//   nr < 0x1000           : Linux x86-64 number. Pure renumbering where the
+//                           ABIs agree; runtime thunks translate the argument
+//                           encodings that differ (open/openat flags and
+//                           AT_FDCWD, mmap flags, fcntl cmd + O_* flags, kill
+//                           signal numbers). Anything else -> REJECTED, exit 2.
+//   0x1000 <= nr < 0x2000 : Mach trap  (x16 = -(nr - 0x1000)), raw result
+//   0x2000 <= nr < 0x3000 : Darwin BSD (x16 =   nr - 0x2000)
+//   Every BSD error (both number spaces) is returned as -errno in the LINUX
+//   errno numbering (Darwin->Linux table in __const), so callers are portable.
+//
+// Exit codes: 0 ok, 1 bad/oversized input, 2 unmapped syscall,
+//             3 unsupported opcode, 4 short write, 5 layout/branch-range error
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/sha256.vlv"
+
+// ---------------------------------------------------------------------------
+// 0. Constants
+// ---------------------------------------------------------------------------
+
+const DYLD_PATH:   [u8] = "/usr/lib/dyld"
+const LIBSYS_PATH: [u8] = "/usr/lib/libSystem.B.dylib"
+const CS_IDENT:    [u8] = "velvet.arm64"
+const N_PAGEZERO:  [u8] = "__PAGEZERO"
+const N_TEXT:      [u8] = "__TEXT"
+const N_DATA:      [u8] = "__DATA"
+const N_LINKEDIT:  [u8] = "__LINKEDIT"
+const N_SECT_TEXT: [u8] = "__text"
+const N_SECT_CNST: [u8] = "__const"
+const N_SECT_BSS:  [u8] = "__bss"
+
+const MAC_ERR_HDR:   [u8] = "ERROR [macho:bad_vir4_header]\n"
+const ERR_SHA:   [u8] = "ERROR [macho:sha256_kat_failed]\n"
+const MAC_ERR_OVF:   [u8] = "ERROR [macho:overflow]\n"
+const ERR_SYS:   [u8] = "REJECTED [macho:unmapped_linux_syscall] nr="
+const ERR_OP:    [u8] = "REJECTED [macho:unsupported_op] op="
+const ERR_LAY:   [u8] = "ERROR [macho:layout_or_branch_range] mac_code="
+const NL_STR:    [u8] = "\n"
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 proved layout laws
+// ---------------------------------------------------------------------------
+
+fn align16k(n: u32 in 0..=1073741824) -> u32
+    ensures result % 16384 == 0
+=
+    ((n + 16383) / 16384) * 16384
+
+fn align16(n: u32 in 0..=1073741824) -> u32
+    ensures result % 16 == 0
+=
+    ((n + 15) / 16) * 16
+
+fn cs_slots(limit: u32 in 0..=1073741824) -> u32 =
+    (limit + 4095) / 4096
+
+// Mach-O protections: no segment we emit may be writable AND executable.
+fn prot_wx_ok(p: u32 in 0..=7) -> u32
+    ensures result <= 1
+=
+    if p == 7 or p == 6 { 0 } else { 1 }
+
+law page_align_broken(n: u32 in 0..=1073741824):
+    not (align16k(n) % 16384 != 0)
+
+law text_is_wx(p: u32 in 0..=7):
+    not (p >= 6 and prot_wx_ok(p) == 1)
+
+// ---------------------------------------------------------------------------
+// 2. Zero-heap .bss buffers
+// ---------------------------------------------------------------------------
+
+state mac_ir_in:   [u8; 5242880]
+state mac_code:    [u8; 4194304]
+state ob:      [u8; 8388608]
+
+state mac_fn_off:  [u32; 1024]
+state mac_fn_def:  [u8; 1024]
+state mac_lbl_ptr: [u64; 2] // [0]=mac_lbl_off(u32[]), [1]=lbl_ep(u32[])
+state mac_lbl_cap: [u32; 1]
+
+fn mac_lbl_ensure(need: u32) cap(io) -> u32 =
+    let cur: u32 = mac_lbl_cap[0]
+    if need <= cur { return 1 }
+    let ncap: u32 = if cur >= 65536 { cur } else { 65536 }
+    loop {
+        if ncap >= need { break }
+        if ncap >= 0x80000000 { return 0 }
+        ncap = ncap << 1
+    }
+    let np_off: i64 = sys_mmap_anon_rw(u64(ncap) << 2)
+    let np_ep: i64 = sys_mmap_anon_rw(u64(ncap) << 2)
+    if np_off < 0 or np_ep < 0 { return 0 }
+    if cur > 0 {
+        let oo: u64 = mac_lbl_ptr[0]
+        let oe: u64 = mac_lbl_ptr[1]
+        let no: u64 = u64(np_off)
+        let ne: u64 = u64(np_ep)
+        let i: u32 = 0
+        loop {
+            if i >= cur { break }
+            let _wo: u64 = ptr_write_u32(no + (u64(i) << 2), ptr_read_u32(oo + (u64(i) << 2)))
+            let _we: u64 = ptr_write_u32(ne + (u64(i) << 2), ptr_read_u32(oe + (u64(i) << 2)))
+            i = i + 1
+        }
+    }
+    mac_lbl_ptr[0] = u64(np_off)
+    mac_lbl_ptr[1] = u64(np_ep)
+    mac_lbl_cap[0] = ncap
+    1
+state jf_pos:  [u32; 262144]
+state jf_lbl:  [u32; 262144]
+state jf_knd:  [u8; 262144]
+state cf_pos:  [u32; 262144]
+state cf_fid:  [u32; 262144]
+state af_pos:  [u32; 262144]
+state af_imm:  [u32; 262144]
+state af_knd:  [u8; 262144]
+
+// mm: [0]=code_pos [1]=n_jf [2]=n_cf [3]=n_af [4]=err [5]=fn_seq [6]=jf_start
+//     [7]=frame F [8]=cur_fid [9]=last_op [10]=nf [11]=ef [12]=ro [13]=bp
+//     [14]=ni [15]=flags [16]=insn_off [17]=ro_src_off [18]=bad_val
+//     [20]=code_off [21]=ro_off [22]=le_off [23]=text_fsz [24]=out_len
+//     [25]=in_fn [26]=slot-area bytes S [27]=pushed stack depth (bytes)
+//     [28]=module queries CPU_HAS_AVX2 [29]=module has syscalls
+//     [30..36]=runtime thunk offsets: ERR BITS OPENAT OPEN MMAP FCNTL KILL
+//     [37]=backend table offset (rel. to __const) [38]=bss bytes
+state mm:      [u32; 64]
+
+// ---------------------------------------------------------------------------
+// 3. Byte helpers
+// ---------------------------------------------------------------------------
+
+fn rd32_in(off: u32) cap(io) -> u32 =
+    u32(mac_ir_in[off]) | (u32(mac_ir_in[off + 1]) << 8) | (u32(mac_ir_in[off + 2]) << 16) | (u32(mac_ir_in[off + 3]) << 24)
+
+fn ei(w: u32) cap(io) -> u32 =
+    let p: u32 = mm[0]
+    if p + 4 <= 4194304 {
+        mac_code[p] = u8(w & 255)
+        mac_code[p + 1] = u8((w >> 8) & 255)
+        mac_code[p + 2] = u8((w >> 16) & 255)
+        mac_code[p + 3] = u8((w >> 24) & 255)
+        mm[0] = p + 4
+    } else {
+        mm[4] = 1
+    }
+    0
+
+fn rd_code(p: u32) cap(io) -> u32 =
+    u32(mac_code[p]) | (u32(mac_code[p + 1]) << 8) | (u32(mac_code[p + 2]) << 16) | (u32(mac_code[p + 3]) << 24)
+
+fn wr_code(p: u32, w: u32) cap(io) -> u32 =
+    mac_code[p] = u8(w & 255)
+    mac_code[p + 1] = u8((w >> 8) & 255)
+    mac_code[p + 2] = u8((w >> 16) & 255)
+    mac_code[p + 3] = u8((w >> 24) & 255)
+    0
+
+fn o32(off: u32, v: u32) cap(io) -> u32 =
+    ob[off] = u8(v & 255)
+    ob[off + 1] = u8((v >> 8) & 255)
+    ob[off + 2] = u8((v >> 16) & 255)
+    ob[off + 3] = u8((v >> 24) & 255)
+    0
+
+fn o64(off: u32, v: u64) cap(io) -> u32 =
+    _ = o32(off, u32(v & 0xFFFFFFFF))
+    _ = o32(off + 4, u32((v >> 32) & 0xFFFFFFFF))
+    0
+
+fn obe32(off: u32, v: u32) cap(io) -> u32 =
+    ob[off] = u8((v >> 24) & 255)
+    ob[off + 1] = u8((v >> 16) & 255)
+    ob[off + 2] = u8((v >> 8) & 255)
+    ob[off + 3] = u8(v & 255)
+    0
+
+fn obe64(off: u32, v: u64) cap(io) -> u32 =
+    _ = obe32(off, u32((v >> 32) & 0xFFFFFFFF))
+    _ = obe32(off + 4, u32(v & 0xFFFFFFFF))
+    0
+
+// Write a NUL-padded 16-byte Mach-O name (id: 0=__PAGEZERO 1=__TEXT 2=__DATA
+// 3=__LINKEDIT 4=__text 5=__const 6=__bss)
+fn oname(off: u32, id: u32) cap(io) -> u32 =
+    ob.fill(off, 16, 0)
+    if id == 0 { ob.copy_from(off, N_PAGEZERO, 0, N_PAGEZERO.len) }
+    else if id == 1 { ob.copy_from(off, N_TEXT, 0, N_TEXT.len) }
+    else if id == 2 { ob.copy_from(off, N_DATA, 0, N_DATA.len) }
+    else if id == 3 { ob.copy_from(off, N_LINKEDIT, 0, N_LINKEDIT.len) }
+    else if id == 4 { ob.copy_from(off, N_SECT_TEXT, 0, N_SECT_TEXT.len) }
+    else if id == 5 { ob.copy_from(off, N_SECT_CNST, 0, N_SECT_CNST.len) }
+    else { ob.copy_from(off, N_SECT_BSS, 0, N_SECT_BSS.len) }
+    0
+
+// ---------------------------------------------------------------------------
+// 4. arm64 instruction encoders (SHA-256 comes from std/sha256.vlv)
+// ---------------------------------------------------------------------------
+
+// MOV Xd, #imm64 via MOVZ/MOVN + MOVK (1..4 instructions)
+fn e_mov64(rd: u32, v: u64) cap(io) -> u32 =
+    let c0: u32 = u32(v & 0xFFFF)
+    let c1: u32 = u32((v >> 16) & 0xFFFF)
+    let c2: u32 = u32((v >> 32) & 0xFFFF)
+    let c3: u32 = u32((v >> 48) & 0xFFFF)
+    let nff: u32 = (if c0 == 0xFFFF { 1 } else { 0 }) + (if c1 == 0xFFFF { 1 } else { 0 })
+                 + (if c2 == 0xFFFF { 1 } else { 0 }) + (if c3 == 0xFFFF { 1 } else { 0 })
+    let nzr: u32 = (if c0 == 0 { 1 } else { 0 }) + (if c1 == 0 { 1 } else { 0 })
+                 + (if c2 == 0 { 1 } else { 0 }) + (if c3 == 0 { 1 } else { 0 })
+    if nff > nzr {
+        _ = ei(0x92800000 | ((c0 ^ 0xFFFF) << 5) | rd)
+        if c1 != 0xFFFF { _ = ei(0xF2A00000 | (c1 << 5) | rd) }
+        if c2 != 0xFFFF { _ = ei(0xF2C00000 | (c2 << 5) | rd) }
+        if c3 != 0xFFFF { _ = ei(0xF2E00000 | (c3 << 5) | rd) }
+    } else {
+        _ = ei(0xD2800000 | (c0 << 5) | rd)
+        if c1 != 0 { _ = ei(0xF2A00000 | (c1 << 5) | rd) }
+        if c2 != 0 { _ = ei(0xF2C00000 | (c2 << 5) | rd) }
+        if c3 != 0 { _ = ei(0xF2E00000 | (c3 << 5) | rd) }
+    }
+    0
+
+fn sext32(v: u32) cap(io) -> u64 =
+    if v >= 0x80000000 { u64(v) | 0xFFFFFFFF00000000 } else { u64(v) }
+
+// Three-register data processing: base | Rm<<16 | Rn<<5 | Rd
+fn e3(base: u32, d: u32, n: u32, m: u32) cap(io) -> u32 =
+    ei(base | ((m & 31) << 16) | ((n & 31) << 5) | (d & 31))
+
+fn mac_e_mov(d: u32, s: u32) cap(io) -> u32 =
+    if d != s { _ = ei(0xAA0003E0 | ((s & 31) << 16) | (d & 31)) }
+    0
+
+// Record a pc-relative ADRP+ADD pair (kind 0 = __bss + imm, 1 = __const + imm,
+// 2 = function imm's entry) to patch
+fn e_adr(rd: u32, kind: u32, imm: u32) cap(io) -> u32 =
+    let n: u32 = mm[3]
+    if n >= 262144 { mm[4] = 1; return 0 }
+    af_pos[n] = mm[0]; af_imm[n] = imm; af_knd[n] = u8(kind)
+    mm[3] = n + 1
+    _ = ei(0x90000000 | (rd & 31))
+    _ = ei(0x91000000 | ((rd & 31) << 5) | (rd & 31))
+    0
+
+// Branch to label (kind 0 = B, 1 = B.cond with condition `cond`)
+fn e_jmp(lid: u32, kind: u32, cond: u32) cap(io) -> u32 =
+    let n: u32 = mm[1]
+    if n >= 262144 { mm[4] = 1; return 0 }
+    jf_pos[n] = mm[0]; jf_lbl[n] = lid; jf_knd[n] = u8(kind)
+    mm[1] = n + 1
+    if kind == 0 { _ = ei(0x14000000) } else { _ = ei(0x54000000 | (cond & 15)) }
+    0
+
+// Linux->Darwin syscall number for calls whose argument encodings agree
+// (0xFFFFFFFF = not a pure renumbering; see lx_thunk for the translated ones)
+fn map_linux_nr(nr: u32) cap(io) -> u32 =
+    if nr == 0 { 3 }              // read
+    else if nr == 1 { 4 }         // write
+    else if nr == 3 { 6 }         // close
+    else if nr == 8 { 199 }       // lseek (SEEK_SET/CUR/END agree)
+    else if nr == 10 { 74 }       // mprotect (PROT_* agree)
+    else if nr == 11 { 73 }       // munmap
+    else if nr == 17 { 153 }      // pread64
+    else if nr == 18 { 154 }      // pwrite64
+    else if nr == 33 { 90 }       // dup2
+    else if nr == 39 { 20 }       // getpid
+    else if nr == 60 { 1 }        // exit
+    else if nr == 74 { 95 }       // fsync
+    else if nr == 75 { 187 }      // fdatasync
+    else if nr == 77 { 201 }      // ftruncate
+    else if nr == 80 { 12 }       // chdir
+    else if nr == 82 { 128 }      // rename
+    else if nr == 83 { 136 }      // mkdir
+    else if nr == 84 { 137 }      // rmdir
+    else if nr == 87 { 10 }       // unlink
+    else if nr == 89 { 58 }       // readlink
+    else if nr == 102 { 24 }      // getuid
+    else if nr == 104 { 47 }      // getgid
+    else if nr == 107 { 25 }      // geteuid
+    else if nr == 108 { 43 }      // getegid
+    else if nr == 110 { 39 }      // getppid
+    else if nr == 231 { 1 }       // exit_group
+    else { 0xFFFFFFFF }
+
+// Linux syscalls whose arguments need runtime translation -> thunk mm index
+// (0 = none): open 2, mmap 9, kill 62, fcntl 72, openat 257
+fn lx_thunk(nr: u32) cap(io) -> u32 =
+    if nr == 2 { 33 }
+    else if nr == 9 { 34 }
+    else if nr == 62 { 36 }
+    else if nr == 72 { 35 }
+    else if nr == 257 { 32 }
+    else { 0 }
+
+// bl to an already-emitted code offset
+fn e_bl_to(tgt: u32) cap(io) -> u32 =
+    let wi: i64 = (i64(tgt) - i64(mm[0])) >> 2
+    ei(0x94000000 | u32(wi & 0x3FFFFFF))
+
+// b to an already-emitted code offset
+fn e_b_to(tgt: u32) cap(io) -> u32 =
+    let wi: i64 = (i64(tgt) - i64(mm[0])) >> 2
+    ei(0x14000000 | u32(wi & 0x3FFFFFF))
+
+// Darwin svc #0x80 with Linux register/return conventions.
+// kind 0 = BSD (x16 = num, carry -> -linux_errno), 1 = Mach trap (x16 = -num),
+// 2 = Linux call through runtime thunk mm[num]
+fn mac_e_syscall(num: u32, kind: u32) cap(io) -> u32 =
+    _ = ei(0xA9BE13E3)               // stp x3, x4, [sp, #-32]!
+    _ = ei(0xF9000BE5)               // str x5, [sp, #16]
+    _ = mac_e_mov(0, 7)                  // x0 <- rdi
+    _ = mac_e_mov(1, 6)                  // x1 <- rsi
+    _ = mac_e_mov(3, 10)                 // x3 <- r10
+    _ = mac_e_mov(4, 8)                  // x4 <- r8
+    _ = mac_e_mov(5, 9)                  // x5 <- r9 (x2 already = rdx)
+    if kind == 2 {
+        _ = e_bl_to(mm[num])
+    } else {
+        if kind == 0 {
+            _ = ei(0xD2800010 | ((num & 0xFFFF) << 5))          // movz x16, #num
+        } else {
+            _ = ei(0x92800010 | (((num - 1) & 0xFFFF) << 5))    // movn x16, #(num-1) => -num
+        }
+        _ = ei(0xD4001001)           // svc #0x80
+        if kind == 0 {
+            _ = ei(0x54000043)       // b.cc +8
+            _ = e_bl_to(mm[30])      // bl T_ERR (x0 = -linux_errno)
+        }
+    }
+    _ = ei(0xF9400BE5)               // ldr x5, [sp, #16]
+    _ = ei(0xA8C213E3)               // ldp x3, x4, [sp], #32
+    0
+
+// ---------------------------------------------------------------------------
+// 5b. Darwin syscall runtime thunks + translation tables (emitted once, after
+//     the entry stub, only when the module issues syscalls)
+// ---------------------------------------------------------------------------
+// Backend tables in __const at mm[37] (relative to the __const start):
+//   +0   ERRNO [u8;128]  Darwin errno -> Linux errno
+//   +128 SIG   [u8;32]   Linux signal -> Darwin signal (0xFF = no equivalent)
+//   +160 OFL   [u32;32]  Linux O_* bit -> Darwin O_* bits (0 = ignore, ~0 = EINVAL)
+//   +288 DFL   [u32;32]  Darwin O_* bit -> Linux O_* bits (F_GETFL results)
+//   +416 MFL   [u32;32]  Linux MAP_* bit -> Darwin MAP_* bits (0 = ignore, ~0 = EINVAL)
+fn bt_size() cap(io) -> u32 = 544
+
+fn bt_u32(base: u32, bit: u32, v: u32) cap(io) -> u32 =
+    o32(base + bit * 4, v)
+
+fn bt_fill(off: u32) cap(io) -> u32 =
+    ob.fill(off, 544, 0)
+    // ERRNO: identity, then the entries where the two numberings differ
+    let e: u32 = 0
+    loop { if e >= 128 { break }; ob[off + e] = u8(e); e = e + 1 }
+    ob[off + 11] = 35;  ob[off + 35] = 11;  ob[off + 36] = 115; ob[off + 37] = 114
+    ob[off + 38] = 88;  ob[off + 39] = 89;  ob[off + 40] = 90;  ob[off + 41] = 91
+    ob[off + 42] = 92;  ob[off + 43] = 93;  ob[off + 44] = 94;  ob[off + 45] = 95
+    ob[off + 46] = 96;  ob[off + 47] = 97;  ob[off + 48] = 98;  ob[off + 49] = 99
+    ob[off + 50] = 100; ob[off + 51] = 101; ob[off + 52] = 102; ob[off + 53] = 103
+    ob[off + 54] = 104; ob[off + 55] = 105; ob[off + 56] = 106; ob[off + 57] = 107
+    ob[off + 58] = 108; ob[off + 59] = 109; ob[off + 60] = 110; ob[off + 61] = 111
+    ob[off + 62] = 40;  ob[off + 63] = 36;  ob[off + 64] = 112; ob[off + 65] = 113
+    ob[off + 66] = 39;  ob[off + 67] = 11;  ob[off + 68] = 87;  ob[off + 69] = 122
+    ob[off + 70] = 116; ob[off + 71] = 66;  ob[off + 72] = 71;  ob[off + 73] = 71
+    ob[off + 74] = 71;  ob[off + 75] = 71;  ob[off + 76] = 71;  ob[off + 77] = 37
+    ob[off + 78] = 38;  ob[off + 79] = 22;  ob[off + 80] = 13;  ob[off + 81] = 13
+    ob[off + 82] = 5;   ob[off + 83] = 5;   ob[off + 84] = 75;  ob[off + 85] = 8
+    ob[off + 86] = 8;   ob[off + 87] = 8;   ob[off + 88] = 8;   ob[off + 89] = 125
+    ob[off + 90] = 43;  ob[off + 91] = 42;  ob[off + 92] = 84;  ob[off + 93] = 61
+    ob[off + 94] = 74;  ob[off + 95] = 72;  ob[off + 96] = 61;  ob[off + 97] = 67
+    ob[off + 98] = 63;  ob[off + 99] = 60;  ob[off + 100] = 71; ob[off + 101] = 62
+    ob[off + 102] = 95; ob[off + 103] = 1;  ob[off + 104] = 131; ob[off + 105] = 130
+    ob[off + 106] = 105
+    // SIG: Linux 0..31 -> Darwin
+    let sg: u32 = off + 128
+    ob[sg + 0] = 0;    ob[sg + 1] = 1;    ob[sg + 2] = 2;    ob[sg + 3] = 3
+    ob[sg + 4] = 4;    ob[sg + 5] = 5;    ob[sg + 6] = 6;    ob[sg + 7] = 10
+    ob[sg + 8] = 8;    ob[sg + 9] = 9;    ob[sg + 10] = 30;  ob[sg + 11] = 11
+    ob[sg + 12] = 31;  ob[sg + 13] = 13;  ob[sg + 14] = 14;  ob[sg + 15] = 15
+    ob[sg + 16] = 255; ob[sg + 17] = 20;  ob[sg + 18] = 19;  ob[sg + 19] = 17
+    ob[sg + 20] = 18;  ob[sg + 21] = 21;  ob[sg + 22] = 22;  ob[sg + 23] = 16
+    ob[sg + 24] = 24;  ob[sg + 25] = 25;  ob[sg + 26] = 26;  ob[sg + 27] = 27
+    ob[sg + 28] = 28;  ob[sg + 29] = 23;  ob[sg + 30] = 255; ob[sg + 31] = 12
+    // OFL: Linux open/fcntl flag bit -> Darwin bits
+    let of: u32 = off + 160
+    _ = bt_u32(of, 0, 0x1);        _ = bt_u32(of, 1, 0x2)          // O_WRONLY, O_RDWR
+    _ = bt_u32(of, 6, 0x200);      _ = bt_u32(of, 7, 0x800)        // O_CREAT, O_EXCL
+    _ = bt_u32(of, 8, 0x20000);    _ = bt_u32(of, 9, 0x400)        // O_NOCTTY, O_TRUNC
+    _ = bt_u32(of, 10, 0x8);       _ = bt_u32(of, 11, 0x4)         // O_APPEND, O_NONBLOCK
+    _ = bt_u32(of, 12, 0x400000);  _ = bt_u32(of, 13, 0x40)        // O_DSYNC, O_ASYNC
+    _ = bt_u32(of, 14, 0xFFFFFFFF)                                 // O_DIRECT: no equivalent
+    _ = bt_u32(of, 16, 0x100000);  _ = bt_u32(of, 17, 0x100)       // O_DIRECTORY, O_NOFOLLOW
+    _ = bt_u32(of, 18, 0xFFFFFFFF)                                 // O_NOATIME
+    _ = bt_u32(of, 19, 0x1000000); _ = bt_u32(of, 20, 0x80)        // O_CLOEXEC, __O_SYNC
+    _ = bt_u32(of, 21, 0xFFFFFFFF); _ = bt_u32(of, 22, 0xFFFFFFFF) // O_PATH, __O_TMPFILE
+    // DFL: Darwin flag bit -> Linux bits
+    let df: u32 = off + 288
+    _ = bt_u32(df, 0, 0x1);        _ = bt_u32(df, 1, 0x2)
+    _ = bt_u32(df, 2, 0x800);      _ = bt_u32(df, 3, 0x400)
+    _ = bt_u32(df, 6, 0x2000);     _ = bt_u32(df, 7, 0x101000)
+    _ = bt_u32(df, 22, 0x1000)
+    // MFL: Linux MAP_* bit -> Darwin bits
+    let mf: u32 = off + 416
+    _ = bt_u32(mf, 0, 0x1);        _ = bt_u32(mf, 1, 0x2)          // SHARED, PRIVATE
+    _ = bt_u32(mf, 2, 0xFFFFFFFF); _ = bt_u32(mf, 3, 0xFFFFFFFF)   // invalid MAP_TYPE bits
+    _ = bt_u32(mf, 4, 0x10);       _ = bt_u32(mf, 5, 0x1000)       // FIXED, ANONYMOUS
+    _ = bt_u32(mf, 6, 0xFFFFFFFF)                                  // MAP_32BIT
+    _ = bt_u32(mf, 8, 0xFFFFFFFF)                                  // GROWSDOWN
+    _ = bt_u32(mf, 13, 0xFFFFFFFF); _ = bt_u32(mf, 14, 0x40)       // LOCKED, NORESERVE
+    _ = bt_u32(mf, 18, 0xFFFFFFFF); _ = bt_u32(mf, 19, 0xFFFFFFFF) // HUGETLB, SYNC
+    _ = bt_u32(mf, 20, 0xFFFFFFFF)                                 // FIXED_NOREPLACE
+    0
+
+// x17 <- &backend_table + k
+fn e_bt_adr(k: u32) cap(io) -> u32 =
+    e_adr(17, 1, mm[37] + k)
+
+fn emit_thunks() cap(io) -> u32 =
+    // T_ERR: x0 = Darwin errno (>0) -> x0 = -linux_errno
+    mm[30] = mm[0]
+    _ = e_bt_adr(0)
+    _ = ei(0xF102001F)               // cmp x0, #128
+    _ = ei(0x54000042)               // b.hs +8
+    _ = ei(0x38606A20)               // ldrb w0, [x17, x0]
+    _ = ei(0xCB0003E0)               // neg x0, x0
+    _ = ei(0xD65F03C0)               // ret
+    // T_BITS: w16 = flags, x17 = table -> x16 = translated, x17 = 0 ok / ~0 EINVAL
+    mm[31] = mm[0]
+    _ = ei(0xA9BF17E4)               //  0 stp x4, x5, [sp, #-16]!
+    _ = ei(0x2A1003F0)               //  4 mov w16, w16
+    _ = ei(0xD2800004)               //  8 movz x4, #0
+    _ = ei(0xB4000190)               // 12 cbz x16, done(60)
+    _ = ei(0x360000B0)               // 16 tbz w16, #0, next(36)
+    _ = ei(0xB9400225)               // 20 ldr w5, [x17]
+    _ = ei(0x310004BF)               // 24 cmn w5, #1
+    _ = ei(0x540000A0)               // 28 b.eq bad(48)
+    _ = ei(0xAA050084)               // 32 orr x4, x4, x5
+    _ = ei(0xD341FE10)               // 36 lsr x16, x16, #1
+    _ = ei(0x91001231)               // 40 add x17, x17, #4
+    _ = ei(0x17FFFFF8)               // 44 b loop(12)
+    _ = ei(0x92800011)               // 48 movn x17, #0
+    _ = ei(0xA8C117E4)               // 52 ldp x4, x5, [sp], #16
+    _ = ei(0xD65F03C0)               // 56 ret
+    _ = ei(0xAA0403F0)               // 60 mov x16, x4
+    _ = ei(0xD2800011)               // 64 movz x17, #0
+    _ = ei(0xA8C117E4)               // 68 ldp x4, x5, [sp], #16
+    _ = ei(0xD65F03C0)               // 72 ret
+    // T_OPENAT: x0 dirfd, x1 path, x2 flags, x3 mode
+    mm[32] = mm[0]
+    _ = ei(0xA9BF7BFD)               //  0 stp x29, x30, [sp, #-16]!
+    _ = ei(0x910003FD)               //  4 mov x29, sp
+    _ = ei(0x3101901F)               //  8 cmn w0, #100   (AT_FDCWD)
+    _ = ei(0x54000041)               // 12 b.ne +8
+    _ = ei(0x92800020)               // 16 movn x0, #1    (Darwin AT_FDCWD = -2)
+    _ = ei(0xAA0203F0)               // 20 mov x16, x2
+    _ = e_bt_adr(160)                // 24,28 x17 = OFL
+    _ = e_bl_to(mm[31])              // 32 bl T_BITS
+    _ = ei(0xB5000111)               // 36 cbnz x17, inval(68)
+    _ = ei(0xAA1003E2)               // 40 mov x2, x16
+    _ = ei(0xD28039F0)               // 44 movz x16, #463 (openat)
+    _ = ei(0xD4001001)               // 48 svc #0x80
+    _ = ei(0x54000043)               // 52 b.cc +8
+    _ = e_bl_to(mm[30])              // 56 bl T_ERR
+    _ = ei(0xA8C17BFD)               // 60 ldp x29, x30, [sp], #16
+    _ = ei(0xD65F03C0)               // 64 ret
+    _ = ei(0x928002A0)               // 68 movn x0, #21  (-EINVAL)
+    _ = ei(0x17FFFFFD)               // 72 b (60)
+    // T_OPEN: open(path, flags, mode) == openat(AT_FDCWD, path, flags, mode)
+    mm[33] = mm[0]
+    _ = ei(0xAA0203E3)               // mov x3, x2
+    _ = ei(0xAA0103E2)               // mov x2, x1
+    _ = ei(0xAA0003E1)               // mov x1, x0
+    _ = ei(0x92800C60)               // movn x0, #99 (-100)
+    _ = e_b_to(mm[32])               // b T_OPENAT
+    // T_MMAP: x0 addr, x1 len, x2 prot, x3 flags, x4 fd, x5 off
+    // Linux MAP_TYPE: 1 SHARED, 2 PRIVATE, 3 SHARED_VALIDATE (file: == SHARED; anon: EINVAL), 0 -> EINVAL
+    mm[34] = mm[0]
+    _ = ei(0xA9BF7BFD)               //  0 stp x29, x30, [sp, #-16]!
+    _ = ei(0x910003FD)               //  4 mov x29, sp
+    _ = ei(0xAA0303F0)               //  8 mov x16, x3
+    _ = e_bt_adr(416)                // 12,16 x17 = MFL
+    _ = e_bl_to(mm[31])              // 20 bl T_BITS
+    _ = ei(0xB5000251)               // 24 cbnz x17, inval(96)
+    _ = ei(0xAA1003E3)               // 28 mov x3, x16
+    _ = ei(0x92400470)               // 32 and x16, x3, #3
+    _ = ei(0xB40001F0)               // 36 cbz x16, inval(96)
+    _ = ei(0xF1000E1F)               // 40 cmp x16, #3
+    _ = ei(0x54000081)               // 44 b.ne type_ok(60)
+    _ = ei(0xF274007F)               // 48 tst x3, #0x1000 (anonymous SHARED_VALIDATE is EINVAL on Linux)
+    _ = ei(0x54000161)               // 52 b.ne inval(96)
+    _ = ei(0x927EF863)               // 56 and x3, x3, #~2 (file SHARED_VALIDATE -> SHARED)
+    _ = ei(0xF274007F)               // 60 type_ok: tst x3, #0x1000 (MAP_ANON)
+    _ = ei(0x54000040)               // 64 b.eq +8
+    _ = ei(0x92800004)               // 68 movn x4, #0 (fd = -1)
+    _ = ei(0xD28018B0)               // 72 movz x16, #197 (mmap)
+    _ = ei(0xD4001001)               // 76 svc #0x80
+    _ = ei(0x54000043)               // 80 b.cc +8
+    _ = e_bl_to(mm[30])              // 84 bl T_ERR
+    _ = ei(0xA8C17BFD)               // 88 ldp x29, x30, [sp], #16
+    _ = ei(0xD65F03C0)               // 92 ret
+    _ = ei(0x928002A0)               // 96 inval: movn x0, #21
+    _ = ei(0x17FFFFFD)               // 100 b (88)
+    // T_FCNTL: x0 fd, x1 cmd, x2 arg
+    mm[35] = mm[0]
+    _ = ei(0xA9BF7BFD)               //   0 stp x29, x30, [sp, #-16]!
+    _ = ei(0x910003FD)               //   4 mov x29, sp
+    _ = ei(0xF1000C3F)               //   8 cmp x1, #3
+    _ = ei(0x54000323)               //  12 b.lo direct(112)  F_DUPFD/F_GETFD/F_SETFD
+    _ = ei(0x540001E0)               //  16 b.eq getfl(76)
+    _ = ei(0xF100103F)               //  20 cmp x1, #4
+    _ = ei(0x540000C0)               //  24 b.eq setfl(48)
+    _ = ei(0xD28080D0)               //  28 movz x16, #1030 (F_DUPFD_CLOEXEC)
+    _ = ei(0xEB10003F)               //  32 cmp x1, x16
+    _ = ei(0x54000321)               //  36 b.ne inval(136)
+    _ = ei(0xD2800861)               //  40 movz x1, #67
+    _ = ei(0x14000011)               //  44 b direct(112)
+    _ = ei(0xAA0203F0)               //  48 setfl: mov x16, x2
+    _ = e_bt_adr(160)                //  52,56 x17 = OFL
+    _ = e_bl_to(mm[31])              //  60 bl T_BITS
+    _ = ei(0xB5000251)               //  64 cbnz x17, inval(136)
+    _ = ei(0xAA1003E2)               //  68 mov x2, x16
+    _ = ei(0x1400000A)               //  72 b direct(112)
+    _ = ei(0xD2800B90)               //  76 getfl: movz x16, #92
+    _ = ei(0xD4001001)               //  80 svc #0x80
+    _ = ei(0x54000142)               //  84 b.cs err(124)
+    _ = ei(0xAA0003F0)               //  88 mov x16, x0
+    _ = e_bt_adr(288)                //  92,96 x17 = DFL
+    _ = e_bl_to(mm[31])              // 100 bl T_BITS
+    _ = ei(0xB2710200)               // 104 orr x0, x16, #0x8000 (Linux x86-64 reports O_LARGEFILE)
+    _ = ei(0x14000005)               // 108 b out(128)
+    _ = ei(0xD2800B90)               // 112 direct: movz x16, #92
+    _ = ei(0xD4001001)               // 116 svc #0x80
+    _ = ei(0x54000043)               // 120 b.cc out(128)
+    _ = e_bl_to(mm[30])              // 124 err: bl T_ERR
+    _ = ei(0xA8C17BFD)               // 128 out: ldp x29, x30, [sp], #16
+    _ = ei(0xD65F03C0)               // 132 ret
+    _ = ei(0x928002A0)               // 136 inval: movn x0, #21
+    _ = ei(0x17FFFFFD)               // 140 b out(128)
+    // T_KILL: x0 pid, x1 Linux signal
+    mm[36] = mm[0]
+    _ = ei(0xA9BF7BFD)               //  0 stp x29, x30, [sp, #-16]!
+    _ = ei(0x910003FD)               //  4 mov x29, sp
+    _ = ei(0xF100803F)               //  8 cmp x1, #32
+    _ = ei(0x54000182)               // 12 b.hs inval(60)
+    _ = e_bt_adr(128)                // 16,20 x17 = SIG
+    _ = ei(0x38616A21)               // 24 ldrb w1, [x17, x1]
+    _ = ei(0xF103FC3F)               // 28 cmp x1, #255
+    _ = ei(0x540000E0)               // 32 b.eq inval(60)
+    _ = ei(0xD28004B0)               // 36 movz x16, #37 (kill)
+    _ = ei(0xD4001001)               // 40 svc #0x80
+    _ = ei(0x54000043)               // 44 b.cc out(52)
+    _ = e_bl_to(mm[30])              // 48 bl T_ERR
+    _ = ei(0xA8C17BFD)               // 52 out: ldp x29, x30, [sp], #16
+    _ = ei(0xD65F03C0)               // 56 ret
+    _ = ei(0x928002A0)               // 60 inval: movn x0, #21
+    _ = ei(0x17FFFFFD)               // 64 b out(52)
+    0
+
+// exit(code in x0) via BSD SYS_exit
+fn e_exit_x0() cap(io) -> u32 =
+    _ = ei(0xD2800030)               // movz x16, #1
+    _ = ei(0xD4001001)               // svc #0x80
+    _ = ei(0xD4200000)               // brk #0 (unreachable)
+    0
+
+// Address of slot s -> load/store (is_store 0/1), register r
+// (sp-relative while it fits the scaled imm12; the static push depth mm[27]
+// keeps it exact inside a PUSH_REG window, else x29-relative via x16)
+fn e_slot(s: u32, r: u32, is_store: u32) cap(io) -> u32 =
+    let so: u32 = (s + 1) * 8
+    let f: u32 = mm[7]
+    let base: u32 = if is_store == 1 { 0xF9000000 } else { 0xF9400000 }
+    if so <= f and (f - so) + mm[27] < 32768 {
+        let imm: u32 = ((f - so) + mm[27]) >> 3                    // slot - sp = F + depth - so
+        _ = ei(base | (imm << 10) | (31 << 5) | (r & 31))
+    } else {
+        // loads compute the address in their own destination; stores use x16
+        let t: u32 = if is_store == 1 { 16 } else { r & 31 }
+        _ = ei(0xD1000000 | ((48 + so) << 10) | (29 << 5) | t)     // sub xt, x29, #(48+so)
+        _ = ei(base | (t << 5) | (r & 31))
+    }
+    0
+
+fn mac_e_epilogue() cap(io) -> u32 =
+    _ = ei(0xA97D33A3)               // ldp x3, x12, [x29, #-48]
+    _ = ei(0xA97E3BAD)               // ldp x13, x14, [x29, #-32]
+    _ = ei(0xF85F03AF)               // ldur x15, [x29, #-16]
+    _ = ei(0x910003BF)               // mov sp, x29
+    _ = ei(0xA8C17BFD)               // ldp x29, x30, [sp], #16
+    _ = ei(0xD65F03C0)               // ret
+    0
+
+// ---------------------------------------------------------------------------
+// 6. Function framing & label resolution
+// ---------------------------------------------------------------------------
+
+fn close_function() cap(io) -> u32 =
+    if mm[25] == 0 { return 0 }
+    if mm[27] != 0 { mm[4] = 5; mm[18] = 61000; return 0 }
+    if mm[9] != 31 { _ = mac_e_epilogue() }
+    let ep: u32 = mm[5]
+    let i: u32 = mm[6]
+    let n: u32 = mm[1]
+    loop {
+        if i >= n { break }
+        let lid: u32 = jf_lbl[i]
+        let pos: u32 = jf_pos[i]
+        if lid >= mac_lbl_cap[0] or ptr_read_u32(mac_lbl_ptr[1] + (u64(lid) << 2)) != ep {
+            mm[4] = 5; mm[18] = lid; return 0
+        }
+        let delta: i64 = i64(ptr_read_u32(mac_lbl_ptr[0] + (u64(lid) << 2))) - i64(pos)
+        let wi: i64 = delta >> 2
+        let w: u32 = rd_code(pos)
+        if jf_knd[i] == 0 {
+            if wi < -33554432 or wi > 33554431 { mm[4] = 5; mm[18] = lid; return 0 }
+            _ = wr_code(pos, w | u32(wi & 0x3FFFFFF))
+        } else {
+            if wi < -262144 or wi > 262143 { mm[4] = 5; mm[18] = lid; return 0 }
+            _ = wr_code(pos, w | (u32(wi & 0x7FFFF) << 5))
+        }
+        i = i + 1
+    }
+    mm[6] = n
+    mm[25] = 0
+    0
+
+// FUNC_DEF at instruction index `idx`: prescan frame needs, emit prologue
+fn open_function(idx: u32, p: u32) cap(io) -> u32 =
+    _ = close_function()
+    let fid: u32 = u32(mac_ir_in[p + 1]) | ((u32(mac_ir_in[p + 2]) & 31) << 8)
+    if fid >= 1024 or fid >= mm[10] or mac_fn_def[fid] != 0 { mm[4] = 5; mm[18] = 50000 + fid; return 0 }
+    // VIR4 slots and LEA_STK displacements are separate namespaces:
+    //   [x29-48-S, x29-48)       slots    (slot s at x29-48-(s+1)*8)
+    //   [x29-48-S-D, x29-48-S)   buffers  (disp d at x29-48-S-d)
+    // Frames over 16 MB cannot run on the 8 MB macOS main stack anyway: fail
+    // closed (exit 5) instead of clamping, which would silently overlap buffers.
+    let dneed: u32 = rd32_in(p + 4)
+    if dneed > 16777216 { mm[4] = 5; mm[18] = 60000 + fid; return 0 }
+    let sneed: u32 = 0
+    let ni: u32 = mm[14]
+    let ioff: u32 = mm[16]
+    let j: u32 = idx + 1
+    loop {
+        if j >= ni { break }
+        let q: u32 = ioff + (j << 3)
+        let op: u8 = mac_ir_in[q]
+        if op == 30 { break }
+        if op == 33 or op == 34 or op == 188 or op == 189 or op == 190 {
+            let so: u32 = (u32(mac_ir_in[q + 3]) + 1) * 8
+            if so > sneed { sneed = so }
+            if op == 190 {
+                let so1: u32 = (u32(mac_ir_in[q + 4]) + 1) * 8
+                if so1 > sneed { sneed = so1 }
+            }
+        } else if op == 205 and mac_ir_in[q + 2] == 0 {
+            let so: u32 = (u32(mac_ir_in[q + 1]) + 1) * 8
+            if so > sneed { sneed = so }
+        } else if op == 206 and mac_ir_in[q + 1] == 0 {
+            let so: u32 = ((rd32_in(q + 4) & 255) + 1) * 8
+            if so > sneed { sneed = so }
+        } else if op == 193 {
+            let dd: u32 = rd32_in(q + 4)
+            if dd > 16777216 { mm[4] = 5; mm[18] = 60000 + fid; return 0 }
+            if dd > dneed { dneed = dd }
+        }
+        j = j + 1
+    }
+    let sz: u32 = align16(sneed)
+    let f: u32 = sz + align16(dneed)
+    mm[7] = f
+    mm[26] = sz
+    mm[27] = 0
+    mm[8] = fid
+    mm[5] = mm[5] + 1
+    mm[25] = 1
+    mac_fn_off[fid] = mm[0]
+    mac_fn_def[fid] = 1
+    _ = ei(0xA9BF7BFD)               // stp x29, x30, [sp, #-16]!
+    _ = ei(0x910003FD)               // mov x29, sp
+    _ = ei(0xD100C3FF)               // sub sp, sp, #48
+    _ = ei(0xA93D33A3)               // stp x3, x12, [x29, #-48]
+    _ = ei(0xA93E3BAD)               // stp x13, x14, [x29, #-32]
+    _ = ei(0xF81F03AF)               // stur x15, [x29, #-16]
+    if f > 0 {
+        _ = e_mov64(16, u64(f))
+        _ = ei(0xCB3063FF)           // sub sp, sp, x16
+    }
+    _ = e_adr(12, 0, 0)              // x12 = &__bss
+    0
+
+// ---------------------------------------------------------------------------
+// 7. VIR4 -> arm64 lowering
+// ---------------------------------------------------------------------------
+
+fn jcc_cond(opc: u8) cap(io) -> u32 =
+    if opc == 26 { 0 }            // EQ
+    else if opc == 27 { 1 }       // NE
+    else if opc == 28 { 11 }      // LT
+    else if opc == 29 { 10 }      // GE
+    else if opc == 45 { 13 }      // LE
+    else if opc == 46 { 12 }      // GT
+    else if opc == 76 { 3 }       // LO (JB)
+    else if opc == 77 { 2 }       // HS (JAE)
+    else if opc == 78 { 9 }       // LS (JBE)
+    else { 8 }                    // HI (JA)
+
+// x17 = x12 + sext(imm32)   (indexed-memory base)
+fn e_bss_base17(imm: u32) cap(io) -> u32 =
+    if imm == 0 {
+        _ = mac_e_mov(17, 12)
+    } else {
+        _ = e_mov64(17, sext32(imm))
+        _ = e3(0x8B000000, 17, 12, 17)                  // add x17, x12, x17
+    }
+    0
+
+// --- IEEE-754 helpers: x86 SSE semantics on arm64 --------------------------
+// Inputs a = x7 (v0), b = x6 (v1), result v2 -> x0. dbl: 1 = f64, 0 = f32.
+fn e_fin(dbl: u32, two: u32) cap(io) -> u32 =
+    _ = ei(if dbl == 1 { 0x9E6700E0 } else { 0x1E2700E0 })      // fmov d0, x7 | s0, w7
+    if two == 1 { _ = ei(if dbl == 1 { 0x9E6700C1 } else { 0x1E2700C1 }) }   // fmov d1, x6 | s1, w6
+    0
+
+fn e_fout(dbl: u32, v: u32) cap(io) -> u32 =
+    ei((if dbl == 1 { 0x9E660000 } else { 0x1E260000 }) | (v << 5))     // fmov x0, dv | w0, sv
+
+// SSE NaN rules: a NaN operand propagates (first operand wins, quieted);
+// an invalid operation without NaN inputs yields the x86 default NaN
+// (sign bit SET: 0xFFF8.. / 0xFFC00000), unlike arm64's positive default NaN.
+fn e_nanfix(dbl: u32, two: u32) cap(io) -> u32 =
+    let ty: u32 = if dbl == 1 { 0x00400000 } else { 0 }
+    let fcmp: u32 = 0x1E202000 | ty
+    let dflt: u32 = if dbl == 1 { 0xD2FFFF00 } else { 0xD2BFF800 }  // movz x0, #0xFFF8 lsl 48 | #0xFFC0 lsl 16
+    let qa: u32 = if dbl == 1 { 0xB24D00E0 } else { 0x320A00E0 }    // orr x0, x7, #quiet | orr w0, w7, #quiet
+    let qb: u32 = if dbl == 1 { 0xB24D00C0 } else { 0x320A00C0 }
+    _ = ei(fcmp | (2 << 16) | (2 << 5))                             // fcmp v2, v2
+    if two == 1 {
+        _ = ei(0x54000147)                                          //  4 b.vc end(44)
+        _ = ei(fcmp)                                                //  8 fcmp v0, v0
+        _ = ei(0x540000A6)                                          // 12 b.vs use_a(32)
+        _ = ei(fcmp | (1 << 16) | (1 << 5))                         // 16 fcmp v1, v1
+        _ = ei(0x540000A6)                                          // 20 b.vs use_b(40)
+        _ = ei(dflt)                                                // 24
+        _ = ei(0x14000004)                                          // 28 b end(44)
+        _ = ei(qa)                                                  // 32 use_a
+        _ = ei(0x14000002)                                          // 36 b end(44)
+        _ = ei(qb)                                                  // 40 use_b
+    } else {
+        _ = ei(0x540000C7)                                          //  4 b.vc end(28)
+        _ = ei(fcmp)                                                //  8 fcmp v0, v0
+        _ = ei(0x54000066)                                          // 12 b.vs use_a(24)
+        _ = ei(dflt)                                                // 16
+        _ = ei(0x14000002)                                          // 20 b end(28)
+        _ = ei(qa)                                                  // 24 use_a
+    }
+    0
+
+// k: 0 add, 1 sub, 2 mul, 3 div
+fn e_fbin(dbl: u32, k: u32) cap(io) -> u32 =
+    _ = e_fin(dbl, 1)
+    let base: u32 = if k == 0 { 0x1E202800 } else if k == 1 { 0x1E203800 } else if k == 2 { 0x1E200800 } else { 0x1E201800 }
+    _ = ei(base | (if dbl == 1 { 0x00400000 } else { 0 }) | (1 << 16) | 2)   // fop v2, v0, v1
+    _ = e_fout(dbl, 2)
+    _ = e_nanfix(dbl, 1)
+    0
+
+fn e_fsqrt(dbl: u32) cap(io) -> u32 =
+    _ = e_fin(dbl, 0)
+    _ = ei(if dbl == 1 { 0x1E61C002 } else { 0x1E21C002 })        // fsqrt v2, v0
+    _ = e_fout(dbl, 2)
+    _ = e_nanfix(dbl, 0)
+    0
+
+// ucomis[sd] -> 0 = unordered, 1 = <, 2 = ==, 3 = >
+fn e_fcmp(dbl: u32) cap(io) -> u32 =
+    _ = e_fin(dbl, 1)
+    _ = ei((if dbl == 1 { 0x1E602000 } else { 0x1E202000 }) | (1 << 16))   // fcmp v0, v1
+    _ = ei(0xD2800000)               //  0 movz x0, #0
+    _ = ei(0x540000C6)               //  4 b.vs +24
+    _ = ei(0xD2800020)               //  8 movz x0, #1
+    _ = ei(0x54000084)               // 12 b.mi +16
+    _ = ei(0xD2800040)               // 16 movz x0, #2
+    _ = ei(0x54000040)               // 20 b.eq +8
+    _ = ei(0xD2800060)               // 24 movz x0, #3
+    0
+
+// cvtts[sd]2si r64: NaN / out of range -> 0x8000000000000000 (x86 "integer indefinite")
+fn e_ftoi(dbl: u32) cap(io) -> u32 =
+    _ = e_fin(dbl, 0)
+    _ = ei(if dbl == 1 { 0x9E780000 } else { 0x9E380000 })        // fcvtzs x0, v0
+    _ = ei(0xD2F00010)               // movz x16, #0x8000, lsl #48
+    _ = ei(0xD1000611)               // sub x17, x16, #1
+    _ = ei(0xEB11001F)               // cmp x0, x17   (only saturation yields INT64_MAX)
+    _ = ei(0x9A800200)               // csel x0, x16, x0, eq
+    _ = ei(if dbl == 1 { 0x1E602000 } else { 0x1E202000 })        // fcmp v0, v0
+    _ = ei(0x9A806200)               // csel x0, x16, x0, vs
+    0
+
+// UDIV128/UREM128: x2:x0 / x1, 0 if x1 == 0 or x2 >= x1 (quotient overflow), like x86.
+// Restoring shift-subtract; x2 ends as the remainder (x86 `div` leaves it in rdx).
+fn e_div128(want_rem: u32) cap(io) -> u32 =
+    _ = ei(0xB4000201)               //  0 cbz x1, zero(64)
+    _ = ei(0xEB01005F)               //  4 cmp x2, x1
+    _ = ei(0x540001C2)               //  8 b.hs zero(64)
+    _ = ei(0xD2800810)               // 12 movz x16, #64
+    _ = ei(0xD37FFC51)               // 16 loop: lsr x17, x2, #63
+    _ = ei(0x93C0FC42)               // 20 extr x2, x2, x0, #63
+    _ = ei(0xD37FF800)               // 24 lsl x0, x0, #1
+    _ = ei(0xB5000071)               // 28 cbnz x17, do_sub(40)
+    _ = ei(0xEB01005F)               // 32 cmp x2, x1
+    _ = ei(0x54000063)               // 36 b.lo next(48)
+    _ = ei(0xCB010042)               // 40 do_sub: sub x2, x2, x1
+    _ = ei(0x91000400)               // 44 add x0, x0, #1
+    _ = ei(0xF1000610)               // 48 next: subs x16, x16, #1
+    _ = ei(0x54FFFEE1)               // 52 b.ne loop(16)
+    _ = ei(if want_rem == 1 { 0xAA0203E0 } else { 0xD503201F })   // 56 mov x0, x2 | nop
+    _ = ei(0x14000002)               // 60 b end(68)
+    _ = ei(0xD2800000)               // 64 zero: movz x0, #0
+    0
+
+fn e_atomic(is_cas: u32) cap(io) -> u32 =
+    // [x7] = {ptr, len}; bounds: len >= 8 and x6 <= len - 8 and ptr != 0, else x0 = 0
+    _ = ei(0xD2800000)               //  0 movz x0, #0
+    _ = ei(0xF94004F1)               //  4 ldr x17, [x7, #8]
+    _ = ei(0xF1002231)               //  8 subs x17, x17, #8
+    _ = ei(0x54000103)               // 12 b.lo end(44)
+    _ = ei(0xEB1100DF)               // 16 cmp x6, x17
+    _ = ei(0x540000C8)               // 20 b.hi end(44)
+    _ = ei(0xF94000F0)               // 24 ldr x16, [x7]
+    _ = ei(0xB4000090)               // 28 cbz x16, end(44)
+    _ = ei(0x8B060210)               // 32 add x16, x16, x6
+    if is_cas == 1 {
+        _ = ei(0xAA0203E0)           // 36 mov x0, x2 (expected)
+        _ = ei(0xC8E0FE01)           // 40 casal x0, x1, [x16] -> x0 = observed
+    } else {
+        _ = ei(0xF8E20200)           // 36 ldaddal x2, x0, [x16] -> x0 = old
+        _ = ei(0xAA0003E2)           // 40 mov x2, x0 (xadd leaves the old value in rdx too)
+    }
+    0
+
+// AES-128 encrypt block [x6] in place with expanded key [x7] (176 B).
+// x86 AESENC = MixColumns(ShiftRows(SubBytes(s))) ^ k; arm64 AESE = ShiftRows(SubBytes(s ^ k)).
+fn e_aes128() cap(io) -> u32 =
+    _ = ei(0x3DC000C0)               // ldr q0, [x6]
+    let r: u32 = 0
+    loop {
+        if r >= 9 { break }
+        _ = ei(0x3DC000E1 | (r << 10))                  // ldr q1, [x7, #16r]
+        _ = ei(0x4E284820)                              // aese v0.16b, v1.16b
+        _ = ei(0x4E286800)                              // aesmc v0.16b, v0.16b
+        r = r + 1
+    }
+    _ = ei(0x3DC000E1 | (9 << 10))   // ldr q1, [x7, #144]
+    _ = ei(0x4E284820)               // aese v0.16b, v1.16b
+    _ = ei(0x3DC000E1 | (10 << 10))  // ldr q1, [x7, #160]
+    _ = ei(0x6E211C00)               // eor v0.16b, v0.16b, v1.16b
+    _ = ei(0x3D8000C0)               // str q0, [x6]
+    _ = ei(0xD2800000)               // movz x0, #0
+    0
+
+// argv[x7] -> [x6], at most x2-1 bytes + NUL; x0 = length, -1 if no such argument
+fn e_argv_copy() cap(io) -> u32 =
+    _ = e_adr(16, 0, mm[38])         //  0,4 x16 = &{argc, argv, envp}
+    _ = ei(0x92800000)               //  8 movn x0, #0
+    _ = ei(0xF9400211)               // 12 ldr x17, [x16]
+    _ = ei(0xEB1100FF)               // 16 cmp x7, x17
+    _ = ei(0x540001E2)               // 20 b.hs end(80)
+    _ = ei(0xF9400611)               // 24 ldr x17, [x16, #8]
+    _ = ei(0xF8677A31)               // 28 ldr x17, [x17, x7, lsl #3]
+    _ = ei(0xB4000191)               // 32 cbz x17, end(80)
+    _ = ei(0xD2800000)               // 36 movz x0, #0
+    _ = ei(0xB4000142)               // 40 cbz x2, end(80)
+    _ = ei(0xD1000450)               // 44 sub x16, x2, #1
+    _ = ei(0xEB10001F)               // 48 loop: cmp x0, x16
+    _ = ei(0x540000C2)               // 52 b.hs term(76)
+    _ = ei(0x38606A21)               // 56 ldrb w1, [x17, x0]
+    _ = ei(0x34000081)               // 60 cbz w1, term(76)
+    _ = ei(0x382068C1)               // 64 strb w1, [x6, x0]
+    _ = ei(0x91000400)               // 68 add x0, x0, #1
+    _ = ei(0x17FFFFFA)               // 72 b loop(48)
+    _ = ei(0x382068DF)               // 76 term: strb wzr, [x6, x0]
+    0
+
+// Base register for slot-relative pointer ops: x16 <- slot value
+fn e_ptr_ea(sl: u32, disp: u32) cap(io) -> u32 =
+    _ = e_slot(sl, 16, 0)
+    if disp != 0 {
+        _ = e_mov64(17, sext32(disp))
+        _ = e3(0x8B000000, 16, 16, 17)                // add x16, x16, x17
+    }
+    0
+
+// size code k (0 = 8, 1 = 16, 2 = 32, 3 = 64 bit) -> register-offset load/store base
+fn ldst_reg(k: u32, is_store: u32) cap(io) -> u32 =
+    let sz: u32 = if k == 0 { 0x38000000 } else if k == 1 { 0x78000000 } else if k == 2 { 0xB8000000 } else { 0xF8000000 }
+    sz | (if is_store == 1 { 0x00206800 } else { 0x00606800 })
+
+fn is_avx_op(opc: u8) cap(io) -> u32 =
+    if opc == 43 or opc == 44 or opc == 62 or opc == 179 or opc == 187 { 1 } else { 0 }
+
+fn lower(idx: u32, p: u32) cap(io) -> u32 =
+    let opc: u8 = mac_ir_in[p]
+    let d: u32 = u32(mac_ir_in[p + 1]) & 15
+    let s: u32 = u32(mac_ir_in[p + 2]) & 15
+    let imm8: u32 = u32(mac_ir_in[p + 3])
+    let imm: u32 = rd32_in(p + 4)
+    let lid: u32 = imm
+
+    if opc == 30 {
+        _ = open_function(idx, p)
+    } else if mm[25] == 0 {
+        // instructions outside any function are ignored (none are emitted by vlv_frontend)
+        mm[9] = 0
+    } else if opc == 1 {
+        let v: u64 = if imm8 != 0 { sext32(imm) } else { u64(imm) }
+        _ = e_mov64(d, v)
+    } else if opc == 2 {
+        _ = mac_e_mov(d, s)
+    } else if opc == 3 { _ = e3(0x8B000000, d, d, s) }
+    else if opc == 4 { _ = e3(0xCB000000, d, d, s) }
+    else if opc == 5 { _ = e3(0x9B007C00, d, d, s) }          // mul
+    else if opc == 6 { _ = e3(0xCA000000, d, d, s) }
+    else if opc == 7 { _ = e3(0x8A000000, d, d, s) }
+    else if opc == 8 { _ = e3(0xAA000000, d, d, s) }
+    else if opc == 9 {
+        let sh: u32 = imm8 & 63
+        if sh != 0 { _ = ei(0xD3400000 | (((64 - sh) & 63) << 16) | ((63 - sh) << 10) | (d << 5) | d) }
+    } else if opc == 10 {
+        let sh: u32 = imm8 & 63
+        if sh != 0 { _ = ei(0xD3400000 | (sh << 16) | (63 << 10) | (d << 5) | d) }
+    } else if opc == 74 {
+        let sh: u32 = imm8 & 63
+        if sh != 0 { _ = ei(0x93400000 | (sh << 16) | (63 << 10) | (d << 5) | d) }
+    } else if opc == 11 {
+        _ = ei(0x9E670010 | (s << 5))                         // fmov d16, xs
+        _ = ei(0x0E205A10)                                    // cnt v16.8b, v16.8b
+        _ = ei(0x0E31BA10)                                    // addv b16, v16.8b
+        _ = ei(0x9E660200 | d)                                // fmov xd, d16
+    } else if opc == 12 {
+        _ = ei(0xEB00001F | (s << 16) | (d << 5))             // cmp xd, xs
+    } else if opc == 16 {
+        if imm >= 0x2000 and imm < 0x3000 {
+            _ = mac_e_syscall(imm - 0x2000, 0)
+        } else if imm > 0x1000 and imm < 0x2000 {
+            _ = mac_e_syscall(imm - 0x1000, 1)
+        } else {
+            let dn: u32 = map_linux_nr(imm)
+            let th: u32 = lx_thunk(imm)
+            if dn != 0xFFFFFFFF {
+                _ = mac_e_syscall(dn, 0)
+            } else if th != 0 {
+                _ = mac_e_syscall(th, 2)
+            } else {
+                mm[4] = 2; mm[18] = imm; return 0
+            }
+        }
+    } else if opc == 18 {
+        _ = e_exit_x0()
+    } else if opc == 135 {
+        _ = mac_e_mov(0, 7)
+        _ = e_exit_x0()
+    } else if opc == 21 {
+        let v: u64 = sext32(imm)
+        if imm < 4096 {
+            if imm != 0 { _ = ei(0x91000000 | (imm << 10) | (d << 5) | d) }
+        } else if imm >= 0xFFFFF001 {
+            _ = ei(0xD1000000 | (((0xFFFFFFFF - imm + 1) & 0xFFF) << 10) | (d << 5) | d)
+        } else {
+            _ = e_mov64(16, v)
+            _ = e3(0x8B000000, d, d, 16)
+        }
+    } else if opc == 22 or opc == 23 or opc == 72 {
+        let sgn: u32 = if opc == 72 { 1 } else { 0 }
+        let want_rem: u32 = if opc == 23 or (opc == 72 and imm8 == 1) { 1 } else { 0 }
+        _ = e3(if sgn == 1 { 0x9AC00C00 } else { 0x9AC00800 }, 16, d, s)    // [su]div x16, xd, xs
+        _ = ei(0x9B008000 | (s << 16) | (d << 10) | (16 << 5) | 17)           // msub x17, x16, xs, xd
+        _ = mac_e_mov(0, if want_rem == 1 { 17 } else { 16 })
+        _ = mac_e_mov(2, 17)
+    } else if opc == 85 or opc == 86 {
+        let dv: u32 = if imm == 0 { 1 } else { imm }
+        _ = e_mov64(17, u64(dv))
+        _ = e3(0x9AC00800, 16, d, 17)                                         // udiv x16, xd, x17
+        if opc == 85 {
+            _ = mac_e_mov(0, 16)
+        } else {
+            _ = ei(0x9B008000 | (17 << 16) | (d << 10) | (16 << 5) | 0)        // msub x0, x16, x17, xd
+        }
+    } else if mm[27] != 0 and (opc == 24 or opc == 25 or opc == 31 or opc == 176 or opc == 177
+                               or (opc >= 26 and opc <= 29) or opc == 45 or opc == 46 or (opc >= 76 and opc <= 79)) {
+        // control flow inside a PUSH_REG window would make the static sp depth path-dependent
+        mm[4] = 5; mm[18] = 61000 + u32(opc); return 0
+    } else if opc == 24 {
+        if mac_lbl_ensure(lid + 1) == 0 { mm[4] = 5; mm[18] = lid; return 0 }
+        let _wo: u64 = ptr_write_u32(mac_lbl_ptr[0] + (u64(lid) << 2), mm[0])
+        let _we: u64 = ptr_write_u32(mac_lbl_ptr[1] + (u64(lid) << 2), mm[5])
+    } else if opc == 25 or opc == 177 {
+        _ = e_jmp(lid, 0, 0)                                  // 177: one `b` per jump-table entry
+    } else if (opc >= 26 and opc <= 29) or opc == 45 or opc == 46 or (opc >= 76 and opc <= 79) {
+        _ = e_jmp(lid, 1, jcc_cond(opc))
+    } else if opc == 31 {
+        _ = mac_e_epilogue()
+    } else if opc == 32 {
+        let fid: u32 = u32(mac_ir_in[p + 1]) | ((u32(mac_ir_in[p + 2]) & 31) << 8)
+        if fid >= 1024 or fid >= mm[10] or rd32_in(p + 4) != 0 { mm[4] = 5; mm[18] = 70000 + fid; return 0 }
+        let n: u32 = mm[2]
+        if n >= 262144 { mm[4] = 1; return 0 }
+        cf_pos[n] = mm[0]; cf_fid[n] = fid; mm[2] = n + 1
+        _ = ei(0x94000000)                                    // bl fn
+    } else if opc == 33 {
+        _ = e_slot(imm8, d, 0)
+    } else if opc == 34 {
+        _ = e_slot(imm8, s, 1)
+    } else if opc == 35 {
+        _ = e_adr(if d == 0 { 12 } else { d }, 0, imm)
+    } else if opc == 36 {
+        _ = e_adr(d, 1, imm)
+    } else if opc == 37 {
+        _ = e_mov64(17, sext32(imm)); _ = e3(0xF8606800, d, 12, 17)          // ldr xd, [x12, x17]
+    } else if opc == 38 {
+        _ = e_mov64(17, sext32(imm)); _ = e3(0xF8206800, s, 12, 17)          // str xs, [x12, x17]
+    } else if opc == 59 {
+        _ = e_mov64(17, sext32(imm)); _ = e3(0xB8606800, d, 12, 17)          // ldr wd, [x12, x17]
+    } else if opc == 60 {
+        _ = e_mov64(17, sext32(imm)); _ = e3(0xB8206800, s, 12, 17)          // str ws, [x12, x17]
+    } else if opc == 39 {
+        _ = e_bss_base17(imm); _ = e3(0xF8607800, d, 17, s)                  // ldr xd, [x17, xs, lsl #3]
+    } else if opc == 40 {
+        _ = e_bss_base17(imm); _ = e3(0xF8207800, d, 17, s)                  // str xd, [x17, xs, lsl #3]
+    } else if opc == 41 {
+        _ = e_bss_base17(imm); _ = e3(0x38606800, d, 17, s)                  // ldrb wd, [x17, xs]
+    } else if opc == 42 {
+        _ = e_bss_base17(imm); _ = e3(0x38206800, d, 17, s)                  // strb wd, [x17, xs]
+    } else if opc == 55 {
+        _ = e_bss_base17(imm); _ = e3(0xB8607800, d, 17, s)                  // ldr wd, [x17, xs, lsl #2]
+    } else if opc == 56 {
+        _ = e_bss_base17(imm); _ = e3(0xB8207800, d, 17, s)                  // str wd, [x17, xs, lsl #2]
+    } else if opc == 57 {
+        _ = e_bss_base17(imm); _ = e3(0x78607800, d, 17, s)                  // ldrh wd, [x17, xs, lsl #1]
+    } else if opc == 58 {
+        _ = e_bss_base17(imm); _ = e3(0x78207800, d, 17, s)                  // strh wd, [x17, xs, lsl #1]
+    } else if opc == 49 {
+        // rep movsb: copy x1 bytes [x6] -> [x7], advancing both, x1 -> 0
+        _ = ei(0xB40000A1)           // cbz x1, +20
+        _ = ei(0x384014D0)           // ldrb w16, [x6], #1
+        _ = ei(0x380014F0)           // strb w16, [x7], #1
+        _ = ei(0xD1000421)           // sub x1, x1, #1
+        _ = ei(0xB5FFFFA1)           // cbnz x1, -12
+    } else if opc == 61 {
+        // rep stosb: fill x1 bytes at [x7] with w0, advancing x7, x1 -> 0
+        _ = ei(0xB4000081)           // cbz x1, +16
+        _ = ei(0x380014E0)           // strb w0, [x7], #1
+        _ = ei(0xD1000421)           // sub x1, x1, #1
+        _ = ei(0xB5FFFFC1)           // cbnz x1, -8
+    } else if opc == 50 {
+        _ = ei(0xDAC00010 | (s << 5))                         // rbit x16, xs
+        _ = ei(0xDAC01200 | d)                                // clz xd, x16
+    } else if opc == 130 {
+        _ = ei(0xDAC010E0)                                    // clz x0, x7
+    } else if opc == 54 {
+        _ = e_adr(16, 1, imm)
+        _ = e3(0x38606800, d, 16, s)                          // ldrb wd, [x16, xs]
+    } else if opc == 73 {
+        _ = ei(0xCB0003E0 | (d << 16) | d)                    // neg xd, xd
+    } else if opc == 103 {
+        _ = ei(0x9BC17C00)                                    // umulh x0, x0, x1
+        _ = mac_e_mov(2, 0)
+    } else if opc == 131 {
+        _ = ei(0x9B417C00)                                    // smulh x0, x0, x1
+        _ = mac_e_mov(2, 0)
+    } else if opc == 106 {
+        if imm8 == 0 { _ = ei(0x5AC00800) } else { _ = ei(0xDAC00C00) }   // rev w0 / rev x0
+    } else if opc == 182 {
+        let sb: u32 = if imm8 == 0 { 0x9AC02000 } else if imm8 == 2 { 0x9AC02800 } else { 0x9AC02400 }
+        _ = e3(sb, 0, 0, 1)                                   // lslv/asrv/lsrv x0, x0, x1
+    } else if opc == 162 { _ = ei(0x394000E0) }               // ldrb w0, [x7]
+    else if opc == 180 { _ = ei(0x794000E0) }                 // ldrh w0, [x7]
+    else if opc == 163 { _ = ei(0xB94000E0) }                 // ldr  w0, [x7]
+    else if opc == 164 { _ = ei(0xF94000E0) }                 // ldr  x0, [x7]
+    else if opc == 165 { _ = ei(0x390000E6); _ = ei(0xD2800000) }   // strb w6, [x7]; mov x0, #0
+    else if opc == 181 { _ = ei(0x790000E6); _ = ei(0xD2800000) }   // strh w6, [x7]; mov x0, #0
+    else if opc == 166 { _ = ei(0xB90000E6); _ = ei(0xD2800000) }   // str  w6, [x7]; mov x0, #0
+    else if opc == 167 { _ = ei(0xF90000E6); _ = ei(0xD2800000) }   // str  x6, [x7]; mov x0, #0
+    else if opc == 193 {
+        _ = e_mov64(16, u64(48 + mm[26]) + u64(imm))
+        _ = e3(0xCB000000, d, 29, 16)                         // sub xd, x29, x16 (buffer region)
+    }
+    else if opc == 53 { _ = e3(0x9AC05C00, d, d, s) }         // crc32cx wd, wd, xs (CRC-32C == SSE4.2 crc32q)
+    else if opc == 97 { _ = e_argv_copy() }
+    else if opc == 107 { _ = e_aes128() }
+    else if opc == 132 { _ = e_div128(0) }
+    else if opc == 133 { _ = e_div128(1) }
+    else if opc == 134 { _ = ei(0xD53BE040) }                 // mrs x0, cntvct_el0
+    else if opc >= 136 and opc <= 139 { _ = e_fbin(1, u32(opc) - 136) }
+    else if opc == 140 { _ = e_fsqrt(1) }
+    else if opc == 141 { _ = e_fcmp(1) }
+    else if opc == 142 { _ = ei(0x9E6200E0); _ = e_fout(1, 0) }   // scvtf d0, x7
+    else if opc == 143 { _ = e_ftoi(1) }
+    else if opc == 144 { _ = e_atomic(0) }
+    else if opc == 145 { _ = e_atomic(1) }
+    else if opc >= 151 and opc <= 154 { _ = e_fbin(0, u32(opc) - 151) }
+    else if opc == 155 { _ = e_fsqrt(0) }
+    else if opc == 156 { _ = e_fcmp(0) }
+    else if opc == 168 { _ = ei(0x9E2200E0); _ = e_fout(0, 0) }   // scvtf s0, x7
+    else if opc == 169 { _ = e_ftoi(0) }
+    else if opc == 170 { _ = ei(0xD503203F); _ = ei(0xD2800000) }  // yield; movz x0, #0
+    else if opc == 172 {
+        _ = e_adr(16, 0, mm[38])
+        _ = ei(0xF9400A00)                                    // ldr x0, [x16, #16] (envp)
+    }
+    else if opc == 176 {
+        // jump table: x0 = index (bounds-checked by the IR); entries are `b label`
+        _ = ei(0x10000070)                                    // adr x16, #12
+        _ = ei(0x8B000A10)                                    // add x16, x16, x0, lsl #2
+        _ = ei(0xD61F0200)                                    // br x16
+    }
+    else if opc == 184 {
+        _ = ei(0xF81F0FE0 | s)                                // str xs, [sp, #-16]!
+        mm[27] = mm[27] + 16
+    }
+    else if opc == 185 {
+        let pb: u32 = imm8 * 2
+        if pb > mm[27] or (imm8 & 7) != 0 { mm[4] = 5; mm[18] = 62000 + imm8; return 0 }
+        if pb != 0 { _ = ei(0x910003FF | (pb << 10)) }        // add sp, sp, #2n
+        mm[27] = mm[27] - pb
+    }
+    else if opc == 186 {
+        if imm8 < 16 or (imm8 & 7) != 0 { mm[4] = 5; mm[18] = 63000 + imm8; return 0 }
+        _ = ei(0xF9400000 | (((imm8 * 2 - 16) >> 3) << 10) | (29 << 5) | d)   // ldr xd, [x29, #2d-16]
+    }
+    else if opc == 205 {
+        let rd_raw: u32 = u32(mac_ir_in[p + 1])
+        let sm_raw: u32 = u32(mac_ir_in[p + 2])
+        if sm_raw > 1 or imm != 0 or (sm_raw == 1 and rd_raw >= 16) or (imm8 >= 8 and imm8 > 37) {
+            mm[4] = 5; mm[18] = 64000 + imm8; return 0
+        }
+        if imm8 < 8 {
+            let ar: u32 = if imm8 == 0 { 7 } else if imm8 == 1 { 6 } else if imm8 == 2 { 2 } else if imm8 == 3 { 1 }
+                          else if imm8 == 4 { 8 } else if imm8 == 5 { 9 } else if imm8 == 6 { 10 } else { 11 }
+            if sm_raw == 0 { _ = e_slot(rd_raw, ar, 1) } else { _ = mac_e_mov(d, ar) }
+        } else {
+            let sd: u32 = 16 + (imm8 - 8) * 8
+            let ldo: u32 = (sd * 2 - 16) >> 3
+            if sm_raw == 0 {
+                _ = ei(0xF9400000 | (ldo << 10) | (29 << 5) | 0)
+                _ = e_slot(rd_raw, 0, 1)
+            } else {
+                _ = ei(0xF9400000 | (ldo << 10) | (29 << 5) | d)
+            }
+        }
+    }
+    else if opc == 206 {
+        let md_raw: u32 = u32(mac_ir_in[p + 1])
+        let sr_raw: u32 = u32(mac_ir_in[p + 2])
+        if md_raw > 1 or imm8 >= 8 or (md_raw == 0 and (sr_raw != 0 or imm > 255)) or (md_raw == 1 and (sr_raw >= 16 or imm != 0)) {
+            mm[4] = 5; mm[18] = 65000 + imm8; return 0
+        }
+        let ar: u32 = if imm8 == 0 { 7 } else if imm8 == 1 { 6 } else if imm8 == 2 { 2 } else if imm8 == 3 { 1 }
+                      else if imm8 == 4 { 8 } else if imm8 == 5 { 9 } else if imm8 == 6 { 10 } else { 11 }
+        if md_raw == 0 { _ = e_slot(imm & 255, ar, 0) } else { _ = mac_e_mov(ar, s) }
+    }
+    else if opc == 188 {
+        _ = e_ptr_ea(imm8, imm)
+        _ = ei(ldst_reg(s & 3, 0) | (31 << 16) | (16 << 5) | d)   // ldr{b,h,w,x} d, [x16, xzr]
+    }
+    else if opc == 189 {
+        _ = e_ptr_ea(imm8, imm)
+        _ = ei(ldst_reg(s & 3, 1) | (31 << 16) | (16 << 5) | 0)   // str{b,h,w,x} x0, [x16, xzr]
+    }
+    else if opc == 190 {
+        _ = e_slot(imm8, 16, 0)
+        _ = e_slot(imm & 255, 17, 0)
+        _ = ei(ldst_reg(s & 3, 0) | (17 << 16) | (16 << 5) | d)   // ldr{b,h,w,x} d, [x16, x17]
+    }
+    else if opc == 191 { _ = ei(0xD2800000) }                 // CPU_HAS_AVX2 -> 0 on arm64
+    else if opc == 148 {
+        let tfid: u32 = u32(mac_ir_in[p + 1]) | ((u32(mac_ir_in[p + 2]) & 31) << 8)
+        if tfid >= 1024 or tfid >= mm[10] { mm[4] = 5; mm[18] = 70000 + tfid; return 0 }
+        _ = e_adr(8, 2, tfid)
+    }
+    else if opc == 192 or opc == 197 {
+        let tfid: u32 = u32(mac_ir_in[p + 1]) | ((u32(mac_ir_in[p + 2]) & 31) << 8)
+        if tfid >= 1024 or tfid >= mm[10] { mm[4] = 5; mm[18] = 70000 + tfid; return 0 }
+        _ = e_adr(0, 2, tfid)
+    }
+    else if opc == 194 { _ = e_fin(1, 0); _ = ei(0x1E624000); _ = e_fout(0, 0) }   // fcvt s0, d0
+    else if opc == 195 { _ = e_fin(0, 0); _ = ei(0x1E22C000); _ = e_fout(1, 0) }   // fcvt d0, s0
+    else if opc == 196 { _ = ei(0xD63F0160) }                 // blr x11
+    else if opc == 198 { _ = ei(0xD4200020) }                 // brk #1 (TRAP_UD2)
+    else if is_avx_op(opc) == 1 and mm[28] == 1 {
+        // AVX2 path behind cpu_has_avx2() (== 0 here): unreachable, trap if ever entered
+        _ = ei(0xD4201440)                                    // brk #0xA2
+    } else {
+        mm[4] = 3; mm[18] = u32(opc)
+        return 0
+    }
+    mm[9] = u32(opc)
+    0
+
+// ---------------------------------------------------------------------------
+// 8. Header parse, entry stub, code generation
+// ---------------------------------------------------------------------------
+
+fn mac_parse_hdr(ir_len: u32) cap(io) -> u32 =
+    if ir_len < 24 or mac_ir_in[0] != 0x56 or mac_ir_in[1] != 0x49 or mac_ir_in[2] != 0x52 or mac_ir_in[3] != 0x34 { return 0 }
+    let nf: u32 = u32(mac_ir_in[4]) | (u32(mac_ir_in[5]) << 8)
+    let ef: u32 = u32(mac_ir_in[6]) | (u32(mac_ir_in[7]) << 8)
+    let ro: u32 = rd32_in(8)
+    let bp: u32 = rd32_in(12)
+    let ni: u32 = rd32_in(16)
+    let fl: u32 = rd32_in(20)
+    let hl: u32 = 24
+    if nf == 0 or nf > 1024 or ef >= nf or ro > 1048576 or bp > 32768 or ni > 524288 { return 0 }
+    let ioff: u32 = hl + ro
+    if u64(ioff) + (u64(ni) << 3) > u64(ir_len) { return 0 }
+    mm[10] = nf; mm[11] = ef; mm[12] = ro
+    mm[13] = if bp < 1 { 1 } else { bp }
+    mm[14] = ni; mm[15] = fl; mm[16] = ioff; mm[17] = hl
+    1
+
+// LC_MAIN entry: main(argc=x0, argv=x1) -> x0 = entry_fn(x7 = argv[1] parsed?)
+fn mac_emit_entry_stub() cap(io) -> u32 =
+    _ = ei(0xA9BF7BFD)               // stp x29, x30, [sp, #-16]!
+    _ = ei(0x910003FD)               // mov x29, sp
+    _ = e_adr(16, 0, mm[38])         // x16 = &{argc, argv, envp} (just past the program's .bss)
+    _ = ei(0xA9000600)               // stp x0, x1, [x16]
+    _ = ei(0xF9000A02)               // str x2, [x16, #16]
+    _ = ei(0xD2800007)               // mov x7, #0
+    if (mm[15] & 1) != 0 {
+        _ = ei(0xF100081F)           // cmp x0, #2
+        _ = ei(0x5400012B)           // b.lt +36 (-> after loop)
+        _ = ei(0xF9400430)           // ldr x16, [x1, #8]
+        _ = ei(0x38401611)           // ldrb w17, [x16], #1
+        _ = ei(0xD100C231)           // sub x17, x17, #48
+        _ = ei(0xF100263F)           // cmp x17, #9
+        _ = ei(0x54000088)           // b.hi +16 (-> after loop)
+        _ = ei(0x8B0708E7)           // add x7, x7, x7, lsl #2
+        _ = ei(0x8B070627)           // add x7, x17, x7, lsl #1
+        _ = ei(0x17FFFFFA)           // b -24 (-> ldrb)
+    }
+    let n: u32 = mm[2]
+    cf_pos[n] = mm[0]; cf_fid[n] = mm[11]; mm[2] = n + 1
+    _ = ei(0x94000000)               // bl entry_fn
+    _ = ei(0xA8C17BFD)               // ldp x29, x30, [sp], #16
+    _ = ei(0xD65F03C0)               // ret  (dyld's start calls exit(x0))
+    0
+
+fn gen_code() cap(io) -> u32 =
+    mm[0] = 0; mm[1] = 0; mm[2] = 0; mm[3] = 0; mm[4] = 0
+    mm[5] = 0; mm[6] = 0; mm[25] = 0; mm[9] = 0; mm[27] = 0
+    let ni: u32 = mm[14]
+    let ioff: u32 = mm[16]
+    // prescan: does the module guard SIMD behind cpu_has_avx2()? does it make syscalls?
+    mm[28] = 0; mm[29] = 0
+    let q: u32 = 0
+    loop {
+        if q >= ni { break }
+        let qop: u8 = mac_ir_in[ioff + (q << 3)]
+        if qop == 191 { mm[28] = 1 }
+        if qop == 16 { mm[29] = 1 }
+        q = q + 1
+    }
+    mm[37] = align16(mm[12])
+    mm[38] = mm[13] * 4096
+    _ = mac_emit_entry_stub()
+    if mm[29] == 1 { _ = emit_thunks() }
+    let i: u32 = 0
+    loop {
+        if i >= ni or mm[4] != 0 { break }
+        _ = lower(i, ioff + (i << 3))
+        i = i + 1
+    }
+    if mm[4] == 0 { _ = close_function() }
+    if mm[4] != 0 { return 0 }
+    // resolve BL targets
+    let k: u32 = 0
+    let nc: u32 = mm[2]
+    loop {
+        if k >= nc { break }
+        let fid: u32 = cf_fid[k]
+        if mac_fn_def[fid] == 0 { mm[4] = 5; mm[18] = 70000 + fid; return 0 }
+        let pos: u32 = cf_pos[k]
+        let wi: i64 = (i64(mac_fn_off[fid]) - i64(pos)) >> 2
+        if wi < -33554432 or wi > 33554431 { mm[4] = 5; mm[18] = 80000 + fid; return 0 }
+        _ = wr_code(pos, 0x94000000 | u32(wi & 0x3FFFFFF))
+        k = k + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 9. Mach-O assembly
+// ---------------------------------------------------------------------------
+
+// LC_SEGMENT_64 head (cmd, cmdsize, segname, vmaddr, vmsize)
+fn seg_a(off: u32, name: u32, nsects: u32, vmaddr: u64, vmsize: u64) cap(io) -> u32 =
+    _ = o32(off, 0x19)
+    _ = o32(off + 4, 72 + nsects * 80)
+    _ = oname(off + 8, name)
+    _ = o64(off + 24, vmaddr)
+    _ = o64(off + 32, vmsize)
+    0
+
+// LC_SEGMENT_64 tail (fileoff, filesize, maxprot, initprot, nsects, flags=0)
+fn seg_b(off: u32, fileoff: u64, filesize: u64, prot: u32, nsects: u32) cap(io) -> u32 =
+    _ = o64(off + 40, fileoff)
+    _ = o64(off + 48, filesize)
+    _ = o32(off + 56, prot)
+    _ = o32(off + 60, prot)
+    _ = o32(off + 64, nsects)
+    _ = o32(off + 68, 0)
+    0
+
+// section_64 (sectname, segname, addr, size, offset, align, flags)
+fn sect_a(off: u32, sname: u32, gname: u32, addr: u64, size: u64) cap(io) -> u32 =
+    _ = oname(off, sname)
+    _ = oname(off + 16, gname)
+    _ = o64(off + 32, addr)
+    _ = o64(off + 40, size)
+    0
+
+fn sect_b(off: u32, fileoff: u32, align_log2: u32, flags: u32) cap(io) -> u32 =
+    _ = o32(off + 48, fileoff)
+    _ = o32(off + 52, align_log2)
+    _ = o32(off + 56, 0)
+    _ = o32(off + 60, 0)
+    _ = o32(off + 64, flags)
+    _ = o32(off + 68, 0)
+    _ = o32(off + 72, 0)
+    _ = o32(off + 76, 0)
+    0
+
+fn patch_adr(text_vm: u64, data_vm: u64) cap(io) -> u32 =
+    let code_off: u32 = mm[20]
+    let ro_off: u32 = mm[21]
+    let n: u32 = mm[3]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        let pos: u32 = af_pos[i]
+        let pc: u64 = text_vm + u64(code_off + pos)
+        let kd: u8 = af_knd[i]
+        if kd == 2 and mac_fn_def[af_imm[i] & 1023] == 0 { mm[4] = 5; mm[18] = 70000 + af_imm[i]; return 0 }
+        let tgt: u64 = if kd == 0 { data_vm + u64(af_imm[i]) }
+                       else if kd == 1 { text_vm + u64(ro_off) + u64(af_imm[i]) }
+                       else { text_vm + u64(code_off) + u64(mac_fn_off[af_imm[i] & 1023]) }
+        let pdelta: i64 = i64(tgt >> 12) - i64(pc >> 12)
+        if pdelta < -1048576 or pdelta > 1048575 { mm[4] = 5; mm[18] = 90000; return 0 }
+        let immlo: u32 = u32(pdelta & 3)
+        let immhi: u32 = u32((pdelta >> 2) & 0x7FFFF)
+        let w0: u32 = rd_code(pos)
+        _ = wr_code(pos, w0 | (immlo << 29) | (immhi << 5))
+        let w1: u32 = rd_code(pos + 4)
+        _ = wr_code(pos + 4, w1 | (u32(tgt & 0xFFF) << 10))
+        i = i + 1
+    }
+    1
+
+fn build_macho() cap(io) -> u32 =
+    let code_len: u32 = mm[0]
+    let ro_vir: u32 = mm[12]
+    let ro: u32 = mm[37] + bt_size()          // VIR rodata, pad, backend tables
+    let bss_bytes: u32 = mm[38] + 32          // program .bss + {argc, argv, envp, pad}
+    let ncmds: u32 = 13
+    let sizeofcmds: u32 = 72 + 232 + 152 + 72 + 16 + 24 + 80 + 32 + 24 + 24 + 24 + 56 + 16
+    let code_off: u32 = align16(32 + sizeofcmds)
+    let ro_off: u32 = align16(code_off + code_len)
+    let text_end: u32 = ro_off + ro
+    let text_fsz: u32 = align16k(text_end)
+    let le_off: u32 = text_fsz
+    let data_vmsz: u32 = align16k(bss_bytes)
+    let sig_off: u32 = le_off + 64
+    let nslots: u32 = cs_slots(sig_off)
+    let id_len: u32 = CS_IDENT.len + 1
+    let cd_hash_off: u32 = 88 + id_len
+    let cd_len: u32 = cd_hash_off + nslots * 32
+    let sb_len: u32 = 20 + cd_len
+    let sig_size: u32 = align16(sb_len)
+    let le_fsz: u32 = 64 + sig_size
+    let file_len: u32 = le_off + le_fsz
+    if file_len > 8388608 { mm[4] = 1; return 0 }
+    mm[20] = code_off; mm[21] = ro_off; mm[22] = le_off; mm[23] = text_fsz; mm[24] = file_len
+
+    let text_vm: u64 = 0x100000000
+    let data_vm: u64 = text_vm + u64(text_fsz)
+    let le_vm: u64 = data_vm + u64(data_vmsz)
+
+    if patch_adr(text_vm, data_vm) == 0 { return 0 }
+
+    ob.fill(0, file_len, 0)
+
+    // mach_header_64
+    _ = o32(0, 0xFEEDFACF)
+    _ = o32(4, 0x0100000C)          // CPU_TYPE_ARM64
+    _ = o32(8, 0)                   // CPU_SUBTYPE_ARM64_ALL
+    _ = o32(12, 2)                  // MH_EXECUTE
+    _ = o32(16, ncmds)
+    _ = o32(20, sizeofcmds)
+    _ = o32(24, 0x00200085)         // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    _ = o32(28, 0)
+
+    let c: u32 = 32
+    // 1. __PAGEZERO
+    _ = seg_a(c, 0, 0, 0, 0x100000000)
+    _ = seg_b(c, 0, 0, 0, 0)
+    c = c + 72
+    // 2. __TEXT (r-x) with __text + __const
+    _ = seg_a(c, 1, 2, text_vm, u64(text_fsz))
+    _ = seg_b(c, 0, u64(text_fsz), 5, 2)
+    _ = sect_a(c + 72, 4, 1, text_vm + u64(code_off), u64(code_len))
+    _ = sect_b(c + 72, code_off, 2, 0x80000400)        // PURE_INSTRUCTIONS | SOME_INSTRUCTIONS
+    _ = sect_a(c + 152, 5, 1, text_vm + u64(ro_off), u64(ro))
+    _ = sect_b(c + 152, ro_off, 4, 0)
+    c = c + 232
+    // 3. __DATA (rw-) with zero-fill __bss
+    _ = seg_a(c, 2, 1, data_vm, u64(data_vmsz))
+    _ = seg_b(c, u64(le_off), 0, 3, 1)
+    _ = sect_a(c + 72, 6, 2, data_vm, u64(bss_bytes))
+    _ = sect_b(c + 72, 0, 4, 1)                         // S_ZEROFILL
+    c = c + 152
+    // 4. __LINKEDIT (r--)
+    _ = seg_a(c, 3, 0, le_vm, u64(align16k(le_fsz)))
+    _ = seg_b(c, u64(le_off), u64(le_fsz), 1, 0)
+    c = c + 72
+    // 5. LC_DYLD_CHAINED_FIXUPS (empty: no imports, no rebases)
+    _ = o32(c, 0x80000034); _ = o32(c + 4, 16); _ = o32(c + 8, le_off); _ = o32(c + 12, 56)
+    c = c + 16
+    // 6. LC_SYMTAB (0 symbols, 8-byte string table)
+    _ = o32(c, 0x2); _ = o32(c + 4, 24); _ = o32(c + 8, le_off + 56); _ = o32(c + 12, 0)
+    _ = o32(c + 16, le_off + 56); _ = o32(c + 20, 8)
+    c = c + 24
+    // 7. LC_DYSYMTAB (all empty)
+    _ = o32(c, 0xB); _ = o32(c + 4, 80)
+    c = c + 80
+    // 8. LC_LOAD_DYLINKER
+    _ = o32(c, 0xE); _ = o32(c + 4, 32); _ = o32(c + 8, 12)
+    ob.copy_from(c + 12, DYLD_PATH, 0, DYLD_PATH.len)
+    c = c + 32
+    // 9. LC_UUID (filled after hashing code)
+    let uuid_off: u32 = c
+    _ = o32(c, 0x1B); _ = o32(c + 4, 24)
+    c = c + 24
+    // 10. LC_BUILD_VERSION: macOS 14.0, sdk 14.0, 0 tools
+    _ = o32(c, 0x32); _ = o32(c + 4, 24); _ = o32(c + 8, 1)
+    _ = o32(c + 12, 0x000E0000); _ = o32(c + 16, 0x000E0000); _ = o32(c + 20, 0)
+    c = c + 24
+    // 11. LC_MAIN (entry stub is at the start of __text)
+    _ = o32(c, 0x80000028); _ = o32(c + 4, 24)
+    _ = o64(c + 8, u64(code_off)); _ = o64(c + 16, 0)
+    c = c + 24
+    // 12. LC_LOAD_DYLIB libSystem.B.dylib
+    _ = o32(c, 0xC); _ = o32(c + 4, 56); _ = o32(c + 8, 24); _ = o32(c + 12, 2)
+    _ = o32(c + 16, 0x00010000); _ = o32(c + 20, 0x00010000)
+    ob.copy_from(c + 24, LIBSYS_PATH, 0, LIBSYS_PATH.len)
+    c = c + 56
+    // 13. LC_CODE_SIGNATURE
+    _ = o32(c, 0x1D); _ = o32(c + 4, 16); _ = o32(c + 8, sig_off); _ = o32(c + 12, sig_size)
+    c = c + 16
+    if c != 32 + sizeofcmds { mm[4] = 5; mm[18] = 95000; return 0 }
+
+    // __text + __const payloads
+    ob.copy_from(code_off, mac_code, 0, code_len)
+    if ro_vir > 0 { ob.copy_from(ro_off, mac_ir_in, mm[17], ro_vir) }
+    _ = bt_fill(ro_off + mm[37])
+
+    // LC_UUID = SHA-256(text payload)[0..16) as an RFC 4122 v4-shaped UUID
+    let uuid_sha: [u8; 32]
+    _ = sha256_bytes(ptr_of(ob) + u64(code_off), u64(text_end - code_off), ptr_of(uuid_sha))
+    let u: u32 = 0
+    loop {
+        if u >= 16 { break }
+        ob[uuid_off + 8 + u] = uuid_sha[u]
+        u = u + 1
+    }
+    ob[uuid_off + 14] = (ob[uuid_off + 14] & 0x0F) | 0x40
+    ob[uuid_off + 16] = (ob[uuid_off + 16] & 0x3F) | 0x80
+
+    // __LINKEDIT: dyld_chained_fixups_header + dyld_chained_starts_in_image
+    _ = o32(le_off, 0)              // fixups_version
+    _ = o32(le_off + 4, 32)         // starts_offset
+    _ = o32(le_off + 8, 52)         // imports_offset
+    _ = o32(le_off + 12, 52)        // symbols_offset
+    _ = o32(le_off + 16, 0)         // imports_count
+    _ = o32(le_off + 20, 1)         // DYLD_CHAINED_IMPORT
+    _ = o32(le_off + 24, 0)         // symbols_format
+    _ = o32(le_off + 32, 4)         // seg_count (no fixups in any segment)
+    ob[le_off + 56] = 0x20          // string table: " \0..."
+
+    // Embedded signature: SuperBlob { CodeDirectory }
+    let sb: u32 = sig_off
+    _ = obe32(sb, 0xFADE0CC0)
+    _ = obe32(sb + 4, sb_len)
+    _ = obe32(sb + 8, 1)
+    _ = obe32(sb + 12, 0)           // CSSLOT_CODEDIRECTORY
+    _ = obe32(sb + 16, 20)
+    let cd: u32 = sb + 20
+    _ = obe32(cd, 0xFADE0C02)
+    _ = obe32(cd + 4, cd_len)
+    _ = obe32(cd + 8, 0x20400)      // version (exec-segment fields)
+    _ = obe32(cd + 12, 0x20002)     // CS_ADHOC | CS_LINKER_SIGNED
+    _ = obe32(cd + 16, cd_hash_off)
+    _ = obe32(cd + 20, 88)          // identOffset
+    _ = obe32(cd + 24, 0)           // nSpecialSlots
+    _ = obe32(cd + 28, nslots)
+    _ = obe32(cd + 32, sig_off)     // codeLimit
+    ob[cd + 36] = 32                // hashSize
+    ob[cd + 37] = 2                 // CS_HASHTYPE_SHA256
+    ob[cd + 38] = 0                 // platform
+    ob[cd + 39] = 12                // log2(4096)
+    _ = obe64(cd + 64, 0)                   // execSegBase
+    _ = obe64(cd + 72, u64(text_fsz))       // execSegLimit
+    _ = obe64(cd + 80, 1)                   // CS_EXECSEG_MAIN_BINARY
+    ob.copy_from(cd + 88, CS_IDENT, 0, CS_IDENT.len)
+    let obase: u64 = ptr_of(ob)
+    let pg: u32 = 0
+    loop {
+        if pg >= nslots { break }
+        let start: u32 = pg * 4096
+        let ln: u32 = if start + 4096 <= sig_off { 4096 } else { sig_off - start }
+        _ = sha256_bytes(obase + u64(start), u64(ln), obase + u64(cd + cd_hash_off + pg * 32))
+        pg = pg + 1
+    }
+    file_len
+
+// ---------------------------------------------------------------------------
+// 10. CLI: stdin VIR4 -> stdout Mach-O
+// ---------------------------------------------------------------------------
+
+fn put_dec(v: u32) cap(io) -> u32 =
+    let dg: [u8; 12]
+    let n: u32 = 0
+    let x: u32 = v
+    if x == 0 { dg[0] = 48; n = 1 }
+    loop {
+        if x == 0 or n >= 11 { break }
+        dg[n] = u8(48 + (x % 10))
+        x = x / 10
+        n = n + 1
+    }
+    let rv: [u8; 12]
+    let k: u32 = 0
+    loop {
+        if k >= n { break }
+        rv[k] = dg[n - 1 - k]
+        k = k + 1
+    }
+    let _w: i64 = sys_write_buf(2, rv, 0, n)
+    let _n: i64 = sys_write_buf(2, NL_STR, 0, 1)
+    0
+
+fn mac_be_main(arg_off: u64) cap(io) -> i64 =
+    let _ao: u64 = arg_off
+    if sha256_self_test() == 0 {
+        let _es: i64 = sys_write_buf(2, ERR_SHA, 0, ERR_SHA.len)
+        return 1
+    }
+    let rlen: u32 = 0
+    loop {
+        if rlen >= 5242880 { break }
+        let rem: u32 = 5242880 - rlen
+        let nr: i64 = sys_read_buf(0, mac_ir_in, rlen, rem)
+        if nr <= 0 { break }
+        rlen = rlen + u32(nr)
+    }
+    if mac_parse_hdr(rlen) == 0 {
+        let _e: i64 = sys_write_buf(2, MAC_ERR_HDR, 0, MAC_ERR_HDR.len)
+        return 1
+    }
+    if gen_code() == 0 {
+        let ec: u32 = mm[4]
+        if ec == 2 {
+            let _e2: i64 = sys_write_buf(2, ERR_SYS, 0, ERR_SYS.len); _ = put_dec(mm[18]); return 2
+        } else if ec == 3 {
+            let _e3: i64 = sys_write_buf(2, ERR_OP, 0, ERR_OP.len); _ = put_dec(mm[18]); return 3
+        } else if ec == 5 {
+            let _e5: i64 = sys_write_buf(2, ERR_LAY, 0, ERR_LAY.len); _ = put_dec(mm[18]); return 5
+        }
+        let _e1: i64 = sys_write_buf(2, MAC_ERR_OVF, 0, MAC_ERR_OVF.len)
+        return 1
+    }
+    let flen: u32 = build_macho()
+    if flen == 0 or mm[4] != 0 {
+        let _e6: i64 = sys_write_buf(2, ERR_LAY, 0, ERR_LAY.len); _ = put_dec(mm[18])
+        return 5
+    }
+    let sent: u32 = 0
+    loop {
+        if sent >= flen { break }
+        let nw: i64 = sys_write_buf(1, ob, sent, flen - sent)
+        if nw <= 0 { break }
+        sent = sent + u32(nw)
+    }
+    if sent == flen { 0 } else { 4 }

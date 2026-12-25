@@ -1,0 +1,268 @@
+// ===========================================================================
+// Stage 7.1 100% Velvet End-to-End `io_uring` Upgrades Verification Suite
+// (`test_stage71_uring.vlv`) — Zero Python! Zero C!
+// ===========================================================================
+// Verifies ALL 3 Stage 7.1 surgical io_uring upgrades live on Linux 6.8+:
+//   1. `IORING_SETUP_NO_SQARRAY` (`0x13100`) in BOTH base & direct init
+//      (`ring_meta[4] == 0` -> zero SQ index array indirection!).
+//   2. `sys_uring_prep_timeout_at(ring_meta, ts_slots, byte_off, ms, ud)`:
+//      queues TWO distinct delays (`5 ms` at off `0` and `25 ms` at off `16`)
+//      in ONE SINGLE `sys_uring_submit_and_wait` batch (0 mid-batch flushes!)
+//      and verifies both fire in order (`~5 ms` first, `~25 ms` second).
+//   3. `sys_uring_prep_close_direct_eof(ring_meta, fidx, ud)` (`op 70, imm8=2`):
+//      1-SQE `IORING_OP_CLOSE(file_index=fidx+1, IOSQE_CQE_SKIP_SUCCESS)`
+//      closing `N` (default 100, CLI-overridable to 4000) sequential loopback
+//      connections over a 16-slot direct file table -> 1 SQE/close, 0 CQEs on
+//      success, 0 fd/slot leaks!
+
+include "std/linux.vlv"
+include "apps/httpd/vlv_uring.vlv"
+
+const PING_1:      [u8; 1]  = "X"
+const L_NOSQ_OK:   [u8; 40] = "NO_SQARRAY_OK base_sqarr=0 direct_sqarr="
+const L_TIM_PRE:   [u8; 27] = "TIMEOUT_AT_1BATCH_OK t5_ms="
+const L_TIM_MID:   [u8; 8]  = " t25_ms="
+const L_EOF_PRE:   [u8; 26] = "CLOSE_DIRECT_EOF_OK conns="
+const L_EOF_SQE:   [u8; 12] = " close_sqes="
+const L_EOF_CQE:   [u8; 12] = " close_cqes="
+const L_EOF_MAX:   [u8; 10] = " max_fidx="
+const L_PASS:      [u8; 19] = "STAGE71_URING_PASS\n"
+const L_FAIL:      [u8; 19] = "STAGE71_URING_FAIL\n"
+const NL_1:        [u8; 1]  = "\n"
+
+state ring_base: [u64; 24].align(64)
+state ring_dir:  [u64; 24].align(64)
+state cqe_buf:   [u64; 48].align(64)
+state ts_slots:  [u64; 8].align(64)
+state rx_buf:    [u8; 64].align(64)
+state num_buf:   [u8; 32].align(64)
+state stats_out: [u64; 8].align(64)
+
+// Formally proved Wall-1 helper: bounded slot index check
+fn slot_in_table(fidx: i64, cap_n: i64 in 1..=1024) -> u32
+    ensures result <= 1
+=
+    if fidx >= 0 and fidx < cap_n { 1 } else { 0 }
+
+law slot_check_oob(f: i64, c: i64 in 1..=1024):
+    not (slot_in_table(f, c) > 1)
+
+fn write_u64_dec(v: u64) cap(io) -> u32 =
+    let cur: u64 = v
+    let n: u32 = 0
+    loop {
+        if n >= 20 { break }
+        let q: u64 = cur / 10
+        let rem: u64 = cur - (q * 10)
+        num_buf[20 - n] = u8(rem + 48)
+        n = n + 1
+        cur = q
+        if cur == 0 { break }
+    }
+    let start: u32 = 21 - n
+    let _w: i64 = sys_write_buf(1, num_buf, start, n)
+    n
+
+// Test 1 + 2: NO_SQARRAY base init + 2 simultaneous distinct timers in 1 submit batch
+fn test_nosqarray_and_timeout_at() cap(io) -> u32 =
+    let ok: u32 = 0
+    let ri: i64 = sys_uring_init(ring_base, 32)
+    if ri == 0 and ring_base[4] == 0 {
+        let t0: u64 = sys_clock_gettime_ms()
+        let p1: i64 = sys_uring_prep_timeout_at(ring_base, ts_slots, 0, 5, 0x5501)
+        let p2: i64 = sys_uring_prep_timeout_at(ring_base, ts_slots, 16, 25, 0x5502)
+        let pend_before_submit: u64 = ring_base[10]
+        if p1 == 0 and p2 == 0 and pend_before_submit == 2 {
+            // ONE SINGLE submit sends BOTH timers together (0 mid-batch flushes!)
+            let n1: i64 = sys_uring_submit_and_wait(ring_base, cqe_buf, 8, 1)
+            let t1: u64 = sys_clock_gettime_ms()
+            let ud1: u64 = cqe_buf[0]
+            let res1: i64 = i64(cqe_buf[1])
+            let e1: u64 = t1 - t0
+
+            // Second timer already armed in kernel -> wait for it (0 SQEs submitted)
+            let ud2: u64 = 0
+            let res2: i64 = 0
+            let e2: u64 = 0
+            if n1 == 1 {
+                let n2: i64 = sys_uring_submit_and_wait(ring_base, cqe_buf, 8, 1)
+                let t2: u64 = sys_clock_gettime_ms()
+                if n2 == 1 {
+                    ud2 = cqe_buf[0]
+                    res2 = i64(cqe_buf[1])
+                    e2 = t2 - t0
+                }
+            }
+            stats_out[0] = e1
+            stats_out[1] = e2
+            if n1 == 1 and ud1 == 0x5501 and res1 == -62 and ud2 == 0x5502 and res2 == -62 {
+                if e1 >= 4 and e1 < 22 and e2 >= 22 {
+                    ok = 1
+                }
+            }
+        }
+    }
+    ok
+
+// Test 3: NO_SQARRAY direct init + 1-SQE 0-CQE client-EOF direct close across N loopback conns
+// Uses ONLY 16 direct file slots so ANY slot leak immediately fails with -ENFILE!
+fn test_close_direct_eof(n_conns: u32, port: u32) cap(io) -> u32 =
+    let ok: u32 = 0
+    let lfd: i64 = sys_socket(2, 1, 0)
+    if lfd >= 0 {
+        let _r1: i64 = sys_setsockopt_reuseaddr(lfd)
+        let _r2: i64 = sys_setsockopt_nodelay(lfd)
+        let br: i64 = sys_bind_ipv4(lfd, 0x7F000001, port)
+        let lr: i64 = if br == 0 { sys_listen(lfd, 128) } else { -1 }
+        if lr == 0 {
+            let ur: i64 = sys_uring_init_direct(ring_dir, 64, 16)
+            if ur == 0 and ring_dir[4] == 0 {
+                let pa: i64 = sys_uring_prep_accept_direct(ring_dir, lfd, 0xAA01)
+                if pa == 0 {
+                    let good: u32 = 1
+                    let close_sqes: u64 = 0
+                    let close_cqes: u64 = 0
+                    let max_fidx: u64 = 0
+                    let i: u32 = 0
+                    loop {
+                        if i >= n_conns or good == 0 { break }
+                        let cfd: i64 = sys_socket(2, 1, 0)
+                        if cfd < 0 { good = 0; break }
+                        let _nd: i64 = sys_setsockopt_nodelay(cfd)
+                        let cr: i64 = sys_connect_ipv4(cfd, 0x7F000001, port)
+                        if cr != 0 { let _kc: i64 = sys_close(cfd); good = 0; break }
+                        let _wr: i64 = sys_write_buf(cfd, PING_1, 0, 1)
+                        let _cc: i64 = sys_close(cfd)
+
+                        // Accept direct fidx (also flushes previous iteration's close_direct_eof!)
+                        let nc0: i64 = sys_uring_submit_and_wait(ring_dir, cqe_buf, 8, 1)
+                        let fidx: i64 = -1
+                        let got_acc: u32 = 0
+                        let rearm_acc: u32 = 0
+                        let ci: u32 = 0
+                        loop {
+                            if i64(ci) >= nc0 { break }
+                            let base: u32 = ci * 3
+                            let ud: u64 = cqe_buf[base]
+                            let res: i64 = i64(cqe_buf[base + 1])
+                            let fl: u64 = cqe_buf[base + 2]
+                            if ud == 0xAA01 {
+                                fidx = res
+                                got_acc = 1
+                                if (fl & 2) == 0 { rearm_acc = 1 }
+                            } else if (ud >> 24) == 0xCC {
+                                close_cqes = close_cqes + 1
+                            }
+                            ci = ci + 1
+                        }
+                        if rearm_acc == 1 {
+                            let _par: i64 = sys_uring_prep_accept_direct(ring_dir, lfd, 0xAA01)
+                        }
+                        if got_acc == 0 or slot_in_table(fidx, 16) == 0 {
+                            good = 0
+                            break
+                        }
+                        if u64(fidx) > max_fidx { max_fidx = u64(fidx) }
+
+                        // Recv 1-byte ping, then recv client EOF (res == 0)
+                        let got_eof: u32 = 0
+                        let tries: u32 = 0
+                        loop {
+                            if got_eof == 1 or tries >= 4 or good == 0 { break }
+                            tries = tries + 1
+                            let pr: i64 = sys_uring_prep_recv_fixed(ring_dir, fidx, rx_buf, 0, 16, 0xBB01)
+                            if pr != 0 { good = 0; break }
+                            let ncr: i64 = sys_uring_submit_and_wait(ring_dir, cqe_buf, 8, 1)
+                            let cj: u32 = 0
+                            loop {
+                                if i64(cj) >= ncr { break }
+                                let b2: u32 = cj * 3
+                                let ud2: u64 = cqe_buf[b2]
+                                let res2: i64 = i64(cqe_buf[b2 + 1])
+                                if ud2 == 0xBB01 {
+                                    if res2 == 0 { got_eof = 1 }
+                                    else if res2 < 0 { good = 0 }
+                                } else if (ud2 >> 24) == 0xCC {
+                                    close_cqes = close_cqes + 1
+                                }
+                                cj = cj + 1
+                            }
+                        }
+                        if got_eof == 0 { good = 0; break }
+
+                        // 1-SQE 0-CQE client-EOF direct close!
+                        let p_before: u64 = ring_dir[10]
+                        let pc: i64 = sys_uring_prep_close_direct_eof(ring_dir, fidx, 0xCC000000 | u64(i))
+                        let p_after: u64 = ring_dir[10]
+                        if pc != 0 or (p_after - p_before) != 1 {
+                            good = 0
+                            break
+                        }
+                        close_sqes = close_sqes + 1
+                        i = i + 1
+                    }
+
+                    // Flush the final close_direct_eof with a 2ms timeout and confirm 0 close CQEs!
+                    if good == 1 {
+                        let _pt: i64 = sys_uring_prep_timeout_at(ring_dir, ts_slots, 32, 2, 0xEE01)
+                        let ncf: i64 = sys_uring_submit_and_wait(ring_dir, cqe_buf, 8, 1)
+                        let ck: u32 = 0
+                        loop {
+                            if i64(ck) >= ncf { break }
+                            let b3: u32 = ck * 3
+                            let ud3: u64 = cqe_buf[b3]
+                            if (ud3 >> 24) == 0xCC {
+                                close_cqes = close_cqes + 1
+                            }
+                            ck = ck + 1
+                        }
+                    }
+
+                    stats_out[2] = u64(i)
+                    stats_out[3] = close_sqes
+                    stats_out[4] = close_cqes
+                    stats_out[5] = max_fidx
+                    if good == 1 and i == n_conns and close_sqes == u64(n_conns) and close_cqes == 0 {
+                        ok = 1
+                    }
+                }
+            }
+        }
+        let _cl: i64 = sys_close(lfd)
+    }
+    ok
+
+fn main(n_arg: u32) cap(io) -> i64 =
+    let n_conns: u32 = if n_arg >= 1 and n_arg <= 20000 { n_arg } else { 100 }
+    let ok12: u32 = test_nosqarray_and_timeout_at()
+    let ok3: u32 = if ok12 == 1 { test_close_direct_eof(n_conns, 19971) } else { 0 }
+
+    let _w0: i64 = sys_write_buf(1, L_NOSQ_OK, 0, 40)
+    let _n0: u32 = write_u64_dec(ring_dir[4])
+    let _nl0: i64 = sys_write_buf(1, NL_1, 0, 1)
+
+    let _w1: i64 = sys_write_buf(1, L_TIM_PRE, 0, 27)
+    let _n1: u32 = write_u64_dec(stats_out[0])
+    let _w2: i64 = sys_write_buf(1, L_TIM_MID, 0, 8)
+    let _n2: u32 = write_u64_dec(stats_out[1])
+    let _nl1: i64 = sys_write_buf(1, NL_1, 0, 1)
+
+    let _w3: i64 = sys_write_buf(1, L_EOF_PRE, 0, 26)
+    let _n3: u32 = write_u64_dec(stats_out[2])
+    let _w4: i64 = sys_write_buf(1, L_EOF_SQE, 0, 12)
+    let _n4: u32 = write_u64_dec(stats_out[3])
+    let _w5: i64 = sys_write_buf(1, L_EOF_CQE, 0, 12)
+    let _n5: u32 = write_u64_dec(stats_out[4])
+    let _w6: i64 = sys_write_buf(1, L_EOF_MAX, 0, 10)
+    let _n6: u32 = write_u64_dec(stats_out[5])
+    let _nl2: i64 = sys_write_buf(1, NL_1, 0, 1)
+
+    let rc: i64 = 1
+    if ok12 == 1 and ok3 == 1 {
+        let _wp: i64 = sys_write_buf(1, L_PASS, 0, 19)
+        rc = 0
+    } else {
+        let _wf: i64 = sys_write_buf(2, L_FAIL, 0, 19)
+        rc = 1
+    }
+    rc

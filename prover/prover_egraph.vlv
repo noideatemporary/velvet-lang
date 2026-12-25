@@ -1,0 +1,1300 @@
+// ===========================================================================
+// Velvet Stage 27 (Track 2): Pure-Velvet Equality-Saturation E-Graph Optimizer
+// (`velvet/prover/prover_egraph.vlv`)
+// ===========================================================================
+// Zero-trust equality-saturation optimizer layered directly on top of
+// `prover_cegis.vlv`'s `pcg_` IR and `pcg_verify_equiv` -> `VCRT1` `RUP` proof!
+//
+// Core invariant:
+//   Every rewrite rule in equality saturation is strictly an untrusted search
+//   heuristic. After saturation + exact bottom-up cost-guided extraction,
+//   `peg_optimize` ALWAYS calls `pcg_verify_equiv(spec_id, best_id, w, ...)`
+//   and requires `PCG_RES_PROVED` with a non-empty independently verified RUP
+//   proof. Otherwise `peg_optimize` fails closed and keeps `spec_id`.
+//
+// No `include` statements here: assumes `std/linux.vlv` and `prover_cegis.vlv`
+// are included before this file.
+// All symbols prefixed with `peg_` / `PEG_`.
+// ===========================================================================
+
+// ---- Return Status Codes ----
+const PEG_IMPROVED:     u64 = 0
+const PEG_KEPT:         u64 = 1
+const PEG_UNKNOWN:      u64 = 2
+
+// ---- Capacities & Defaults ----
+const PEG_NONE:         u32 = 0xFFFFFFFF
+const PEG_MAX_NODES:    u64 = 512
+const PEG_MAX_CLASSES:  u64 = 256
+const PEG_HASH_SZ:      u64 = 1024
+const PEG_HASH_MASK:    u64 = 1023
+const PEG_DEFAULT_ITER: u64 = 8
+const PEG_MAX_ITERS:    u64 = 16
+const PEG_INF_COST:     u64 = 0x00000000FFFFFFFF
+const PEG_EXP_HEADROOM: u64 = 48
+
+// ---- Compact `.bss` E-Graph State (0 B on disk) ----
+// E-nodes (up to 512)
+state peg_nd_op:        [u8; 512]
+state peg_nd_dead:      [u8; 512]
+state peg_nd_a:         [u32; 512]
+state peg_nd_b:         [u32; 512]
+state peg_nd_c:         [u32; 512]
+state peg_nd_val:       [u64; 512]
+state peg_nd_cls:       [u32; 512]
+state peg_nd_next:      [u32; 512]
+
+// E-classes / Union-Find (up to 256)
+state peg_uf_par:       [u32; 256]
+state peg_uf_rank:      [u8; 256]
+state peg_cl_head:      [u32; 256]
+state peg_cl_tail:      [u32; 256]
+state peg_cl_has_cst:   [u8; 256]
+state peg_cl_cst_val:   [u64; 256]
+state peg_cl_cost:      [u64; 256]
+state peg_cl_best:      [u32; 256]
+state peg_cl_ext_id:    [u32; 256]
+state peg_cl_ext_st:    [u8; 256]   // 0=unvisited, 1=visiting, 2=done
+
+// Hash-cons table (open addressing, 1024 slots) & congruence worklist
+state peg_ht:           [u32; 1024]
+state peg_worklist:     [u32; 512]
+
+// Import memoization from `pcg_` node arena (4096 nodes, generation-stamped)
+state peg_imp_gen:      [u32; 4096]
+state peg_imp_cls:      [u32; 4096]
+
+// Metadata & stats:
+//   [0]=nd_cnt, [1]=cl_cnt, [2]=wl_len, [3]=iters,
+//   [4]=unions, [5]=last_rup_len, [6]=imp_gen_ctr, [7]=ovf_or_conflict
+state peg_meta:         [u64; 8]
+state peg_round_lim:    [u64; 2]    // [0]=assoc added, [1]=comm added
+
+// ===========================================================================
+// 1. Stats, Reset, Hashing & Union-Find
+// ===========================================================================
+
+fn peg_stat_eclasses() cap(io) -> u64 =
+    let n: u64 = peg_meta[1]
+    let cnt: u64 = 0
+    let c: u64 = 0
+    loop {
+        if c >= n { break }
+        if u64(peg_uf_par[c]) == c and peg_cl_head[c] != PEG_NONE {
+            cnt = cnt + 1
+        }
+        c = c + 1
+    }
+    cnt
+
+fn peg_stat_enodes() cap(io) -> u64 =
+    let n: u64 = peg_meta[0]
+    let cnt: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if peg_nd_dead[i] == 0 {
+            cnt = cnt + 1
+        }
+        i = i + 1
+    }
+    cnt
+
+fn peg_stat_iters() cap(io) -> u64 = peg_meta[3]
+fn peg_stat_unions() cap(io) -> u64 = peg_meta[4]
+fn peg_last_rup_len() cap(io) -> u64 = peg_meta[5]
+
+fn peg_ht_clear() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= PEG_HASH_SZ { break }
+        peg_ht[i] = PEG_NONE
+        i = i + 1
+    }
+    0
+
+fn peg_reset() cap(io) -> u64 =
+    peg_meta[0] = 0
+    peg_meta[1] = 0
+    peg_meta[2] = 0
+    peg_meta[3] = 0
+    peg_meta[4] = 0
+    peg_meta[5] = 0
+    peg_meta[7] = 0
+    let g: u64 = peg_meta[6] + 1
+    peg_meta[6] = g
+    if g == 0 {
+        let k: u64 = 0
+        loop {
+            if k >= 4096 { break }
+            peg_imp_gen[k] = 0
+            k = k + 1
+        }
+        peg_meta[6] = 1
+    }
+    _ = peg_ht_clear()
+    1
+
+fn peg_mix(h0: u64, x: u64) -> u64 =
+    let h1: u64.wrap = h0 ^ x
+    let h2: u64.wrap = h1 * 0x9E3779B97F4A7C15
+    h2 ^ (h2 >> 30)
+
+fn peg_node_hash(op: u64, a: u32, b: u32, c: u32, val: u64) -> u64 =
+    let h: u64 = peg_mix(0x517CC1B727220A95, op)
+    h = peg_mix(h, u64(a))
+    h = peg_mix(h, u64(b))
+    h = peg_mix(h, u64(c))
+    h = peg_mix(h, val)
+    h
+
+fn peg_find(x: u32) cap(io) -> u32 =
+    if x == PEG_NONE or u64(x) >= peg_meta[1] { return PEG_NONE }
+    let r: u32 = x
+    loop {
+        let p: u32 = peg_uf_par[u64(r)]
+        if p == r { break }
+        r = p
+    }
+    let cur: u32 = x
+    loop {
+        let p: u32 = peg_uf_par[u64(cur)]
+        if p == r { break }
+        peg_uf_par[u64(cur)] = r
+        cur = p
+    }
+    r
+
+fn peg_wl_push(cls: u32) cap(io) -> u64 =
+    let n: u64 = peg_meta[2]
+    if cls == PEG_NONE or n >= PEG_MAX_NODES { return 0 }
+    peg_worklist[n] = cls
+    peg_meta[2] = n + 1
+    1
+
+fn peg_union(a: u32, b: u32) cap(io) -> u64 =
+    let ra: u32 = peg_find(a)
+    let rb: u32 = peg_find(b)
+    if ra == PEG_NONE or rb == PEG_NONE or ra == rb { return 0 }
+    let rka: u64 = u64(peg_uf_rank[u64(ra)])
+    let rkb: u64 = u64(peg_uf_rank[u64(rb)])
+    let keep: u32 = ra
+    let drop: u32 = rb
+    if rka < rkb {
+        keep = rb
+        drop = ra
+    }
+    peg_uf_par[u64(drop)] = keep
+    if rka == rkb {
+        peg_uf_rank[u64(keep)] = u8(rkb + 1)
+    }
+    // Preserve known constant flag immediately on union (defense-in-depth conflict check)
+    let dk: u64 = u64(drop)
+    let kk: u64 = u64(keep)
+    if peg_cl_has_cst[dk] == 1 {
+        if peg_cl_has_cst[kk] == 1 and peg_cl_cst_val[kk] != peg_cl_cst_val[dk] {
+            peg_meta[7] = 1
+        }
+        peg_cl_has_cst[kk] = 1
+        peg_cl_cst_val[kk] = peg_cl_cst_val[dk]
+    }
+    peg_meta[4] = peg_meta[4] + 1
+    _ = peg_wl_push(keep)
+    1
+
+// ===========================================================================
+// 2. Hash-Consed E-Node Table, Canonicalization & Congruence Closure Rebuild
+// ===========================================================================
+
+fn peg_canon_args(op: u64, a: u32, b: u32, c: u32, val: u64, w: u64) cap(io) -> (u32, u32, u32, u64) =
+    if op == PCG_OP_VAR {
+        return (0, 0, 0, val)
+    }
+    if op == PCG_OP_CONST {
+        return (0, 0, 0, val & pcg_mask(w))
+    }
+    if pcg_is_unary_op(op) == 1 {
+        return (peg_find(a), 0, 0, 0)
+    }
+    if op == PCG_OP_ITE {
+        return (peg_find(a), peg_find(b), peg_find(c), 0)
+    }
+    (peg_find(a), peg_find(b), 0, 0)
+
+fn peg_node_matches(idx: u64, op: u64, a: u32, b: u32, c: u32, val: u64) cap(io) -> u64 =
+    if u64(peg_nd_op[idx]) != op { return 0 }
+    if peg_nd_a[idx] != a or peg_nd_b[idx] != b or peg_nd_c[idx] != c { return 0 }
+    if peg_nd_val[idx] != val { return 0 }
+    1
+
+// Lookup canonicalized e-node tuple; returns node index or PEG_NONE.
+fn peg_lookup(op: u64, a: u32, b: u32, c: u32, val: u64, w: u64) cap(io) -> u32 =
+    let (ca: u32, cb: u32, cc: u32, cv: u64) = peg_canon_args(op, a, b, c, val, w)
+    let base: u64 = peg_node_hash(op, ca, cb, cc, cv)
+    let probe: u64 = 0
+    loop {
+        if probe >= PEG_HASH_SZ { break }
+        let slot: u64 = (base + probe) & PEG_HASH_MASK
+        let e: u32 = peg_ht[slot]
+        if e == PEG_NONE { return PEG_NONE }
+        if peg_nd_dead[u64(e)] == 0 and peg_node_matches(u64(e), op, ca, cb, cc, cv) == 1 {
+            return e
+        }
+        probe = probe + 1
+    }
+    PEG_NONE
+
+fn peg_ht_insert(node_id: u32, op: u64, a: u32, b: u32, c: u32, val: u64) cap(io) -> u64 =
+    let base: u64 = peg_node_hash(op, a, b, c, val)
+    let probe: u64 = 0
+    loop {
+        if probe >= PEG_HASH_SZ { break }
+        let slot: u64 = (base + probe) & PEG_HASH_MASK
+        if peg_ht[slot] == PEG_NONE {
+            peg_ht[slot] = node_id
+            return 1
+        }
+        probe = probe + 1
+    }
+    peg_meta[7] = 1
+    0
+
+fn peg_cl_append(cls: u32, node_id: u32) cap(io) -> u64 =
+    let ck: u64 = u64(cls)
+    peg_nd_next[u64(node_id)] = PEG_NONE
+    let tail: u32 = peg_cl_tail[ck]
+    if tail == PEG_NONE {
+        peg_cl_head[ck] = node_id
+        peg_cl_tail[ck] = node_id
+    } else {
+        peg_nd_next[u64(tail)] = node_id
+        peg_cl_tail[ck] = node_id
+    }
+    1
+
+fn peg_add_node(op: u64, a: u32, b: u32, c: u32, val: u64, w: u64) cap(io) -> u32 =
+    let (ca: u32, cb: u32, cc: u32, cv: u64) = peg_canon_args(op, a, b, c, val, w)
+    if pcg_is_unary_op(op) == 1 and ca == PEG_NONE { return PEG_NONE }
+    if op == PCG_OP_ITE and (ca == PEG_NONE or cb == PEG_NONE or cc == PEG_NONE) { return PEG_NONE }
+    if op >= PCG_OP_ADD and op <= PCG_OP_SLE and pcg_is_unary_op(op) == 0 and (ca == PEG_NONE or cb == PEG_NONE) {
+        return PEG_NONE
+    }
+    let existing: u32 = peg_lookup(op, ca, cb, cc, cv, w)
+    if existing != PEG_NONE {
+        return peg_find(peg_nd_cls[u64(existing)])
+    }
+    let n: u64 = peg_meta[0]
+    let k: u64 = peg_meta[1]
+    if n >= PEG_MAX_NODES or k >= PEG_MAX_CLASSES {
+        return PEG_NONE
+    }
+    let nid: u32 = u32(n)
+    let cid: u32 = u32(k)
+    peg_nd_op[n] = u8(op)
+    peg_nd_dead[n] = 0
+    peg_nd_a[n] = ca
+    peg_nd_b[n] = cb
+    peg_nd_c[n] = cc
+    peg_nd_val[n] = cv
+    peg_nd_cls[n] = cid
+    peg_nd_next[n] = PEG_NONE
+
+    peg_uf_par[k] = cid
+    peg_uf_rank[k] = 0
+    peg_cl_head[k] = nid
+    peg_cl_tail[k] = nid
+    peg_cl_has_cst[k] = 0
+    peg_cl_cst_val[k] = 0
+    if op == PCG_OP_CONST {
+        peg_cl_has_cst[k] = 1
+        peg_cl_cst_val[k] = cv
+    }
+    peg_meta[0] = n + 1
+    peg_meta[1] = k + 1
+    _ = peg_ht_insert(nid, op, ca, cb, cc, cv)
+    cid
+
+fn peg_canonicalize(node_id: u32, w: u64) cap(io) -> u64 =
+    let i: u64 = u64(node_id)
+    let op: u64 = u64(peg_nd_op[i])
+    let (ca: u32, cb: u32, cc: u32, cv: u64) = peg_canon_args(op, peg_nd_a[i], peg_nd_b[i], peg_nd_c[i], peg_nd_val[i], w)
+    peg_nd_a[i] = ca
+    peg_nd_b[i] = cb
+    peg_nd_c[i] = cc
+    peg_nd_val[i] = cv
+    peg_nd_cls[i] = peg_find(peg_nd_cls[i])
+    0
+
+// Full congruence-closure fixed-point rebuild.
+// Re-canonicalizes every live e-node, rebuilds the hash-cons table, merges
+// newly congruent e-classes, rebuilds per-class node lists, and drains worklist.
+fn peg_rebuild(w: u64) cap(io) -> u64 =
+    let pass: u64 = 0
+    loop {
+        if pass >= PEG_MAX_CLASSES + 4 { break }
+        _ = peg_ht_clear()
+        let n_cls: u64 = peg_meta[1]
+        let c: u64 = 0
+        loop {
+            if c >= n_cls { break }
+            peg_cl_head[c] = PEG_NONE
+            peg_cl_tail[c] = PEG_NONE
+            peg_cl_has_cst[c] = 0
+            peg_cl_cst_val[c] = 0
+            c = c + 1
+        }
+        peg_meta[2] = 0
+        let merged: u64 = 0
+        let n_nd: u64 = peg_meta[0]
+        let i: u64 = 0
+        loop {
+            if i >= n_nd { break }
+            if peg_nd_dead[i] == 0 {
+                _ = peg_canonicalize(u32(i), w)
+                let op: u64 = u64(peg_nd_op[i])
+                let ca: u32 = peg_nd_a[i]
+                let cb: u32 = peg_nd_b[i]
+                let cc: u32 = peg_nd_c[i]
+                let cv: u64 = peg_nd_val[i]
+                let base: u64 = peg_node_hash(op, ca, cb, cc, cv)
+                let found: u32 = PEG_NONE
+                let empty_slot: u64 = PEG_HASH_SZ
+                let probe: u64 = 0
+                loop {
+                    if probe >= PEG_HASH_SZ { break }
+                    let slot: u64 = (base + probe) & PEG_HASH_MASK
+                    let e: u32 = peg_ht[slot]
+                    if e == PEG_NONE {
+                        empty_slot = slot
+                        break
+                    }
+                    if peg_node_matches(u64(e), op, ca, cb, cc, cv) == 1 {
+                        found = e
+                        break
+                    }
+                    probe = probe + 1
+                }
+                if found != PEG_NONE {
+                    peg_nd_dead[i] = 1
+                    if peg_union(peg_nd_cls[i], peg_nd_cls[u64(found)]) == 1 {
+                        merged = 1
+                    }
+                } else {
+                    if empty_slot < PEG_HASH_SZ {
+                        peg_ht[empty_slot] = u32(i)
+                    } else {
+                        peg_meta[7] = 1
+                    }
+                    let r: u32 = peg_find(peg_nd_cls[i])
+                    peg_nd_cls[i] = r
+                    _ = peg_cl_append(r, u32(i))
+                    if op == PCG_OP_CONST {
+                        let rk: u64 = u64(r)
+                        if peg_cl_has_cst[rk] == 1 and peg_cl_cst_val[rk] != cv {
+                            peg_meta[7] = 1
+                        }
+                        peg_cl_has_cst[rk] = 1
+                        peg_cl_cst_val[rk] = cv
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if merged == 0 { break }
+        pass = pass + 1
+    }
+    pass
+
+// ===========================================================================
+// 3. Import `pcg_` IR Expression into E-Graph
+// ===========================================================================
+
+fn peg_import_pcg(id: u32, w: u64) cap(io) -> u32 =
+    if id == PCG_NONE or u64(id) >= pcg_nd_cnt[0] { return PEG_NONE }
+    let idx: u64 = u64(id)
+    let cur_gen: u32 = u32(peg_meta[6])
+    if peg_imp_gen[idx] == cur_gen {
+        return peg_find(peg_imp_cls[idx])
+    }
+    let op: u64 = pcg_node_op(id)
+    let res: u32 = PEG_NONE
+    if op == PCG_OP_VAR {
+        res = peg_add_node(PCG_OP_VAR, 0, 0, 0, pcg_node_val(id), w)
+    } else if op == PCG_OP_CONST {
+        res = peg_add_node(PCG_OP_CONST, 0, 0, 0, pcg_node_val(id) & pcg_mask(w), w)
+    } else if pcg_is_unary_op(op) == 1 {
+        let ca: u32 = peg_import_pcg(pcg_node_a(id), w)
+        if ca == PEG_NONE { peg_meta[7] = 1; return PEG_NONE }
+        res = peg_add_node(op, ca, 0, 0, 0, w)
+    } else if op == PCG_OP_ITE {
+        let cc: u32 = peg_import_pcg(pcg_node_a(id), w)
+        let ct: u32 = peg_import_pcg(pcg_node_b(id), w)
+        let ce: u32 = peg_import_pcg(pcg_node_c(id), w)
+        if cc == PEG_NONE or ct == PEG_NONE or ce == PEG_NONE { peg_meta[7] = 1; return PEG_NONE }
+        res = peg_add_node(PCG_OP_ITE, cc, ct, ce, 0, w)
+    } else {
+        let ca: u32 = peg_import_pcg(pcg_node_a(id), w)
+        let cb: u32 = peg_import_pcg(pcg_node_b(id), w)
+        if ca == PEG_NONE or cb == PEG_NONE { peg_meta[7] = 1; return PEG_NONE }
+        res = peg_add_node(op, ca, cb, 0, 0, w)
+    }
+    if res == PEG_NONE {
+        peg_meta[7] = 1
+        return PEG_NONE
+    }
+    peg_imp_gen[idx] = cur_gen
+    peg_imp_cls[idx] = res
+    res
+
+// ===========================================================================
+// 4. E-Class Query Helpers for Pattern Matching
+// ===========================================================================
+
+fn peg_cls_has_cst(c: u32) cap(io) -> u64 =
+    let r: u32 = peg_find(c)
+    if r == PEG_NONE { return 0 }
+    u64(peg_cl_has_cst[u64(r)])
+
+fn peg_cls_cst(c: u32) cap(io) -> u64 =
+    let r: u32 = peg_find(c)
+    if r == PEG_NONE { return 0 }
+    peg_cl_cst_val[u64(r)]
+
+fn peg_cls_is_cst_val(c: u32, target: u64, m: u64) cap(io) -> u64 =
+    let r: u32 = peg_find(c)
+    if r == PEG_NONE or peg_cl_has_cst[u64(r)] == 0 { return 0 }
+    if (peg_cl_cst_val[u64(r)] & m) == (target & m) { 1 } else { 0 }
+
+fn peg_cls_has_unary_of(c: u32, op: u64, target: u32) cap(io) -> u64 =
+    let r: u32 = peg_find(c)
+    let tr: u32 = peg_find(target)
+    if r == PEG_NONE or tr == PEG_NONE { return 0 }
+    let nid: u32 = peg_cl_head[u64(r)]
+    loop {
+        if nid == PEG_NONE { break }
+        let idx: u64 = u64(nid)
+        if peg_nd_dead[idx] == 0 and u64(peg_nd_op[idx]) == op and peg_find(peg_nd_a[idx]) == tr {
+            return 1
+        }
+        nid = peg_nd_next[idx]
+    }
+    0
+
+fn peg_cls_is_not_of(u: u32, v: u32) cap(io) -> u64 =
+    if peg_cls_has_unary_of(u, PCG_OP_NOT, v) == 1 { return 1 }
+    peg_cls_has_unary_of(v, PCG_OP_NOT, u)
+
+fn peg_cls_has_bin_with(c: u32, op: u64, x: u32) cap(io) -> u64 =
+    let r: u32 = peg_find(c)
+    let xr: u32 = peg_find(x)
+    if r == PEG_NONE or xr == PEG_NONE { return 0 }
+    let nid: u32 = peg_cl_head[u64(r)]
+    loop {
+        if nid == PEG_NONE { break }
+        let idx: u64 = u64(nid)
+        if peg_nd_dead[idx] == 0 and u64(peg_nd_op[idx]) == op {
+            let ea: u32 = peg_find(peg_nd_a[idx])
+            let eb: u32 = peg_find(peg_nd_b[idx])
+            if ea == xr or eb == xr { return 1 }
+        }
+        nid = peg_nd_next[idx]
+    }
+    0
+
+fn peg_pow2_shift(v: u64, w: u64) cap(io) -> (u64, u64) =
+    if v == 0 or (v & (v - 1)) != 0 { return (0, 0) }
+    let k: u64 = 0
+    loop {
+        if k >= w { break }
+        if (u64(1) << k) == v { return (1, k) }
+        k = k + 1
+    }
+    (0, 0)
+
+fn peg_is_comm_op(op: u64) -> u64 =
+    if op == PCG_OP_ADD or op == PCG_OP_MUL or op == PCG_OP_AND or op == PCG_OP_OR
+       or op == PCG_OP_XOR or op == PCG_OP_EQ or op == PCG_OP_NE {
+        return 1
+    }
+    0
+
+fn peg_is_assoc_op(op: u64) -> u64 =
+    if op == PCG_OP_ADD or op == PCG_OP_AND or op == PCG_OP_OR or op == PCG_OP_XOR {
+        return 1
+    }
+    0
+
+fn peg_has_room(margin: u64) cap(io) -> u64 =
+    if peg_meta[0] + margin < PEG_MAX_NODES and peg_meta[1] + margin < PEG_MAX_CLASSES {
+        return 1
+    }
+    0
+
+// ===========================================================================
+// 5. Equality Saturation Rewrite Rules (All Untrusted Heuristics)
+// ===========================================================================
+
+fn peg_union_new(cls: u32, op: u64, a: u32, b: u32, c: u32, val: u64, w: u64) cap(io) -> u64 =
+    let nc: u32 = peg_add_node(op, a, b, c, val, w)
+    if nc == PEG_NONE { return 0 }
+    peg_union(cls, nc)
+
+fn peg_try_mul_const(cls: u32, x: u32, cv0: u64, w: u64) cap(io) -> u64 =
+    let m: u64 = pcg_mask(w)
+    let c: u64 = cv0 & m
+    if c == 0 { return peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 0, w) }
+    if c == 1 { return peg_union(cls, x) }
+    if c == m { return peg_union_new(cls, PCG_OP_NEG, x, 0, 0, 0, w) }
+    let (is_p2: u64, k: u64) = peg_pow2_shift(c, w)
+    if is_p2 == 1 {
+        let kc: u32 = peg_add_node(PCG_OP_CONST, 0, 0, 0, k, w)
+        if kc == PEG_NONE { return 0 }
+        return peg_union_new(cls, PCG_OP_SHL, x, kc, 0, 0, w)
+    }
+    // c == 2^k + 1 -> x + (x << k)
+    let (p_add: u64, k_add: u64) = peg_pow2_shift(c - 1, w)
+    if p_add == 1 and k_add >= 1 {
+        let kc: u32 = peg_add_node(PCG_OP_CONST, 0, 0, 0, k_add, w)
+        if kc == PEG_NONE { return 0 }
+        let sh: u32 = peg_add_node(PCG_OP_SHL, x, kc, 0, 0, w)
+        if sh == PEG_NONE { return 0 }
+        return peg_union_new(cls, PCG_OP_ADD, x, sh, 0, 0, w)
+    }
+    // c == 2^k - 1 -> (x << k) - x
+    let c_inc: u64.wrap = c + 1
+    let (p_sub: u64, k_sub: u64) = peg_pow2_shift(c_inc & m, w)
+    if p_sub == 1 and k_sub >= 2 {
+        let kc: u32 = peg_add_node(PCG_OP_CONST, 0, 0, 0, k_sub, w)
+        if kc == PEG_NONE { return 0 }
+        let sh: u32 = peg_add_node(PCG_OP_SHL, x, kc, 0, 0, w)
+        if sh == PEG_NONE { return 0 }
+        return peg_union_new(cls, PCG_OP_SUB, sh, x, 0, 0, w)
+    }
+    // c = d * 2^tz with odd d >= 3 matching 2^k +/- 1 -> (x * d) << tz
+    if (c & 1) == 0 {
+        let tz: u64 = 0
+        let d: u64 = c
+        loop {
+            if tz >= w or (d & 1) != 0 { break }
+            d = d >> 1
+            tz = tz + 1
+        }
+        if tz >= 1 and tz < w {
+            let (p_da: u64, k_da: u64) = peg_pow2_shift(d - 1, w)
+            if p_da == 1 and k_da >= 1 {
+                let kdc: u32 = peg_add_node(PCG_OP_CONST, 0, 0, 0, k_da, w)
+                if kdc == PEG_NONE { return 0 }
+                let shd: u32 = peg_add_node(PCG_OP_SHL, x, kdc, 0, 0, w)
+                if shd == PEG_NONE { return 0 }
+                let inner: u32 = peg_add_node(PCG_OP_ADD, x, shd, 0, 0, w)
+                if inner == PEG_NONE { return 0 }
+                let tzc: u32 = peg_add_node(PCG_OP_CONST, 0, 0, 0, tz, w)
+                if tzc == PEG_NONE { return 0 }
+                return peg_union_new(cls, PCG_OP_SHL, inner, tzc, 0, 0, w)
+            }
+            let d_inc: u64.wrap = d + 1
+            let (p_ds: u64, k_ds: u64) = peg_pow2_shift(d_inc & m, w)
+            if p_ds == 1 and k_ds >= 2 {
+                let kdc: u32 = peg_add_node(PCG_OP_CONST, 0, 0, 0, k_ds, w)
+                if kdc == PEG_NONE { return 0 }
+                let shd: u32 = peg_add_node(PCG_OP_SHL, x, kdc, 0, 0, w)
+                if shd == PEG_NONE { return 0 }
+                let inner: u32 = peg_add_node(PCG_OP_SUB, shd, x, 0, 0, w)
+                if inner == PEG_NONE { return 0 }
+                let tzc: u32 = peg_add_node(PCG_OP_CONST, 0, 0, 0, tz, w)
+                if tzc == PEG_NONE { return 0 }
+                return peg_union_new(cls, PCG_OP_SHL, inner, tzc, 0, 0, w)
+            }
+        }
+    }
+    0
+
+// Match `(x & y) | (x & ~y) -> x` across all operand permutations in classes `l` and `r`.
+fn peg_rule_mux_cancel(cls: u32, l: u32, r: u32) cap(io) -> u64 =
+    let rl: u32 = peg_find(l)
+    let rr: u32 = peg_find(r)
+    if rl == PEG_NONE or rr == PEG_NONE { return 0 }
+    let changed: u64 = 0
+    let ln: u32 = peg_cl_head[u64(rl)]
+    loop {
+        if ln == PEG_NONE { break }
+        let li: u64 = u64(ln)
+        if peg_nd_dead[li] == 0 and u64(peg_nd_op[li]) == PCG_OP_AND {
+            let a: u32 = peg_find(peg_nd_a[li])
+            let b: u32 = peg_find(peg_nd_b[li])
+            let rn: u32 = peg_cl_head[u64(rr)]
+            loop {
+                if rn == PEG_NONE { break }
+                let ri: u64 = u64(rn)
+                if peg_nd_dead[ri] == 0 and u64(peg_nd_op[ri]) == PCG_OP_AND {
+                    let c: u32 = peg_find(peg_nd_a[ri])
+                    let d: u32 = peg_find(peg_nd_b[ri])
+                    if a == c and peg_cls_is_not_of(b, d) == 1 { changed = changed + peg_union(cls, a) }
+                    if a == d and peg_cls_is_not_of(b, c) == 1 { changed = changed + peg_union(cls, a) }
+                    if b == c and peg_cls_is_not_of(a, d) == 1 { changed = changed + peg_union(cls, b) }
+                    if b == d and peg_cls_is_not_of(a, c) == 1 { changed = changed + peg_union(cls, b) }
+                }
+                rn = peg_nd_next[ri]
+            }
+        }
+        ln = peg_nd_next[li]
+    }
+    changed
+
+// Match `(x & y) + (x ^ y) -> x | y` (either operand order).
+fn peg_rule_and_xor_add(cls: u32, l: u32, r: u32, w: u64) cap(io) -> u64 =
+    let rl: u32 = peg_find(l)
+    let rr: u32 = peg_find(r)
+    if rl == PEG_NONE or rr == PEG_NONE { return 0 }
+    let changed: u64 = 0
+    let ln: u32 = peg_cl_head[u64(rl)]
+    loop {
+        if ln == PEG_NONE { break }
+        let li: u64 = u64(ln)
+        if peg_nd_dead[li] == 0 and u64(peg_nd_op[li]) == PCG_OP_AND {
+            let a: u32 = peg_find(peg_nd_a[li])
+            let b: u32 = peg_find(peg_nd_b[li])
+            let rn: u32 = peg_cl_head[u64(rr)]
+            loop {
+                if rn == PEG_NONE { break }
+                let ri: u64 = u64(rn)
+                if peg_nd_dead[ri] == 0 and u64(peg_nd_op[ri]) == PCG_OP_XOR {
+                    let c: u32 = peg_find(peg_nd_a[ri])
+                    let d: u32 = peg_find(peg_nd_b[ri])
+                    if (a == c and b == d) or (a == d and b == c) {
+                        changed = changed + peg_union_new(cls, PCG_OP_OR, a, b, 0, 0, w)
+                    }
+                }
+                rn = peg_nd_next[ri]
+            }
+        }
+        ln = peg_nd_next[li]
+    }
+    changed
+
+// De Morgan forward: (~x) & (~y) -> ~(x | y), (~x) | (~y) -> ~(x & y)
+fn peg_rule_demorgan_fwd(cls: u32, a: u32, b: u32, dual_op: u64, w: u64) cap(io) -> u64 =
+    let ra: u32 = peg_find(a)
+    let rb: u32 = peg_find(b)
+    if ra == PEG_NONE or rb == PEG_NONE { return 0 }
+    let changed: u64 = 0
+    let na: u32 = peg_cl_head[u64(ra)]
+    loop {
+        if na == PEG_NONE { break }
+        let ia: u64 = u64(na)
+        if peg_nd_dead[ia] == 0 and u64(peg_nd_op[ia]) == PCG_OP_NOT {
+            let x: u32 = peg_find(peg_nd_a[ia])
+            let nb: u32 = peg_cl_head[u64(rb)]
+            loop {
+                if nb == PEG_NONE { break }
+                let ib: u64 = u64(nb)
+                if peg_nd_dead[ib] == 0 and u64(peg_nd_op[ib]) == PCG_OP_NOT {
+                    let y: u32 = peg_find(peg_nd_a[ib])
+                    let inner: u32 = peg_add_node(dual_op, x, y, 0, 0, w)
+                    if inner != PEG_NONE {
+                        changed = changed + peg_union_new(cls, PCG_OP_NOT, inner, 0, 0, 0, w)
+                    }
+                }
+                nb = peg_nd_next[ib]
+            }
+        }
+        na = peg_nd_next[ia]
+    }
+    changed
+
+// De Morgan reverse: ~(x | y) -> (~x) & (~y), ~(x & y) -> (~x) | (~y)
+fn peg_rule_demorgan_rev(cls: u32, a: u32, w: u64) cap(io) -> u64 =
+    if peg_has_room(PEG_EXP_HEADROOM) == 0 { return 0 }
+    let ra: u32 = peg_find(a)
+    if ra == PEG_NONE { return 0 }
+    let changed: u64 = 0
+    let na: u32 = peg_cl_head[u64(ra)]
+    loop {
+        if na == PEG_NONE { break }
+        let ia: u64 = u64(na)
+        let iop: u64 = u64(peg_nd_op[ia])
+        if peg_nd_dead[ia] == 0 and (iop == PCG_OP_OR or iop == PCG_OP_AND) {
+            let x: u32 = peg_find(peg_nd_a[ia])
+            let y: u32 = peg_find(peg_nd_b[ia])
+            let nx: u32 = peg_add_node(PCG_OP_NOT, x, 0, 0, 0, w)
+            let ny: u32 = peg_add_node(PCG_OP_NOT, y, 0, 0, 0, w)
+            let dop: u64 = if iop == PCG_OP_OR { PCG_OP_AND } else { PCG_OP_OR }
+            if nx != PEG_NONE and ny != PEG_NONE {
+                changed = changed + peg_union_new(cls, dop, nx, ny, 0, 0, w)
+            }
+        }
+        na = peg_nd_next[ia]
+    }
+    changed
+
+// Apply simplifying rules (Phase A: constant folding, identities, cancel, absorption, De Morgan, strength reduction).
+fn peg_apply_simplify_node(nid: u64, w: u64) cap(io) -> u64 =
+    let m: u64 = pcg_mask(w)
+    let cls: u32 = peg_find(peg_nd_cls[nid])
+    let op: u64 = u64(peg_nd_op[nid])
+    if op == PCG_OP_VAR or op == PCG_OP_CONST { return 0 }
+    let a: u32 = peg_find(peg_nd_a[nid])
+    let b: u32 = peg_find(peg_nd_b[nid])
+    let c: u32 = peg_find(peg_nd_c[nid])
+    let changed: u64 = 0
+
+    // Unary ops
+    if op == PCG_OP_NOT {
+        if peg_cls_has_cst(a) == 1 {
+            return peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, (peg_cls_cst(a) ^ m) & m, w)
+        }
+        // ~~x -> x
+        let na: u32 = peg_cl_head[u64(a)]
+        loop {
+            if na == PEG_NONE { break }
+            let ia: u64 = u64(na)
+            if peg_nd_dead[ia] == 0 and u64(peg_nd_op[ia]) == PCG_OP_NOT {
+                changed = changed + peg_union(cls, peg_nd_a[ia])
+            }
+            na = peg_nd_next[ia]
+        }
+        changed = changed + peg_rule_demorgan_rev(cls, a, w)
+        return changed
+    }
+    if op == PCG_OP_NEG {
+        if peg_cls_has_cst(a) == 1 {
+            let negv: u64.wrap = 0 - peg_cls_cst(a)
+            return peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, negv & m, w)
+        }
+        // --x -> x
+        let na: u32 = peg_cl_head[u64(a)]
+        loop {
+            if na == PEG_NONE { break }
+            let ia: u64 = u64(na)
+            if peg_nd_dead[ia] == 0 and u64(peg_nd_op[ia]) == PCG_OP_NEG {
+                changed = changed + peg_union(cls, peg_nd_a[ia])
+            }
+            na = peg_nd_next[ia]
+        }
+        return changed
+    }
+
+    // Ternary ITE
+    if op == PCG_OP_ITE {
+        if peg_cls_has_cst(a) == 1 {
+            if (peg_cls_cst(a) & m) != 0 {
+                return peg_union(cls, b)
+            }
+            return peg_union(cls, c)
+        }
+        if b == c { return peg_union(cls, b) }
+        return 0
+    }
+
+    // Binary constant folding
+    let ac: u64 = peg_cls_has_cst(a)
+    let bc: u64 = peg_cls_has_cst(b)
+    let av: u64 = if ac == 1 { peg_cls_cst(a) & m } else { 0 }
+    let bv: u64 = if bc == 1 { peg_cls_cst(b) & m } else { 0 }
+    if ac == 1 and bc == 1 {
+        changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, pcg_eval_bin(op, av, bv, w), w)
+    }
+
+    if op == PCG_OP_ADD {
+        if ac == 1 and av == 0 { changed = changed + peg_union(cls, b) }
+        if bc == 1 and bv == 0 { changed = changed + peg_union(cls, a) }
+        // x + x -> x << 1
+        if a == b {
+            let one: u32 = peg_add_node(PCG_OP_CONST, 0, 0, 0, 1, w)
+            if one != PEG_NONE {
+                changed = changed + peg_union_new(cls, PCG_OP_SHL, a, one, 0, 0, w)
+            }
+        }
+        // x + ~x -> mask
+        if peg_cls_is_not_of(a, b) == 1 {
+            changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, m, w)
+        }
+        // (x - y) + y -> x, y + (x - y) -> x
+        let na: u32 = peg_cl_head[u64(a)]
+        loop {
+            if na == PEG_NONE { break }
+            let ia: u64 = u64(na)
+            if peg_nd_dead[ia] == 0 and u64(peg_nd_op[ia]) == PCG_OP_SUB and peg_find(peg_nd_b[ia]) == b {
+                changed = changed + peg_union(cls, peg_nd_a[ia])
+            }
+            na = peg_nd_next[ia]
+        }
+        let nb: u32 = peg_cl_head[u64(b)]
+        loop {
+            if nb == PEG_NONE { break }
+            let ib: u64 = u64(nb)
+            if peg_nd_dead[ib] == 0 and u64(peg_nd_op[ib]) == PCG_OP_SUB and peg_find(peg_nd_b[ib]) == a {
+                changed = changed + peg_union(cls, peg_nd_a[ib])
+            }
+            nb = peg_nd_next[ib]
+        }
+        // ~x + 1 -> -x, 1 + ~x -> -x, x + (-y) -> x - y, (-y) + x -> x - y
+        if bc == 1 and bv == 1 {
+            let na2: u32 = peg_cl_head[u64(a)]
+            loop {
+                if na2 == PEG_NONE { break }
+                let ia2: u64 = u64(na2)
+                if peg_nd_dead[ia2] == 0 and u64(peg_nd_op[ia2]) == PCG_OP_NOT {
+                    changed = changed + peg_union_new(cls, PCG_OP_NEG, peg_nd_a[ia2], 0, 0, 0, w)
+                }
+                na2 = peg_nd_next[ia2]
+            }
+        }
+        if ac == 1 and av == 1 {
+            let nb2: u32 = peg_cl_head[u64(b)]
+            loop {
+                if nb2 == PEG_NONE { break }
+                let ib2: u64 = u64(nb2)
+                if peg_nd_dead[ib2] == 0 and u64(peg_nd_op[ib2]) == PCG_OP_NOT {
+                    changed = changed + peg_union_new(cls, PCG_OP_NEG, peg_nd_a[ib2], 0, 0, 0, w)
+                }
+                nb2 = peg_nd_next[ib2]
+            }
+        }
+        let na3: u32 = peg_cl_head[u64(a)]
+        loop {
+            if na3 == PEG_NONE { break }
+            let ia3: u64 = u64(na3)
+            if peg_nd_dead[ia3] == 0 and u64(peg_nd_op[ia3]) == PCG_OP_NEG {
+                changed = changed + peg_union_new(cls, PCG_OP_SUB, b, peg_nd_a[ia3], 0, 0, w)
+            }
+            na3 = peg_nd_next[ia3]
+        }
+        let nb3: u32 = peg_cl_head[u64(b)]
+        loop {
+            if nb3 == PEG_NONE { break }
+            let ib3: u64 = u64(nb3)
+            if peg_nd_dead[ib3] == 0 and u64(peg_nd_op[ib3]) == PCG_OP_NEG {
+                changed = changed + peg_union_new(cls, PCG_OP_SUB, a, peg_nd_a[ib3], 0, 0, w)
+            }
+            nb3 = peg_nd_next[ib3]
+        }
+        // (x & y) + (x ^ y) -> x | y (both orders)
+        changed = changed + peg_rule_and_xor_add(cls, a, b, w)
+        changed = changed + peg_rule_and_xor_add(cls, b, a, w)
+        return changed
+    }
+
+    if op == PCG_OP_SUB {
+        if bc == 1 and bv == 0 { changed = changed + peg_union(cls, a) }
+        if ac == 1 and av == 0 { changed = changed + peg_union_new(cls, PCG_OP_NEG, b, 0, 0, 0, w) }
+        if a == b { changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 0, w) }
+        // (x + y) - y -> x, (y + x) - y -> x
+        let na: u32 = peg_cl_head[u64(a)]
+        loop {
+            if na == PEG_NONE { break }
+            let ia: u64 = u64(na)
+            if peg_nd_dead[ia] == 0 and u64(peg_nd_op[ia]) == PCG_OP_ADD {
+                if peg_find(peg_nd_b[ia]) == b { changed = changed + peg_union(cls, peg_nd_a[ia]) }
+                if peg_find(peg_nd_a[ia]) == b { changed = changed + peg_union(cls, peg_nd_b[ia]) }
+            }
+            na = peg_nd_next[ia]
+        }
+        return changed
+    }
+
+    if op == PCG_OP_MUL {
+        if bc == 1 { changed = changed + peg_try_mul_const(cls, a, bv, w) }
+        if ac == 1 { changed = changed + peg_try_mul_const(cls, b, av, w) }
+        return changed
+    }
+
+    if op == PCG_OP_AND {
+        if (ac == 1 and av == 0) or (bc == 1 and bv == 0) {
+            changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 0, w)
+        }
+        if ac == 1 and av == m { changed = changed + peg_union(cls, b) }
+        if bc == 1 and bv == m { changed = changed + peg_union(cls, a) }
+        if a == b { changed = changed + peg_union(cls, a) }
+        if peg_cls_is_not_of(a, b) == 1 {
+            changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 0, w)
+        }
+        // Absorption: x & (x | y) -> x
+        if peg_cls_has_bin_with(b, PCG_OP_OR, a) == 1 { changed = changed + peg_union(cls, a) }
+        if peg_cls_has_bin_with(a, PCG_OP_OR, b) == 1 { changed = changed + peg_union(cls, b) }
+        // De Morgan: ~x & ~y -> ~(x | y)
+        changed = changed + peg_rule_demorgan_fwd(cls, a, b, PCG_OP_OR, w)
+        return changed
+    }
+
+    if op == PCG_OP_OR {
+        if (ac == 1 and av == m) or (bc == 1 and bv == m) {
+            changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, m, w)
+        }
+        if ac == 1 and av == 0 { changed = changed + peg_union(cls, b) }
+        if bc == 1 and bv == 0 { changed = changed + peg_union(cls, a) }
+        if a == b { changed = changed + peg_union(cls, a) }
+        if peg_cls_is_not_of(a, b) == 1 {
+            changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, m, w)
+        }
+        // Absorption: x | (x & y) -> x
+        if peg_cls_has_bin_with(b, PCG_OP_AND, a) == 1 { changed = changed + peg_union(cls, a) }
+        if peg_cls_has_bin_with(a, PCG_OP_AND, b) == 1 { changed = changed + peg_union(cls, b) }
+        // Complement mux: (x & y) | (x & ~y) -> x
+        changed = changed + peg_rule_mux_cancel(cls, a, b)
+        // De Morgan: ~x | ~y -> ~(x & y)
+        changed = changed + peg_rule_demorgan_fwd(cls, a, b, PCG_OP_AND, w)
+        return changed
+    }
+
+    if op == PCG_OP_XOR {
+        if ac == 1 and av == 0 { changed = changed + peg_union(cls, b) }
+        if bc == 1 and bv == 0 { changed = changed + peg_union(cls, a) }
+        if ac == 1 and av == m { changed = changed + peg_union_new(cls, PCG_OP_NOT, b, 0, 0, 0, w) }
+        if bc == 1 and bv == m { changed = changed + peg_union_new(cls, PCG_OP_NOT, a, 0, 0, 0, w) }
+        if a == b { changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 0, w) }
+        if peg_cls_is_not_of(a, b) == 1 {
+            changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, m, w)
+        }
+        // Direct cancel: (x ^ y) ^ y -> x, y ^ (x ^ y) -> x
+        let na: u32 = peg_cl_head[u64(a)]
+        loop {
+            if na == PEG_NONE { break }
+            let ia: u64 = u64(na)
+            if peg_nd_dead[ia] == 0 and u64(peg_nd_op[ia]) == PCG_OP_XOR {
+                if peg_find(peg_nd_b[ia]) == b { changed = changed + peg_union(cls, peg_nd_a[ia]) }
+                if peg_find(peg_nd_a[ia]) == b { changed = changed + peg_union(cls, peg_nd_b[ia]) }
+            }
+            na = peg_nd_next[ia]
+        }
+        let nb: u32 = peg_cl_head[u64(b)]
+        loop {
+            if nb == PEG_NONE { break }
+            let ib: u64 = u64(nb)
+            if peg_nd_dead[ib] == 0 and u64(peg_nd_op[ib]) == PCG_OP_XOR {
+                if peg_find(peg_nd_b[ib]) == a { changed = changed + peg_union(cls, peg_nd_a[ib]) }
+                if peg_find(peg_nd_a[ib]) == a { changed = changed + peg_union(cls, peg_nd_b[ib]) }
+            }
+            nb = peg_nd_next[ib]
+        }
+        return changed
+    }
+
+    if pcg_is_shift_op(op) == 1 {
+        if bc == 1 and (bv & (w - 1)) == 0 { changed = changed + peg_union(cls, a) }
+        if ac == 1 and av == 0 { changed = changed + peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 0, w) }
+        return changed
+    }
+
+    if op == PCG_OP_EQ and a == b { return peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 1, w) }
+    if op == PCG_OP_NE and a == b { return peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 0, w) }
+    if (op == PCG_OP_ULT or op == PCG_OP_SLT) and a == b { return peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 0, w) }
+    if (op == PCG_OP_ULE or op == PCG_OP_SLE) and a == b { return peg_union_new(cls, PCG_OP_CONST, 0, 0, 0, 1, w) }
+    changed
+
+// Phase B: Associativity `(a op b) op c <-> a op (b op c)` (non-destructive, headroom-guarded).
+fn peg_apply_assoc_node(nid: u64, w: u64) cap(io) -> u64 =
+    if peg_has_room(PEG_EXP_HEADROOM) == 0 or peg_round_lim[0] >= 48 { return 0 }
+    let op: u64 = u64(peg_nd_op[nid])
+    if peg_is_assoc_op(op) == 0 { return 0 }
+    let cls: u32 = peg_find(peg_nd_cls[nid])
+    let l: u32 = peg_find(peg_nd_a[nid])
+    let r: u32 = peg_find(peg_nd_b[nid])
+    let changed: u64 = 0
+
+    // (a op b) op c -> a op (b op c)
+    let ln: u32 = peg_cl_head[u64(l)]
+    loop {
+        if ln == PEG_NONE or peg_has_room(PEG_EXP_HEADROOM) == 0 or peg_round_lim[0] >= 48 { break }
+        let li: u64 = u64(ln)
+        if peg_nd_dead[li] == 0 and u64(peg_nd_op[li]) == op {
+            let a: u32 = peg_find(peg_nd_a[li])
+            let b: u32 = peg_find(peg_nd_b[li])
+            let prev_n: u64 = peg_meta[0]
+            let bc: u32 = peg_add_node(op, b, r, 0, 0, w)
+            if bc != PEG_NONE {
+                changed = changed + peg_union_new(cls, op, a, bc, 0, 0, w)
+            }
+            peg_round_lim[0] = peg_round_lim[0] + (peg_meta[0] - prev_n)
+        }
+        ln = peg_nd_next[li]
+    }
+
+    // a op (b op c) -> (a op b) op c
+    let rn: u32 = peg_cl_head[u64(r)]
+    loop {
+        if rn == PEG_NONE or peg_has_room(PEG_EXP_HEADROOM) == 0 or peg_round_lim[0] >= 48 { break }
+        let ri: u64 = u64(rn)
+        if peg_nd_dead[ri] == 0 and u64(peg_nd_op[ri]) == op {
+            let b: u32 = peg_find(peg_nd_a[ri])
+            let c: u32 = peg_find(peg_nd_b[ri])
+            let prev_n: u64 = peg_meta[0]
+            let ab: u32 = peg_add_node(op, l, b, 0, 0, w)
+            if ab != PEG_NONE {
+                changed = changed + peg_union_new(cls, op, ab, c, 0, 0, w)
+            }
+            peg_round_lim[0] = peg_round_lim[0] + (peg_meta[0] - prev_n)
+        }
+        rn = peg_nd_next[ri]
+    }
+    changed
+
+// Phase C: Non-destructive commutativity `a op b -> b op a`.
+fn peg_apply_comm_node(nid: u64, w: u64) cap(io) -> u64 =
+    if peg_has_room(PEG_EXP_HEADROOM) == 0 or peg_round_lim[1] >= 48 { return 0 }
+    let op: u64 = u64(peg_nd_op[nid])
+    if peg_is_comm_op(op) == 0 { return 0 }
+    let a: u32 = peg_find(peg_nd_a[nid])
+    let b: u32 = peg_find(peg_nd_b[nid])
+    if a == b { return 0 }
+    let cls: u32 = peg_find(peg_nd_cls[nid])
+    let prev_n: u64 = peg_meta[0]
+    let u: u64 = peg_union_new(cls, op, b, a, 0, 0, w)
+    peg_round_lim[1] = peg_round_lim[1] + (peg_meta[0] - prev_n)
+    u
+
+fn peg_saturate(w: u64, max_iters: u64) cap(io) -> u64 =
+    let iters_lim: u64 = if max_iters == 0 { PEG_DEFAULT_ITER } else if max_iters > PEG_MAX_ITERS { PEG_MAX_ITERS } else { max_iters }
+    let it: u64 = 0
+    loop {
+        if it >= iters_lim or peg_meta[7] != 0 { break }
+        let snap_n: u64 = peg_meta[0]
+        let snap_u: u64 = peg_meta[4]
+        peg_round_lim[0] = 0
+        peg_round_lim[1] = 0
+
+        // Phase A: simplifying rules first (always run before assoc/comm expansion)
+        let i: u64 = 0
+        loop {
+            if i >= snap_n or peg_meta[7] != 0 { break }
+            if peg_nd_dead[i] == 0 {
+                _ = peg_apply_simplify_node(i, w)
+            }
+            i = i + 1
+        }
+        // Phase B: associativity
+        i = 0
+        loop {
+            if i >= snap_n or peg_meta[7] != 0 { break }
+            if peg_nd_dead[i] == 0 {
+                _ = peg_apply_assoc_node(i, w)
+            }
+            i = i + 1
+        }
+        // Phase C: commutativity (non-destructive)
+        i = 0
+        loop {
+            if i >= snap_n or peg_meta[7] != 0 { break }
+            if peg_nd_dead[i] == 0 {
+                _ = peg_apply_comm_node(i, w)
+            }
+            i = i + 1
+        }
+
+        _ = peg_rebuild(w)
+        it = it + 1
+        // Fixed-point reached when round produced no new nodes and no new unions
+        if peg_meta[0] == snap_n and peg_meta[4] == snap_u {
+            break
+        }
+    }
+    peg_meta[3] = it
+    it
+
+// ===========================================================================
+// 6. Exact Cost-Guided Bottom-Up Fixed-Point Extractor (Cycle-Safe)
+// ===========================================================================
+
+fn peg_node_extract_cost(nid: u64) cap(io) -> u64 =
+    let op: u64 = u64(peg_nd_op[nid])
+    let own: u64 = pcg_op_cost(op)
+    if op == PCG_OP_VAR or op == PCG_OP_CONST { return 0 }
+    let ca: u64 = peg_cl_cost[u64(peg_find(peg_nd_a[nid]))]
+    if ca >= PEG_INF_COST { return PEG_INF_COST }
+    if pcg_is_unary_op(op) == 1 {
+        return own + ca
+    }
+    let cb: u64 = peg_cl_cost[u64(peg_find(peg_nd_b[nid]))]
+    if cb >= PEG_INF_COST { return PEG_INF_COST }
+    if op == PCG_OP_ITE {
+        let cc: u64 = peg_cl_cost[u64(peg_find(peg_nd_c[nid]))]
+        if cc >= PEG_INF_COST { return PEG_INF_COST }
+        return own + ca + cb + cc
+    }
+    own + ca + cb
+
+fn peg_materialize_cls(cls: u32, w: u64) cap(io) -> u32 =
+    let r: u32 = peg_find(cls)
+    if r == PEG_NONE { return PCG_NONE }
+    let rk: u64 = u64(r)
+    if peg_cl_ext_st[rk] == 2 { return peg_cl_ext_id[rk] }
+    if peg_cl_ext_st[rk] == 1 { return PCG_NONE } // cycle guard (should not happen)
+    let best_n: u32 = peg_cl_best[rk]
+    if best_n == PEG_NONE { return PCG_NONE }
+    peg_cl_ext_st[rk] = 1
+
+    let bi: u64 = u64(best_n)
+    let op: u64 = u64(peg_nd_op[bi])
+    let out: u32 = PCG_NONE
+    if op == PCG_OP_VAR {
+        out = pcg_mk_var(peg_nd_val[bi])
+    } else if op == PCG_OP_CONST {
+        out = pcg_mk_const(peg_nd_val[bi] & pcg_mask(w))
+    } else if pcg_is_unary_op(op) == 1 {
+        let ea: u32 = peg_materialize_cls(peg_nd_a[bi], w)
+        if ea != PCG_NONE { out = pcg_mk_un(op, ea) }
+    } else if op == PCG_OP_ITE {
+        let ec: u32 = peg_materialize_cls(peg_nd_a[bi], w)
+        let et: u32 = peg_materialize_cls(peg_nd_b[bi], w)
+        let ee: u32 = peg_materialize_cls(peg_nd_c[bi], w)
+        if ec != PCG_NONE and et != PCG_NONE and ee != PCG_NONE {
+            out = pcg_mk_ite(ec, et, ee)
+        }
+    } else {
+        let ea: u32 = peg_materialize_cls(peg_nd_a[bi], w)
+        let eb: u32 = peg_materialize_cls(peg_nd_b[bi], w)
+        if ea != PCG_NONE and eb != PCG_NONE {
+            out = pcg_mk_bin(op, ea, eb)
+        }
+    }
+    if out == PCG_NONE {
+        peg_cl_ext_st[rk] = 0
+        return PCG_NONE
+    }
+    peg_cl_ext_id[rk] = out
+    peg_cl_ext_st[rk] = 2
+    out
+
+fn peg_extract_best(root_cls: u32, w: u64) cap(io) -> u32 =
+    let n_cls: u64 = peg_meta[1]
+    let c: u64 = 0
+    loop {
+        if c >= n_cls { break }
+        peg_cl_cost[c] = PEG_INF_COST
+        peg_cl_best[c] = PEG_NONE
+        peg_cl_ext_id[c] = PCG_NONE
+        peg_cl_ext_st[c] = 0
+        c = c + 1
+    }
+    let n_nd: u64 = peg_meta[0]
+    let pass: u64 = 0
+    loop {
+        if pass >= n_cls + 2 { break }
+        let improved: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= n_nd { break }
+            if peg_nd_dead[i] == 0 {
+                let r: u32 = peg_find(peg_nd_cls[i])
+                let rk: u64 = u64(r)
+                let nc: u64 = peg_node_extract_cost(i)
+                if nc < peg_cl_cost[rk] {
+                    peg_cl_cost[rk] = nc
+                    peg_cl_best[rk] = u32(i)
+                    improved = 1
+                }
+            }
+            i = i + 1
+        }
+        if improved == 0 { break }
+        pass = pass + 1
+    }
+    let rr: u32 = peg_find(root_cls)
+    if rr == PEG_NONE or peg_cl_best[u64(rr)] == PEG_NONE { return PCG_NONE }
+    peg_materialize_cls(rr, w)
+
+// ===========================================================================
+// 7. Zero-Trust Verification Gate & Public Optimizer API
+// ===========================================================================
+
+// Exact expanded AST tree cost matching `vcrt_rw_check_rup` (delegates to `pcg_tree_cost`).
+fn peg_tree_cost(id: u32) cap(io) -> u64 = pcg_tree_cost(id)
+
+// Verify a candidate expression against `spec_id` through `pcg_verify_equiv`.
+// Accepts ONLY iff strictly cheaper (AST tree cost matching VCRT1) AND proved UNSAT with non-empty verified RUP.
+fn peg_verify_candidate(spec_id: u32, cand_id: u32, w: u64, out_best_id: u64,
+                        out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    peg_meta[5] = 0
+    if spec_id == PCG_NONE or cand_id == PCG_NONE or pcg_valid_width(w) == 0 {
+        if out_best_id != 0 and spec_id != PCG_NONE { _ = ptr_write_u32(out_best_id, u64(spec_id)) }
+        return PEG_UNKNOWN
+    }
+    let orig_cost: u64 = peg_tree_cost(spec_id)
+    let cand_cost: u64 = peg_tree_cost(cand_id)
+    if cand_cost >= orig_cost {
+        if out_best_id != 0 { _ = ptr_write_u32(out_best_id, u64(spec_id)) }
+        return PEG_KEPT
+    }
+    let vr: u64 = pcg_verify_equiv(spec_id, cand_id, w, 0, out_rup, rup_cap)
+    let rlen: u64 = pcg_last_rup_len()
+    if vr == PCG_RES_PROVED and rlen > 0 {
+        peg_meta[5] = rlen
+        if out_best_id != 0 { _ = ptr_write_u32(out_best_id, u64(cand_id)) }
+        return PEG_IMPROVED
+    }
+    if out_best_id != 0 { _ = ptr_write_u32(out_best_id, u64(spec_id)) }
+    PEG_UNKNOWN
+
+// Public Equality-Saturation Optimizer API:
+//   - Returns `PEG_IMPROVED (0)` iff strictly cheaper AND `pcg_verify_equiv`
+//     returned `PCG_RES_PROVED` with verified non-empty RUP written to `out_rup`.
+//   - Returns `PEG_KEPT (1)` if no cheaper equivalent expression was found.
+//   - Returns `PEG_UNKNOWN (2)` if candidate verification abstained or failed closed.
+fn peg_optimize(spec_id: u32, w: u64, max_iters: u64, out_best_id: u64,
+                out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    peg_meta[5] = 0
+    if spec_id == PCG_NONE or u64(spec_id) >= pcg_nd_cnt[0] or pcg_valid_width(w) == 0 {
+        return PEG_UNKNOWN
+    }
+    let orig_cost: u64 = peg_tree_cost(spec_id)
+    if orig_cost == 0 {
+        if out_best_id != 0 { _ = ptr_write_u32(out_best_id, u64(spec_id)) }
+        return PEG_KEPT
+    }
+    _ = peg_reset()
+    let root_cls: u32 = peg_import_pcg(spec_id, w)
+    if root_cls == PEG_NONE or peg_meta[7] != 0 {
+        if out_best_id != 0 { _ = ptr_write_u32(out_best_id, u64(spec_id)) }
+        return PEG_UNKNOWN
+    }
+    _ = peg_saturate(w, max_iters)
+    if peg_meta[7] != 0 {
+        if out_best_id != 0 { _ = ptr_write_u32(out_best_id, u64(spec_id)) }
+        return PEG_UNKNOWN
+    }
+    let best_id: u32 = peg_extract_best(root_cls, w)
+    if best_id == PCG_NONE {
+        if out_best_id != 0 { _ = ptr_write_u32(out_best_id, u64(spec_id)) }
+        return PEG_UNKNOWN
+    }
+    peg_verify_candidate(spec_id, best_id, w, out_best_id, out_rup, rup_cap)
+
+// ===========================================================================
+// 8. Built-In Self-Test (`peg_self_test() -> 0` on full pass)
+// ===========================================================================
+
+state peg_st_rup:  [u8; 262144]
+state peg_st_best: [u32; 1]
+
+fn peg_self_test() cap(io) -> u64 =
+    // Test 1: (v0 + v1) - v1 -> v0 (64-bit)
+    _ = pcg_reset()
+    let v0: u32 = pcg_mk_var(0)
+    let v1: u32 = pcg_mk_var(1)
+    let e1: u32 = pcg_mk_bin(PCG_OP_SUB, pcg_mk_bin(PCG_OP_ADD, v0, v1), v1)
+    let r1: u64 = peg_optimize(e1, 64, 8, ptr_of(peg_st_best), ptr_of(peg_st_rup), 262144)
+    if r1 != PEG_IMPROVED or peg_last_rup_len() == 0 or pcg_cost(peg_st_best[0]) != 0 {
+        return 1
+    }
+
+    // Test 2: ((v0 ^ v1) ^ v2) ^ v1 -> v0 ^ v2 (64-bit, needs assoc + comm + cancel)
+    _ = pcg_reset()
+    let a0: u32 = pcg_mk_var(0)
+    let a1: u32 = pcg_mk_var(1)
+    let a2: u32 = pcg_mk_var(2)
+    let e2: u32 = pcg_mk_bin(PCG_OP_XOR, pcg_mk_bin(PCG_OP_XOR, pcg_mk_bin(PCG_OP_XOR, a0, a1), a2), a1)
+    let r2: u64 = peg_optimize(e2, 64, 8, ptr_of(peg_st_best), ptr_of(peg_st_rup), 262144)
+    if r2 != PEG_IMPROVED or peg_last_rup_len() == 0 or pcg_cost(peg_st_best[0]) != 1 {
+        return 2
+    }
+
+    // Test 3: Negative soundness check — unsound `v0 * 3` vs `v0 << 1` MUST be rejected
+    _ = pcg_reset()
+    let x0: u32 = pcg_mk_var(0)
+    let spec_bad: u32 = pcg_mk_bin(PCG_OP_MUL, x0, pcg_mk_const(3))
+    let cand_bad: u32 = pcg_mk_bin(PCG_OP_SHL, x0, pcg_mk_const(1))
+    let r3: u64 = peg_verify_candidate(spec_bad, cand_bad, 64, ptr_of(peg_st_best), ptr_of(peg_st_rup), 262144)
+    if r3 == PEG_IMPROVED or peg_st_best[0] != spec_bad or peg_last_rup_len() != 0 {
+        return 3
+    }
+    0

@@ -1,0 +1,122 @@
+// ===========================================================================
+// Stage 6 Frontend 100% Velvet End-to-End `PBUF_RING` + Multishot `RECV` +
+// Lazy Leaf Prologue/Epilogue Verification (`test_pbuf_frontend.vlv`)
+// ===========================================================================
+// Exercises the real `.vlv` frontend builtins:
+//   - sys_uring_setup_pbuf_ring(ring_meta, entries, bgid, buf_size)
+//   - sys_uring_prep_recv_mshot(ring_meta, fidx, bgid, ud)
+//   - sys_uring_pbuf_copy(ring_meta, bid, dst_buf, dst_off, len)
+//   - sys_uring_pbuf_recycle(ring_meta, bid)
+// over real Linux 6.8 io_uring + TCP loopback with 3 back-to-back messages on
+// ONE multishot RECV (zero re-arming!), plus a 0-local lazy leaf function!
+
+include "std/linux.vlv"
+include "apps/httpd/vlv_uring.vlv"
+
+const MSG_1:    [u8; 4]  = "PING"
+const MSG_2:    [u8; 4]  = "PBUF"
+const MSG_3:    [u8; 4]  = "DONE"
+const EXP_ALL:  [u8; 12] = "PINGPBUFDONE"
+const OUT_OK:   [u8; 17] = "PBUF_FRONTEND_OK\n"
+const OUT_FAIL: [u8; 19] = "PBUF_FRONTEND_FAIL\n"
+
+// ring_meta needs 24 u64 slots (192 bytes): [0..15] ring + direct, [16..21] pbuf ring!
+state ring_meta: [u64; 24].align(64)
+state cqe_buf:   [u64; 48].align(64)
+state rx_buf:    [u8; 64].align(64)
+
+// Pure 0-local lazy leaf function (imm8=1, frame=0 -> 6B prologue+epilogue!)
+fn leaf_magic() -> u64
+    ensures result == 42
+=
+    42
+
+// Pure Wall-1 proved helper
+fn expected_tail(base: u64 in 0..=10000, step: u64 in 0..=100) -> u64
+    ensures result == base + step
+=
+    base + step
+
+law leaf_magic_wrong():
+    not (leaf_magic() != 42)
+
+fn test_pbuf_loopback(port: u32) cap(io) -> u32 =
+    let ok: u32 = 0
+    let lfd: i64 = sys_socket(2, 1, 0)
+    if lfd >= 0 {
+        let _r1: i64 = sys_setsockopt_reuseaddr(lfd)
+        let _r2: i64 = sys_setsockopt_nodelay(lfd)
+        let br: i64 = sys_bind_ipv4(lfd, 0x7F000001, port)
+        let lr: i64 = if br == 0 { sys_listen(lfd, 8) } else { -1 }
+        if lr == 0 {
+            let ur: i64 = sys_uring_init_direct(ring_meta, 32, 64)
+            if ur == 0 {
+                let pr: i64 = sys_uring_setup_pbuf_ring(ring_meta, 64, 1, 2048)
+                if pr == 0 and ring_meta[16] != 0 and ring_meta[17] != 0 and ring_meta[18] == 63 and ring_meta[19] == 2048 and ring_meta[20] == 64 and ring_meta[21] == 1 {
+                    let ar: i64 = sys_uring_prep_accept_direct(ring_meta, lfd, 0xAA01)
+                    let cfd: i64 = sys_socket(2, 1, 0)
+                    if ar == 0 and cfd >= 0 {
+                        let _nd: i64 = sys_setsockopt_nodelay(cfd)
+                        let cr: i64 = sys_connect_ipv4(cfd, 0x7F000001, port)
+                        if cr == 0 {
+                            let nc0: i64 = sys_uring_submit_and_wait(ring_meta, cqe_buf, 8, 1)
+                            let fidx: i64 = i64(cqe_buf[1])
+                            if nc0 == 1 and cqe_buf[0] == 0xAA01 and fidx >= 0 {
+                                // Arm ONE SINGLE multishot RECV for all 3 messages!
+                                let mr: i64 = sys_uring_prep_recv_mshot(ring_meta, fidx, 1, 0xBB01)
+                                if mr == 0 {
+                                    let good: u32 = 1
+                                    for step in 0..3 max 3 {
+                                        let w: i64 =
+                                            if step == 0 { sys_write_buf(cfd, MSG_1, 0, 4) }
+                                            else if step == 1 { sys_write_buf(cfd, MSG_2, 0, 4) }
+                                            else { sys_write_buf(cfd, MSG_3, 0, 4) }
+                                        let nc: i64 = sys_uring_submit_and_wait(ring_meta, cqe_buf, 8, 1)
+                                        let ud: u64 = cqe_buf[0]
+                                        let res: i64 = i64(cqe_buf[1])
+                                        let fl: u64 = cqe_buf[2]
+                                        if w != 4 or nc != 1 or ud != 0xBB01 or res != 4 or (fl & 3) != 3 {
+                                            good = 0
+                                        } else {
+                                            let bid: u64 = fl >> 16
+                                            let cp: i64 = sys_uring_pbuf_copy(ring_meta, bid, rx_buf, step * 4, 4)
+                                            let rc: i64 = sys_uring_pbuf_recycle(ring_meta, bid)
+                                            let exp_t: u64 = expected_tail(64, u64(step) + 1)
+                                            if cp != 0 or rc != 0 or ring_meta[20] != exp_t {
+                                                good = 0
+                                            }
+                                        }
+                                    }
+                                    if good == 1 {
+                                        let eq: u32 = 1
+                                        for k in 0..12 max 12 {
+                                            if rx_buf[k] != EXP_ALL[k] { eq = 0 }
+                                        }
+                                        if eq == 1 and leaf_magic() == 42 { ok = 1 }
+                                    }
+                                    let _pc: i64 = sys_uring_prep_close_direct(ring_meta, fidx, 0xDD01)
+                                    let _sw: i64 = sys_uring_submit_and_wait(ring_meta, cqe_buf, 8, 1)
+                                }
+                            }
+                        }
+                        let _cc: i64 = sys_close(cfd)
+                    }
+                }
+            }
+        }
+        let _cl: i64 = sys_close(lfd)
+    }
+    ok
+
+fn main(port_arg: u32) cap(io) -> i64 =
+    let port: u32 = if port_arg >= 1024 and port_arg <= 65000 { port_arg } else { 19911 }
+    let ok: u32 = test_pbuf_loopback(port)
+    let rc: i64 = 1
+    if ok == 1 {
+        let _w: i64 = sys_write_buf(1, OUT_OK, 0, 17)
+        rc = 0
+    } else {
+        let _w: i64 = sys_write_buf(2, OUT_FAIL, 0, 19)
+        rc = 1
+    }
+    rc

@@ -1,0 +1,404 @@
+// ===========================================================================
+// Pure-Velvet Linux io_uring Library for the `apps/httpd` Servers (`vlv_uring.vlv`)
+// ---------------------------------------------------------------------------
+// Replaces the pre-Stage-13 `sys_uring_*` compiler builtins (raw x86 templates
+// deleted with the builtin purge) with `sys_syscall` + `ptr_*` code that keeps
+// the exact call ABI and `ring_meta` layout the servers were written against:
+//
+//   ring_meta (u64 words; 16 words, or 22 when a provided-buffer ring is used)
+//     [0]  ring fd                       [8]  cq ring_mask
+//     [1]  &sq.head  (kernel u32)        [9]  &cqes[0] (16 B each)
+//     [2]  &sq.tail  (kernel u32)        [10] SQEs queued since last enter
+//     [3]  sq ring_mask                  [11] local (unpublished) sq tail
+//     [4]  &sq.array (0 = NO_SQARRAY)    [12] reserved (0)
+//     [5]  &sqes[0]  (64 B each)         [13] registered ring index
+//     [6]  &cq.head  (kernel u32)        [14] 1 if the ring fd is registered
+//     [7]  &cq.tail  (kernel u32)        [15] sparse fixed-file table size
+//     [16] pbuf ring base   [17] pbuf pool base   [18] pbuf mask
+//     [19] pbuf buf size    [20] pbuf local tail  [21] pbuf group id
+//
+//   `sys_uring_submit_and_wait(rm, cqe_buf, max, min)` publishes the SQ tail,
+//   enters the kernel when needed, then drains up to `max` CQEs into `cqe_buf`
+//   as 3 u64 words each: user_data, sign-extended res, flags. Returns the
+//   number drained, or the kernel -errno.
+//   All `prep_*` calls return 0, or -11 (EAGAIN) when the SQ is full.
+//
+// Differences from the old templates (deliberate fixes):
+//   - setup failures after io_uring_setup close the ring fd / unmap instead of
+//     leaking them; a failed mmap is detected for every mapping.
+//   - submit always passes `to_submit = local_tail - sq.head`, so SQEs queued
+//     before an enter that failed (e.g. -EINTR) are not stranded.
+//   - `sys_uring_pbuf_copy` clamps the copy length to the provided-buffer size.
+// ===========================================================================
+
+// --- low-level helpers ------------------------------------------------------
+
+fn uring_is_err_addr(r: i64) -> u32 =
+    if r < 0 and r > -4096 { 1 } else { 0 }
+
+fn uring_zero_bytes(p: u64, n: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u64(p + i, 0)
+        i = i + 8
+    }
+    0
+
+// Address of the k-th unpublished SQE after the local tail, zeroed. Callers must
+// check `uring_sq_free` first.
+fn uring_sqe_slot(rm: u64, k: u64) cap(io) -> u64 =
+    let tail: u64 = ptr_read_u64(rm + 88) + k
+    let mask: u64 = ptr_read_u64(rm + 24)
+    let sqe: u64 = ptr_read_u64(rm + 40) + ((tail & mask) << 6)
+    _ = uring_zero_bytes(sqe, 64)
+    sqe
+
+fn uring_sq_free(rm: u64, need: u64) cap(io) -> u32 =
+    let tail: u64 = ptr_read_u64(rm + 88) & 0xFFFFFFFF
+    let head: u64 = u64(ptr_read_u32(ptr_read_u64(rm + 8)))
+    let used: u64 = (tail - head) & 0xFFFFFFFF
+    let entries: u64 = ptr_read_u64(rm + 24) + 1
+    if used + need <= entries { 1 } else { 0 }
+
+fn uring_commit(rm: u64, n: u64) cap(io) -> u32 =
+    let arr: u64 = ptr_read_u64(rm + 32)
+    let mask: u64 = ptr_read_u64(rm + 24)
+    let tail: u64 = ptr_read_u64(rm + 88)
+    if arr != 0 {
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let idx: u64 = (tail + i) & mask
+            _ = ptr_write_u32(arr + (idx << 2), idx)
+            i = i + 1
+        }
+    }
+    _ = ptr_write_u64(rm + 88, (tail + n) & 0xFFFFFFFF)
+    _ = ptr_write_u64(rm + 80, ptr_read_u64(rm + 80) + n)
+    0
+
+// --- ring setup ---------------------------------------------------------------
+
+fn uring_setup_try(entries: u64, p: u64, flags: u64) cap(io) -> i64 =
+    _ = uring_zero_bytes(p, 120)
+    _ = ptr_write_u32(p + 8, flags)
+    sys_syscall(425, entries, p)
+
+fn uring_init_impl(rm: u64, entries: u64, nfiles: u64) cap(io) -> i64 =
+    let par: [u64; 16]
+    let p: u64 = ptr_of(par)
+    // COOP_TASKRUN|SINGLE_ISSUER|DEFER_TASKRUN|NO_SQARRAY -> without NO_SQARRAY -> plain
+    let fd: i64 = uring_setup_try(entries, p, 0x13100)
+    if fd < 0 { fd = uring_setup_try(entries, p, 0x3100) }
+    if fd < 0 { fd = uring_setup_try(entries, p, 0) }
+    if fd < 0 { return fd }
+    _ = uring_zero_bytes(rm, 128)
+    _ = ptr_write_u64(rm, u64(fd))
+    let sq_entries: u64 = u64(ptr_read_u32(p))
+    let cq_entries: u64 = u64(ptr_read_u32(p + 4))
+    let sq_array: u64 = u64(ptr_read_u32(p + 64))
+    let cqes_off: u64 = u64(ptr_read_u32(p + 100))
+    let sz_cq: u64 = cqes_off + (cq_entries << 4)
+    let sz_sq: u64 = if sq_array != 0 { sq_array + (sq_entries << 2) } else { 0 }
+    let ring_sz: u64 = if sz_sq > sz_cq { sz_sq } else { sz_cq }
+    // single mmap (IORING_FEAT_SINGLE_MMAP), MAP_SHARED|MAP_POPULATE
+    let ring: i64 = sys_syscall(9, 0, ring_sz, 3, 0x8001, fd, 0)
+    if uring_is_err_addr(ring) == 1 {
+        _ = sys_close(fd)
+        return ring
+    }
+    let rb: u64 = u64(ring)
+    let sq_tail_p: u64 = rb + u64(ptr_read_u32(p + 44))
+    _ = ptr_write_u64(rm + 8, rb + u64(ptr_read_u32(p + 40)))
+    _ = ptr_write_u64(rm + 16, sq_tail_p)
+    _ = ptr_write_u64(rm + 88, u64(ptr_read_u32(sq_tail_p)))
+    _ = ptr_write_u64(rm + 24, u64(ptr_read_u32(rb + u64(ptr_read_u32(p + 48)))))
+    if sq_array != 0 { _ = ptr_write_u64(rm + 32, rb + sq_array) }
+    _ = ptr_write_u64(rm + 48, rb + u64(ptr_read_u32(p + 80)))
+    _ = ptr_write_u64(rm + 56, rb + u64(ptr_read_u32(p + 84)))
+    _ = ptr_write_u64(rm + 64, u64(ptr_read_u32(rb + u64(ptr_read_u32(p + 88)))))
+    _ = ptr_write_u64(rm + 72, rb + cqes_off)
+    let sqes: i64 = sys_syscall(9, 0, sq_entries << 6, 3, 0x8001, fd, 0x10000000)
+    if uring_is_err_addr(sqes) == 1 {
+        _ = sys_munmap(rb, ring_sz)
+        _ = sys_close(fd)
+        return sqes
+    }
+    _ = ptr_write_u64(rm + 40, u64(sqes))
+    if nfiles != 0 {
+        // IORING_REGISTER_FILES2 (13), sparse table: {nr, flags=SPARSE, resv2, data=0, tags=0}
+        let reg: [u64; 4]
+        let q: u64 = ptr_of(reg)
+        _ = ptr_write_u64(q, (nfiles & 0xFFFFFFFF) | (u64(1) << 32))
+        _ = ptr_write_u64(q + 8, 0)
+        _ = ptr_write_u64(q + 16, 0)
+        _ = ptr_write_u64(q + 24, 0)
+        let r1: i64 = sys_syscall(427, fd, 13, q, 32)
+        if r1 < 0 {
+            _ = sys_close(fd)
+            return r1
+        }
+        _ = ptr_write_u64(rm + 120, nfiles)
+        // IORING_REGISTER_RING_FDS (20): {offset=-1 (alloc), resv=0, data=fd}
+        _ = ptr_write_u64(q, 0xFFFFFFFF)
+        _ = ptr_write_u64(q + 8, u64(fd))
+        let r2: i64 = sys_syscall(427, fd, 20, q, 1)
+        if r2 < 0 {
+            _ = sys_close(fd)
+            return r2
+        }
+        _ = ptr_write_u64(rm + 104, u64(ptr_read_u32(q)))
+        _ = ptr_write_u64(rm + 112, 1)
+    }
+    0
+
+fn sys_uring_init(rm: u64, entries: u64) cap(io) -> i64 =
+    uring_init_impl(rm, entries, 0)
+
+fn sys_uring_init_direct(rm: u64, entries: u64, nfiles: u64) cap(io) -> i64 =
+    uring_init_impl(rm, entries, nfiles)
+
+// --- SQE preparation ----------------------------------------------------------
+
+fn uring_prep_accept_impl(rm: u64, fd: i64, ud: u64, file_index: u64) cap(io) -> i64 =
+    if uring_sq_free(rm, 1) == 0 { return -11 }
+    let s: u64 = uring_sqe_slot(rm, 0)
+    _ = ptr_write_u8(s, 13)                 // IORING_OP_ACCEPT
+    _ = ptr_write_u16(s + 2, 1)             // IORING_ACCEPT_MULTISHOT
+    _ = ptr_write_u32(s + 4, u64(fd) & 0xFFFFFFFF)
+    _ = ptr_write_u64(s + 32, ud)
+    _ = ptr_write_u32(s + 44, file_index)
+    _ = uring_commit(rm, 1)
+    0
+
+fn sys_uring_prep_accept(rm: u64, fd: i64, ud: u64) cap(io) -> i64 =
+    uring_prep_accept_impl(rm, fd, ud, 0)
+
+fn sys_uring_prep_accept_direct(rm: u64, fd: i64, ud: u64) cap(io) -> i64 =
+    uring_prep_accept_impl(rm, fd, ud, 0xFFFFFFFF)
+
+fn uring_prep_rw(rm: u64, opc: u64, sflags: u64, fd: i64, addr: u64, len: u64, msg_flags: u64, ud: u64) cap(io) -> i64 =
+    if uring_sq_free(rm, 1) == 0 { return -11 }
+    let s: u64 = uring_sqe_slot(rm, 0)
+    _ = ptr_write_u8(s, opc)
+    _ = ptr_write_u8(s + 1, sflags)
+    _ = ptr_write_u32(s + 4, u64(fd) & 0xFFFFFFFF)
+    _ = ptr_write_u64(s + 16, addr)
+    _ = ptr_write_u32(s + 24, len & 0xFFFFFFFF)
+    _ = ptr_write_u32(s + 28, msg_flags)
+    _ = ptr_write_u64(s + 32, ud)
+    _ = uring_commit(rm, 1)
+    0
+
+// IORING_OP_RECV = 27, IORING_OP_SEND = 26 (+ MSG_NOSIGNAL); IOSQE_FIXED_FILE = 1,
+// IOSQE_CQE_SKIP_SUCCESS = 0x40.
+fn sys_uring_prep_recv(rm: u64, fd: i64, b: u64, off: u64, len: u64, ud: u64) cap(io) -> i64 =
+    uring_prep_rw(rm, 27, 0, fd, b + off, len, 0, ud)
+
+fn sys_uring_prep_recv_fixed(rm: u64, fd: i64, b: u64, off: u64, len: u64, ud: u64) cap(io) -> i64 =
+    uring_prep_rw(rm, 27, 1, fd, b + off, len, 0, ud)
+
+fn sys_uring_prep_send(rm: u64, fd: i64, b: u64, off: u64, len: u64, ud: u64) cap(io) -> i64 =
+    uring_prep_rw(rm, 26, 0, fd, b + off, len, 0x4000, ud)
+
+fn sys_uring_prep_send_skip(rm: u64, fd: i64, b: u64, off: u64, len: u64, ud: u64) cap(io) -> i64 =
+    uring_prep_rw(rm, 26, 0x40, fd, b + off, len, 0x4000, ud)
+
+fn sys_uring_prep_send_fixed(rm: u64, fd: i64, b: u64, off: u64, len: u64, ud: u64) cap(io) -> i64 =
+    uring_prep_rw(rm, 26, 1, fd, b + off, len, 0x4000, ud)
+
+fn sys_uring_prep_send_fixed_skip(rm: u64, fd: i64, b: u64, off: u64, len: u64, ud: u64) cap(io) -> i64 =
+    uring_prep_rw(rm, 26, 0x41, fd, b + off, len, 0x4000, ud)
+
+// IORING_OP_CLOSE (19) on a regular fd.
+fn sys_uring_prep_close(rm: u64, fd: i64, ud: u64) cap(io) -> i64 =
+    if uring_sq_free(rm, 1) == 0 { return -11 }
+    let s: u64 = uring_sqe_slot(rm, 0)
+    _ = ptr_write_u8(s, 19)
+    _ = ptr_write_u32(s + 4, u64(fd) & 0xFFFFFFFF)
+    _ = ptr_write_u64(s + 32, ud)
+    _ = uring_commit(rm, 1)
+    0
+
+// Hard-linked SHUTDOWN(SHUT_WR, fixed, skip-success) + direct CLOSE(file_index+1).
+fn sys_uring_prep_close_direct(rm: u64, fidx: u64, ud: u64) cap(io) -> i64 =
+    if uring_sq_free(rm, 2) == 0 { return -11 }
+    let s0: u64 = uring_sqe_slot(rm, 0)
+    _ = ptr_write_u8(s0, 34)                // IORING_OP_SHUTDOWN
+    _ = ptr_write_u8(s0 + 1, 0x49)          // FIXED_FILE | IO_HARDLINK | CQE_SKIP_SUCCESS
+    _ = ptr_write_u32(s0 + 4, fidx & 0xFFFFFFFF)
+    _ = ptr_write_u32(s0 + 24, 1)           // SHUT_WR
+    let s1: u64 = uring_sqe_slot(rm, 1)
+    _ = ptr_write_u8(s1, 19)
+    _ = ptr_write_u32(s1 + 44, (fidx + 1) & 0xFFFFFFFF)
+    _ = ptr_write_u64(s1 + 32, ud)
+    _ = uring_commit(rm, 2)
+    0
+
+// Single direct CLOSE(file_index+1) with CQE_SKIP_SUCCESS (peer already hung up).
+fn sys_uring_prep_close_direct_eof(rm: u64, fidx: u64, ud: u64) cap(io) -> i64 =
+    if uring_sq_free(rm, 1) == 0 { return -11 }
+    let s: u64 = uring_sqe_slot(rm, 0)
+    _ = ptr_write_u8(s, 19)
+    _ = ptr_write_u8(s + 1, 0x40)
+    _ = ptr_write_u32(s + 44, (fidx + 1) & 0xFFFFFFFF)
+    _ = ptr_write_u64(s + 32, ud)
+    _ = uring_commit(rm, 1)
+    0
+
+// IORING_OP_TIMEOUT (11): relative `ms` timer; `ts` receives the 16 B timespec
+// and must stay alive until the CQE arrives.
+fn uring_prep_timeout_impl(rm: u64, ts: u64, ms: u64, ud: u64) cap(io) -> i64 =
+    if uring_sq_free(rm, 1) == 0 { return -11 }
+    _ = ptr_write_u64(ts, ms / 1000)
+    _ = ptr_write_u64(ts + 8, (ms % 1000) * 1000000)
+    let s: u64 = uring_sqe_slot(rm, 0)
+    _ = ptr_write_u8(s, 11)
+    _ = ptr_write_u32(s + 4, 0xFFFFFFFF)
+    _ = ptr_write_u64(s + 16, ts)
+    _ = ptr_write_u32(s + 24, 1)
+    _ = ptr_write_u64(s + 32, ud)
+    _ = uring_commit(rm, 1)
+    0
+
+fn sys_uring_prep_timeout(rm: u64, ts: u64, ms: u64, ud: u64) cap(io) -> i64 =
+    uring_prep_timeout_impl(rm, ts, ms, ud)
+
+fn sys_uring_prep_timeout_at(rm: u64, ts: u64, off: u64, ms: u64, ud: u64) cap(io) -> i64 =
+    uring_prep_timeout_impl(rm, ts + off, ms, ud)
+
+// --- submit & CQE drain -------------------------------------------------------
+
+fn sys_uring_submit_and_wait(rm: u64, cqe_buf: u64, max_n: u64, min_n: u64) cap(io) -> i64 =
+    let tail: u64 = ptr_read_u64(rm + 88)
+    _ = ptr_write_u32(ptr_read_u64(rm + 16), tail)
+    _ = ptr_write_u64(rm + 80, 0)
+    let sq_head: u64 = u64(ptr_read_u32(ptr_read_u64(rm + 8)))
+    let to_submit: u64 = (tail - sq_head) & 0xFFFFFFFF
+    let cq_head_p: u64 = ptr_read_u64(rm + 48)
+    let cq_tail_p: u64 = ptr_read_u64(rm + 56)
+    let avail0: u64 = (u64(ptr_read_u32(cq_tail_p)) - u64(ptr_read_u32(cq_head_p))) & 0xFFFFFFFF
+    if to_submit != 0 or avail0 == 0 or avail0 < min_n {
+        let efd: u64 = ptr_read_u64(rm)
+        let eflags: u64 = 1                 // IORING_ENTER_GETEVENTS
+        if ptr_read_u64(rm + 112) != 0 {
+            efd = ptr_read_u64(rm + 104)
+            eflags = 0x11                   // | IORING_ENTER_REGISTERED_RING
+        }
+        let r: i64 = sys_syscall(426, efd, to_submit, min_n, eflags, 0, 0)
+        if r < 0 { return r }
+    }
+    let head: u64 = u64(ptr_read_u32(cq_head_p))
+    let avail: u64 = (u64(ptr_read_u32(cq_tail_p)) - head) & 0xFFFFFFFF
+    let n: u64 = if avail > max_n { max_n } else { avail }
+    let mask: u64 = ptr_read_u64(rm + 64)
+    let cqes: u64 = ptr_read_u64(rm + 72)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let c: u64 = cqes + (((head + i) & mask) << 4)
+        let o: u64 = cqe_buf + i * 24
+        _ = ptr_write_u64(o, ptr_read_u64(c))
+        _ = ptr_write_u64(o + 8, u64(i64(i32(ptr_read_u32(c + 8)))))
+        _ = ptr_write_u64(o + 16, u64(ptr_read_u32(c + 12)))
+        i = i + 1
+    }
+    _ = ptr_write_u32(cq_head_p, (head + n) & 0xFFFFFFFF)
+    i64(n)
+
+// --- provided-buffer ring (IORING_REGISTER_PBUF_RING, IOU_PBUF_RING_MMAP) ------
+
+fn sys_uring_setup_pbuf_ring(rm: u64, entries: u64, bgid: u64, buf_size: u64) cap(io) -> i64 =
+    if entries == 0 or entries > 32768 or (entries & (entries - 1)) != 0 { return -22 }
+    if buf_size == 0 or buf_size > 0x100000 { return -22 }
+    let fd: i64 = i64(ptr_read_u64(rm))
+    let g: u64 = bgid & 0xFFFF
+    let reg: [u64; 5]
+    let q: u64 = ptr_of(reg)
+    _ = ptr_write_u64(q, 0)
+    _ = ptr_write_u64(q + 8, entries | (g << 32) | (u64(1) << 48))
+    _ = ptr_write_u64(q + 16, 0)
+    _ = ptr_write_u64(q + 24, 0)
+    _ = ptr_write_u64(q + 32, 0)
+    let r: i64 = sys_syscall(427, fd, 22, q, 1)
+    if r == -22 {
+        // Ubuntu 6.8.0-136..151 inverted mem_is_zero(reg.resv) check
+        _ = ptr_write_u64(q + 16, 1)
+        r = sys_syscall(427, fd, 22, q, 1)
+    }
+    if r < 0 { return r }
+    let ring: i64 = sys_syscall(9, 0, entries << 4, 3, 0x8001, fd, 0x80000000 | (g << 16))
+    if uring_is_err_addr(ring) == 1 { return ring }
+    let pool: i64 = sys_syscall(9, 0, entries * buf_size, 3, 0x22, -1, 0)
+    if uring_is_err_addr(pool) == 1 {
+        _ = sys_munmap(u64(ring), entries << 4)
+        return pool
+    }
+    let rb: u64 = u64(ring)
+    let pb: u64 = u64(pool)
+    let i: u64 = 0
+    loop {
+        if i >= entries { break }
+        let d: u64 = rb + (i << 4)
+        _ = ptr_write_u64(d, pb + i * buf_size)
+        _ = ptr_write_u32(d + 8, buf_size)
+        _ = ptr_write_u16(d + 12, i)
+        i = i + 1
+    }
+    _ = ptr_write_u16(rb + 14, entries & 0xFFFF)
+    _ = ptr_write_u64(rm + 128, rb)
+    _ = ptr_write_u64(rm + 136, pb)
+    _ = ptr_write_u64(rm + 144, entries - 1)
+    _ = ptr_write_u64(rm + 152, buf_size)
+    _ = ptr_write_u64(rm + 160, entries)
+    _ = ptr_write_u64(rm + 168, g)
+    0
+
+// Multishot IORING_OP_RECV with IOSQE_BUFFER_SELECT on fixed file `fidx`.
+fn sys_uring_prep_recv_mshot(rm: u64, fidx: u64, bgid: u64, ud: u64) cap(io) -> i64 =
+    if uring_sq_free(rm, 1) == 0 { return -11 }
+    let s: u64 = uring_sqe_slot(rm, 0)
+    _ = ptr_write_u8(s, 27)
+    _ = ptr_write_u8(s + 1, 0x21)           // FIXED_FILE | BUFFER_SELECT
+    _ = ptr_write_u16(s + 2, 2)             // IORING_RECV_MULTISHOT
+    _ = ptr_write_u32(s + 4, fidx & 0xFFFFFFFF)
+    _ = ptr_write_u64(s + 32, ud)
+    _ = ptr_write_u16(s + 40, bgid & 0xFFFF)
+    _ = uring_commit(rm, 1)
+    0
+
+// Copy `len` bytes (clamped to the buffer size) of provided buffer `bid` to dst+off.
+fn sys_uring_pbuf_copy(rm: u64, bid: u64, dst: u64, off: u64, len: u64) cap(io) -> i64 =
+    let bsz: u64 = ptr_read_u64(rm + 152)
+    let n: u64 = if len > bsz { bsz } else { len }
+    let src: u64 = ptr_read_u64(rm + 136) + (bid & ptr_read_u64(rm + 144)) * bsz
+    let d: u64 = dst + off
+    let i: u64 = 0
+    loop {
+        if i + 8 > n { break }
+        _ = ptr_write_u64(d + i, ptr_read_u64(src + i))
+        i = i + 8
+    }
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(d + i, u64(ptr_read_u8(src + i)))
+        i = i + 1
+    }
+    0
+
+// Return buffer `bid` to the provided-buffer ring and publish the new tail.
+fn sys_uring_pbuf_recycle(rm: u64, bid: u64) cap(io) -> i64 =
+    let rb: u64 = ptr_read_u64(rm + 128)
+    let mask: u64 = ptr_read_u64(rm + 144)
+    let bsz: u64 = ptr_read_u64(rm + 152)
+    let tail: u64 = ptr_read_u64(rm + 160)
+    let b: u64 = bid & mask
+    let d: u64 = rb + ((tail & mask) << 4)
+    _ = ptr_write_u64(d, ptr_read_u64(rm + 136) + b * bsz)
+    _ = ptr_write_u32(d + 8, bsz)
+    _ = ptr_write_u16(d + 12, b)
+    let nt: u64 = (tail + 1) & 0xFFFF
+    _ = ptr_write_u64(rm + 160, nt)
+    _ = ptr_write_u16(rb + 14, nt)
+    0

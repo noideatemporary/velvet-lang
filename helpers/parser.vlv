@@ -1,0 +1,113 @@
+// Self-Hosted Velvet Compiler Helper #4: Precedence Expression Parser (parser.vlv)
+// Stage 16 syntax. Single-loop 3-level Shunting-Yard parser producing postfix Wasm ops:
+//   - Level 3: '*' (42 -> Wasm 108 i32.mul)
+//   - Level 2: '+' (43 -> Wasm 106 i32.add), '-' (45 -> Wasm 107 i32.sub)
+//   - Level 1: '&' (38 -> Wasm 113 i32.and), '|' (124 -> Wasm 114 i32.or), '^' (94 -> Wasm 115 i32.xor)
+// Token kinds: 1 = PARAM (val 0=a, 1=b -> Wasm 32 local.get), 2 = INT (val 0..63 -> Wasm 65 i32.const,
+// a single-byte SLEB128 immediate), 3 = OP (val = operator byte).
+//
+// Invariant: all operators are left-associative and there are exactly 3 precedence levels, so the
+// operator stack holds strictly increasing precedences: at most one pending operator per level,
+// carried in the loop registers s1/s2/s3 (0 = empty). Iteration i == n_toks is an EOF sentinel
+// (wop = 0, prec = 1) that drains every pending operator in order s3, s2, s1.
+//
+// Input validation (returns parse_err() instead of emitting garbage): the token stream must
+// alternate operand/operator, start and end with an operand, use known operators, PARAM index
+// 0..1, INT 0..63, and fit in out_ops/out_imms. Accepted input therefore always yields a well-formed
+// postfix program (stack depth exactly 1 at the end).
+//
+// Proved by Wall 1: `tok_to_wasm_op`, `op_prec`, and `pick_u32` contracts. `parse_expr` stores into
+// slices, which Wall 1 cannot model and the compiler does not bounds-check, so every store is
+// guarded by an explicit capacity check.
+
+fn parse_err() -> u32 =
+    4294967295
+
+fn pick_u32(c: u32 in 0..1, t: u32, e: u32) -> u32
+    ensures (c == 1 and result == t) or (c == 0 and result == e)
+=
+    if c == 1 { t } else { e }
+
+// Wasm opcode for an operator byte, or 0 if the byte is not an operator.
+fn tok_to_wasm_op(ch: u32) -> u32
+    ensures result == 0 or (result >= 106 and result <= 115)
+=
+    if ch == 43 { 106 }
+    else if ch == 45 { 107 }
+    else if ch == 42 { 108 }
+    else if ch == 38 { 113 }
+    else if ch == 124 { 114 }
+    else if ch == 94 { 115 }
+    else { 0 }
+
+// Precedence of a Wasm binop (0 = EOF sentinel gets the lowest level so it drains the stack).
+fn op_prec(op: u32) -> u32
+    ensures result >= 1 and result <= 3
+=
+    if op == 108 { 3 }
+    else if op >= 106 and op <= 107 { 2 }
+    else { 1 }
+
+// Returns the number of postfix ops written to out_ops/out_imms, or parse_err().
+fn parse_expr(
+    tok_kind: slice[u8],
+    tok_val: slice[u32],
+    n_toks: u32,
+    out_ops: slice[u8],
+    out_imms: slice[u8]
+) -> u32 =
+    if n_toks == 0 or n_toks > 4096 or u64(n_toks) > tok_kind.len or u64(n_toks) > tok_val.len { return parse_err() }
+    let room: u64 = if out_ops.len < out_imms.len { out_ops.len } else { out_imms.len }
+    for i in 0..(n_toks + 1) max 4097
+        with (out_n: u32 = 0, s1: u32 = 0, s2: u32 = 0, s3: u32 = 0, want_operand: u32 = 1, err: u32 = 0)
+    {
+        if err == 0 {
+            let is_tok: u32 = if i < n_toks { 1 } else { 0 }
+            let kind: u32 = if is_tok == 1 { u32(tok_kind[i]) } else { 3 }
+            let val: u32 = if is_tok == 1 { tok_val[i] } else { 0 }
+            if kind == 1 or kind == 2 {
+                let bad_imm: u32 = if (kind == 1 and val > 1) or (kind == 2 and val > 63) { 1 } else { 0 }
+                if want_operand == 0 or bad_imm == 1 or u64(out_n) >= room {
+                    err = 1
+                } else {
+                    out_ops[out_n] = u8(pick_u32(if kind == 1 { 1 } else { 0 }, 32, 65))
+                    out_imms[out_n] = u8(val)
+                    out_n = out_n + 1
+                    want_operand = 0
+                }
+            } else {
+                let wop: u32 = if is_tok == 1 { tok_to_wasm_op(val) } else { 0 }
+                // An operator (or EOF) must follow an operand; a real operator token must be known.
+                if want_operand == 1 or kind != 3 or (is_tok == 1 and wop == 0) {
+                    err = 1
+                } else {
+                    let prec: u32 = op_prec(wop)
+                    // Pop every pending operator with precedence >= prec (left-assoc), top first.
+                    let a: u32 = s3
+                    let b: u32 = if prec <= 2 { s2 } else { 0 }
+                    let c: u32 = if prec == 1 { s1 } else { 0 }
+                    let a_nz: u32 = if a != 0 { 1 } else { 0 }
+                    let b_nz: u32 = if b != 0 { 1 } else { 0 }
+                    let c_nz: u32 = if c != 0 { 1 } else { 0 }
+                    let cnt: u32 = a_nz + b_nz + c_nz
+                    if u64(out_n) + u64(cnt) > room {
+                        err = 1
+                    } else {
+                        // Compact the non-zero pops (a, b, c) into out_ops[out_n .. out_n + cnt).
+                        let o0: u32 = if a_nz == 1 { a } else if b_nz == 1 { b } else { c }
+                        let o1: u32 = if a_nz == 1 and b_nz == 1 { b } else { c }
+                        if cnt >= 1 { out_ops[out_n] = u8(o0); out_imms[out_n] = 0 }
+                        if cnt >= 2 { out_ops[out_n + 1] = u8(o1); out_imms[out_n + 1] = 0 }
+                        if cnt >= 3 { out_ops[out_n + 2] = u8(c); out_imms[out_n + 2] = 0 }
+                        out_n = out_n + cnt
+                        // Push the new operator into its precedence slot.
+                        s3 = if prec == 3 { wop } else { 0 }
+                        s2 = if prec == 2 { wop } else if prec == 3 { s2 } else { 0 }
+                        s1 = if prec == 1 { wop } else { s1 }
+                        want_operand = 1
+                    }
+                }
+            }
+        }
+    }
+    if err != 0 { parse_err() } else { out_n }

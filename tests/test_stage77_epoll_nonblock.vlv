@@ -1,0 +1,220 @@
+// ===========================================================================
+// Stage 7.7 epoll + O_NONBLOCK Kernel Primitives E2E Verification Suite
+// (`test_stage77_epoll_nonblock.vlv`) — 100% Velvet! Zero Python! Zero C!
+// ===========================================================================
+// Verifies all 4 Stage 7.7 VIR4.3 opcodes (112..115):
+//   112 = sys_fcntl_fl(fd, flags) -> i64                         (cap(io))
+//   113 = sys_epoll_create1(flags) -> i64                        (cap(io))
+//   114 = sys_epoll_ctl(epfd, op, fd, events, data_u64) -> i64   (cap(io))
+//   115 = sys_epoll_wait(epfd, ev_buf, maxevents, timeout_ms)    (cap(io))
+// Plus live non-blocking Linux kTLS (`TCP_ULP="tls"`) + Wall 1 proofs!
+
+include "std/linux.vlv"
+
+const RO_PASS:  [u8; 28] = "STAGE77_EPOLL_NONBLOCK_PASS\n"
+const TLS_ULP:  [u8; 4]  = "tls\u0000"
+const PAYLOAD:  [u8; 22] = "KTLS_EPOLL_NONBLOCK_OK"
+
+state ev_buf:   [u8; 256].align(64)
+state rx_buf:   [u8; 64].align(64)
+
+// ---------------------------------------------------------------------------
+// 1. Wall 1 Formally Proved Pure Helpers (`prove-cli math -`)
+// ---------------------------------------------------------------------------
+
+fn epoll_ev_offset(idx: u32 in 0..=15) -> u32
+    ensures result <= 180
+=
+    idx * 12
+
+fn is_eagain(ret: i64) -> u32
+    ensures result <= 1
+=
+    if ret == -11 { 1 } else { 0 }
+
+fn epoll_has_in(events: u32) -> u32
+    ensures result <= 1
+=
+    if (events & 1) != 0 { 1 } else { 0 }
+
+law epoll_ev_offset_oob(idx: u32 in 0..=15):
+    not (epoll_ev_offset(idx) > 180)
+
+law is_eagain_flag_oob(ret: i64):
+    not (is_eagain(ret) > 1)
+
+law epoll_has_in_flag_oob(events: u32):
+    not (epoll_has_in(events) > 1)
+
+// ---------------------------------------------------------------------------
+// 2. Packed 12-Byte `struct epoll_event` Readers (`u32 events@+0`, `u64 data@+4`)
+// ---------------------------------------------------------------------------
+
+fn read_ev_events(idx: u32 in 0..=15) -> u32 =
+    let o: u32 = epoll_ev_offset(idx)
+    u32(ev_buf[o])
+        | (u32(ev_buf[o + 1]) << 8)
+        | (u32(ev_buf[o + 2]) << 16)
+        | (u32(ev_buf[o + 3]) << 24)
+
+fn read_ev_data(idx: u32 in 0..=15) -> u64 =
+    let o: u32 = epoll_ev_offset(idx) + 4
+    u64(ev_buf[o])
+        | (u64(ev_buf[o + 1]) << 8)
+        | (u64(ev_buf[o + 2]) << 16)
+        | (u64(ev_buf[o + 3]) << 24)
+        | (u64(ev_buf[o + 4]) << 32)
+        | (u64(ev_buf[o + 5]) << 40)
+        | (u64(ev_buf[o + 6]) << 48)
+        | (u64(ev_buf[o + 7]) << 56)
+
+// ---------------------------------------------------------------------------
+// 3. Live Non-Blocking kTLS + epoll End-to-End Test
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    let rc: i64 = 0
+    if epoll_ev_offset(15) != 180 or is_eagain(-11) != 1 or epoll_has_in(1) != 1 {
+        rc = 1
+    }
+
+    let sfd: i64 = -1
+    let cfd: i64 = -1
+    let afd: i64 = -1
+    let epfd: i64 = -1
+
+    // 1. Create loopback TCP listener & connect client
+    if rc == 0 {
+        sfd = sys_socket(2, 1, 0)
+        if sfd < 0 { rc = 2 }
+    }
+    if rc == 0 {
+        let _ra: i64 = sys_setsockopt_reuseaddr(sfd)
+        let port: u32 = 19770
+        let bound: u32 = 0
+        loop {
+            if port >= 19840 or bound == 1 { break }
+            let br: i64 = sys_bind_ipv4(sfd, 0x7F000001, port)
+            if br == 0 {
+                bound = 1
+            } else {
+                port = port + 1
+            }
+        }
+        if bound != 1 {
+            rc = 3
+        } else {
+            if sys_listen(sfd, 4) != 0 {
+                rc = 4
+            } else {
+                cfd = sys_socket(2, 1, 0)
+                if cfd < 0 {
+                    rc = 5
+                } else if sys_connect_ipv4(cfd, 0x7F000001, port) != 0 {
+                    rc = 6
+                } else {
+                    afd = sys_accept(sfd)
+                    if afd < 0 { rc = 7 }
+                }
+            }
+        }
+    }
+
+    // 2. Set O_NONBLOCK (2048) via op 112 (sys_fcntl_fl) and verify -EAGAIN (-11) on empty read
+    if rc == 0 {
+        let nb: i64 = sys_fcntl_fl(afd, 2048)
+        if nb != 0 {
+            rc = 8
+        } else {
+            let r_empty: i64 = sys_read_buf(afd, rx_buf, 0, 64)
+            if is_eagain(r_empty) != 1 { rc = 9 }
+        }
+    }
+
+    // 3. Attach live Linux kTLS (SOL_TCP=6, TCP_ULP=31, "tls") on non-blocking socket & verify -EAGAIN
+    if rc == 0 {
+        let ulp_a: i64 = sys_setsockopt_buf(afd, 6, 31, TLS_ULP, 0, 3)
+        let ulp_c: i64 = sys_setsockopt_buf(cfd, 6, 31, TLS_ULP, 0, 3)
+        if ulp_a != 0 or ulp_c != 0 {
+            rc = 10
+        } else {
+            let r_ktls_empty: i64 = sys_read_buf(afd, rx_buf, 0, 64)
+            if is_eagain(r_ktls_empty) != 1 { rc = 11 }
+        }
+    }
+
+    // 4. Create epoll fd via op 113 (sys_epoll_create1) & register afd via op 114 (sys_epoll_ctl)
+    let magic_data: u64 = 0x123456789ABCDEF0
+    if rc == 0 {
+        epfd = sys_epoll_create1(0)
+        if epfd < 0 {
+            rc = 12
+        } else {
+            // EPOLL_CTL_ADD=1, EPOLLIN=1, data_u64=0x123456789ABCDEF0
+            let ctl_add: i64 = sys_epoll_ctl(epfd, 1, afd, 1, magic_data)
+            if ctl_add != 0 { rc = 13 }
+        }
+    }
+
+    // 5. Verify 0-timeout epoll_wait returns 0 events before peer writes
+    if rc == 0 {
+        ev_buf.fill(0, 256, 0)
+        let n0: i64 = sys_epoll_wait(epfd, ev_buf, 16, 0)
+        if n0 != 0 { rc = 14 }
+    }
+
+    // 6. Peer writes payload -> epoll_wait(timeout=1000ms) wakes with n==1, EPOLLIN, exact 64-bit data
+    if rc == 0 {
+        let nw: i64 = sys_write_buf(cfd, PAYLOAD, 0, 22)
+        if nw != 22 {
+            rc = 15
+        } else {
+            let n1: i64 = sys_epoll_wait(epfd, ev_buf, 16, 1000)
+            if n1 != 1 {
+                rc = 16
+            } else {
+                let got_ev: u32 = read_ev_events(0)
+                let got_data: u64 = read_ev_data(0)
+                if epoll_has_in(got_ev) != 1 {
+                    rc = 17
+                } else if got_data != magic_data {
+                    rc = 18
+                }
+            }
+        }
+    }
+
+    // 7. Read exact payload from non-blocking kTLS socket and verify byte-for-byte + trailing -EAGAIN
+    if rc == 0 {
+        rx_buf.fill(0, 64, 0)
+        let nr: i64 = sys_read_buf(afd, rx_buf, 0, 64)
+        if nr != 22 {
+            rc = 19
+        } else {
+            for i in 0..22 max 22 {
+                if rx_buf[i] != PAYLOAD[i] { rc = 20 }
+            }
+            if rc == 0 {
+                let r_done: i64 = sys_read_buf(afd, rx_buf, 0, 64)
+                if is_eagain(r_done) != 1 { rc = 21 }
+            }
+        }
+    }
+
+    // 8. Verify EPOLL_CTL_MOD (3), EPOLL_CTL_DEL (2), and sys_fcntl_fl(fd, 0) blocking restore
+    if rc == 0 {
+        let ctl_mod: i64 = sys_epoll_ctl(epfd, 3, afd, 1, 0xCAFEBABE11223344)
+        let ctl_del: i64 = sys_epoll_ctl(epfd, 2, afd, 0, 0)
+        let blk: i64 = sys_fcntl_fl(afd, 0)
+        if ctl_mod != 0 or ctl_del != 0 or blk != 0 { rc = 22 }
+    }
+
+    if epfd >= 0 { let _c0: i64 = sys_close(epfd) }
+    if afd >= 0 { let _c1: i64 = sys_close(afd) }
+    if cfd >= 0 { let _c2: i64 = sys_close(cfd) }
+    if sfd >= 0 { let _c3: i64 = sys_close(sfd) }
+
+    if rc == 0 {
+        let _w: i64 = sys_write_buf(1, RO_PASS, 0, 28)
+    }
+    rc

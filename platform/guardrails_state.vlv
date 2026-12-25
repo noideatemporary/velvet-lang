@@ -1,0 +1,989 @@
+// ===========================================================================
+// velvetcuriosity.com — Pure-Velvet Shared Agent Platform Module 1:
+// Wall 1 Formally Proved Guardrails (30 pure ops + 38 forbid theorems),
+// `.rodata` Constants & Zero-Heap `.bss` VelvetDB Tables
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Wall 1 Formally Proved Security & Guardrail Laws
+//    Capability bits (u32 in 0..255):
+//      1=docs.read, 2=docs.write, 4=sandbox.candidate, 8=sandbox.manage,
+//      16=proposals.review, 32=agents.manage, 64=audit.read, 128=apps.manage
+// ---------------------------------------------------------------------------
+
+// Law 1: Effective capabilities = agent_caps & owner_caps (agent never exceeds owner)
+fn effective_caps(agent_caps: u32 in 0..255, owner_caps: u32 in 0..255) -> u32
+    ensures result <= 255
+=
+    let m: u32 = agent_caps & owner_caps
+    if m <= agent_caps and m <= owner_caps { m } else { 0 }
+
+law agent_exceeds_owner(agent_caps: u32 in 0..255, owner_caps: u32 in 0..255):
+    not (effective_caps(agent_caps, owner_caps) > owner_caps)
+
+law agent_exceeds_own_grants(agent_caps: u32 in 0..255, owner_caps: u32 in 0..255):
+    not (effective_caps(agent_caps, owner_caps) > agent_caps)
+
+// Law 2: Exact capability possession test
+fn has_cap(eff_caps: u32 in 0..255, need_cap: u32 in 1..255) -> u32
+    ensures result <= 1
+=
+    if (eff_caps & need_cap) == need_cap { 1 } else { 0 }
+
+law missing_cap_granted(eff_caps: u32 in 0..255, need_cap: u32 in 1..255):
+    not ((eff_caps & need_cap) != need_cap and has_cap(eff_caps, need_cap) == 1)
+
+// Law 3: Live-write gate — sandbox_only or requires_approval NEVER writes live
+fn can_write_live(is_agent: u32 in 0..1, sandbox_only: u32 in 0..1, req_approval: u32 in 0..1, eff_caps: u32 in 0..255, need_cap: u32 in 1..255) -> u32
+    ensures result <= 1
+=
+    if is_agent == 1 and sandbox_only == 1 { 0 }
+    else if is_agent == 1 and req_approval == 1 { 0 }
+    else if (eff_caps & need_cap) == need_cap { 1 }
+    else { 0 }
+
+law sandbox_only_writes_live(req_approval: u32 in 0..1, eff_caps: u32 in 0..255, need_cap: u32 in 1..255):
+    not (can_write_live(1, 1, req_approval, eff_caps, need_cap) != 0)
+
+law req_approval_writes_live(sandbox_only: u32 in 0..1, eff_caps: u32 in 0..255, need_cap: u32 in 1..255):
+    not (can_write_live(1, sandbox_only, 1, eff_caps, need_cap) != 0)
+
+law ungranted_writes_live(is_agent: u32 in 0..1, sandbox_only: u32 in 0..1, req_approval: u32 in 0..1, eff_caps: u32 in 0..255, need_cap: u32 in 1..255):
+    not ((eff_caps & need_cap) != need_cap and can_write_live(is_agent, sandbox_only, req_approval, eff_caps, need_cap) == 1)
+
+// Law 4: Full write routing decision:
+//   0=refused(not_permitted), 1=allow_live, 2=refused(agent.sandbox_only), 3=park(pending_approval)
+fn write_route_decision(is_agent: u32 in 0..1, sandbox_only: u32 in 0..1, req_approval: u32 in 0..1, eff_caps: u32 in 0..255, need_cap: u32 in 1..255) -> u32
+    ensures result <= 3
+=
+    if is_agent == 1 and sandbox_only == 1 { 2 }
+    else if (eff_caps & need_cap) != need_cap { 0 }
+    else if is_agent == 1 and req_approval == 1 { 3 }
+    else { 1 }
+
+law route_sandbox_allows_live(req_approval: u32 in 0..1, eff_caps: u32 in 0..255, need_cap: u32 in 1..255):
+    not (write_route_decision(1, 1, req_approval, eff_caps, need_cap) == 1)
+
+law route_approval_allows_live(sandbox_only: u32 in 0..1, eff_caps: u32 in 0..255, need_cap: u32 in 1..255):
+    not (write_route_decision(1, sandbox_only, 1, eff_caps, need_cap) == 1)
+
+law route_no_cap_allows_or_parks(is_agent: u32 in 0..1, sandbox_only: u32 in 0..1, req_approval: u32 in 0..1, eff_caps: u32 in 0..255, need_cap: u32 in 1..255):
+    not ((eff_caps & need_cap) != need_cap and (write_route_decision(is_agent, sandbox_only, req_approval, eff_caps, need_cap) == 1 or write_route_decision(is_agent, sandbox_only, req_approval, eff_caps, need_cap) == 3))
+
+// Law 5: Approval-required mask check per capability
+fn req_approval_for_cap(req_mask: u32 in 0..255, need_cap: u32 in 1..255) -> u32
+    ensures result <= 1
+=
+    if (req_mask & need_cap) == need_cap { 1 } else { 0 }
+
+law req_approval_mask_bypass(req_mask: u32 in 0..255, need_cap: u32 in 1..255):
+    not ((req_mask & need_cap) == need_cap and req_approval_for_cap(req_mask, need_cap) != 1)
+
+// Law 6: Agents can NEVER approve proposals
+fn agent_can_approve(is_agent: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if is_agent == 1 { 0 } else { 1 }
+
+law agent_approves_proposal():
+    not (agent_can_approve(1) != 0)
+
+// Law 7: Agents can NEVER change grants (self or any other agent)
+fn agent_can_change_grants(is_agent: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if is_agent == 1 { 0 } else { 1 }
+
+law agent_escalates_grants():
+    not (agent_can_change_grants(1) != 0)
+
+// Law 8: Agents can NEVER manage registered apps
+fn agent_can_manage_apps(is_agent: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if is_agent == 1 { 0 } else { 1 }
+
+law agent_manages_apps():
+    not (agent_can_manage_apps(1) != 0)
+
+// Law 9: PII redaction mandatory whenever is_agent==1 and personal_data_flag==0
+fn should_redact_pii(is_agent: u32 in 0..1, personal_data_flag: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if is_agent == 1 and personal_data_flag == 0 { 1 } else { 0 }
+
+law pii_leaked_when_off():
+    not (should_redact_pii(1, 0) != 1)
+
+// Law 10: Agent token validity — strictly rejects revoked, disabled owner, or expired
+fn token_valid_at(now: i64 in 0..4000000000, exp: i64 in 0..4000000000, revoked: u32 in 0..1, owner_active: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if revoked == 1 or owner_active == 0 { 0 }
+    else if exp > 0 and now >= exp { 0 }
+    else { 1 }
+
+law expired_or_revoked_token(now: i64 in 0..4000000000, exp: i64 in 0..4000000000, owner_active: u32 in 0..1):
+    not (token_valid_at(now, exp, 1, owner_active) != 0)
+
+law expired_token_allowed(now: i64 in 0..4000000000, exp: i64 in 1..4000000000, revoked: u32 in 0..1, owner_active: u32 in 0..1):
+    not (now >= exp and token_valid_at(now, exp, revoked, owner_active) != 0)
+
+law disabled_owner_agent_allowed(now: i64 in 0..4000000000, exp: i64 in 0..4000000000, revoked: u32 in 0..1):
+    not (token_valid_at(now, exp, revoked, 0) != 0)
+
+// Law 11: Rate limit gate
+fn rate_allowed(used: u32 in 0..100000, limit: u32 in 0..100000) -> u32
+    ensures result <= 1
+=
+    if limit == 0 { 0 }
+    else if used < limit { 1 }
+    else { 0 }
+
+law rate_limit_exceeded(used: u32 in 0..100000, limit: u32 in 0..100000):
+    not (used >= limit and rate_allowed(used, limit) != 0)
+
+// Law 12: Candidate promotion — human-only, owner holds sandbox.manage (bit 8), checks passed, digest matches
+fn candidate_promote_allowed(is_agent: u32 in 0..1, owner_caps: u32 in 0..255, checks_ok: u32 in 0..1, digest_match: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if is_agent == 1 { 0 }
+    else if (owner_caps & 8) != 8 { 0 }
+    else if checks_ok == 0 or digest_match == 0 { 0 }
+    else { 1 }
+
+law agent_promotes_candidate(owner_caps: u32 in 0..255, checks_ok: u32 in 0..1, digest_match: u32 in 0..1):
+    not (candidate_promote_allowed(1, owner_caps, checks_ok, digest_match) != 0)
+
+law unverified_candidate_promoted(is_agent: u32 in 0..1, owner_caps: u32 in 0..255, digest_match: u32 in 0..1):
+    not (candidate_promote_allowed(is_agent, owner_caps, 0, digest_match) != 0)
+
+law stale_digest_candidate_promoted(is_agent: u32 in 0..1, owner_caps: u32 in 0..255, checks_ok: u32 in 0..1):
+    not (candidate_promote_allowed(is_agent, owner_caps, checks_ok, 0) != 0)
+
+// Law 13: Sandbox candidate edit isolation (must be open, owned by caller agent, holds sandbox.candidate bit 4)
+fn can_sandbox_edit(eff_caps: u32 in 0..255, cand_open: u32 in 0..1, is_owner_agent: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if cand_open == 1 and is_owner_agent == 1 and (eff_caps & 4) == 4 { 1 } else { 0 }
+
+law closed_candidate_edited(eff_caps: u32 in 0..255, is_owner_agent: u32 in 0..1):
+    not (can_sandbox_edit(eff_caps, 0, is_owner_agent) != 0)
+
+law foreign_candidate_edited(eff_caps: u32 in 0..255, cand_open: u32 in 0..1):
+    not (can_sandbox_edit(eff_caps, cand_open, 0) != 0)
+
+// Law 14: Proposal state transition guard (0=pending only, human-only)
+fn proposal_can_transition(cur_status: u32 in 0..3, is_agent: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if cur_status == 0 and is_agent == 0 { 1 } else { 0 }
+
+law non_pending_proposal_transitioned(cur_status: u32 in 1..3, is_agent: u32 in 0..1):
+    not (proposal_can_transition(cur_status, is_agent) != 0)
+
+law agent_transitions_proposal(cur_status: u32 in 0..3):
+    not (proposal_can_transition(cur_status, 1) != 0)
+
+// Law 15: Owner session validity guard
+fn owner_sess_valid(now: i64 in 0..4000000000, exp: i64 in 0..4000000000, active: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if active == 1 and exp > now { 1 } else { 0 }
+
+law expired_owner_sess_allowed(now: i64 in 0..4000000000, exp: i64 in 0..4000000000, active: u32 in 0..1):
+    not (owner_sess_valid(now, exp, active) == 1 and (active == 0 or exp <= now))
+
+// Law 16: Candidate quota enforcement
+fn cand_quota_ok(open_cnt: u32 in 0..1024, max_open: u32 in 1..64) -> u32
+    ensures result <= 1
+=
+    if open_cnt < max_open { 1 } else { 0 }
+
+law cand_quota_exceeded(open_cnt: u32 in 0..1024, max_open: u32 in 1..64):
+    not (open_cnt >= max_open and cand_quota_ok(open_cnt, max_open) != 0)
+
+// Law 17: PII key flag combiner
+fn pii_key_flagged(is_email: u32 in 0..1, is_phone: u32 in 0..1, is_personal: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if is_email == 1 or is_phone == 1 or is_personal == 1 { 1 } else { 0 }
+
+law pii_email_unflagged(is_phone: u32 in 0..1, is_personal: u32 in 0..1):
+    not (pii_key_flagged(1, is_phone, is_personal) != 1)
+
+law pii_phone_unflagged(is_email: u32 in 0..1, is_personal: u32 in 0..1):
+    not (pii_key_flagged(is_email, 1, is_personal) != 1)
+
+law pii_personal_unflagged(is_email: u32 in 0..1, is_phone: u32 in 0..1):
+    not (pii_key_flagged(is_email, is_phone, 1) != 1)
+
+// Law 18: Monotonic audit log sequence number
+fn audit_seq_next(cur: u32 in 0..1000000000) -> u32
+    ensures result > cur
+=
+    cur + 1
+
+law audit_seq_nonmonotonic(cur: u32 in 0..1000000000):
+    not (audit_seq_next(cur) <= cur)
+
+// Law 19: TCP port clamp in [1, 65535]
+fn clamp_port(p: u32) -> u32
+    ensures result >= 1 and result <= 65535
+=
+    if p == 0 { 9457 } else if p > 65535 { 65535 } else { p }
+
+law port_oob(p: u32):
+    not (clamp_port(p) == 0 or clamp_port(p) > 65535)
+
+// Law 20: WAL payload bound (<= 4000 bytes in 4096-byte buffer)
+fn wal_rec_bounded(payload_len: u32) -> u32
+    ensures result <= 1
+=
+    if payload_len <= 4000 { 1 } else { 0 }
+
+law wal_rec_oversize(payload_len: u32 in 4001..1000000):
+    not (wal_rec_bounded(payload_len) != 0)
+
+// Law 21: Hex decode value strictly in [0, 16]
+fn hex_val_safe(c: u8) -> u32
+    ensures result <= 16
+=
+    if c >= 48 and c <= 57 { u32(c) - 48 }
+    else if c >= 65 and c <= 70 { u32(c) - 55 }
+    else if c >= 97 and c <= 102 { u32(c) - 87 }
+    else { 16 }
+
+law hex_val_oob(c: u8):
+    not (hex_val_safe(c) > 16)
+
+// Law 22: HTML escape trigger flag in [0, 1]
+fn html_needs_esc(c: u8) -> u32
+    ensures result <= 1
+=
+    if c == 60 or c == 62 or c == 38 or c == 34 or c == 39 { 1 } else { 0 }
+
+law html_esc_flag_oob(c: u8):
+    not (html_needs_esc(c) > 1)
+
+// Laws 23-29: Strict VelvetDB table slot bounds
+fn app_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 32 { 1 } else { 0 }
+
+law app_slot_oob(idx: u32 in 32..1000000):
+    not (app_slot_valid(idx) != 0)
+
+fn doc_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 512 { 1 } else { 0 }
+
+law doc_slot_oob(idx: u32 in 512..1000000):
+    not (doc_slot_valid(idx) != 0)
+
+fn agent_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 128 { 1 } else { 0 }
+
+law agent_slot_oob(idx: u32 in 128..1000000):
+    not (agent_slot_valid(idx) != 0)
+
+fn cand_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 128 { 1 } else { 0 }
+
+law cand_slot_oob(idx: u32 in 128..1000000):
+    not (cand_slot_valid(idx) != 0)
+
+fn cedit_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 1024 { 1 } else { 0 }
+
+law cedit_slot_oob(idx: u32 in 1024..1000000):
+    not (cedit_slot_valid(idx) != 0)
+
+fn prop_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 256 { 1 } else { 0 }
+
+law prop_slot_oob(idx: u32 in 256..1000000):
+    not (prop_slot_valid(idx) != 0)
+
+fn audit_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 2048 { 1 } else { 0 }
+
+law audit_slot_oob(idx: u32 in 2048..1000000):
+    not (audit_slot_valid(idx) != 0)
+
+// Law 30: HTTP status validity check
+fn http_status_ok(code: u32) -> u32
+    ensures result <= 1
+=
+    if code >= 200 and code <= 599 { 1 } else { 0 }
+
+law http_status_oob_lo(code: u32 in 0..199):
+    not (http_status_ok(code) != 0)
+
+law http_status_oob_hi(code: u32 in 600..65535):
+    not (http_status_ok(code) != 0)
+
+// Law 31: Unproved element code NEVER published (proof_status: 0=unchecked, 1=proved, 2=rejected)
+fn can_publish_element(proof_status: u32 in 0..2) -> u32
+    ensures result <= 1
+=
+    if proof_status == 1 { 1 } else { 0 }
+
+law unproved_code_published(proof_status: u32 in 0..2):
+    not (proof_status != 1 and can_publish_element(proof_status) != 0)
+
+// Law 32: Agents can NEVER bind custom domains (human owner only)
+fn can_bind_custom_domain(is_agent: u32 in 0..1, has_owner: u32 in 0..1) -> u32
+    ensures result <= 1
+=
+    if is_agent == 0 and has_owner == 1 { 1 } else { 0 }
+
+law agent_binds_custom_domain(has_owner: u32 in 0..1):
+    not (can_bind_custom_domain(1, has_owner) != 0)
+
+law unauthed_binds_custom_domain(is_agent: u32 in 0..1):
+    not (can_bind_custom_domain(is_agent, 0) != 0)
+
+// Law 33: Agents can NEVER directly publish apps (human owner with apps.manage bit 128 only)
+fn can_publish_app(is_agent: u32 in 0..1, owner_caps: u32 in 0..255) -> u32
+    ensures result <= 1
+=
+    if is_agent == 0 and (owner_caps & 128) == 128 { 1 } else { 0 }
+
+law agent_publishes_app(owner_caps: u32 in 0..255):
+    not (can_publish_app(1, owner_caps) != 0)
+
+// Law 34: Element remix lineage acyclic (no self-fork cycle)
+fn valid_fork_parent(elem_id: u32 in 1..100000, parent_id: u32 in 0..100000) -> u32
+    ensures result <= 1
+=
+    if parent_id == 0 or parent_id != elem_id { 1 } else { 0 }
+
+law self_fork_cycle(elem_id: u32 in 1..100000):
+    not (valid_fork_parent(elem_id, elem_id) != 0)
+
+// Laws 35-36: Social post & chat message payload bounds
+fn post_len_valid(len: u32) -> u32
+    ensures result <= 1
+=
+    if len >= 1 and len <= 500 { 1 } else { 0 }
+
+law post_len_oob(len: u32 in 501..1000000):
+    not (post_len_valid(len) != 0)
+
+law post_len_empty():
+    not (post_len_valid(0) != 0)
+
+fn chat_msg_len_valid(len: u32) -> u32
+    ensures result <= 1
+=
+    if len >= 1 and len <= 500 { 1 } else { 0 }
+
+law chat_msg_oob(len: u32 in 501..1000000):
+    not (chat_msg_len_valid(len) != 0)
+
+// Laws 37-41: Social, Chat & Element VelvetDB table slot bounds
+fn user_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 1024 { 1 } else { 0 }
+
+law user_slot_oob(idx: u32 in 1024..1000000):
+    not (user_slot_valid(idx) != 0)
+
+fn post_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 1024 { 1 } else { 0 }
+
+law post_slot_oob(idx: u32 in 1024..1000000):
+    not (post_slot_valid(idx) != 0)
+
+fn chan_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 32 { 1 } else { 0 }
+
+law chan_slot_oob(idx: u32 in 32..1000000):
+    not (chan_slot_valid(idx) != 0)
+
+fn msg_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 512 { 1 } else { 0 }
+
+law msg_slot_oob(idx: u32 in 512..1000000):
+    not (msg_slot_valid(idx) != 0)
+
+fn elem_slot_valid(idx: u32) -> u32
+    ensures result <= 1
+=
+    if idx < 128 { 1 } else { 0 }
+
+law elem_slot_oob(idx: u32 in 128..1000000):
+    not (elem_slot_valid(idx) != 0)
+
+// Law 42: POSIX wait status decoder for live `velvetc 2` prover exit codes
+fn decode_wstatus_rc(ws: u32) -> u32
+    ensures result <= 255
+=
+    if (ws & 127) != 0 { (128 + (ws & 127)) } else { ((ws >> 8) & 255) }
+
+law wstatus_rc_oob(ws: u32):
+    not (decode_wstatus_rc(ws) > 255)
+
+law wstatus_sig_nonzero(ws: u32):
+    not ((ws & 127) != 0 and decode_wstatus_rc(ws) == 0)
+
+// ---------------------------------------------------------------------------
+// 2. Cryptographic & HTTP `.rodata` Constants
+// ---------------------------------------------------------------------------
+
+const SHA256_K_BE: [u8; 256] = [
+    0x42,0x8a,0x2f,0x98, 0x71,0x37,0x44,0x91, 0xb5,0xc0,0xfb,0xcf, 0xe9,0xb5,0xdb,0xa5,
+    0x39,0x56,0xc2,0x5b, 0x59,0xf1,0x11,0xf1, 0x92,0x3f,0x82,0xa4, 0xab,0x1c,0x5e,0xd5,
+    0xd8,0x07,0xaa,0x98, 0x12,0x83,0x5b,0x01, 0x24,0x31,0x85,0xbe, 0x55,0x0c,0x7d,0xc3,
+    0x72,0xbe,0x5d,0x74, 0x80,0xde,0xb1,0xfe, 0x9b,0xdc,0x06,0xa7, 0xc1,0x9b,0xf1,0x74,
+    0xe4,0x9b,0x69,0xc1, 0xef,0xbe,0x47,0x86, 0x0f,0xc1,0x9d,0xc6, 0x24,0x0c,0xa1,0xcc,
+    0x2d,0xe9,0x2c,0x6f, 0x4a,0x74,0x84,0xaa, 0x5c,0xb0,0xa9,0xdc, 0x76,0xf9,0x88,0xda,
+    0x98,0x3e,0x51,0x52, 0xa8,0x31,0xc6,0x6d, 0xb0,0x03,0x27,0xc8, 0xbf,0x59,0x7f,0xc7,
+    0xc6,0xe0,0x0b,0xf3, 0xd5,0xa7,0x91,0x47, 0x06,0xca,0x63,0x51, 0x14,0x29,0x29,0x67,
+    0x27,0xb7,0x0a,0x85, 0x2e,0x1b,0x21,0x38, 0x4d,0x2c,0x6d,0xfc, 0x53,0x38,0x0d,0x13,
+    0x65,0x0a,0x73,0x54, 0x76,0x6a,0x0a,0xbb, 0x81,0xc2,0xc9,0x2e, 0x92,0x72,0x2c,0x85,
+    0xa2,0xbf,0xe8,0xa1, 0xa8,0x1a,0x66,0x4b, 0xc2,0x4b,0x8b,0x70, 0xc7,0x6c,0x51,0xa3,
+    0xd1,0x92,0xe8,0x19, 0xd6,0x99,0x06,0x24, 0xf4,0x0e,0x35,0x85, 0x10,0x6a,0xa0,0x70,
+    0x19,0xa4,0xc1,0x16, 0x1e,0x37,0x6c,0x08, 0x27,0x48,0x77,0x4c, 0x34,0xb0,0xbc,0xb5,
+    0x39,0x1c,0x0c,0xb3, 0x4e,0xd8,0xaa,0x4a, 0x5b,0x9c,0xca,0x4f, 0x68,0x2e,0x6f,0xf3,
+    0x74,0x8f,0x82,0xee, 0x78,0xa5,0x63,0x6f, 0x84,0xc8,0x78,0x14, 0x8c,0xc7,0x02,0x08,
+    0x90,0xbe,0xff,0xfa, 0xa4,0x50,0x6c,0xeb, 0xbe,0xf9,0xa3,0xf7, 0xc6,0x71,0x78,0xf2
+]
+
+const SHA256_IV_BE: [u8; 32] = [
+    0x6a,0x09,0xe6,0x67, 0xbb,0x67,0xae,0x85, 0x3c,0x6e,0xf3,0x72, 0xa5,0x4f,0xf5,0x3a,
+    0x51,0x0e,0x52,0x7f, 0x9b,0x05,0x68,0x8c, 0x1f,0x83,0xd9,0xab, 0x5b,0xe0,0xcd,0x19
+]
+
+const HEX_ALPHA: [u8; 16] = "0123456789abcdef"
+
+// HTTP status lines
+const ST_200: [u8] = "HTTP/1.1 200 OK\r\n"
+const ST_201: [u8] = "HTTP/1.1 201 Created\r\n"
+const ST_204: [u8] = "HTTP/1.1 204 No Content\r\n"
+const ST_302: [u8] = "HTTP/1.1 302 Found\r\n"
+const ST_400: [u8] = "HTTP/1.1 400 Bad Request\r\n"
+const ST_401: [u8] = "HTTP/1.1 401 Unauthorized\r\n"
+const ST_403: [u8] = "HTTP/1.1 403 Forbidden\r\n"
+const ST_404: [u8] = "HTTP/1.1 404 Not Found\r\n"
+const ST_405: [u8] = "HTTP/1.1 405 Method Not Allowed\r\n"
+const ST_409: [u8] = "HTTP/1.1 409 Conflict\r\n"
+const ST_429: [u8] = "HTTP/1.1 429 Too Many Requests\r\n"
+const ST_500: [u8] = "HTTP/1.1 500 Internal Server Error\r\n"
+
+// Null-terminated HTTP header blocks (len computed automatically at emit time!)
+const HDR_CORS_Z:     [u8] = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-platform-token, x-user-token, Idempotency-Key\r\n\u0000"
+const HDR_JSON_Z:     [u8] = "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store, no-cache\r\nX-Accel-Buffering: no\r\n\u0000"
+const HDR_HTML_Z:     [u8] = "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-cache\r\n\u0000"
+const HDR_WASM_Z:     [u8] = "Content-Type: application/wasm\r\nCache-Control: no-cache\r\n\u0000"
+const HDR_HTML_SANDBOX_Z: [u8] = "Content-Type: text/html; charset=utf-8\r\nContent-Security-Policy: sandbox allow-forms; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\n\u0000"
+const HDR_ELF_Z:      [u8] = "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"velvet_prog.elf\"\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n\u0000"
+const HDR_WWW_MCP_Z:  [u8] = "WWW-Authenticate: Bearer resource_metadata=\"https://velvetcuriosity.com/.well-known/oauth-protected-resource\"\r\n\u0000"
+const HDR_CLEN_Z:     [u8] = "Content-Length: \u0000"
+const HDR_CONN_CL_Z:  [u8] = "Connection: close\r\n\u0000"
+
+// Defaults & filenames (null-terminated)
+const DEF_DB_Z:       [u8] = "/tmp/vp_velvet_var\u0000"
+const DEF_ADMIN_PW_Z: [u8] = "admin\u0000"
+const DEF_ADOPTUJ_Z:  [u8] = "/home/jan/adoptujsipolitika/web/content.json\u0000"
+const WAL_SUFFIX_Z:   [u8] = "/platform.wal\u0000"
+
+// Pre-registered apps
+const APP1_SLUG_Z: [u8] = "adoptuj\u0000"
+const APP1_NAME_Z: [u8] = "Adoptuj si politika\u0000"
+const APP1_URL_Z:  [u8] = "https://velvetcuriosity.com/app/adoptuj/\u0000"
+const APP1_META_Z: [u8] = "303 politicians; 52 site_content keys\u0000"
+const APP1_DOM_Z:  [u8] = "adoptujsipolitika.cz\u0000"
+
+const APP2_SLUG_Z: [u8] = "kmspraha\u0000"
+const APP2_NAME_Z: [u8] = "KMS Praha\u0000"
+const APP2_URL_Z:  [u8] = "https://velvetcuriosity.com/app/kmspraha/\u0000"
+const APP2_META_Z: [u8] = "Managed Velvet app (velvetcuriosity.com)\u0000"
+const APP2_DOM_Z:  [u8] = "kmspraha.velvetcuriosity.com\u0000"
+
+const APP3_SLUG_Z: [u8] = "konvokace\u0000"
+const APP3_NAME_Z: [u8] = "Evropská konvokace\u0000"
+const APP3_URL_Z:  [u8] = "https://velvetcuriosity.com/app/konvokace/\u0000"
+const APP3_META_Z: [u8] = "Praha 1.–4. 4. 2027 · modlitby a registrace\u0000"
+const APP3_DOM_Z:  [u8] = "evropskakonvokace.cz\u0000"
+const APP3_DOM2_Z: [u8] = "europeanconvocation.com\u0000"
+
+// Starter docs for konvokace
+const KNV_K1_Z: [u8] = "event.title\u0000"
+const KNV_V1_Z: [u8] = "Evropská konvokace — Praha 1.–4. dubna 2027\u0000"
+const KNV_K2_Z: [u8] = "event.venue\u0000"
+const KNV_V2_Z: [u8] = "Katedrála sv. Víta a Kongresové centrum Praha na Vyšehradě.\u0000"
+
+// Starter docs for kmspraha (including PII keys to verify redaction!)
+const KMS_K1_Z: [u8] = "site.title\u0000"
+const KMS_V1_Z: [u8] = "Křesťanská misijní společnost Praha\u0000"
+const KMS_K2_Z: [u8] = "about.intro\u0000"
+const KMS_V2_Z: [u8] = "Služba modlitby, misie a křesťanských publikací v Praze.\u0000"
+const KMS_K3_Z: [u8] = "contact.admin_email\u0000"
+const KMS_V3_Z: [u8] = "kancelar@kmspraha.cz\u0000"
+const KMS_K4_Z: [u8] = "contact.phone\u0000"
+const KMS_V4_Z: [u8] = "+420 222 111 000\u0000"
+
+// OAuth 2.1 Discovery JSON (RFC 9728 + RFC 8414)
+const OAUTH_PR_Z: [u8] = "{\"resource\":\"https://velvetcuriosity.com/_blocks/mcp\",\"authorization_servers\":[\"https://velvetcuriosity.com\"],\"scopes_supported\":[\"docs.read\",\"docs.write\",\"sandbox.candidate\",\"personal-data\"],\"bearer_methods_supported\":[\"header\"],\"resource_documentation\":\"https://velvetcuriosity.com/sprava\"}\u0000"
+const OAUTH_AS_1_Z: [u8] = "{\"issuer\":\"https://velvetcuriosity.com\",\"authorization_endpoint\":\"https://velvetcuriosity.com/_blocks/oauth/authorize\",\"token_endpoint\":\"https://velvetcuriosity.com/_blocks/oauth/token\",\"registration_endpoint\":\"https://velvetcuriosity.com/_blocks/oauth/register\",\"revocation_endpoint\":\"https://velvetcuriosity.com/_blocks/oauth/revoke\",\u0000"
+const OAUTH_AS_2_Z: [u8] = "\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"code_challenge_methods_supported\":[\"S256\"],\"token_endpoint_auth_methods_supported\":[\"none\"],\"scopes_supported\":[\"docs.read\",\"docs.write\",\"sandbox.candidate\",\"personal-data\"]}\u0000"
+
+// ---------------------------------------------------------------------------
+// 3. Global `.bss` Buffers & VelvetDB Platform Storage (~4 MB total, 0 heap)
+// ---------------------------------------------------------------------------
+
+// Runtime config
+state cfg_db:      [u8; 256]
+state cfg_pw:      [u8; 128]
+state cfg_adoptuj: [u8; 256]
+// cfg_vals: [0]=db_len, [1]=pw_len, [2]=adoptuj_len, [3]=port,
+//           [4]=wal_fd, [5]=wal_off, [6]=wal_ready, [7]=resp_len,
+//           [8]=loopback, [9]=spawn_apps, [10]=adoptuj_port, [11]=kms_port, [12]=konv_port
+state cfg_vals:    [i64; 16]
+
+// I/O buffers
+state req_buf:   [u8; 262144]
+state resp_buf:  [u8; 524288]
+state file_buf:  [u8; 131072]
+state proxy_buf: [u8; 32768]
+state path_buf:  [u8; 512]
+state path_buf2: [u8; 512]
+state wal_rec:   [u8; 4096]
+state tmp_a:     [u8; 2048]
+state tmp_b:     [u8; 2048]
+state tmp_c:     [u8; 2048]
+state tmp_d:     [u8; 2048]
+state tmp_e:     [u8; 2048]
+state tv_buf:    [u64; 2]
+
+// Parsed HTTP request metadata:
+// [0]=method (1=GET,2=POST,3=PUT,4=PATCH,5=DELETE,6=OPTIONS,7=HEAD)
+// [1]=raw_path_off, [2]=raw_path_len, [3]=query_off, [4]=query_len
+// [5]=hdr_end, [6]=body_off, [7]=body_len, [8]=content_len
+// [9]=auth_off, [10]=auth_len, [11]=ptok_off, [12]=ptok_len
+// [13]=idem_off, [14]=idem_len, [15]=norm_path_len
+// [16]=is_owner_authed, [17]=authed_agent_slot (9999=none), [18]=rpc_id_off, [19]=rpc_id_len, [20]=rpc_id_is_str
+state req_meta:  [u32; 32]
+state norm_path: [u8; 512]
+
+// Crypto & JSON working buffers
+state sha_k:   [u32; 64]
+state sha_w:   [u32; 64]
+state sha_st:  [u32; 8]
+state sha_in:  [u8; 16384]
+state sha_out: [u8; 32]
+state rand_b:  [u8; 64]
+// jp_res: [0]=found, [1]=val_start, [2]=val_end, [3]=val_type (1=str,2=num,3=true,4=false,5=null,6=arr,7=obj)
+state jp_res:  [u32; 8]
+
+// Auto-increment sequences:
+// [0]=next_app_id, [1]=next_agent_id, [2]=next_cand_id, [3]=next_prop_id, [4]=next_audit_seq
+state db_seq:  [u32; 24]
+
+// --- Table 1: apps (MAX_APPS = 32) ---
+state app_used:     [u8; 32]
+state app_id:       [u32; 32]
+state app_slug:     [u8; 1024]
+state app_slug_len: [u8; 32]
+state app_name:     [u8; 2048]
+state app_name_len: [u8; 32]
+state app_url:      [u8; 4096]
+state app_url_len:  [u8; 32]
+state app_meta:       [u8; 2048]
+state app_meta_len:   [u8; 32]
+state app_domain:     [u8; 4096]
+state app_domain_len: [u8; 32]
+state app_live_rev:   [u32; 32]
+state app_pol_cnt:  [u32; 32]
+state app_created:  [i64; 32]
+
+// --- Table 2: documents (MAX_DOCS = 512) ---
+state doc_used:    [u8; 512]
+state doc_app_id:  [u32; 512]
+state doc_key:     [u8; 32768]
+state doc_key_len: [u8; 512]
+state doc_val:     [u8; 524288]
+state doc_val_len: [u32; 512]
+state doc_cat:     [u8; 16384]
+state doc_cat_len: [u8; 512]
+state doc_pii:     [u8; 512]
+state doc_updated: [i64; 512]
+
+// --- Table 3: agents (MAX_AGENTS = 128) ---
+state ag_used:         [u8; 128]
+state ag_id:           [u32; 128]
+state ag_app_id:       [u32; 128]
+state ag_owner:        [u8; 8192]
+state ag_owner_len:    [u8; 128]
+state ag_label:        [u8; 8192]
+state ag_label_len:    [u8; 128]
+state ag_tok_sha:      [u8; 4096]
+state ag_grants:       [u32; 128]
+state ag_sandbox_only: [u8; 128]
+state ag_req_approval: [u32; 128]
+state ag_personal:     [u8; 128]
+state ag_rate_rpm:     [u32; 128]
+state ag_rate_wph:     [u32; 128]
+state ag_rpm_win:      [i64; 128]
+state ag_rpm_used:     [u32; 128]
+state ag_wph_win:      [i64; 128]
+state ag_wph_used:     [u32; 128]
+state ag_expires_at:   [i64; 128]
+state ag_revoked:      [u8; 128]
+state ag_owner_active: [u8; 128]
+state ag_created:      [i64; 128]
+
+// --- Table 4: candidates (MAX_CANDS = 128) ---
+state cd_used:         [u8; 128]
+state cd_id:           [u32; 128]
+state cd_app_id:       [u32; 128]
+state cd_agent_id:     [u32; 128]
+state cd_title:        [u8; 16384]
+state cd_title_len:    [u8; 128]
+state cd_status:       [u8; 128]
+state cd_checks_ok:    [u8; 128]
+state cd_digest:       [u8; 8192]
+state cd_digest_len:   [u8; 128]
+state cd_ck_digest:    [u8; 8192]
+state cd_ck_dig_len:   [u8; 128]
+state cd_created:      [i64; 128]
+state cd_promoted_at:  [i64; 128]
+state cd_idem_key:     [u8; 8192]
+state cd_idem_len:     [u8; 128]
+
+// --- Table 5: cand_edits (MAX_CEDITS = 1024) ---
+state ce_used:    [u8; 1024]
+state ce_cand_id: [u32; 1024]
+state ce_key:     [u8; 65536]
+state ce_key_len: [u8; 1024]
+state ce_old:     [u8; 524288]
+state ce_old_len: [u32; 1024]
+state ce_new:     [u8; 524288]
+state ce_new_len: [u32; 1024]
+state ce_updated: [i64; 1024]
+
+// --- Table 6: proposals (MAX_PROPS = 256) ---
+state pr_used:       [u8; 256]
+state pr_id:         [u32; 256]
+state pr_app_id:     [u32; 256]
+state pr_agent_id:   [u32; 256]
+state pr_key:        [u8; 16384]
+state pr_key_len:    [u8; 256]
+state pr_old:        [u8; 131072]
+state pr_old_len:    [u32; 256]
+state pr_new:        [u8; 131072]
+state pr_new_len:    [u32; 256]
+state pr_reason:     [u8; 32768]
+state pr_reason_len: [u8; 256]
+state pr_status:     [u8; 256]
+state pr_rev_by:     [u8; 16384]
+state pr_rev_by_len: [u8; 256]
+state pr_created:    [i64; 256]
+state pr_reviewed:   [i64; 256]
+
+// --- Table 7: audit_log (append-only, MAX_AUDIT = 2048) ---
+state au_used:       [u8; 2048]
+state au_seq:        [u32; 2048]
+state au_ts:         [i64; 2048]
+state au_app_id:     [u32; 2048]
+state au_subj:       [u8; 65536]
+state au_subj_len:   [u8; 2048]
+state au_obo:        [u8; 65536]
+state au_obo_len:    [u8; 2048]
+state au_action:     [u8; 65536]
+state au_action_len: [u8; 2048]
+state au_target:     [u8; 131072]
+state au_target_len: [u8; 2048]
+state au_outcome:    [u8; 2048]
+state au_code:       [u8; 65536]
+state au_code_len:   [u8; 2048]
+state au_detail:     [u8; 262144]
+state au_detail_len: [u8; 2048]
+
+// --- Table 8: owner_sessions (MAX_SESS = 64) ---
+state os_used: [u8; 64]
+state os_tok:  [u8; 4096]
+state os_exp:  [i64; 64]
+
+// --- Table 9: social users (MAX_USERS = 1024) ---
+state su_used:       [u8; 1024]
+state su_id:         [u32; 1024]
+state su_handle:     [u8; 32768]
+state su_handle_len: [u8; 1024]
+state su_name:       [u8; 65536]
+state su_name_len:   [u8; 1024]
+state su_bio:        [u8; 131072]
+state su_bio_len:    [u8; 1024]
+state su_salt:       [u8; 16384]
+state su_pw_sha:     [u8; 32768]
+state su_created:    [i64; 1024]
+
+// --- Table 10: social user sessions (MAX_USESS = 1024) ---
+state us_used: [u8; 1024]
+state us_uid:  [u32; 1024]
+state us_tok:  [u8; 65536]
+state us_exp:  [i64; 1024]
+
+// --- Table 11: social feed posts (MAX_POSTS = 1024) ---
+state sp_used:     [u8; 1024]
+state sp_id:       [u32; 1024]
+state sp_uid:      [u32; 1024]
+state sp_text:     [u8; 524288]
+state sp_text_len: [u32; 1024]
+state sp_app:      [u8; 32768]
+state sp_app_len:  [u8; 1024]
+state sp_elem_id:  [u32; 1024]
+state sp_created:  [i64; 1024]
+
+// --- Table 12: post likes (MAX_LIKES = 1024) ---
+state sl_used:    [u8; 1024]
+state sl_post_id: [u32; 1024]
+state sl_uid:     [u32; 1024]
+
+// --- Table 13: post comments (MAX_COMMENTS = 512) ---
+state sc_used:     [u8; 512]
+state sc_id:       [u32; 512]
+state sc_post_id:  [u32; 512]
+state sc_uid:      [u32; 512]
+state sc_text:     [u8; 131072]
+state sc_text_len: [u32; 512]
+state sc_created:  [i64; 512]
+
+// --- Table 14: chat channels (MAX_CHANS = 32) ---
+state ch_used:     [u8; 32]
+state ch_id:       [u32; 32]
+state ch_name:     [u8; 1024]
+state ch_name_len: [u8; 32]
+state ch_desc:     [u8; 4096]
+state ch_desc_len: [u8; 32]
+state ch_created:  [i64; 32]
+
+// --- Table 15: chat messages (MAX_MSGS = 512) ---
+state cm_used:     [u8; 512]
+state cm_id:       [u32; 512]
+state cm_chan_id:  [u32; 512]
+state cm_uid:      [u32; 512]
+state cm_text:     [u8; 262144]
+state cm_text_len: [u32; 512]
+state cm_app:      [u8; 16384]
+state cm_app_len:  [u8; 512]
+state cm_elem_id:  [u32; 512]
+state cm_created:  [i64; 512]
+
+// --- Table 16: composable Velvet elements & modifiers (MAX_ELEMS = 128) ---
+state el_used:          [u8; 128]
+state el_id:            [u32; 128]
+state el_forked_from:   [u32; 128]
+state el_app:           [u8; 4096]
+state el_app_len:       [u8; 128]
+state el_name:          [u8; 8192]
+state el_name_len:      [u8; 128]
+state el_kind:          [u8; 2048]
+state el_kind_len:      [u8; 128]
+state el_author:        [u8; 4096]
+state el_author_len:    [u8; 128]
+state el_mods:          [u8; 32768]
+state el_mods_len:      [u32; 128]
+state el_code:          [u8; 131072]
+state el_code_len:      [u32; 128]
+state el_proof_st:      [u8; 128]
+state el_proof_det:     [u8; 32768]
+state el_proof_det_len: [u32; 128]
+state el_created:       [i64; 128]
+
+// --- Live `velvetc 2` Prover Buffers ---
+state pv_in_pipe:   [u64; 2]
+state pv_out_pipe:  [u64; 2]
+state pv_sync_pipe: [u64; 2]
+state pv_src:       [u8; 16384]
+state pv_out:       [u8; 8192]
+state pv_stat:      [u8; 4096]
+state pv_proc_path: [u8; 64]
+state pv_meta:      [u32; 8]
+
+// --- Table 17: Social Graph, Presence, Spaces, Reposts, Bookmarks & 1:1 DMs ---
+state su_last_seen:  [i64; 1024]
+state sp_space_id:   [u32; 1024]
+
+// Follows (MAX_FOLLOWS = 512)
+state sf_used:       [u8; 512]
+state sf_from:       [u32; 512]
+state sf_to:         [u32; 512]
+
+// Reposts (MAX_REPOSTS = 512)
+state sr_used:       [u8; 512]
+state sr_post_id:    [u32; 512]
+state sr_uid:        [u32; 512]
+
+// Bookmarks (MAX_BOOKMARKS = 512)
+state sb_used:       [u8; 512]
+state sb_post_id:    [u32; 512]
+state sb_uid:        [u32; 512]
+
+// Private 1:1 Direct Messages (MAX_DMS = 512)
+state dm_used:       [u8; 512]
+state dm_id:         [u32; 512]
+state dm_from:       [u32; 512]
+state dm_to:         [u32; 512]
+state dm_text:       [u8; 262144]
+state dm_text_len:   [u32; 512]
+state dm_app:        [u8; 16384]
+state dm_app_len:    [u8; 512]
+state dm_elem_id:    [u32; 512]
+state dm_created:    [i64; 512]
+
+// Spaces (MAX_SPACES = 32) + Memberships (MAX_SMEM = 256)
+state ss_used:       [u8; 32]
+state ss_id:         [u32; 32]
+state ss_owner:      [u32; 32]
+state ss_priv:       [u8; 32]
+state ss_name:       [u8; 1024]
+state ss_name_len:   [u8; 32]
+state ss_desc:       [u8; 4096]
+state ss_desc_len:   [u8; 32]
+state ss_apps:       [u8; 2048]
+state ss_apps_len:   [u8; 32]
+state ss_created:    [i64; 32]
+
+state ssm_used:      [u8; 256]
+state ssm_space_id:  [u32; 256]
+state ssm_uid:       [u32; 256]
+
+// Published Composable Remix Apps (MAX_REMIXES = 256, served at /remixes/{id})
+state rm_used:       [u8; 256]
+state rm_id:         [u32; 256]
+state rm_uid:        [u32; 256]
+state rm_title:      [u8; 16384]
+state rm_title_len:  [u8; 256]
+state rm_mods:       [u8; 32768]
+state rm_mods_len:   [u8; 256]
+state rm_vlv:        [u8; 262144]
+state rm_vlv_len:    [u32; 256]
+state rm_html:       [u8; 655360]
+state rm_html_len:   [u32; 256]
+state rm_created:    [i64; 256]
+
+// Scoped Game HighScoreBoard Table (MAX_SCORES = 256, WAL rt == 29)
+state hs_used:       [u8; 256]
+state hs_id:         [u32; 256]
+state hs_game:       [u8; 8192]
+state hs_game_len:   [u8; 256]
+state hs_handle:     [u8; 8192]
+state hs_handle_len: [u8; 256]
+state hs_score:      [u32; 256]
+state hs_kills:      [u32; 256]
+state hs_hs_cnt:     [u32; 256]
+state hs_created:    [i64; 256]
+
+// Cached CS-Velvet live-compiled WebAssembly physics module (`/app/cs-velvet/physics.wasm`)
+state fps_wasm_cache: [u8; 8192]
+state fps_wasm_len:   [u32; 2]
+
+// Cached DermaVelvet live-compiled WebAssembly ABCDE vision module (`/app/derma-velvet/abcde.wasm`)
+state derma_wasm_cache: [u8; 16384]
+state derma_wasm_len:   [u32; 2]
+
+// DermaReportVault Longitudinal Skin-Mark Table (MAX_DERMA = 64, WAL rt == 30)
+state dr_used:      [u8; 64]
+state dr_id:        [u32; 64]
+state dr_uid:       [u32; 64]
+state dr_loc:       [u8; 4096]
+state dr_loc_len:   [u8; 64]
+state dr_notes:     [u8; 16384]
+state dr_notes_len: [u8; 64]
+state dr_diam:      [u32; 64]
+state dr_a:         [u8; 64]
+state dr_b:         [u8; 64]
+state dr_c:         [u8; 64]
+state dr_d:         [u8; 64]
+state dr_e:         [u8; 64]
+state dr_total:     [u8; 64]
+state dr_risk:      [u8; 64]
+state dr_evo:       [u8; 64]
+state dr_bleed:     [u8; 64]
+state dr_cols:      [u8; 64]
+state dr_created:   [i64; 64]
+
+// Signed Votes Table (MAX_VOTES = 1024, WAL rt == 31)
+// vt_kind: 1=feed post, 2=app community talk; vt_val: 0=none, 1=+1 up, 2=-1 down
+state vt_used:      [u8; 1024]
+state vt_kind:      [u8; 1024]
+state vt_tid:       [u32; 1024]
+state vt_uid:       [u32; 1024]
+state vt_val:       [u8; 1024]
+
+// Deterministic ActionTape Table (MAX_TAPES = 64, WAL rt == 32)
+state tp_used:      [u8; 64]
+state tp_id:        [u32; 64]
+state tp_uid:       [u32; 64]
+state tp_is_demo:   [u8; 64]
+state tp_slug:      [u8; 2048]
+state tp_slug_len:  [u8; 64]
+state tp_title:     [u8; 4096]
+state tp_title_len: [u8; 64]
+state tp_json:      [u8; 65536]
+state tp_json_len:  [u32; 64]
+state tp_created:   [i64; 64]
+
+// Organic App Community Table (Talk threads & Live room, MAX_AC = 256, WAL rt == 33)
+// ac_kind: 0=Talk thread, 1=Live chat; ac_tag: 0=talk, 1=tip, 2=idea, 3=bug
+state ac_used:      [u8; 256]
+state ac_id:        [u32; 256]
+state ac_uid:       [u32; 256]
+state ac_kind:      [u8; 256]
+state ac_tag:       [u8; 256]
+state ac_slug:      [u8; 8192]
+state ac_slug_len:  [u8; 256]
+state ac_text:      [u8; 131072]
+state ac_text_len:  [u32; 256]
+state ac_created:   [i64; 256]
+
+// Live App Presence Ring (64 active viewers)
+state ap_used:      [u8; 64]
+state ap_uid:       [u32; 64]
+state ap_slug:      [u8; 2048]
+state ap_slug_len:  [u8; 64]
+state ap_seen:      [i64; 64]
+
+// App-Carrying Invite Links (MAX_INVITES = 64, WAL rt == 34)
+state iv_used:      [u8; 64]
+state iv_id:        [u32; 64]
+state iv_uid:       [u32; 64]
+state iv_code:      [u8; 1024]
+state iv_code_len:  [u8; 64]
+state iv_slug:      [u8; 2048]
+state iv_slug_len:  [u8; 64]
+state iv_created:   [i64; 64]
+
+// Wall-3 Global Sliding-Window Rate Limiter (0=compiler, 1=auth, 2=scores)
+state rl_win:       [i64; 8]
+state rl_cnt:       [u32; 8]
+
+// Self-Service User-Scoped Sandboxed MCP Tokens (MAX_UAT = 256, WAL rt == 35)
+state uat_used:     [u8; 256]
+state uat_uid:      [u32; 256]
+state uat_sha:      [u8; 8192]
+state uat_rpm_win:  [i64; 256]
+state uat_rpm_used: [u32; 256]
+state uat_created:  [i64; 256]

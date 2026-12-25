@@ -1,0 +1,341 @@
+// ===========================================================================
+// Velvet Product: Symbolic Composed-Claim Verifier (Lane A + Lane B + TCB)
+// (`velvet/verify/x86_sym_claim.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Decides symbolic composed claims containing universal input resources
+// (`SourceInitializer.universal` in VPB5 bundles or `--univ pfx=N` in native
+// `velvet-verify claim`):
+//   Lane A (Fast Concrete Witness Hunter + Independent Double-Run TCB):
+//     Probes 4 canonical universal input patterns (`0x00`, `0x01`, `0xFF`, `0x41`)
+//     in `x86_exec_claim`. Any concrete failure (`velvet_test_failure` or real
+//     hardware fault) confirmed by an independent fresh Run 2 seals DISPROVED!
+//   Lane B (Sound Composed Symbolic Lifter + RPO Phi-Join + Kraft-Cover TCB):
+//     Mounts `vmem_arena`, lifts the Question harness (`velvet_q`) preserving
+//     exact stack buffers (`b0/b1/b2`), universal symbolic variables, and length
+//     masks, lifts the called Subject function (with pre-verified leaf callee
+//     summaries), solves all VCs, and seals PROVED ONLY via `tcb_seal_elf_verdict`!
+// ===========================================================================
+
+// Saved symbolic state captured at `call target_fn` inside `velvet_q`
+state sc_gpr:   [u64; 16]
+state sc_xmm:   [u64; 8]
+state sc_sdisp: [u64; 16]
+state sc_sval:  [u64; 16]
+state sc_scnt:  [u64; 2]
+// Symbolic claim diagnostics:
+//   sc_m[0] = lane used (1=closed_universal, 2=symbolic_probe_disproof, 3=symbolic_ssa_tcb)
+//   sc_m[1] = concrete_confirmed (0/1)
+//   sc_m[2] = probe_id (0..3)
+//   sc_m[3] = n_vcs
+//   sc_m[4] = n_blocks
+//   sc_m[5] = n_insns
+state sc_m:     [u64; 8]
+
+// Fill all universal symbolic input resources (`res_is_univ == 1`) with concrete probe pattern `pat`
+fn sc_fill_univ_probe(pat: u64) cap(io) -> u64 =
+    let nr: u64 = lnk_m[4]
+    let ri: u64 = 0
+    loop {
+        if ri >= nr or ri >= 32 { break }
+        if res_is_univ[ri] == 1 {
+            let beg: u64 = res_beg_va[ri]
+            let end: u64 = res_end_va[ri]
+            let sz: u64 = end - beg
+            let voff: u64 = beg - 4194304
+            if pat == 0 {
+                // Pattern 0: all zeros (catches NULL pointer derefs & value+1 controls!)
+                let _f: u64 = mmap_fill(vmem_arena, voff, 0, sz)
+            } else if pat == 1 {
+                // Pattern 1: non-zero small values (sets low byte = 1 on every 8B slot + big-endian byte 31/51)
+                let _f: u64 = mmap_fill(vmem_arena, voff, 0, sz)
+                let k: u64 = 0
+                loop {
+                    if k >= sz { break }
+                    if (k & 7) == 0 or k == 31 or k == 51 {
+                        let _s: u64 = mmap_store_u8(vmem_arena, voff + k, 1)
+                    }
+                    k = k + 1
+                }
+            } else if pat == 2 {
+                // Pattern 2: all 0xFF (catches signed negative / INT_MAX / shift UB!)
+                let _f: u64 = mmap_fill(vmem_arena, voff, 255, sz)
+            } else {
+                // Pattern 3: 0x41 ('A') ASCII text (catches parser / switch / buffer bugs!)
+                let _f: u64 = mmap_fill(vmem_arena, voff, 65, sz)
+            }
+        }
+        ri = ri + 1
+    }
+    1
+
+// Apply concrete solver witness `wit_val[0..nv-1]` to universal input resources for concrete confirmation!
+fn sc_apply_wit_to_univ() cap(io) -> u64 =
+    let _z: u64 = sc_fill_univ_probe(0)
+    let nv: u64 = qm[1]
+    let i: u64 = 0
+    loop {
+        if i >= nv or i >= 32 { break }
+        if univ_v_set[i] == 1 {
+            let ri: u64 = univ_v_ri[i]
+            let uoff: u64 = univ_v_off[i]
+            let w: u64 = univ_v_w[i]
+            if ri < lnk_m[4] and res_is_univ[ri] == 1 {
+                let va: u64 = res_beg_va[ri] + uoff
+                if va + w <= res_end_va[ri] {
+                    let voff: u64 = va - 4194304
+                    let val: u64 = wit_val[i]
+                    if w == 1 { let _s: u64 = mmap_store_u8(vmem_arena, voff, val & 255) }
+                    else if w == 2 { let _s: u64 = mmap_store_u16(vmem_arena, voff, val & 65535) }
+                    else if w == 4 { let _s: u64 = mmap_store_u32(vmem_arena, voff, val & 4294967295) }
+                    else { let _s: u64 = mmap_store_u64(vmem_arena, voff, val) }
+                }
+            }
+        }
+        i = i + 1
+    }
+    1
+
+// Reload fresh memory image (either from VPB5 bundle or native objects)
+fn sc_reload_fresh(is_vpb5: u64) cap(io) -> u64 =
+    if is_vpb5 == 1 { vpb5_link_composition() } else { lnk_reload_sections_and_relocs() }
+
+// Lane A: Probe 4 canonical universal concrete inputs; if any hits failure/fault, confirm on Run 2!
+// Returns: VerdictKind.Disproved (2) if confirmed concrete bug, else 0 (continue to Lane B!)
+fn sc_try_concrete_probes(is_vpb5: u64, probe_steps: u64) cap(io) -> u64 =
+    let pat: u64 = 0
+    loop {
+        if pat >= 4 { break }
+        if sc_reload_fresh(is_vpb5) == 0 { return 0 }
+        let _fp: u64 = sc_fill_univ_probe(pat)
+        let r1: u64 = ex_run_linked_claim(probe_steps)
+        let s1: u64 = ex_m[2]
+        if r1 == 2 or r1 == 3 {
+            // Candidate concrete failure / hardware fault! Confirm independently on fresh Run 2!
+            let f_va: u64 = ex_m[1]; let f_det: u64 = ex_m[3]; let f_addr: u64 = ex_m[4]
+            if sc_reload_fresh(is_vpb5) == 1 {
+                let _fp2: u64 = sc_fill_univ_probe(pat)
+                let r2: u64 = ex_run_linked_claim(probe_steps)
+                let s2: u64 = ex_m[2]
+                if r2 == r1 and s2 == s1 and ex_m[1] == f_va and ex_m[4] == f_addr {
+                    let sealed: CheckedVerdict = tcb_seal_closed_claim(2, 2, s1, s2, 1)
+                    if CheckedVerdict.raw(sealed) == VerdictKind.Disproved {
+                        sc_m[0] = 2; sc_m[1] = 1; sc_m[2] = pat
+                        ex_m[1] = f_va; ex_m[2] = s1; ex_m[3] = f_det; ex_m[4] = f_addr
+                        return VerdictKind.Disproved
+                    }
+                }
+            }
+        }
+        pat = pat + 1
+    }
+    0
+
+// Lift `cfg` starting from the CURRENT pre-seeded `lf_gpr`/`lf_xmm`/`lf_sdisp` frame 0!
+// (Does NOT reset `expr_arena`/`var_arena`/`q_assumes`/`q_asserts` — extends the composed query!)
+fn sc_lift_cfg_continuing() cap(io) -> u64 =
+    if lf_blk_init_arena() == 0 { return 0 }
+    if cfg_m[6] != 0 or cfg_m[7] != 0 { lf_m[2] = 1 }
+    let nb: u64 = cfg_m[0]
+    if nb == 0 { lf_m[2] = 1; return 0 }
+    if nb > 512 { lf_m[2] = 1; nb = 512 }
+
+    let bi: u64 = 0
+    loop {
+        if bi >= nb { break }
+        let _c: u64 = lf_blk_set(bi, 0, 0)
+        bi = bi + 1
+    }
+    let _m0: u64 = lf_merge_frame0_into_blk(0, lf_cbool(1))
+
+    let prev_chain_tgt: u64 = 0
+    let b: u64 = 0
+    loop {
+        if b >= nb { break }
+        if qm[0] >= 16384 { lf_m[2] = 1; break }
+        if lf_blk_get(b, 0) != 0 {
+            if b != prev_chain_tgt {
+                let _mrb: u64 = mssa_invalidate_mutable()
+            }
+            let _ld: u64 = lf_load_blk_into_frame0(b)
+            if CfgBlock.get(cfg_blk_arena, b, is_loop_hdr) == 1 {
+                let _lw: u64 = lf_widen_loop_header(0, b)
+                lf_m[6] = 1
+            }
+            let is_st: u64 = CfgBlock.get(cfg_blk_arena, b, insn_start)
+            let is_cnt: u64 = CfgBlock.get(cfg_blk_arena, b, insn_count)
+            let k: u64 = 0
+            loop {
+                if k >= is_cnt { break }
+                let _li: u64 = lf_lift_insn(0, is_st + k)
+                // If first Subject call from `velvet_q` was just captured, snapshot exact ABI state,
+                // then clobber caller-saved regs + memory and CONTINUE lifting the rest of `velvet_q`
+                // so any second call (e.g. `is_contract`/`check_deposit`) or post-call assertion is
+                // NEVER silently skipped!
+                if sym_claim_m[1] == 1 and sym_claim_m[3] == 1 and sym_claim_m[4] == 0 {
+                    let ri: u64 = 0
+                    loop { if ri >= 16 { break }; sc_gpr[ri] = lf_gpr[ri]; sc_sdisp[ri] = lf_sdisp[ri]; sc_sval[ri] = lf_sval[ri]; ri = ri + 1 }
+                    let xi: u64 = 0
+                    loop { if xi >= 8 { break }; sc_xmm[xi] = lf_xmm[xi]; xi = xi + 1 }
+                    sc_scnt[0] = lf_scnt[0]
+                    sc_m[6] = lf_fl[5]
+                    sym_claim_m[4] = 1
+                    // Clobber SysV caller-saved registers + Memory-SSA for continuation of `velvet_q`
+                    lf_gpr[0] = lf_fresh_var(TyKind.U64, 0)
+                    lf_gpr[1] = lf_fresh_var(TyKind.U64, 0)
+                    lf_gpr[2] = lf_fresh_var(TyKind.U64, 0)
+                    lf_gpr[6] = lf_fresh_var(TyKind.U64, 0)
+                    lf_gpr[7] = lf_fresh_var(TyKind.U64, 0)
+                    lf_gpr[8] = lf_fresh_var(TyKind.U64, 0)
+                    lf_gpr[9] = lf_fresh_var(TyKind.U64, 0)
+                    lf_gpr[10] = lf_fresh_var(TyKind.U64, 0)
+                    lf_gpr[11] = lf_fresh_var(TyKind.U64, 0)
+                    let cx: u64 = 0
+                    loop { if cx >= 8 { break }; lf_xmm[cx] = lf_fresh_var(TyKind.F64, 0); cx = cx + 1 }
+                    let _mr: u64 = mssa_reset()
+                }
+                k = k + 1
+            }
+            let top: u64 = CfgBlock.get(cfg_blk_arena, b, term_op)
+            let tcc: u64 = CfgBlock.get(cfg_blk_arena, b, term_cc)
+            let s0: u64 = CfgBlock.get(cfg_blk_arena, b, succ0)
+            let s1: u64 = CfgBlock.get(cfg_blk_arena, b, succ1)
+            let cur_pc: u64 = lf_fl[5]
+            if top == X86Op.Ret {
+                prev_chain_tgt = 999999
+                lf_m[1] = lf_m[1] + 1
+                lf_m[5] = 1
+            } else if top == X86Op.Jcc {
+                prev_chain_tgt = 999999
+                let cond: u64 = lf_build_cc_pred(0, tcc)
+                let not_c: u64 = lf_un(OpKind.BNot, TyKind.Bool, cond)
+                let pc_take: u64 = lf_pc_and(cur_pc, cond)
+                let pc_fall: u64 = lf_pc_and(cur_pc, not_c)
+                if s1 < nb and s1 > b { let _mt: u64 = lf_merge_frame0_into_blk(s1, pc_take) }
+                if s0 < nb and s0 > b { let _mf: u64 = lf_merge_frame0_into_blk(s0, pc_fall) }
+            } else if top == X86Op.Jmp and s0 >= nb and cfg_m[9] > 0 {
+                prev_chain_tgt = 999999
+                let ji: u64 = 0
+                loop {
+                    if ji >= cfg_m[9] or ji >= 32 { break }
+                    let jb: u64 = cfg_find_block_by_va(cfg_jtbl_tgts[ji])
+                    if jb < nb and jb > b { let _mj: u64 = lf_merge_frame0_into_blk(jb, cur_pc) }
+                    ji = ji + 1
+                }
+            } else if top == X86Op.Jmp and s0 >= nb {
+                // Out-of-CFG unconditional jump (tail call!): NEVER silently drop!
+                prev_chain_tgt = 999999
+                let last_sl: u64 = is_st + is_cnt - 1
+                let j_dk: u64 = if is_cnt > 0 { X86Insn.get(dec_arena, last_sl, dst_kind) } else { 0 }
+                let j_tgt: u64 = if is_cnt > 0 { X86Insn.get(dec_arena, last_sl, imm) } else { 0 }
+                if j_dk == X86Kind.Rel and j_tgt == lnk_m[6] {
+                    let _vc: u64 = lf_emit_vc(0, CfgBlock.get(cfg_blk_arena, b, end_va), VcKind.TrapReachable, lf_cbool(0))
+                } else if sym_claim_m[1] == 1 and sym_claim_m[3] == 0 and j_dk == X86Kind.Rel and j_tgt >= 4259840 {
+                    // Tail-call from `velvet_q` directly to Subject function -> capture snapshot and continue checking other blocks!
+                    sym_claim_m[2] = j_tgt
+                    sym_claim_m[3] = 1
+                    sym_claim_m[4] = 1
+                    let ri: u64 = 0
+                    loop { if ri >= 16 { break }; sc_gpr[ri] = lf_gpr[ri]; sc_sdisp[ri] = lf_sdisp[ri]; sc_sval[ri] = lf_sval[ri]; ri = ri + 1 }
+                    let xi: u64 = 0
+                    loop { if xi >= 8 { break }; sc_xmm[xi] = lf_xmm[xi]; xi = xi + 1 }
+                    sc_scnt[0] = lf_scnt[0]
+                    sc_m[6] = cur_pc
+                } else {
+                    // Unverified tail call inside Subject (e.g. `zcfree -> jmp free`) -> soundly mark incomplete!
+                    lf_m[2] = 1
+                }
+            } else if s0 < nb and s0 > b {
+                prev_chain_tgt = if s0 == b + 1 and lf_blk_get(s0, 0) == 0 { s0 } else { 999999 }
+                let _mf: u64 = lf_merge_frame0_into_blk(s0, cur_pc)
+            } else {
+                prev_chain_tgt = 999999
+            }
+        }
+        b = b + 1
+    }
+    1
+
+// Lane B: Full Sound Symbolic Composed-Claim Verification (Question -> Subject -> Kraft-Cover TCB!)
+fn sc_verify_symbolic_claim(is_vpb5: u64) cap(io) -> u64 =
+    sc_m[0] = 3; sc_m[1] = 0; sc_m[2] = 0; sc_m[3] = 0; sc_m[4] = 0; sc_m[5] = 0
+
+    // Stage 1 (Lane A): Fast concrete witness probes (with double-run TCB confirmation!)
+    let probe_v: u64 = sc_try_concrete_probes(is_vpb5, 1000000)
+    if probe_v == VerdictKind.Disproved { return VerdictKind.Disproved }
+
+    // Stage 2 (Lane B): Reload clean image, mount into ELF view, lift composed Question -> Subject!
+    if sc_reload_fresh(is_vpb5) == 0 { return VerdictKind.Unknown }
+    if lnk_mount_into_elf() == 0 { return VerdictKind.Unknown }
+    sum_m[0] = 0
+
+    // Reset prover query & universal variable tracking
+    let _rst: u64 = prover_reset_query()
+    let _mr0: u64 = mssa_reset()
+    let u: u64 = 0
+    loop { if u >= 32 { break }; univ_v_set[u] = 0; u = u + 1 }
+    ptr_c[0] = 0
+    lf_m[0] = 0; lf_m[1] = 0; lf_m[2] = 0; lf_m[3] = 0
+    lf_m[4] = 0; lf_m[5] = 0; lf_m[6] = 0; lf_m[7] = 0
+    let _in: u64 = lf_init_entry_frame()
+    // `velvet_q` takes zero ABI args; start fresh universal vars at var slot 0!
+    qm[1] = 0; qm[2] = 0
+
+    sym_claim_m[0] = 1
+    sym_claim_m[1] = 1 // capture first Subject `call` from `velvet_q`
+    sym_claim_m[2] = 0
+    sym_claim_m[3] = 0
+    sym_claim_m[4] = 0
+    sc_m[6] = lf_cbool(1)
+
+    // Lift Question entry `velvet_q` (`lnk_m[5]`)
+    if cfg_build_function(lnk_m[5], 0) == 0 { sym_claim_m[0] = 0; return VerdictKind.Unknown }
+    sc_m[4] = cfg_m[0]; sc_m[5] = cfg_m[1]
+    let _lq: u64 = sc_lift_cfg_continuing()
+
+    // If `velvet_q` called a Subject function (`call target_fn`) and had no other unverified calls, lift `target_fn` in that EXACT state!
+    if sym_claim_m[3] == 1 and lf_m[2] == 0 {
+        let tgt_va: u64 = sym_claim_m[2]
+        sym_claim_m[1] = 0
+        // Restore captured symbolic ABI registers & stack buffer slots, pushing dummy return slot on rsp
+        let ri: u64 = 0
+        loop { if ri >= 16 { break }; lf_gpr[ri] = sc_gpr[ri]; lf_sdisp[ri] = sc_sdisp[ri]; lf_sval[ri] = sc_sval[ri]; ri = ri + 1 }
+        let xi: u64 = 0
+        loop { if xi >= 8 { break }; lf_xmm[xi] = sc_xmm[xi]; xi = xi + 1 }
+        lf_scnt[0] = sc_scnt[0]
+        lf_gpr[4] = lf_bin(OpKind.Sub, TyKind.U64, lf_gpr[4], lf_cint(8, TyKind.U64))
+        lf_fl[0] = 0; lf_fl[1] = 0; lf_fl[2] = 0; lf_fl[3] = 8; lf_fl[4] = 0; lf_fl[5] = sc_m[6]
+
+        if cfg_build_function(tgt_va, 0) == 0 { sym_claim_m[0] = 0; return VerdictKind.Unknown }
+        sc_m[4] = sc_m[4] + cfg_m[0]; sc_m[5] = sc_m[5] + cfg_m[1]
+        let _lt: u64 = sc_lift_cfg_continuing()
+    }
+    sym_claim_m[0] = 0; sym_claim_m[1] = 0
+
+    // If pure composed claim emitted 0 dangerous VCs and lifted completely, add trivial `true` VC for TCB!
+    if qm[5] == 0 and lf_m[2] == 0 {
+        q_asserts[0] = lf_cbool(1)
+        vc_va[0] = lnk_m[5]
+        vc_kind[0] = VcKind.None
+        qm[5] = 1
+    }
+    sc_m[3] = qm[5]
+
+    // Solve ALL VCs & seal through the Wall-1 verified Kraft-Cover + Per-Leaf Justification TCB!
+    let _slv: u64 = solve_current_query()
+    let sealed: CheckedVerdict = tcb_seal_elf_verdict(lf_m[2], qm[5])
+    let vk: u64 = CheckedVerdict.raw(sealed)
+
+    // If solver found a symbolic counterexample, independently confirm it in concrete x86_64 execution!
+    if vk == VerdictKind.Disproved {
+        if sc_reload_fresh(is_vpb5) == 1 {
+            let _aw: u64 = sc_apply_wit_to_univ()
+            let r1: u64 = ex_run_linked_claim(1000000)
+            if r1 == 2 or r1 == 3 {
+                sc_m[1] = 1
+            } else {
+                // Unconfirmed symbolic witness (e.g. from sound over-approx) -> return UNKNOWN (never false positive!)
+                return VerdictKind.Unknown
+            }
+        }
+    }
+    vk

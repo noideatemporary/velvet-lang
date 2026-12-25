@@ -1,0 +1,542 @@
+// ===========================================================================
+// Velvet Stage 27 (Track 3): Pure-Velvet Reversible / Bijective Function
+// Checker & Inverse-Pair Verifier (`velvet-lang/prover/prover_rev.vlv`)
+// ===========================================================================
+// Dual of `pcg_check_ct`: uses `prover_cegis.vlv`'s `pcg_` IR and `prover_cdcl.vlv`'s
+// `pcd_*` CDCL/RUP backend directly for self-composition and inverse composition.
+//
+// Mathematical contract on BV_w -> BV_w:
+//   - Injectivity (bijectivity on finite BV_w -> BV_w):
+//       exists pub..., x1, x2. (x1 != x2) && (f(pub..., x1) == f(pub..., x2))
+//     is UNSAT => PRV_PROVED (with verified RUP proof bytes via `pcd_export_rup`).
+//     SAT      => PRV_DISPROVED (only after concrete `pcg_eval` confirms collision).
+//   - Inverse pair:
+//       exists pub..., x. g(pub..., f(pub..., x)) != x
+//     is UNSAT => PRV_PROVED (with verified RUP proof bytes via `pcd_export_rup`).
+//     SAT      => PRV_DISPROVED (only after concrete `pcg_eval` confirms mismatch).
+//
+// Zero `include` statements: expects `std/linux.vlv`, `prover_cdcl.vlv`,
+// and `prover_cegis.vlv` to be included before it.
+// All symbols are prefixed with `prv_` / `PRV_`.
+// ===========================================================================
+
+const PRV_PROVED:    u64 = 0
+const PRV_DISPROVED: u64 = 1
+const PRV_UNKNOWN:   u64 = 2
+
+const PRV_MAX_NODES: u64 = 4096
+const PRV_MAX_VARS:  u64 = 8
+const PRV_MASK64:    u64 = 0xFFFFFFFFFFFFFFFF
+
+// Lowering memoization & variable remapping/substitution state (.bss, 0 B on disk)
+state prv_low_gen:    [u32; 4096]
+state prv_low_id:     [u32; 4096]
+state prv_low_bool:   [u8; 4096]
+state prv_gen:        [u64; 1]
+state prv_var_id:     [u32; 8]
+state prv_var_sub_on: [u8; 8]
+state prv_var_sub_be: [u32; 8]
+state prv_var_sub_b:  [u8; 8]
+const PRV_ERR_NONE:          u64 = 0
+const PRV_ERR_INVALID_INPUT: u64 = 1
+const PRV_ERR_VARS:          u64 = 2
+const PRV_ERR_CONST_RANGE:   u64 = 3
+const PRV_ERR_LOWER_OVF:     u64 = 4
+const PRV_ERR_ASSERT:        u64 = 5
+const PRV_ERR_SOLVER:        u64 = 6
+const PRV_ERR_RUP:           u64 = 7
+const PRV_ERR_CEX:           u64 = 8
+const PRV_ERR_RESET:         u64 = 9
+
+state prv_last_rup:   [u64; 1]
+state prv_ovf:        [u64; 1]
+state prv_last_err:   [u64; 1]
+
+// ===========================================================================
+// 1. Internal Helpers & Direct `pcd_*` Lowering
+// ===========================================================================
+
+fn prv_last_rup_len() cap(io) -> u64 = prv_last_rup[0]
+fn prv_last_err_code() cap(io) -> u64 = prv_last_err[0]
+
+fn prv_next_gen() cap(io) -> u32 =
+    let g: u64 = prv_gen[0] + 1
+    let i: u64 = 0
+    if g == 0 or g > 0xFFFFFFFF {
+        loop {
+            if i >= PRV_MAX_NODES { break }
+            prv_low_gen[i] = 0
+            i = i + 1
+        }
+        g = 1
+    }
+    prv_gen[0] = g
+    u32(g)
+
+fn prv_clear_var_map() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= PRV_MAX_VARS { break }
+        prv_var_id[i] = u32(i)
+        prv_var_sub_on[i] = 0
+        prv_var_sub_be[i] = 0
+        prv_var_sub_b[i] = 0
+        i = i + 1
+    }
+    1
+
+fn prv_be_as_val(be: u32, is_b: u64, w: u64) cap(io) -> u32 =
+    if is_b == 0 { return be }
+    pcd_ite(be, pcd_const(1, w), pcd_const(0, w))
+
+fn prv_be_as_bool(be: u32, is_b: u64, w: u64) cap(io) -> u32 =
+    if is_b == 1 { return be }
+    pcd_ne(be, pcd_const(0, w))
+
+fn prv_node_valid(id: u32) cap(io) -> u64 =
+    if id == PCG_NONE or u64(id) >= pcg_nd_cnt[0] { 0 } else { 1 }
+
+fn prv_vars_allowed(id: u32, allowed_mask: u64) cap(io) -> u64 =
+    let vm: u64 = pcg_var_mask(id)
+    if (vm & (allowed_mask ^ PRV_MASK64)) == 0 { 1 } else { 0 }
+
+fn prv_export_rup_checked(out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    let rlen: u64 = 0
+    if pcd_stat_rup_ok() != 1 { return 0 }
+    if out_rup == 0 or rup_cap == 0 { return 0 }
+    rlen = pcd_export_rup(out_rup, rup_cap)
+    prv_last_rup[0] = rlen
+    rlen
+
+// Memoized lowering of `pcg_` IR onto `pcd_*` with per-variable remapping
+// (`prv_var_id`) or DAG substitution (`prv_var_sub_*`).
+fn prv_lower_raw(id: u32, w: u64, gen: u32) cap(io) -> (u32, u64) =
+    let idx: u64 = u64(id)
+    let m: u64 = pcg_mask(w)
+    let op: u64 = 0
+    let res: u32 = 0
+    let is_b: u64 = 0
+    let vi: u64 = 0
+    let a0: u32 = 0
+    let ab: u64 = 0
+    let b0: u32 = 0
+    let bb: u64 = 0
+    let c0: u32 = 0
+    let cb: u64 = 0
+    let av: u32 = 0
+    let bv: u32 = 0
+    let cc: u32 = 0
+    let bsh: u32 = 0
+    if prv_node_valid(id) == 0 {
+        prv_ovf[0] = 1
+        return (pcd_const(0, w), 0)
+    }
+    if idx >= PRV_MAX_NODES {
+        prv_ovf[0] = 1
+        return (pcd_const(0, w), 0)
+    }
+    if prv_low_gen[idx] == gen {
+        return (prv_low_id[idx], u64(prv_low_bool[idx]))
+    }
+    op = pcg_node_op(id)
+    if op == PCG_OP_VAR {
+        vi = pcg_node_val(id)
+        if vi >= PRV_MAX_VARS {
+            prv_ovf[0] = 1
+            return (pcd_const(0, w), 0)
+        }
+        if prv_var_sub_on[vi] == 1 {
+            res = prv_var_sub_be[vi]
+            is_b = u64(prv_var_sub_b[vi])
+        } else {
+            res = pcd_var(prv_var_id[vi], w)
+        }
+    } else if op == PCG_OP_CONST {
+        let cv: u64 = pcg_node_val(id)
+        if cv > m {
+            prv_ovf[0] = 1
+            prv_last_err[0] = PRV_ERR_CONST_RANGE
+            return (pcd_const(0, w), 0)
+        }
+        res = pcd_const(cv, w)
+    } else if op == PCG_OP_NOT {
+        (a0, ab) = prv_lower_raw(pcg_node_a(id), w, gen)
+        res = pcd_not(prv_be_as_val(a0, ab, w))
+    } else if op == PCG_OP_NEG {
+        (a0, ab) = prv_lower_raw(pcg_node_a(id), w, gen)
+        res = pcd_neg(prv_be_as_val(a0, ab, w))
+    } else if op == PCG_OP_ITE {
+        (c0, cb) = prv_lower_raw(pcg_node_a(id), w, gen)
+        (a0, ab) = prv_lower_raw(pcg_node_b(id), w, gen)
+        (b0, bb) = prv_lower_raw(pcg_node_c(id), w, gen)
+        cc = prv_be_as_bool(c0, cb, w)
+        if ab == 1 and bb == 1 {
+            res = pcd_ite(cc, a0, b0)
+            is_b = 1
+        } else {
+            res = pcd_ite(cc, prv_be_as_val(a0, ab, w), prv_be_as_val(b0, bb, w))
+        }
+    } else {
+        (a0, ab) = prv_lower_raw(pcg_node_a(id), w, gen)
+        (b0, bb) = prv_lower_raw(pcg_node_b(id), w, gen)
+        av = prv_be_as_val(a0, ab, w)
+        bv = prv_be_as_val(b0, bb, w)
+        bsh = bv
+        // Explicitly mask shifts by (w - 1) to match `pcg_eval` / x86-64 semantics.
+        if pcg_is_shift_op(op) == 1 {
+            if pcg_is_const_node(pcg_node_b(id)) == 1 {
+                bsh = pcd_const(pcg_node_val(pcg_node_b(id)) & (w - 1), w)
+            } else {
+                bsh = pcd_and(bv, pcd_const(w - 1, w))
+            }
+        }
+        if op == PCG_OP_ADD       { res = pcd_add(av, bv) }
+        else if op == PCG_OP_SUB  { res = pcd_sub(av, bv) }
+        else if op == PCG_OP_MUL  { res = pcd_mul(av, bv) }
+        else if op == PCG_OP_AND  { res = pcd_and(av, bv) }
+        else if op == PCG_OP_OR   { res = pcd_or(av, bv) }
+        else if op == PCG_OP_XOR  { res = pcd_xor(av, bv) }
+        else if op == PCG_OP_SHL  { res = pcd_shl(av, bsh) }
+        else if op == PCG_OP_LSHR { res = pcd_shr(av, bsh) }
+        else if op == PCG_OP_ASHR { res = pcd_sar(av, bsh) }
+        else if op == PCG_OP_EQ   { res = pcd_eq(av, bv); is_b = 1 }
+        else if op == PCG_OP_NE   { res = pcd_ne(av, bv); is_b = 1 }
+        else if op == PCG_OP_ULT  { res = pcd_ult(av, bv); is_b = 1 }
+        else if op == PCG_OP_ULE  { res = pcd_ule(av, bv); is_b = 1 }
+        else if op == PCG_OP_SLT  { res = pcd_slt(av, bv); is_b = 1 }
+        else if op == PCG_OP_SLE  { res = pcd_sle(av, bv); is_b = 1 }
+        else { prv_ovf[0] = 1; return (pcd_const(0, w), 0) }
+    }
+    prv_low_gen[idx] = gen
+    prv_low_id[idx] = res
+    prv_low_bool[idx] = u8(is_b)
+    (res, is_b)
+
+// ===========================================================================
+// 2. Public API: Injectivity / Bijectivity & Inverse-Pair Verification
+// ===========================================================================
+
+// Checks whether `expr_id(pub..., x)` is injective (bijective on BV_w -> BV_w)
+// with respect to `rev_var_idx`, sharing all variables in `pub_mask`.
+// Returns:
+//   PRV_PROVED (0)    — UNSAT + verified RUP proof written to `out_rup[0..rup_cap]`
+//   PRV_DISPROVED (1) — SAT + concrete `pcg_eval`-verified collision in `out_cex1`/`out_cex2`
+//   PRV_UNKNOWN (2)   — invalid input, overflow, timeout, or missing/failed proof/witness
+fn prv_check_injective(expr_id: u32, rev_var_idx: u64, pub_mask: u64, w: u64,
+                       out_cex1: u64, out_cex2: u64, out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    let w1: [u64; 8]
+    let w2: [u64; 8]
+    let pub_ok: u64 = pub_mask & 0xFF
+    let allowed: u64 = 0
+    let g1: u32 = 0
+    let g2: u32 = 0
+    let f1: u32 = 0
+    let k1: u64 = 0
+    let f2: u32 = 0
+    let k2: u64 = 0
+    let x1: u32 = 0
+    let x2: u32 = 0
+    let neq_x: u32 = 0
+    let eq_f: u32 = 0
+    let sr: u64 = 0
+    let rlen: u64 = 0
+    let m: u64 = 0
+    let i: u64 = 0
+    let v1: u64 = 0
+    let v2: u64 = 0
+    let o1: u64 = 0
+    let o2: u64 = 0
+
+    prv_last_rup[0] = 0
+    prv_ovf[0] = 0
+    prv_last_err[0] = PRV_ERR_NONE
+    if prv_node_valid(expr_id) == 0 or pcg_valid_width(w) == 0 { prv_last_err[0] = PRV_ERR_INVALID_INPUT; return PRV_UNKNOWN }
+    if rev_var_idx >= PRV_MAX_VARS { prv_last_err[0] = PRV_ERR_INVALID_INPUT; return PRV_UNKNOWN }
+    if ((pub_mask >> rev_var_idx) & 1) != 0 { prv_last_err[0] = PRV_ERR_INVALID_INPUT; return PRV_UNKNOWN }
+    allowed = pub_ok | (u64(1) << rev_var_idx)
+    if prv_vars_allowed(expr_id, allowed) == 0 { prv_last_err[0] = PRV_ERR_VARS; return PRV_UNKNOWN }
+    if pcd_reset() == 0 { prv_last_err[0] = PRV_ERR_RESET; return PRV_UNKNOWN }
+
+    // Copy 1: f(pub..., x1) with x1 = backend var `rev_var_idx`
+    _ = prv_clear_var_map()
+    g1 = prv_next_gen()
+    (f1, k1) = prv_lower_raw(expr_id, w, g1)
+    x1 = pcd_var(u32(rev_var_idx), w)
+
+    // Copy 2: f(pub..., x2) with x2 = backend var `8 + rev_var_idx`
+    _ = prv_clear_var_map()
+    prv_var_id[rev_var_idx] = u32(8 + rev_var_idx)
+    g2 = prv_next_gen()
+    (f2, k2) = prv_lower_raw(expr_id, w, g2)
+    x2 = pcd_var(u32(8 + rev_var_idx), w)
+
+    if prv_ovf[0] != 0 {
+        if prv_last_err[0] == PRV_ERR_NONE { prv_last_err[0] = PRV_ERR_LOWER_OVF }
+        return PRV_UNKNOWN
+    }
+
+    neq_x = pcd_ne(x1, x2)
+    if k1 == 1 and k2 == 1 {
+        eq_f = pcd_eq(f1, f2)
+    } else {
+        eq_f = pcd_eq(prv_be_as_val(f1, k1, w), prv_be_as_val(f2, k2, w))
+    }
+    if pcd_assert(neq_x) == 0 { prv_last_err[0] = PRV_ERR_ASSERT; return PRV_UNKNOWN }
+    if pcd_assert(eq_f) == 0 { prv_last_err[0] = PRV_ERR_ASSERT; return PRV_UNKNOWN }
+
+    sr = pcd_solve(PCG_MAX_CONFLICTS, PCG_MAX_MS)
+    if sr == 1 {
+        rlen = prv_export_rup_checked(out_rup, rup_cap)
+        if rlen == 0 { prv_last_err[0] = PRV_ERR_RUP; return PRV_UNKNOWN }
+        return PRV_PROVED
+    }
+    if sr == 0 {
+        m = pcg_mask(w)
+        i = 0
+        loop {
+            if i >= PRV_MAX_VARS { break }
+            v1 = 0
+            v2 = 0
+            if i == rev_var_idx {
+                v1 = pcd_model_u64(u32(rev_var_idx)) & m
+                v2 = pcd_model_u64(u32(8 + rev_var_idx)) & m
+            } else if ((pub_ok >> i) & 1) == 1 {
+                v1 = pcd_model_u64(u32(i)) & m
+                v2 = v1
+            }
+            w1[i] = v1
+            w2[i] = v2
+            i = i + 1
+        }
+        // Fail-closed concrete confirmation of collision (x1 != x2 && f(x1) == f(x2))
+        if w1[rev_var_idx] == w2[rev_var_idx] { prv_last_err[0] = PRV_ERR_CEX; return PRV_UNKNOWN }
+        o1 = pcg_eval(expr_id, ptr_of(w1), w) & m
+        o2 = pcg_eval(expr_id, ptr_of(w2), w) & m
+        if o1 != o2 { prv_last_err[0] = PRV_ERR_CEX; return PRV_UNKNOWN }
+        i = 0
+        loop {
+            if i >= PRV_MAX_VARS { break }
+            if out_cex1 != 0 { _ = ptr_write_u64(out_cex1 + i * 8, w1[i]) }
+            if out_cex2 != 0 { _ = ptr_write_u64(out_cex2 + i * 8, w2[i]) }
+            i = i + 1
+        }
+        return PRV_DISPROVED
+    }
+    prv_last_err[0] = PRV_ERR_SOLVER
+    PRV_UNKNOWN
+
+// Verifies that `g_id` is a left inverse of `f_id` on BV_w:
+//   forall pub..., x. g(pub..., f(pub..., x)) == x
+// Substitutes `f_id` into `g_id`'s `g_in_var_idx`, sharing all variables in `pub_mask`.
+// Returns:
+//   PRV_PROVED (0)    — UNSAT + verified RUP proof written to `out_rup[0..rup_cap]`
+//   PRV_DISPROVED (1) — SAT + concrete `pcg_eval`-verified mismatch in `out_cex`
+//   PRV_UNKNOWN (2)   — invalid input, overflow, timeout, or missing/failed proof/witness
+fn prv_verify_inverse(f_id: u32, g_id: u32, rev_var_idx: u64, g_in_var_idx: u64,
+                      pub_mask: u64, w: u64, out_cex: u64,
+                      out_rup: u64, rup_cap: u64) cap(io) -> u64 =
+    let wf: [u64; 8]
+    let wg: [u64; 8]
+    let pub_ok: u64 = pub_mask & 0xFF
+    let f_allowed: u64 = 0
+    let g_allowed: u64 = 0
+    let g1: u32 = 0
+    let g2: u32 = 0
+    let f_be: u32 = 0
+    let f_b: u64 = 0
+    let x_be: u32 = 0
+    let gf_be: u32 = 0
+    let gf_b: u64 = 0
+    let neq: u32 = 0
+    let sr: u64 = 0
+    let rlen: u64 = 0
+    let m: u64 = 0
+    let i: u64 = 0
+    let fx: u64 = 0
+    let gfx: u64 = 0
+
+    prv_last_rup[0] = 0
+    prv_ovf[0] = 0
+    prv_last_err[0] = PRV_ERR_NONE
+    if prv_node_valid(f_id) == 0 or prv_node_valid(g_id) == 0 or pcg_valid_width(w) == 0 {
+        prv_last_err[0] = PRV_ERR_INVALID_INPUT
+        return PRV_UNKNOWN
+    }
+    if rev_var_idx >= PRV_MAX_VARS or g_in_var_idx >= PRV_MAX_VARS { prv_last_err[0] = PRV_ERR_INVALID_INPUT; return PRV_UNKNOWN }
+    if ((pub_mask >> rev_var_idx) & 1) != 0 { prv_last_err[0] = PRV_ERR_INVALID_INPUT; return PRV_UNKNOWN }
+    if ((pub_mask >> g_in_var_idx) & 1) != 0 { prv_last_err[0] = PRV_ERR_INVALID_INPUT; return PRV_UNKNOWN }
+    f_allowed = pub_ok | (u64(1) << rev_var_idx)
+    g_allowed = pub_ok | (u64(1) << g_in_var_idx)
+    if prv_vars_allowed(f_id, f_allowed) == 0 { prv_last_err[0] = PRV_ERR_VARS; return PRV_UNKNOWN }
+    if prv_vars_allowed(g_id, g_allowed) == 0 { prv_last_err[0] = PRV_ERR_VARS; return PRV_UNKNOWN }
+    if pcd_reset() == 0 { prv_last_err[0] = PRV_ERR_RESET; return PRV_UNKNOWN }
+
+    // Step 1: lower f(pub..., x)
+    _ = prv_clear_var_map()
+    g1 = prv_next_gen()
+    (f_be, f_b) = prv_lower_raw(f_id, w, g1)
+    x_be = pcd_var(u32(rev_var_idx), w)
+
+    // Step 2: lower g(pub..., f_be) with g_in_var_idx substituted by f_be
+    _ = prv_clear_var_map()
+    prv_var_sub_on[g_in_var_idx] = 1
+    prv_var_sub_be[g_in_var_idx] = f_be
+    prv_var_sub_b[g_in_var_idx] = u8(f_b)
+    g2 = prv_next_gen()
+    (gf_be, gf_b) = prv_lower_raw(g_id, w, g2)
+
+    if prv_ovf[0] != 0 {
+        if prv_last_err[0] == PRV_ERR_NONE { prv_last_err[0] = PRV_ERR_LOWER_OVF }
+        return PRV_UNKNOWN
+    }
+
+    neq = pcd_ne(prv_be_as_val(gf_be, gf_b, w), x_be)
+    if pcd_assert(neq) == 0 { prv_last_err[0] = PRV_ERR_ASSERT; return PRV_UNKNOWN }
+
+    sr = pcd_solve(PCG_MAX_CONFLICTS, PCG_MAX_MS)
+    if sr == 1 {
+        rlen = prv_export_rup_checked(out_rup, rup_cap)
+        if rlen == 0 { prv_last_err[0] = PRV_ERR_RUP; return PRV_UNKNOWN }
+        return PRV_PROVED
+    }
+    if sr == 0 {
+        m = pcg_mask(w)
+        i = 0
+        loop {
+            if i >= PRV_MAX_VARS { break }
+            wf[i] = 0
+            wg[i] = 0
+            if i == rev_var_idx or ((pub_ok >> i) & 1) == 1 {
+                wf[i] = pcd_model_u64(u32(i)) & m
+            }
+            if ((pub_ok >> i) & 1) == 1 {
+                wg[i] = wf[i]
+            }
+            i = i + 1
+        }
+        // Fail-closed concrete confirmation: g(pub..., f(pub..., x)) != x
+        fx = pcg_eval(f_id, ptr_of(wf), w) & m
+        wg[g_in_var_idx] = fx
+        gfx = pcg_eval(g_id, ptr_of(wg), w) & m
+        if gfx == (wf[rev_var_idx] & m) { prv_last_err[0] = PRV_ERR_CEX; return PRV_UNKNOWN }
+        if out_cex != 0 {
+            i = 0
+            loop {
+                if i >= PRV_MAX_VARS { break }
+                _ = ptr_write_u64(out_cex + i * 8, wf[i])
+                i = i + 1
+            }
+        }
+        return PRV_DISPROVED
+    }
+    prv_last_err[0] = PRV_ERR_SOLVER
+    PRV_UNKNOWN
+
+// ===========================================================================
+// 3. Built-in Self-Test (returns 0 on full pass)
+// ===========================================================================
+
+fn prv_self_test() cap(io) -> u64 =
+    let c1: [u64; 8]
+    let c2: [u64; 8]
+    let rup_cap: u64 = 1048576
+    let rup_i: i64 = sys_mmap_anon_rw(rup_cap)
+    let rp: u64 = 0
+    let x: u32 = 0
+    let k: u32 = 0
+    let e: u32 = 0
+    let f: u32 = 0
+    let g: u32 = 0
+    let r: u64 = 0
+    let o1: u64 = 0
+    let o2: u64 = 0
+    let fx: u64 = 0
+    let gfx: u64 = 0
+    let rc: u64 = 0
+
+    if rup_i < 0 { return 1 }
+    rp = u64(rup_i)
+
+    // 1. Injective: v0 ^ 0x5A (w=8)
+    _ = pcg_reset()
+    x = pcg_mk_var(0)
+    e = pcg_mk_bin(PCG_OP_XOR, x, pcg_mk_const(0x5A))
+    r = prv_check_injective(e, 0, 0, 8, ptr_of(c1), ptr_of(c2), rp, rup_cap)
+    if r != PRV_PROVED or prv_last_rup_len() == 0 { rc = 2 }
+
+    // 2. Keyed injective: (v0 * 3) + v1 (w=8, pub_mask=2)
+    if rc == 0 {
+        _ = pcg_reset()
+        x = pcg_mk_var(0)
+        k = pcg_mk_var(1)
+        e = pcg_mk_bin(PCG_OP_ADD, pcg_mk_bin(PCG_OP_MUL, x, pcg_mk_const(3)), k)
+        r = prv_check_injective(e, 0, 2, 8, ptr_of(c1), ptr_of(c2), rp, rup_cap)
+        if r != PRV_PROVED or prv_last_rup_len() == 0 { rc = 3 }
+    }
+
+    // 3. Injective xorshift: v0 ^ (v0 >> 4) (w=8)
+    if rc == 0 {
+        _ = pcg_reset()
+        x = pcg_mk_var(0)
+        e = pcg_mk_bin(PCG_OP_XOR, x, pcg_mk_bin(PCG_OP_LSHR, x, pcg_mk_const(4)))
+        r = prv_check_injective(e, 0, 0, 8, ptr_of(c1), ptr_of(c2), rp, rup_cap)
+        if r != PRV_PROVED or prv_last_rup_len() == 0 { rc = 4 }
+    }
+
+    // 4. Non-injective: v0 * 2 (w=8)
+    if rc == 0 {
+        _ = pcg_reset()
+        x = pcg_mk_var(0)
+        e = pcg_mk_bin(PCG_OP_MUL, x, pcg_mk_const(2))
+        r = prv_check_injective(e, 0, 0, 8, ptr_of(c1), ptr_of(c2), rp, rup_cap)
+        o1 = pcg_eval(e, ptr_of(c1), 8)
+        o2 = pcg_eval(e, ptr_of(c2), 8)
+        if r != PRV_DISPROVED or c1[0] == c2[0] or o1 != o2 { rc = 5 }
+    }
+
+    // 5. Non-injective: v0 & 0xFE (w=8)
+    if rc == 0 {
+        _ = pcg_reset()
+        x = pcg_mk_var(0)
+        e = pcg_mk_bin(PCG_OP_AND, x, pcg_mk_const(0xFE))
+        r = prv_check_injective(e, 0, 0, 8, ptr_of(c1), ptr_of(c2), rp, rup_cap)
+        o1 = pcg_eval(e, ptr_of(c1), 8)
+        o2 = pcg_eval(e, ptr_of(c2), 8)
+        if r != PRV_DISPROVED or c1[0] == c2[0] or o1 != o2 { rc = 6 }
+    }
+
+    // 6. Inverse pair: f = (x * 3) + 5, g = (y - 5) * 171 (mod 256)
+    if rc == 0 {
+        _ = pcg_reset()
+        x = pcg_mk_var(0)
+        f = pcg_mk_bin(PCG_OP_ADD, pcg_mk_bin(PCG_OP_MUL, x, pcg_mk_const(3)), pcg_mk_const(5))
+        g = pcg_mk_bin(PCG_OP_MUL, pcg_mk_bin(PCG_OP_SUB, x, pcg_mk_const(5)), pcg_mk_const(171))
+        r = prv_verify_inverse(f, g, 0, 0, 0, 8, ptr_of(c1), rp, rup_cap)
+        if r != PRV_PROVED or prv_last_rup_len() == 0 { rc = 7 }
+    }
+
+    // 7. Wrong inverse: f = (x * 3) + 5, g = (y - 5) * 170 (mod 256)
+    if rc == 0 {
+        _ = pcg_reset()
+        x = pcg_mk_var(0)
+        f = pcg_mk_bin(PCG_OP_ADD, pcg_mk_bin(PCG_OP_MUL, x, pcg_mk_const(3)), pcg_mk_const(5))
+        g = pcg_mk_bin(PCG_OP_MUL, pcg_mk_bin(PCG_OP_SUB, x, pcg_mk_const(5)), pcg_mk_const(170))
+        r = prv_verify_inverse(f, g, 0, 0, 0, 8, ptr_of(c1), rp, rup_cap)
+        fx = pcg_eval(f, ptr_of(c1), 8)
+        c2[0] = fx
+        gfx = pcg_eval(g, ptr_of(c2), 8)
+        if r != PRV_DISPROVED or gfx == c1[0] { rc = 8 }
+    }
+
+    // 8. Fail-closed checks: invalid width, pub_mask overlap, zero rup_cap
+    if rc == 0 {
+        _ = pcg_reset()
+        x = pcg_mk_var(0)
+        e = pcg_mk_bin(PCG_OP_XOR, x, pcg_mk_const(0x5A))
+        if prv_check_injective(e, 0, 0, 12, ptr_of(c1), ptr_of(c2), rp, rup_cap) != PRV_UNKNOWN { rc = 9 }
+        if prv_check_injective(e, 0, 1, 8, ptr_of(c1), ptr_of(c2), rp, rup_cap) != PRV_UNKNOWN { rc = 10 }
+        if prv_check_injective(e, 0, 0, 8, ptr_of(c1), ptr_of(c2), rp, 0) != PRV_UNKNOWN { rc = 11 }
+    }
+
+    _ = sys_munmap(rp, rup_cap)
+    rc

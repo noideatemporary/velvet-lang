@@ -1,0 +1,2186 @@
+// ===========================================================================
+// Velvet Stage 9B: Pure-Velvet SPIR-V 1.3 GPU Shader Backend
+// (`gpu/backends/vlv_spirv_backend.vlv`)
+// ===========================================================================
+// Zero GLSL, zero glslang, zero C! Emits Khronos SPIR-V 1.3 binary modules
+// directly into `spv_words[0..spv_len)` for Vulkan 1.3 `vkCreateShaderModule`:
+//   1) `spv_emit_term_vert()`: 1-draw-call instanced terminal vertex shader
+//      - Reads O(1) circular ring-buffer cells directly from `std430` GPU SSBO
+//      - Branchless quad corners via bitmask (`0x1A` / `0x34`)
+//      - Unpacks 24-bit TrueColor `fg_rgba` / `bg_rgba` + cursor inversion
+//   2) `spv_emit_term_frag()`: R8 glyph atlas coverage alpha-blend fragment shader
+// ===========================================================================
+
+include "std/linux.vlv"
+
+// Wall-1 proved SPIR-V word-buffer bounds law
+fn spv_word_in_bounds(pos: u32 in 0..=65536) -> u32
+    ensures result <= 1
+=
+    if pos < 32768 { 1 } else { 0 }
+
+law spv_word_oob(pos: u32 in 32768..=65536):
+    not (spv_word_in_bounds(pos) != 0)
+
+state spv_words:   [u32; 32768]
+state spv_len:     [u32; 2]
+state spv_next_id: [u32; 2]
+state spv_seen_id: [u8; 16384]
+
+// GLSL.std.450 Extended Instruction IDs
+const SPV_GLSL_FABS:           u32 = 4
+const SPV_GLSL_SIN:            u32 = 13
+const SPV_GLSL_COS:            u32 = 14
+const SPV_GLSL_TANH:           u32 = 21
+const SPV_GLSL_POW:            u32 = 26
+const SPV_GLSL_EXP:            u32 = 27
+const SPV_GLSL_LOG:            u32 = 28
+const SPV_GLSL_SQRT:           u32 = 31
+const SPV_GLSL_INVERSE_SQRT:   u32 = 32
+const SPV_GLSL_FMIN:           u32 = 37
+const SPV_GLSL_FMAX:           u32 = 40
+const SPV_GLSL_FMA:            u32 = 50
+const SPV_GLSL_PACK_HALF2X16:  u32 = 58
+const SPV_GLSL_UNPACK_HALF2X16: u32 = 62
+
+fn spv_reset() cap(io) -> u32 =
+    spv_len[0] = 0
+    spv_len[1] = 0
+    spv_next_id[0] = 1
+    0
+
+fn spv_id() cap(io) -> u32 =
+    let r: u32 = spv_next_id[0]
+    spv_next_id[0] = r + 1
+    r
+
+fn spv_begin_module_ver(ver: u32) cap(io) -> u32 =
+    let _r: u32 = spv_reset()
+    let _0: u32 = spv_w(0x07230203)
+    let _1: u32 = spv_w(ver)
+    let _2: u32 = spv_w(0x564C5654)
+    let _3: u32 = spv_w(1)
+    let _4: u32 = spv_w(0)
+    0
+
+fn spv_begin_module() cap(io) -> u32 =
+    spv_begin_module_ver(0x00010300)
+
+fn spv_end_module() cap(io) -> u32 =
+    if spv_len[1] != 0 { return 0 }
+    if spv_len[0] >= 5 {
+        spv_words[3] = spv_next_id[0]
+    }
+    spv_len[0] * 4
+
+// Auto-ID typed SPIR-V 1.3/1.6 builder helpers (zero manual SSA numbering!)
+fn spv_ext_import_glsl450() cap(io) -> u32 =
+    let id: u32 = spv_id()
+    _ = spv_op(6, 11)
+    _ = spv_w(id)
+    _ = spv_w(0x4C534C47) // "GLSL"
+    _ = spv_w(0x6474732E) // ".std"
+    _ = spv_w(0x3035342E) // ".450"
+    _ = spv_w(0)          // "\0\0\0\0"
+    id
+
+fn spv_ext1(res_ty: u32, ext_set: u32, inst_id: u32, a0: u32) cap(io) -> u32 =
+    let id: u32 = spv_id()
+    _ = spv_op5(12, res_ty, id, ext_set, inst_id, a0)
+    id
+
+fn spv_ext2(res_ty: u32, ext_set: u32, inst_id: u32, a0: u32, a1: u32) cap(io) -> u32 =
+    let id: u32 = spv_id()
+    _ = spv_op(7, 12)
+    _ = spv_w(res_ty); _ = spv_w(id); _ = spv_w(ext_set); _ = spv_w(inst_id)
+    _ = spv_w(a0); _ = spv_w(a1)
+    id
+
+fn spv_ext3(res_ty: u32, ext_set: u32, inst_id: u32, a0: u32, a1: u32, a2: u32) cap(io) -> u32 =
+    let id: u32 = spv_id()
+    _ = spv_op(8, 12)
+    _ = spv_w(res_ty); _ = spv_w(id); _ = spv_w(ext_set); _ = spv_w(inst_id)
+    _ = spv_w(a0); _ = spv_w(a1); _ = spv_w(a2)
+    id
+
+fn spv_type_void() cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op1(19, id); id
+
+fn spv_type_bool() cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op1(20, id); id
+
+fn spv_type_int(bits: u32, is_signed: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op3(21, id, bits, is_signed); id
+
+fn spv_type_float(bits: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op2(22, id, bits); id
+
+fn spv_type_vec(comp_ty: u32, cnt: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op3(23, id, comp_ty, cnt); id
+
+fn spv_type_array(elem_ty: u32, len_const_id: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op3(28, id, elem_ty, len_const_id); id
+
+fn spv_type_runtime_array(elem_ty: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op2(29, id, elem_ty); id
+
+fn spv_type_struct1(m0: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op2(30, id, m0); id
+
+fn spv_type_ptr(storage: u32, pointee: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op3(32, id, storage, pointee); id
+
+fn spv_type_fn0(ret_ty: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op2(33, id, ret_ty); id
+
+fn spv_const_u32(ty: u32, val: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op3(43, ty, id, val); id
+
+fn spv_spec_const_u32(ty: u32, val: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op3(50, ty, id, val); id
+
+fn spv_var(ptr_ty: u32, storage: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op3(59, ptr_ty, id, storage); id
+
+fn spv_load(res_ty: u32, ptr: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op3(61, res_ty, id, ptr); id
+
+fn spv_store(ptr: u32, val: u32) cap(io) -> u32 =
+    spv_op2(62, ptr, val)
+
+fn spv_access1(ptr_ty: u32, base: u32, idx0: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op4(65, ptr_ty, id, base, idx0); id
+
+fn spv_access2(ptr_ty: u32, base: u32, idx0: u32, idx1: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op5(65, ptr_ty, id, base, idx0, idx1); id
+
+fn spv_extract(res_ty: u32, comp: u32, idx: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op4(81, res_ty, id, comp, idx); id
+
+fn spv_select(res_ty: u32, cond: u32, t_val: u32, f_val: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op5(169, res_ty, id, cond, t_val, f_val); id
+
+fn spv_unop(opc: u32, res_ty: u32, arg: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op3(opc, res_ty, id, arg); id
+
+fn spv_binop(opc: u32, res_ty: u32, lhs: u32, rhs: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op4(opc, res_ty, id, lhs, rhs); id
+
+fn spv_sbfx(i32_ty: u32, base: u32, off_id: u32, cnt_id: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op5(202, i32_ty, id, base, off_id, cnt_id); id
+
+fn spv_ubfx(u32_ty: u32, base: u32, off_id: u32, cnt_id: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op5(203, u32_ty, id, base, off_id, cnt_id); id
+
+fn spv_sdot_4x8(i32_ty: u32, a: u32, b: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op5(4450, i32_ty, id, a, b, 0); id
+
+fn spv_workgroup_barrier(exec_scope_id: u32, mem_scope_id: u32, sem_id: u32) cap(io) -> u32 =
+    spv_op3(224, exec_scope_id, mem_scope_id, sem_id)
+
+fn spv_subgroup_fadd(f32_ty: u32, scope_sub_id: u32, val: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op5(350, f32_ty, id, scope_sub_id, 0, val); id
+
+fn spv_subgroup_fmax(f32_ty: u32, scope_sub_id: u32, val: u32) cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op5(358, f32_ty, id, scope_sub_id, 0, val); id
+
+fn spv_phi2(res_ty: u32, v0: u32, b0: u32, v1: u32, b1: u32) cap(io) -> u32 =
+    let id: u32 = spv_id()
+    _ = spv_op(7, 245)
+    _ = spv_w(res_ty); _ = spv_w(id); _ = spv_w(v0); _ = spv_w(b0); _ = spv_w(v1); _ = spv_w(b1)
+    id
+
+fn spv_loop_merge(merge_lbl: u32, cont_lbl: u32, ctrl: u32) cap(io) -> u32 =
+    spv_op3(246, merge_lbl, cont_lbl, ctrl)
+
+fn spv_sel_merge(merge_lbl: u32, ctrl: u32) cap(io) -> u32 =
+    spv_op2(247, merge_lbl, ctrl)
+
+fn spv_label() cap(io) -> u32 =
+    let id: u32 = spv_id(); _ = spv_op1(248, id); id
+
+fn spv_label_id(id: u32) cap(io) -> u32 =
+    _ = spv_op1(248, id); id
+
+fn spv_br(target_lbl: u32) cap(io) -> u32 =
+    spv_op1(249, target_lbl)
+
+fn spv_br_cond(cond: u32, true_lbl: u32, false_lbl: u32) cap(io) -> u32 =
+    spv_op3(250, cond, true_lbl, false_lbl)
+
+// Stage 10C / Stage 20: Static SPIR-V 1.3 & 1.6 Structural Validator!
+// Returns 0 on valid SPIR-V 1.3/1.6 binary, or error code 1..9:
+//   1=bad length/overflow, 2=bad magic/version, 3=bad bound/schema,
+//   4=bad word-count/truncation, 5=bad section order, 6=duplicate SSA ID,
+//   7=ID out of bound, 8=unbalanced OpFunction/OpLabel/terminator/OpFunctionEnd,
+//   9=missing MemoryModel/EntryPoint
+fn spv_validate() cap(io) -> u32 =
+    if spv_len[1] != 0 { return 1 }
+    let nwords: u32 = spv_len[0]
+    if nwords < 5 or nwords > 32768 { return 1 }
+    if spv_words[0] != 0x07230203 or (spv_words[1] != 0x00010300 and spv_words[1] != 0x00010600) { return 2 }
+    let bound: u32 = spv_words[3]
+    if bound == 0 or bound > 16384 or spv_words[4] != 0 { return 3 }
+    spv_seen_id.fill(0, bound, 0)
+    let pos: u32 = 5
+    let sec: u32 = 0
+    let in_fn: u32 = 0
+    let fn_has_lbl: u32 = 0
+    let blk_open: u32 = 0
+    let want_br: u32 = 0
+    let has_mm: u32 = 0
+    let has_ep: u32 = 0
+    loop {
+        if pos >= nwords { break }
+        let hdr: u32 = spv_words[pos]
+        let wc: u32 = hdr >> 16
+        let opc: u32 = hdr & 0xFFFF
+        if wc == 0 or pos + wc > nwords { return 4 }
+        // Section ordering check (Khronos SPIR-V spec 2.4)
+        let want_sec: u32 =
+            if opc == 17 { 1 }
+            else if opc == 10 { 2 }
+            else if opc == 11 { 3 }
+            else if opc == 14 { 4 }
+            else if opc == 15 { 5 }
+            else if opc == 16 or opc == 331 { 6 }
+            else if opc == 3 or opc == 5 or opc == 6 or opc == 2 or opc == 4 or opc == 7 { 7 }
+            else if opc == 71 or opc == 72 { 8 }
+            else if (opc >= 19 and opc <= 33) or (opc >= 41 and opc <= 46) or (opc >= 48 and opc <= 52) { 9 }
+            else if opc == 59 and in_fn == 0 { 9 }
+            else if opc == 54 or opc == 56 or in_fn == 1 { 10 }
+            else { sec }
+        if want_sec < sec { return 5 }
+        sec = want_sec
+        if opc == 14 { has_mm = has_mm + 1 }
+        if opc == 15 { has_ep = has_ep + 1 }
+        if opc == 54 {
+            if in_fn != 0 { return 8 }
+            in_fn = 1
+            fn_has_lbl = 0
+            blk_open = 0
+            want_br = 0
+        } else if opc == 56 {
+            if in_fn == 0 or fn_has_lbl == 0 or blk_open != 0 or want_br != 0 { return 8 }
+            in_fn = 0
+        } else if in_fn == 1 {
+            if want_br != 0 {
+                if opc < 249 or opc > 251 { return 8 }
+                want_br = 0
+            }
+            if opc == 248 {
+                if blk_open != 0 { return 8 }
+                fn_has_lbl = 1
+                blk_open = 1
+            } else if opc == 246 or opc == 247 {
+                if blk_open == 0 { return 8 }
+                want_br = 1
+            } else if opc >= 249 and opc <= 255 {
+                if blk_open == 0 { return 8 }
+                blk_open = 0
+            } else if opc != 55 {
+                if blk_open == 0 { return 8 }
+            }
+        }
+        // SSA Result ID extraction & uniqueness / bound validation
+        let has_res: u32 = 0
+        let rid: u32 = 0
+        if (opc >= 19 and opc <= 33) or opc == 11 or opc == 248 {
+            if wc < 2 { return 4 }
+            has_res = 1
+            rid = spv_words[pos + 1]
+        } else if opc == 12 or (opc >= 41 and opc <= 46) or (opc >= 48 and opc <= 52)
+               or opc == 54 or opc == 55 or opc == 57 or opc == 59 or opc == 61 or opc == 65 or opc == 66 or opc == 68
+               or (opc >= 77 and opc <= 83) or opc == 86 or opc == 87 or opc == 95 or opc == 100
+               or (opc >= 109 and opc <= 124) or (opc >= 126 and opc <= 207)
+               or (opc >= 227 and opc <= 240 and opc != 228)
+               or opc == 245 or (opc >= 333 and opc <= 366)
+               or (opc >= 4450 and opc <= 4453) {
+            if wc < 3 { return 4 }
+            has_res = 1
+            rid = spv_words[pos + 2]
+        }
+        if has_res == 1 {
+            if rid == 0 or rid >= bound { return 7 }
+            if spv_seen_id[rid] != 0 { return 6 }
+            spv_seen_id[rid] = 1
+        }
+        pos = pos + wc
+    }
+    if in_fn != 0 { return 8 }
+    if has_mm != 1 or has_ep == 0 { return 9 }
+    0
+
+fn spv_w(v: u32) cap(io) -> u32 =
+    let p: u32 = spv_len[0]
+    if spv_word_in_bounds(if p <= 65536 { p } else { 65536 }) == 1 {
+        spv_words[p] = v
+        spv_len[0] = p + 1
+    } else {
+        spv_len[1] = 1
+    }
+    0
+
+fn spv_op(wc: u32, opc: u32) cap(io) -> u32 =
+    spv_w((wc << 16) | (opc & 0xFFFF))
+
+fn spv_op1(opc: u32, a: u32) cap(io) -> u32 =
+    let _0: u32 = spv_op(2, opc); spv_w(a)
+
+fn spv_op2(opc: u32, a: u32, b: u32) cap(io) -> u32 =
+    let _0: u32 = spv_op(3, opc); let _1: u32 = spv_w(a); spv_w(b)
+
+fn spv_op3(opc: u32, a: u32, b: u32, c: u32) cap(io) -> u32 =
+    let _0: u32 = spv_op(4, opc); let _1: u32 = spv_w(a); let _2: u32 = spv_w(b); spv_w(c)
+
+fn spv_op4(opc: u32, a: u32, b: u32, c: u32, d: u32) cap(io) -> u32 =
+    let _0: u32 = spv_op(5, opc); let _1: u32 = spv_w(a); let _2: u32 = spv_w(b); let _3: u32 = spv_w(c); spv_w(d)
+
+fn spv_op5(opc: u32, a: u32, b: u32, c: u32, d: u32, e: u32) cap(io) -> u32 =
+    let _0: u32 = spv_op(6, opc); let _1: u32 = spv_w(a); let _2: u32 = spv_w(b); let _3: u32 = spv_w(c); let _4: u32 = spv_w(d); spv_w(e)
+
+fn spv_hdr(id_bound: u32) cap(io) -> u32 =
+    let _r: u32 = spv_reset()
+    let _0: u32 = spv_w(0x07230203) // SPIR-V magic
+    let _1: u32 = spv_w(0x00010300) // SPIR-V 1.3 (Vulkan 1.1+/1.3 core)
+    let _2: u32 = spv_w(0x564C5654) // Generator: "VLVT"
+    let _3: u32 = spv_w(id_bound)
+    let _4: u32 = spv_w(0)
+    0
+
+// Unpack 8-byte packed cell (uvec2: w0 = glyph16 | fg_r8<<16 | fg_g8<<24, w1 = fg_b8 | bg_r8<<8 | bg_g8<<16 | bg_b8<<24)
+// Produces fg vec4 at base+10, bg vec4 at base+22 (uses IDs base..base+22)
+fn spv_emit_unpack_uvec2(base: u32, w0: u32, w1: u32) cap(io) -> u32 =
+    // fg_r = (w0 >> 16) & 255
+    let _0: u32 = spv_op4(194, 3, base, w0, 26)
+    let _1: u32 = spv_op4(199, 3, base + 1, base, 28)
+    let _2: u32 = spv_op3(112, 4, base + 2, base + 1)
+    let _3: u32 = spv_op4(133, 4, base + 3, base + 2, 32)
+    // fg_g = (w0 >> 24) & 255
+    let _4: u32 = spv_op4(194, 3, base + 4, w0, 27)
+    let _5: u32 = spv_op3(112, 4, base + 5, base + 4)
+    let _6: u32 = spv_op4(133, 4, base + 6, base + 5, 32)
+    // fg_b = w1 & 255
+    let _7: u32 = spv_op4(199, 3, base + 7, w1, 28)
+    let _8: u32 = spv_op3(112, 4, base + 8, base + 7)
+    let _9: u32 = spv_op4(133, 4, base + 9, base + 8, 32)
+    // fg = vec4(fg_r, fg_g, fg_b, 1.0) at base+10
+    let _a: u32 = spv_op(7, 80)
+    let _a0: u32 = spv_w(6); let _a1: u32 = spv_w(base + 10)
+    let _a2: u32 = spv_w(base + 3); let _a3: u32 = spv_w(base + 6); let _a4: u32 = spv_w(base + 9); let _a5: u32 = spv_w(30)
+    // bg_r = (w1 >> 8) & 255
+    let _b: u32 = spv_op4(194, 3, base + 11, w1, 25)
+    let _c: u32 = spv_op4(199, 3, base + 12, base + 11, 28)
+    let _d: u32 = spv_op3(112, 4, base + 13, base + 12)
+    let _e: u32 = spv_op4(133, 4, base + 14, base + 13, 32)
+    // bg_g = (w1 >> 16) & 255
+    let _f: u32 = spv_op4(194, 3, base + 15, w1, 26)
+    let _g: u32 = spv_op4(199, 3, base + 16, base + 15, 28)
+    let _h: u32 = spv_op3(112, 4, base + 17, base + 16)
+    let _i: u32 = spv_op4(133, 4, base + 18, base + 17, 32)
+    // bg_b = (w1 >> 24) & 255
+    let _j: u32 = spv_op4(194, 3, base + 19, w1, 27)
+    let _k: u32 = spv_op3(112, 4, base + 20, base + 19)
+    let _l: u32 = spv_op4(133, 4, base + 21, base + 20, 32)
+    // bg = vec4(bg_r, bg_g, bg_b, 1.0) at base+22
+    let _m: u32 = spv_op(7, 80)
+    let _m0: u32 = spv_w(6); let _m1: u32 = spv_w(base + 22)
+    let _m2: u32 = spv_w(base + 14); let _m3: u32 = spv_w(base + 18); let _m4: u32 = spv_w(base + 21); let _m5: u32 = spv_w(30)
+    0
+
+// ---------------------------------------------------------------------------
+// 1. Terminal Instanced Vertex Shader (returns byte length in `spv_words`)
+// ---------------------------------------------------------------------------
+// Push Constants (32 bytes = 8 x u32):
+//   [0]=cols, [1]=rows, [2]=atlas_cols, [3]=atlas_rows,
+//   [4]=scroll_head, [5]=ring_mask, [6]=cursor_idx, [7]=flags
+// SSBO (set=0, binding=0): uvec2 cells[] (8B/cell: w0=glyph16|fg_r8<<16|fg_g8<<24, w1=fg_b8|bg_rgb<<8)
+// Outputs: gl_Position, loc 0 = v_uv (vec2), loc 1 = v_fg (vec4), loc 2 = v_bg (vec4)
+fn spv_emit_term_vert() cap(io) -> u32 =
+    let _h: u32 = spv_hdr(160)
+    let _c0: u32 = spv_op1(17, 1) // OpCapability Shader
+    let _mm: u32 = spv_op2(14, 0, 1) // OpMemoryModel Logical GLSL450
+
+    // OpEntryPoint Vertex %main "main" %gl_VertexIndex %gl_InstanceIndex %gl_Position %v_uv %v_fg %v_bg (11 words)
+    let _ep: u32 = spv_op(11, 15)
+    let _ep0: u32 = spv_w(0); let _ep1: u32 = spv_w(1); let _ep2: u32 = spv_w(0x6E69616D); let _ep3: u32 = spv_w(0)
+    let _ep4: u32 = spv_w(40); let _ep5: u32 = spv_w(41); let _ep6: u32 = spv_w(42)
+    let _ep7: u32 = spv_w(43); let _ep8: u32 = spv_w(44); let _ep9: u32 = spv_w(45)
+
+    // Decorations
+    let _d0: u32 = spv_op3(71, 40, 11, 42) // BuiltIn VertexIndex
+    let _d1: u32 = spv_op3(71, 41, 11, 43) // BuiltIn InstanceIndex
+    let _d2: u32 = spv_op3(71, 42, 11, 0)  // BuiltIn Position
+    let _d3: u32 = spv_op3(71, 43, 30, 0)  // Location 0 (v_uv)
+    let _d4: u32 = spv_op3(71, 44, 30, 1)  // Location 1 (v_fg)
+    let _d5: u32 = spv_op3(71, 45, 30, 2)  // Location 2 (v_bg)
+
+    // PushConstant struct (id 12) offsets 0..28
+    let _d6: u32 = spv_op2(71, 12, 2) // Block
+    let _m0: u32 = spv_op4(72, 12, 0, 35, 0)
+    let _m1: u32 = spv_op4(72, 12, 1, 35, 4)
+    let _m2: u32 = spv_op4(72, 12, 2, 35, 8)
+    let _m3: u32 = spv_op4(72, 12, 3, 35, 12)
+    let _m4: u32 = spv_op4(72, 12, 4, 35, 16)
+    let _m5: u32 = spv_op4(72, 12, 5, 35, 20)
+    let _m6: u32 = spv_op4(72, 12, 6, 35, 24)
+    let _m7: u32 = spv_op4(72, 12, 7, 35, 28)
+
+    // SSBO RuntimeArray<uvec2> (id 14, ArrayStride 8), Struct (id 15, Block, Offset 0), Var (id 47, Set 0, Binding 0, NonWritable)
+    let _d7: u32 = spv_op3(71, 14, 6, 8)
+    let _d8: u32 = spv_op2(71, 15, 2)
+    let _d9: u32 = spv_op4(72, 15, 0, 35, 0)
+    let _da: u32 = spv_op3(71, 47, 34, 0)
+    let _db: u32 = spv_op3(71, 47, 33, 0)
+    let _dc: u32 = spv_op2(71, 47, 24)
+
+    // Types
+    let _t2:  u32 = spv_op1(19, 2)             // %2 = void
+    let _t3:  u32 = spv_op3(21, 3, 32, 0)      // %3 = u32
+    let _t4:  u32 = spv_op2(22, 4, 32)         // %4 = f32
+    let _t5:  u32 = spv_op3(23, 5, 4, 2)       // %5 = vec2
+    let _t6:  u32 = spv_op3(23, 6, 4, 4)       // %6 = vec4
+    let _t7:  u32 = spv_op3(23, 7, 3, 2)       // %7 = uvec2 (8-byte compact cell!)
+    let _t8:  u32 = spv_op1(20, 8)             // %8 = bool
+    let _t146: u32 = spv_op3(23, 146, 8, 4)    // %146 = bvec4
+    let _t9:  u32 = spv_op3(21, 9, 32, 1)      // %9 = i32
+    let _t10: u32 = spv_op2(33, 10, 2)         // %10 = fn() -> void
+    let _t11: u32 = spv_op3(32, 11, 1, 9)      // %11 = ptr Input i32
+    // %12 = struct { u32 x 8 }
+    let _t12: u32 = spv_op(10, 30)
+    let _s12a: u32 = spv_w(12); let _s12b: u32 = spv_w(3); let _s12c: u32 = spv_w(3); let _s12d: u32 = spv_w(3)
+    let _s12e: u32 = spv_w(3);  let _s12f: u32 = spv_w(3); let _s12g: u32 = spv_w(3); let _s12h: u32 = spv_w(3); let _s12i: u32 = spv_w(3)
+    let _t13: u32 = spv_op3(32, 13, 9, 12)     // %13 = ptr PushConstant %12
+    let _t14: u32 = spv_op2(29, 14, 7)         // %14 = RuntimeArray<uvec2>
+    let _t15: u32 = spv_op2(30, 15, 14)        // %15 = struct { RuntimeArray<uvec2> }
+    let _t16: u32 = spv_op3(32, 16, 12, 15)    // %16 = ptr StorageBuffer %15
+    let _t17: u32 = spv_op3(32, 17, 12, 7)     // %17 = ptr StorageBuffer uvec2
+    let _t18: u32 = spv_op3(32, 18, 9, 3)      // %18 = ptr PushConstant u32
+    let _t19: u32 = spv_op3(32, 19, 3, 6)      // %19 = ptr Output vec4
+    let _t20: u32 = spv_op3(32, 20, 3, 5)      // %20 = ptr Output vec2
+
+    // Constants (%21..%36)
+    let _k21: u32 = spv_op3(43, 3, 21, 0)          // u32(0)
+    let _k22: u32 = spv_op3(43, 3, 22, 1)          // u32(1)
+    let _k23: u32 = spv_op3(43, 3, 23, 0x1A)       // quad x mask
+    let _k24: u32 = spv_op3(43, 3, 24, 0x34)       // quad y mask
+    let _k25: u32 = spv_op3(43, 3, 25, 8)          // u32(8)
+    let _k26: u32 = spv_op3(43, 3, 26, 16)         // u32(16)
+    let _k27: u32 = spv_op3(43, 3, 27, 24)         // u32(24)
+    let _k28: u32 = spv_op3(43, 3, 28, 255)        // u32(255)
+    let _k29: u32 = spv_op3(43, 4, 29, 0x00000000) // f32(0.0)
+    let _k30: u32 = spv_op3(43, 4, 30, 0x3F800000) // f32(1.0)
+    let _k31: u32 = spv_op3(43, 4, 31, 0x40000000) // f32(2.0)
+    let _k32: u32 = spv_op3(43, 4, 32, 0x3B808081) // f32(1.0/255.0)
+    let _k33: u32 = spv_op3(43, 4, 33, 0xBF800000) // f32(-1.0)
+    let _k34: u32 = spv_op3(43, 9, 34, 0)          // i32(0)
+    let _k35: u32 = spv_op3(43, 9, 35, 1)          // i32(1)
+    let _k36: u32 = spv_op3(43, 9, 36, 2)          // i32(2)
+    let _k37: u32 = spv_op3(43, 9, 37, 3)          // i32(3)
+    let _k38: u32 = spv_op3(43, 9, 38, 4)          // i32(4)
+    let _k39: u32 = spv_op3(43, 9, 39, 5)          // i32(5)
+    let _k48: u32 = spv_op3(43, 9, 48, 6)          // i32(6)
+    let _k49: u32 = spv_op3(43, 3, 49, 4095)       // u32(4095) -> 4,096 dynamic Unicode/Wide/Bold/Italic atlas slots!
+
+    // Interface Variables (%40..%47)
+    let _v40: u32 = spv_op3(59, 11, 40, 1)  // gl_VertexIndex
+    let _v41: u32 = spv_op3(59, 11, 41, 1)  // gl_InstanceIndex
+    let _v42: u32 = spv_op3(59, 19, 42, 3)  // gl_Position
+    let _v43: u32 = spv_op3(59, 20, 43, 3)  // v_uv
+    let _v44: u32 = spv_op3(59, 19, 44, 3)  // v_fg
+    let _v45: u32 = spv_op3(59, 19, 45, 3)  // v_bg
+    let _v46: u32 = spv_op3(59, 13, 46, 9)  // pc
+    let _v47: u32 = spv_op3(59, 16, 47, 12) // ssbo
+
+    // Function %1 = main()
+    let _fn: u32 = spv_op4(54, 2, 1, 0, 10)
+    let _lb: u32 = spv_op1(248, 50)
+
+    // Load VertexIndex & InstanceIndex (bitcast i32->u32 via OpBitcast=124)
+    let _51: u32 = spv_op3(61, 9, 51, 40)
+    let _52: u32 = spv_op3(124, 3, 52, 51) // vid: u32
+    let _53: u32 = spv_op3(61, 9, 53, 41)
+    let _54: u32 = spv_op3(124, 3, 54, 53) // iid: u32
+
+    // Load push constants: cols(%56), rows(%58), atlas_cols(%60), atlas_rows(%62), scroll_head(%64), ring_mask(%66), cursor_idx(%68)
+    let _55: u32 = spv_op4(65, 18, 55, 46, 34); let _56: u32 = spv_op3(61, 3, 56, 55)
+    let _57: u32 = spv_op4(65, 18, 57, 46, 35); let _58: u32 = spv_op3(61, 3, 58, 57)
+    let _59: u32 = spv_op4(65, 18, 59, 46, 36); let _60: u32 = spv_op3(61, 3, 60, 59)
+    let _61: u32 = spv_op4(65, 18, 61, 46, 37); let _62: u32 = spv_op3(61, 3, 62, 61)
+    let _63: u32 = spv_op4(65, 18, 63, 46, 38); let _64: u32 = spv_op3(61, 3, 64, 63)
+    let _65: u32 = spv_op4(65, 18, 65, 46, 39); let _66: u32 = spv_op3(61, 3, 66, 65)
+    let _67: u32 = spv_op4(65, 18, 67, 46, 48); let _68: u32 = spv_op3(61, 3, 68, 67)
+
+    // row = iid / cols (%69), col = iid % cols (%70)
+    let _69: u32 = spv_op4(134, 3, 69, 54, 56)
+    let _70: u32 = spv_op4(137, 3, 70, 54, 56)
+
+    // ring_row = (scroll_head + row) & ring_mask (%72), cell_idx = ring_row * cols + col (%74)
+    let _71: u32 = spv_op4(128, 3, 71, 64, 69)
+    let _72: u32 = spv_op4(199, 3, 72, 71, 66)
+    let _73: u32 = spv_op4(132, 3, 73, 72, 56)
+    let _74: u32 = spv_op4(128, 3, 74, 73, 70)
+
+    // cell = ssbo.cells[cell_idx] (%76: uvec2 -> %77=w0, %78=w1)
+    let _75: u32 = spv_op5(65, 17, 75, 47, 34, 74)
+    let _76: u32 = spv_op3(61, 7, 76, 75)
+    let _77: u32 = spv_op4(81, 3, 77, 76, 0) // w0: glyph16 | fg_r<<16 | fg_g<<24
+    let _78: u32 = spv_op4(81, 3, 78, 76, 1) // w1: fg_b | bg_rgb<<8
+
+    // Quad corner cx (%82: f32), cy (%85: f32) from vid (%52)
+    let _80: u32 = spv_op4(194, 3, 80, 23, 52)
+    let _81: u32 = spv_op4(199, 3, 81, 80, 22)
+    let _82: u32 = spv_op3(112, 4, 82, 81)
+    let _83: u32 = spv_op4(194, 3, 83, 24, 52)
+    let _84: u32 = spv_op4(199, 3, 84, 83, 22)
+    let _85: u32 = spv_op3(112, 4, 85, 84)
+
+    // NDC x = -1.0 + 2.0 * (float(col) + cx) / float(cols) (%91)
+    let _86: u32 = spv_op3(112, 4, 86, 70)
+    let _87: u32 = spv_op4(129, 4, 87, 86, 82)
+    let _88: u32 = spv_op3(112, 4, 88, 56)
+    let _89: u32 = spv_op4(136, 4, 89, 87, 88)
+    let _90: u32 = spv_op4(133, 4, 90, 89, 31)
+    let _91: u32 = spv_op4(129, 4, 91, 33, 90)
+
+    // NDC y = -1.0 + 2.0 * (float(row) + cy) / float(rows) (%97)
+    let _92: u32 = spv_op3(112, 4, 92, 69)
+    let _93: u32 = spv_op4(129, 4, 93, 92, 85)
+    let _94: u32 = spv_op3(112, 4, 94, 58)
+    let _95: u32 = spv_op4(136, 4, 95, 93, 94)
+    let _96: u32 = spv_op4(133, 4, 96, 95, 31)
+    let _97: u32 = spv_op4(129, 4, 97, 33, 96)
+
+    // gl_Position = vec4(x, y, 0.0, 1.0) (%98)
+    let _98: u32 = spv_op(7, 80)
+    let _98a: u32 = spv_w(6); let _98b: u32 = spv_w(98)
+    let _98c: u32 = spv_w(91); let _98d: u32 = spv_w(97); let _98e: u32 = spv_w(29); let _98f: u32 = spv_w(30)
+    let _spos: u32 = spv_op2(62, 42, 98)
+
+    // Glyph UV: g = glyph_id & 4095 (%99), gx = g % atlas_cols (%100), gy = g / atlas_cols (%101)
+    let _99:  u32 = spv_op4(199, 3, 99, 77, 49)
+    let _100: u32 = spv_op4(137, 3, 100, 99, 60)
+    let _101: u32 = spv_op4(134, 3, 101, 99, 60)
+    let _102: u32 = spv_op3(112, 4, 102, 100)
+    let _103: u32 = spv_op4(129, 4, 103, 102, 82)
+    let _104: u32 = spv_op3(112, 4, 104, 60)
+    let _105: u32 = spv_op4(136, 4, 105, 103, 104) // u
+    let _106: u32 = spv_op3(112, 4, 106, 101)
+    let _107: u32 = spv_op4(129, 4, 107, 106, 85)
+    let _108: u32 = spv_op3(112, 4, 108, 62)
+    let _109: u32 = spv_op4(136, 4, 109, 107, 108) // v
+    let _110: u32 = spv_op4(80, 5, 110, 105, 109)  // vec2(u, v)
+    let _suv: u32 = spv_op2(62, 43, 110)
+
+    // Unpack 8-byte cell -> fg (%130: vec4), bg (%142: vec4)
+    let _upk: u32 = spv_emit_unpack_uvec2(120, 77, 78)
+    // Cursor highlight swap: is_cur = (iid == cursor_idx) (%111), splat to bvec4 (%147)
+    let _111: u32 = spv_op4(170, 8, 111, 54, 68)
+    let _147: u32 = spv_op(7, 80)
+    let _147a: u32 = spv_w(146); let _147b: u32 = spv_w(147)
+    let _147c: u32 = spv_w(111); let _147d: u32 = spv_w(111); let _147e: u32 = spv_w(111); let _147f: u32 = spv_w(111)
+    let _144: u32 = spv_op5(169, 6, 144, 147, 142, 130) // final_fg = is_cur ? bg : fg
+    let _145: u32 = spv_op5(169, 6, 145, 147, 130, 142) // final_bg = is_cur ? fg : bg
+    let _sfg: u32 = spv_op2(62, 44, 144)
+    let _sbg: u32 = spv_op2(62, 45, 145)
+
+    let _ret: u32 = spv_op(1, 253) // OpReturn
+    let _end: u32 = spv_op(1, 56)  // OpFunctionEnd
+    spv_len[0] * 4
+
+// ---------------------------------------------------------------------------
+// 2. Terminal Glyph-Atlas Fragment Shader (returns byte length in `spv_words`)
+// ---------------------------------------------------------------------------
+// Inputs: loc 0 = v_uv (vec2), loc 1 = v_fg (vec4), loc 2 = v_bg (vec4)
+// Binding: set=0, binding=1 -> sampler2D u_atlas (R8 glyph coverage)
+// Output: loc 0 = outColor = v_bg + (v_fg - v_bg) * vec4(alpha)
+fn spv_emit_term_frag() cap(io) -> u32 =
+    let _h: u32 = spv_hdr(40)
+    let _c0: u32 = spv_op1(17, 1) // OpCapability Shader
+    let _mm: u32 = spv_op2(14, 0, 1) // OpMemoryModel Logical GLSL450
+
+    // OpEntryPoint Fragment %1 "main" %v_uv(15) %v_fg(16) %v_bg(17) %outColor(18) (9 words)
+    let _ep: u32 = spv_op(9, 15)
+    let _ep0: u32 = spv_w(4); let _ep1: u32 = spv_w(1); let _ep2: u32 = spv_w(0x6E69616D); let _ep3: u32 = spv_w(0)
+    let _ep4: u32 = spv_w(15); let _ep5: u32 = spv_w(16); let _ep6: u32 = spv_w(17); let _ep7: u32 = spv_w(18)
+    let _em: u32 = spv_op2(16, 1, 7) // OpExecutionMode %1 OriginUpperLeft
+
+    // Decorations
+    let _d0: u32 = spv_op3(71, 15, 30, 0) // Location 0 (v_uv)
+    let _d1: u32 = spv_op3(71, 16, 30, 1) // Location 1 (v_fg)
+    let _d2: u32 = spv_op3(71, 17, 30, 2) // Location 2 (v_bg)
+    let _d3: u32 = spv_op3(71, 18, 30, 0) // Location 0 (outColor)
+    let _d4: u32 = spv_op3(71, 19, 34, 0) // DescriptorSet 0
+    let _d5: u32 = spv_op3(71, 19, 33, 1) // Binding 1
+
+    // Types
+    let _t2:  u32 = spv_op1(19, 2)          // void
+    let _t3:  u32 = spv_op2(22, 3, 32)      // f32
+    let _t4:  u32 = spv_op3(23, 4, 3, 2)    // vec2
+    let _t5:  u32 = spv_op3(23, 5, 3, 4)    // vec4
+    let _t6:  u32 = spv_op2(33, 6, 2)       // fn() -> void
+    let _t7:  u32 = spv_op3(32, 7, 1, 4)    // ptr Input vec2
+    let _t8:  u32 = spv_op3(32, 8, 1, 5)    // ptr Input vec4
+    let _t9:  u32 = spv_op3(32, 9, 3, 5)    // ptr Output vec4
+    // %10 = OpTypeImage %f32 2D(1) 0 0 0 1 Unknown(0)
+    let _t10: u32 = spv_op(9, 25)
+    let _i0: u32 = spv_w(10); let _i1: u32 = spv_w(3); let _i2: u32 = spv_w(1)
+    let _i3: u32 = spv_w(0);  let _i4: u32 = spv_w(0); let _i5: u32 = spv_w(0); let _i6: u32 = spv_w(1); let _i7: u32 = spv_w(0)
+    let _t11: u32 = spv_op2(27, 11, 10)     // OpTypeSampledImage
+    let _t12: u32 = spv_op3(32, 12, 0, 11)  // ptr UniformConstant SampledImage
+
+    // Interface Variables
+    let _v15: u32 = spv_op3(59, 7, 15, 1)   // v_uv
+    let _v16: u32 = spv_op3(59, 8, 16, 1)   // v_fg
+    let _v17: u32 = spv_op3(59, 8, 17, 1)   // v_bg
+    let _v18: u32 = spv_op3(59, 9, 18, 3)   // outColor
+    let _v19: u32 = spv_op3(59, 12, 19, 0)  // u_atlas
+
+    // Function %1 = main()
+    let _fn: u32 = spv_op4(54, 2, 1, 0, 6)
+    let _lb: u32 = spv_op1(248, 20)
+    let _21: u32 = spv_op3(61, 4, 21, 15)       // uv
+    let _22: u32 = spv_op3(61, 5, 22, 16)       // fg
+    let _23: u32 = spv_op3(61, 5, 23, 17)       // bg
+    let _24: u32 = spv_op3(61, 11, 24, 19)      // sampled_img
+    let _25: u32 = spv_op4(87, 5, 25, 24, 21)   // sample = texture(u_atlas, uv)
+    let _26: u32 = spv_op4(81, 3, 26, 25, 0)    // alpha = sample.r
+    // avec = vec4(alpha, alpha, alpha, alpha) (%27)
+    let _27: u32 = spv_op(7, 80)
+    let _27a: u32 = spv_w(5); let _27b: u32 = spv_w(27)
+    let _27c: u32 = spv_w(26); let _27d: u32 = spv_w(26); let _27e: u32 = spv_w(26); let _27f: u32 = spv_w(26)
+    let _28: u32 = spv_op4(131, 5, 28, 22, 23)  // fg - bg
+    let _29: u32 = spv_op4(133, 5, 29, 28, 27)  // (fg - bg) * alpha
+    let _30: u32 = spv_op4(129, 5, 30, 23, 29)  // bg + (fg - bg) * alpha
+    let _st: u32 = spv_op2(62, 18, 30)          // outColor = %30
+    let _ret: u32 = spv_op(1, 253)
+    let _end: u32 = spv_op(1, 56)
+    spv_len[0] * 4
+
+// ---------------------------------------------------------------------------
+// 3. v4.0 Fullscreen-Triangle Vertex Shader (3 vertices, 1 triangle TOTAL!)
+//    vid=0 -> (-1,-1), vid=1 -> (3,-1), vid=2 -> (-1,3)
+// ---------------------------------------------------------------------------
+fn spv_emit_term_vert_fs() cap(io) -> u32 =
+    let _h: u32 = spv_hdr(40)
+    let _c0: u32 = spv_op1(17, 1) // OpCapability Shader
+    let _mm: u32 = spv_op2(14, 0, 1) // OpMemoryModel Logical GLSL450
+
+    // OpEntryPoint Vertex %1 "main" %10(VertexIndex) %11(Position) (7 words)
+    let _ep: u32 = spv_op(7, 15)
+    let _ep0: u32 = spv_w(0); let _ep1: u32 = spv_w(1); let _ep2: u32 = spv_w(0x6E69616D); let _ep3: u32 = spv_w(0)
+    let _ep4: u32 = spv_w(10); let _ep5: u32 = spv_w(11)
+
+    let _d0: u32 = spv_op3(71, 10, 11, 42) // BuiltIn VertexIndex
+    let _d1: u32 = spv_op3(71, 11, 11, 0)  // BuiltIn Position
+
+    let _t2: u32 = spv_op1(19, 2)          // void
+    let _t3: u32 = spv_op3(21, 3, 32, 1)   // i32
+    let _t4: u32 = spv_op2(22, 4, 32)      // f32
+    let _t5: u32 = spv_op3(23, 5, 4, 4)    // vec4
+    let _t6: u32 = spv_op2(33, 6, 2)       // fn() -> void
+    let _t7: u32 = spv_op3(32, 7, 1, 3)    // ptr Input i32
+    let _t8: u32 = spv_op3(32, 8, 3, 5)    // ptr Output vec4
+    let _t9: u32 = spv_op1(20, 9)          // bool
+
+    let _k12: u32 = spv_op3(43, 3, 12, 1)          // i32(1)
+    let _k13: u32 = spv_op3(43, 3, 13, 2)          // i32(2)
+    let _k14: u32 = spv_op3(43, 3, 14, 0)          // i32(0)
+    let _k15: u32 = spv_op3(43, 4, 15, 0xBF800000) // f32(-1.0)
+    let _k16: u32 = spv_op3(43, 4, 16, 0x40400000) // f32(3.0)
+    let _k17: u32 = spv_op3(43, 4, 17, 0x00000000) // f32(0.0)
+    let _k18: u32 = spv_op3(43, 4, 18, 0x3F800000) // f32(1.0)
+
+    let _v10: u32 = spv_op3(59, 7, 10, 1)  // gl_VertexIndex
+    let _v11: u32 = spv_op3(59, 8, 11, 3)  // gl_Position
+
+    let _fn: u32 = spv_op4(54, 2, 1, 0, 6)
+    let _lb: u32 = spv_op1(248, 20)
+    let _21: u32 = spv_op3(61, 3, 21, 10)          // vid
+    let _22: u32 = spv_op4(199, 3, 22, 21, 12)     // vid & 1
+    let _23: u32 = spv_op4(171, 9, 23, 22, 14)     // != 0
+    let _24: u32 = spv_op5(169, 4, 24, 23, 16, 15) // x = (vid&1)? 3.0 : -1.0
+    let _25: u32 = spv_op4(199, 3, 25, 21, 13)     // vid & 2
+    let _26: u32 = spv_op4(171, 9, 26, 25, 14)     // != 0
+    let _27: u32 = spv_op5(169, 4, 27, 26, 16, 15) // y = (vid&2)? 3.0 : -1.0
+    let _28: u32 = spv_op(7, 80)
+    let _28a: u32 = spv_w(5); let _28b: u32 = spv_w(28)
+    let _28c: u32 = spv_w(24); let _28d: u32 = spv_w(27); let _28e: u32 = spv_w(17); let _28f: u32 = spv_w(18)
+    let _st: u32 = spv_op2(62, 11, 28)
+    let _ret: u32 = spv_op(1, 253)
+    let _end: u32 = spv_op(1, 56)
+    spv_len[0] * 4
+
+// ---------------------------------------------------------------------------
+// 4. v4.0 Pixel-Exact Fullscreen Fragment Shader (SSBO Header + OpImageFetch!)
+//    Zero instancing, zero push constants, zero bilinear sampler overhead!
+//    SSBO (set=0, binding=0):
+//      cells[0] = uvec2(cols, rows)
+//      cells[1] = uvec2(cell_w, cell_h)
+//      cells[2] = uvec2(cursor_idx, flags)
+//      cells[3] = uvec2(scale_x_fp16, scale_y_fp16)
+//      cells[4..] = compact 8B grid cells (w0=slot16|fg_rg, w1=fg_b|bg_rgb)
+// ---------------------------------------------------------------------------
+fn spv_emit_term_frag_fs() cap(io) -> u32 =
+    let _h: u32 = spv_hdr(190)
+    let _c0: u32 = spv_op1(17, 1) // OpCapability Shader
+    let _mm: u32 = spv_op2(14, 0, 1) // OpMemoryModel Logical GLSL450
+
+    // OpEntryPoint Fragment %1 "main" %40(FragCoord) %41(outColor) (7 words)
+    let _ep: u32 = spv_op(7, 15)
+    let _ep0: u32 = spv_w(4); let _ep1: u32 = spv_w(1); let _ep2: u32 = spv_w(0x6E69616D); let _ep3: u32 = spv_w(0)
+    let _ep4: u32 = spv_w(40); let _ep5: u32 = spv_w(41)
+    let _em: u32 = spv_op2(16, 1, 7) // OriginUpperLeft
+
+    // Decorations
+    let _d0: u32 = spv_op3(71, 40, 11, 15) // BuiltIn FragCoord
+    let _d1: u32 = spv_op3(71, 41, 30, 0)  // Location 0 (outColor)
+    let _d2: u32 = spv_op3(71, 14, 6, 8)   // ArrayStride 8
+    let _d3: u32 = spv_op2(71, 15, 2)      // Block
+    let _d4: u32 = spv_op4(72, 15, 0, 35, 0) // Offset 0
+    let _d5: u32 = spv_op3(71, 47, 34, 0)  // DescriptorSet 0
+    let _d6: u32 = spv_op3(71, 47, 33, 0)  // Binding 0
+    let _d7: u32 = spv_op2(71, 47, 24)     // NonWritable
+    let _d8: u32 = spv_op3(71, 48, 34, 0)  // DescriptorSet 0
+    let _d9: u32 = spv_op3(71, 48, 33, 1)  // Binding 1
+
+    // Types (preserve %3=u32, %4=f32, %6=vec4 for spv_emit_unpack_uvec2!)
+    let _t2:  u32 = spv_op1(19, 2)             // %2 = void
+    let _t3:  u32 = spv_op3(21, 3, 32, 0)      // %3 = u32
+    let _t4:  u32 = spv_op2(22, 4, 32)         // %4 = f32
+    let _t9:  u32 = spv_op3(21, 9, 32, 1)      // %9 = i32
+    let _t5:  u32 = spv_op3(23, 5, 9, 2)       // %5 = ivec2
+    let _t6:  u32 = spv_op3(23, 6, 4, 4)       // %6 = vec4
+    let _t7:  u32 = spv_op3(23, 7, 3, 2)       // %7 = uvec2
+    let _t8:  u32 = spv_op1(20, 8)             // %8 = bool
+    let _t146: u32 = spv_op3(23, 146, 8, 4)    // %146 = bvec4
+    let _t10: u32 = spv_op2(33, 10, 2)         // %10 = fn() -> void
+    let _t11: u32 = spv_op3(32, 11, 1, 6)      // %11 = ptr Input vec4
+    let _t12: u32 = spv_op3(32, 12, 3, 6)      // %12 = ptr Output vec4
+    let _t14: u32 = spv_op2(29, 14, 7)         // %14 = RuntimeArray<uvec2>
+    let _t15: u32 = spv_op2(30, 15, 14)        // %15 = struct { RuntimeArray<uvec2> }
+    let _t16: u32 = spv_op3(32, 16, 12, 15)    // %16 = ptr StorageBuffer %15
+    let _t17: u32 = spv_op3(32, 17, 12, 7)     // %17 = ptr StorageBuffer uvec2
+    // %18 = OpTypeImage %f32 2D(1) 0 0 0 1 Unknown(0)
+    let _t18: u32 = spv_op(9, 25)
+    let _i0: u32 = spv_w(18); let _i1: u32 = spv_w(4); let _i2: u32 = spv_w(1)
+    let _i3: u32 = spv_w(0);  let _i4: u32 = spv_w(0); let _i5: u32 = spv_w(0); let _i6: u32 = spv_w(1); let _i7: u32 = spv_w(0)
+    let _t19: u32 = spv_op2(27, 19, 18)        // %19 = OpTypeSampledImage %18
+    let _t20: u32 = spv_op3(32, 20, 0, 19)     // %20 = ptr UniformConstant %19
+
+    // Constants (preserve %25=8, %26=16, %27=24, %28=255, %30=1.0, %32=1/255!)
+    let _k21: u32 = spv_op3(43, 3, 21, 0)          // u32(0)
+    let _k22: u32 = spv_op3(43, 3, 22, 1)          // u32(1)
+    let _k23: u32 = spv_op3(43, 3, 23, 4)          // u32(4) header uvec2 count
+    let _k24: u32 = spv_op3(43, 3, 24, 63)         // u32(63)
+    let _k25: u32 = spv_op3(43, 3, 25, 8)          // u32(8)
+    let _k26: u32 = spv_op3(43, 3, 26, 16)         // u32(16)
+    let _k27: u32 = spv_op3(43, 3, 27, 24)         // u32(24)
+    let _k28: u32 = spv_op3(43, 3, 28, 255)        // u32(255)
+    let _k29: u32 = spv_op3(43, 3, 29, 6)          // u32(6)
+    let _k30: u32 = spv_op3(43, 4, 30, 0x3F800000) // f32(1.0)
+    let _k31: u32 = spv_op3(43, 3, 31, 10)         // u32(10) atlas cell w
+    let _k32: u32 = spv_op3(43, 4, 32, 0x3B808081) // f32(1.0/255.0)
+    let _k33: u32 = spv_op3(43, 3, 33, 20)         // u32(20) atlas cell h
+    let _k34: u32 = spv_op3(43, 9, 34, 0)          // i32(0)
+    let _k35: u32 = spv_op3(43, 9, 35, 1)          // i32(1)
+    let _k36: u32 = spv_op3(43, 9, 36, 2)          // i32(2)
+    let _k37: u32 = spv_op3(43, 9, 37, 3)          // i32(3)
+    let _k38: u32 = spv_op3(43, 3, 38, 4095)       // u32(4095)
+    let _k39: u32 = spv_op3(43, 4, 39, 0x00000000) // f32(0.0)
+
+    // Interface Variables
+    let _v40: u32 = spv_op3(59, 11, 40, 1)  // gl_FragCoord
+    let _v41: u32 = spv_op3(59, 12, 41, 3)  // outColor
+    let _v47: u32 = spv_op3(59, 16, 47, 12) // ssbo
+    let _v48: u32 = spv_op3(59, 20, 48, 0)  // u_atlas
+
+    // Function %1 = main()
+    let _fn: u32 = spv_op4(54, 2, 1, 0, 10)
+    let _lb: u32 = spv_op1(248, 50)
+
+    // Pixel coords px(%53), py(%55)
+    let _51: u32 = spv_op3(61, 6, 51, 40)
+    let _52: u32 = spv_op4(81, 4, 52, 51, 0)
+    let _53: u32 = spv_op3(109, 3, 53, 52) // px: u32
+    let _54: u32 = spv_op4(81, 4, 54, 51, 1)
+    let _55: u32 = spv_op3(109, 3, 55, 54) // py: u32
+
+    // Header loads from ssbo.cells[0..3]
+    let _56: u32 = spv_op5(65, 17, 56, 47, 34, 34); let _57: u32 = spv_op3(61, 7, 57, 56)
+    let _58: u32 = spv_op4(81, 3, 58, 57, 0) // cols
+    let _59: u32 = spv_op4(81, 3, 59, 57, 1) // rows
+    let _60: u32 = spv_op5(65, 17, 60, 47, 34, 35); let _61: u32 = spv_op3(61, 7, 61, 60)
+    let _62: u32 = spv_op4(81, 3, 62, 61, 0) // cell_w
+    let _63: u32 = spv_op4(81, 3, 63, 61, 1) // cell_h
+    let _64: u32 = spv_op5(65, 17, 64, 47, 34, 36); let _65: u32 = spv_op3(61, 7, 65, 64)
+    let _66: u32 = spv_op4(81, 3, 66, 65, 0) // cursor_idx
+    let _67: u32 = spv_op5(65, 17, 67, 47, 34, 37); let _68: u32 = spv_op3(61, 7, 68, 67)
+    let _69: u32 = spv_op4(81, 3, 69, 68, 0) // scale_x
+    let _70: u32 = spv_op4(81, 3, 70, 68, 1) // scale_y
+
+    // col = px / cell_w, row = py / cell_h (clamped to cols-1, rows-1)
+    let _71: u32 = spv_op4(134, 3, 71, 53, 62) // col
+    let _72: u32 = spv_op4(134, 3, 72, 55, 63) // row
+    let _73: u32 = spv_op4(130, 3, 73, 58, 22) // cols - 1
+    let _74: u32 = spv_op4(176, 8, 74, 71, 58) // col < cols
+    let _75: u32 = spv_op5(169, 3, 75, 74, 71, 73) // col_c
+    let _76: u32 = spv_op4(130, 3, 76, 59, 22) // rows - 1
+    let _77: u32 = spv_op4(176, 8, 77, 72, 59) // row < rows
+    let _78: u32 = spv_op5(169, 3, 78, 77, 72, 76) // row_c
+
+    // Local cell pixel lx(%80), ly(%82), cell index iid(%84), ssbo idx(%85)
+    let _79: u32 = spv_op4(132, 3, 79, 75, 62)
+    let _80: u32 = spv_op4(130, 3, 80, 53, 79) // lx
+    let _81: u32 = spv_op4(132, 3, 81, 78, 63)
+    let _82: u32 = spv_op4(130, 3, 82, 55, 81) // ly
+    let _83: u32 = spv_op4(132, 3, 83, 78, 58)
+    let _84: u32 = spv_op4(128, 3, 84, 83, 75) // iid = row_c * cols + col_c
+    let _85: u32 = spv_op4(128, 3, 85, 84, 23) // ssbo_idx = iid + 4
+
+    // Load 8B cell -> w0(%88), w1(%89)
+    let _86: u32 = spv_op5(65, 17, 86, 47, 34, 85)
+    let _87: u32 = spv_op3(61, 7, 87, 86)
+    let _88: u32 = spv_op4(81, 3, 88, 87, 0)
+    let _89: u32 = spv_op4(81, 3, 89, 87, 1)
+
+    // Atlas integer texel coords (tx=%98, ty=%100) + OpImageFetch (LOD 0, zero filtering!)
+    let _90:  u32 = spv_op4(199, 3, 90, 88, 38)  // slot = w0 & 4095
+    let _91:  u32 = spv_op4(199, 3, 91, 90, 24)  // gx = slot & 63
+    let _92:  u32 = spv_op4(194, 3, 92, 90, 29)  // gy = slot >> 6
+    let _93:  u32 = spv_op4(132, 3, 93, 80, 69)
+    let _94:  u32 = spv_op4(194, 3, 94, 93, 26)  // ax = (lx * scale_x) >> 16
+    let _95:  u32 = spv_op4(132, 3, 95, 82, 70)
+    let _96:  u32 = spv_op4(194, 3, 96, 95, 26)  // ay = (ly * scale_y) >> 16
+    let _97:  u32 = spv_op4(132, 3, 97, 91, 31)
+    let _98:  u32 = spv_op4(128, 3, 98, 97, 94)  // tx = gx * 10 + ax
+    let _99:  u32 = spv_op4(132, 3, 99, 92, 33)
+    let _100: u32 = spv_op4(128, 3, 100, 99, 96) // ty = gy * 20 + ay
+    let _101: u32 = spv_op3(124, 9, 101, 98)     // i32(tx)
+    let _102: u32 = spv_op3(124, 9, 102, 100)    // i32(ty)
+    let _103: u32 = spv_op4(80, 5, 103, 101, 102) // ivec2(tx, ty)
+    let _104: u32 = spv_op3(61, 19, 104, 48)     // sampled_img
+    let _105: u32 = spv_op3(100, 18, 105, 104)   // OpImage -> img
+    let _106: u32 = spv_op(7, 95)                // OpImageFetch %6 %106 %105 %103 Lod(2) %34
+    let _f0: u32 = spv_w(6); let _f1: u32 = spv_w(106); let _f2: u32 = spv_w(105)
+    let _f3: u32 = spv_w(103); let _f4: u32 = spv_w(2); let _f5: u32 = spv_w(34)
+    let _107: u32 = spv_op4(81, 4, 107, 106, 0)  // alpha_raw
+    let _108: u32 = spv_op4(167, 8, 108, 74, 77) // in_bounds = (col < cols) && (row < rows)
+    let _110: u32 = spv_op5(169, 4, 110, 108, 107, 39) // alpha = in_bounds ? alpha_raw : 0.0
+
+    // Unpack fg(%130) & bg(%142) from (w0=%88, w1=%89)
+    let _upk: u32 = spv_emit_unpack_uvec2(120, 88, 89)
+
+    // Cursor highlight swap
+    let _150: u32 = spv_op4(170, 8, 150, 84, 66)  // iid == cursor_idx
+    let _151: u32 = spv_op4(167, 8, 151, 150, 108) // is_cur && in_bounds
+    let _152: u32 = spv_op(7, 80)
+    let _c1: u32 = spv_w(146); let _c2: u32 = spv_w(152)
+    let _c3: u32 = spv_w(151); let _c4: u32 = spv_w(151); let _c5: u32 = spv_w(151); let _c6: u32 = spv_w(151)
+    let _153: u32 = spv_op5(169, 6, 153, 152, 142, 130) // final_fg
+    let _154: u32 = spv_op5(169, 6, 154, 152, 130, 142) // final_bg
+
+    // Alpha blend: outColor = final_bg + (final_fg - final_bg) * vec4(alpha)
+    let _155: u32 = spv_op(7, 80)
+    let _a1: u32 = spv_w(6); let _a2: u32 = spv_w(155)
+    let _a3: u32 = spv_w(110); let _a4: u32 = spv_w(110); let _a5: u32 = spv_w(110); let _a6: u32 = spv_w(110)
+    let _156: u32 = spv_op4(131, 6, 156, 153, 154)
+    let _157: u32 = spv_op4(133, 6, 157, 156, 155)
+    let _158: u32 = spv_op4(129, 6, 158, 154, 157)
+    let _st:  u32 = spv_op2(62, 41, 158)
+    let _ret: u32 = spv_op(1, 253)
+    let _end: u32 = spv_op(1, 56)
+    spv_len[0] * 4
+
+// ---------------------------------------------------------------------------
+// 5. v4.0 Zero-Div 4-Vertex TRIANGLE_STRIP Instanced Vertex Shader (SSBO Header + Flat fg/bg!)
+//    - 33% fewer vertex shader invocations (4 verts/cell instead of 6!)
+//    - ZERO integer divisions, ZERO float divisions, ZERO push constants!
+//    - `Flat` decoration on v_fg & v_bg eliminates 8 pixel-interpolator channels!
+//    SSBO (set=0, binding=0):
+//      cells[0] = uvec2(cols, rows)
+//      cells[1] = uvec2(f32_bits(1.0/cols), f32_bits(1.0/rows))
+//      cells[2] = uvec2(cursor_idx, 0)
+//      cells[3] = uvec2(0, 0)
+//      cells[4..] = compact 8B grid cells
+// ---------------------------------------------------------------------------
+fn spv_emit_term_vert_v4() cap(io) -> u32 =
+    let _h: u32 = spv_hdr(160)
+    let _c0: u32 = spv_op1(17, 1) // OpCapability Shader
+    let _mm: u32 = spv_op2(14, 0, 1) // OpMemoryModel Logical GLSL450
+
+    // OpEntryPoint Vertex %1 "main" %40..%45 (11 words)
+    let _ep: u32 = spv_op(11, 15)
+    let _ep0: u32 = spv_w(0); let _ep1: u32 = spv_w(1); let _ep2: u32 = spv_w(0x6E69616D); let _ep3: u32 = spv_w(0)
+    let _ep4: u32 = spv_w(40); let _ep5: u32 = spv_w(41); let _ep6: u32 = spv_w(42)
+    let _ep7: u32 = spv_w(43); let _ep8: u32 = spv_w(44); let _ep9: u32 = spv_w(45)
+
+    // Decorations (v_fg & v_bg are Flat = 14!)
+    let _d0: u32 = spv_op3(71, 40, 11, 42) // BuiltIn VertexIndex
+    let _d1: u32 = spv_op3(71, 41, 11, 43) // BuiltIn InstanceIndex
+    let _d2: u32 = spv_op3(71, 42, 11, 0)  // BuiltIn Position
+    let _d3: u32 = spv_op3(71, 43, 30, 0)  // Location 0 (v_uv)
+    let _d4: u32 = spv_op3(71, 44, 30, 1)  // Location 1 (v_fg)
+    let _d4f: u32 = spv_op2(71, 44, 14)    // Flat
+    let _d5: u32 = spv_op3(71, 45, 30, 2)  // Location 2 (v_bg)
+    let _d5f: u32 = spv_op2(71, 45, 14)    // Flat
+    let _d7: u32 = spv_op3(71, 14, 6, 8)   // ArrayStride 8
+    let _d8: u32 = spv_op2(71, 15, 2)      // Block
+    let _d9: u32 = spv_op4(72, 15, 0, 35, 0)
+    let _da: u32 = spv_op3(71, 47, 34, 0)  // DescriptorSet 0
+    let _db: u32 = spv_op3(71, 47, 33, 0)  // Binding 0
+    let _dc: u32 = spv_op2(71, 47, 24)     // NonWritable
+
+    // Types (preserve %3=u32, %4=f32, %6=vec4 for spv_emit_unpack_uvec2!)
+    let _t2:  u32 = spv_op1(19, 2)             // %2 = void
+    let _t3:  u32 = spv_op3(21, 3, 32, 0)      // %3 = u32
+    let _t4:  u32 = spv_op2(22, 4, 32)         // %4 = f32
+    let _t5:  u32 = spv_op3(23, 5, 4, 2)       // %5 = vec2
+    let _t6:  u32 = spv_op3(23, 6, 4, 4)       // %6 = vec4
+    let _t7:  u32 = spv_op3(23, 7, 3, 2)       // %7 = uvec2
+    let _t8:  u32 = spv_op1(20, 8)             // %8 = bool
+    let _t146: u32 = spv_op3(23, 146, 8, 4)    // %146 = bvec4
+    let _t9:  u32 = spv_op3(21, 9, 32, 1)      // %9 = i32
+    let _t10: u32 = spv_op2(33, 10, 2)         // %10 = fn() -> void
+    let _t11: u32 = spv_op3(32, 11, 1, 9)      // %11 = ptr Input i32
+    let _t14: u32 = spv_op2(29, 14, 7)         // %14 = RuntimeArray<uvec2>
+    let _t15: u32 = spv_op2(30, 15, 14)        // %15 = struct { RuntimeArray<uvec2> }
+    let _t16: u32 = spv_op3(32, 16, 12, 15)    // %16 = ptr StorageBuffer %15
+    let _t17: u32 = spv_op3(32, 17, 12, 7)     // %17 = ptr StorageBuffer uvec2
+    let _t19: u32 = spv_op3(32, 19, 3, 6)      // %19 = ptr Output vec4
+    let _t20: u32 = spv_op3(32, 20, 3, 5)      // %20 = ptr Output vec2
+
+    // Constants (preserve %25=8, %26=16, %27=24, %28=255, %30=1.0, %32=1/255!)
+    let _k21: u32 = spv_op3(43, 3, 21, 4)          // u32(4) header uvec2 count
+    let _k22: u32 = spv_op3(43, 3, 22, 1)          // u32(1)
+    let _k23: u32 = spv_op3(43, 3, 23, 63)         // u32(63)
+    let _k24: u32 = spv_op3(43, 3, 24, 6)          // u32(6)
+    let _k25: u32 = spv_op3(43, 3, 25, 8)          // u32(8)
+    let _k26: u32 = spv_op3(43, 3, 26, 16)         // u32(16)
+    let _k27: u32 = spv_op3(43, 3, 27, 24)         // u32(24)
+    let _k28: u32 = spv_op3(43, 3, 28, 255)        // u32(255)
+    let _k29: u32 = spv_op3(43, 4, 29, 0x00000000) // f32(0.0)
+    let _k30: u32 = spv_op3(43, 4, 30, 0x3F800000) // f32(1.0)
+    let _k31: u32 = spv_op3(43, 4, 31, 0x40000000) // f32(2.0)
+    let _k32: u32 = spv_op3(43, 4, 32, 0x3B808081) // f32(1.0/255.0)
+    let _k33: u32 = spv_op3(43, 4, 33, 0xBF800000) // f32(-1.0)
+    let _k34: u32 = spv_op3(43, 9, 34, 0)          // i32(0)
+    let _k35: u32 = spv_op3(43, 9, 35, 1)          // i32(1)
+    let _k36: u32 = spv_op3(43, 9, 36, 2)          // i32(2)
+    let _k37: u32 = spv_op3(43, 4, 37, 0x3C800000) // f32(1.0/64.0)
+    let _k38: u32 = spv_op3(43, 4, 38, 0x3E800000) // f32(0.25)
+    let _k49: u32 = spv_op3(43, 3, 49, 4095)       // u32(4095)
+
+    // Interface Variables
+    let _v40: u32 = spv_op3(59, 11, 40, 1)  // gl_VertexIndex
+    let _v41: u32 = spv_op3(59, 11, 41, 1)  // gl_InstanceIndex
+    let _v42: u32 = spv_op3(59, 19, 42, 3)  // gl_Position
+    let _v43: u32 = spv_op3(59, 20, 43, 3)  // v_uv
+    let _v44: u32 = spv_op3(59, 19, 44, 3)  // v_fg (Flat)
+    let _v45: u32 = spv_op3(59, 19, 45, 3)  // v_bg (Flat)
+    let _v47: u32 = spv_op3(59, 16, 47, 12) // ssbo
+
+    // Function %1 = main()
+    let _fn: u32 = spv_op4(54, 2, 1, 0, 10)
+    let _lb: u32 = spv_op1(248, 50)
+
+    let _51: u32 = spv_op3(61, 9, 51, 40); let _52: u32 = spv_op3(124, 3, 52, 51) // vid: u32
+    let _53: u32 = spv_op3(61, 9, 53, 41); let _54: u32 = spv_op3(124, 3, 54, 53) // iid: u32
+
+    // Read SSBO header cells[0..2]: cols(%56), inv_cols(%60:f32), inv_rows(%62:f32), cursor_idx(%68)
+    let _55: u32 = spv_op5(65, 17, 55, 47, 34, 34); let _57: u32 = spv_op3(61, 7, 57, 55)
+    let _56: u32 = spv_op4(81, 3, 56, 57, 0) // cols
+    let _59: u32 = spv_op5(65, 17, 59, 47, 34, 35); let _61: u32 = spv_op3(61, 7, 61, 59)
+    let _63: u32 = spv_op4(81, 3, 63, 61, 0); let _60: u32 = spv_op3(124, 4, 60, 63) // inv_cols (f32)
+    let _64: u32 = spv_op4(81, 3, 64, 61, 1); let _62: u32 = spv_op3(124, 4, 62, 64) // inv_rows (f32)
+    let _65: u32 = spv_op5(65, 17, 65, 47, 34, 36); let _67: u32 = spv_op3(61, 7, 67, 65)
+    let _68: u32 = spv_op4(81, 3, 68, 67, 0) // cursor_idx
+
+    // Zero-div row = u32((float(iid) + 0.25) * inv_cols) (%69), col = iid - row * cols (%70)!
+    let _66: u32 = spv_op3(112, 4, 66, 54)         // float(iid)
+    let _71: u32 = spv_op4(129, 4, 71, 66, 38)     // float(iid) + 0.25
+    let _72: u32 = spv_op4(133, 4, 72, 71, 60)     // * inv_cols
+    let _69: u32 = spv_op3(109, 3, 69, 72)         // row: u32
+    let _73: u32 = spv_op4(132, 3, 73, 69, 56)     // row * cols
+    let _70: u32 = spv_op4(130, 3, 70, 54, 73)     // col: u32
+
+    // cell = ssbo.cells[iid + 4] -> w0(%77), w1(%78)
+    let _74: u32 = spv_op4(128, 3, 74, 54, 21)
+    let _75: u32 = spv_op5(65, 17, 75, 47, 34, 74)
+    let _76: u32 = spv_op3(61, 7, 76, 75)
+    let _77: u32 = spv_op4(81, 3, 77, 76, 0)
+    let _78: u32 = spv_op4(81, 3, 78, 76, 1)
+
+    // 4-vertex TRIANGLE_STRIP quad corner: cx = float(vid & 1) (%82), cy = float(vid >> 1) (%85)
+    let _81: u32 = spv_op4(199, 3, 81, 52, 22); let _82: u32 = spv_op3(112, 4, 82, 81)
+    let _84: u32 = spv_op4(194, 3, 84, 52, 22); let _85: u32 = spv_op3(112, 4, 85, 84)
+
+    // Zero-div NDC x = -1.0 + 2.0 * (float(col) + cx) * inv_cols (%91)
+    let _86: u32 = spv_op3(112, 4, 86, 70); let _87: u32 = spv_op4(129, 4, 87, 86, 82)
+    let _89: u32 = spv_op4(133, 4, 89, 87, 60); let _90: u32 = spv_op4(133, 4, 90, 89, 31)
+    let _91: u32 = spv_op4(129, 4, 91, 33, 90)
+
+    // Zero-div NDC y = -1.0 + 2.0 * (float(row) + cy) * inv_rows (%97)
+    let _92: u32 = spv_op3(112, 4, 92, 69); let _93: u32 = spv_op4(129, 4, 93, 92, 85)
+    let _95: u32 = spv_op4(133, 4, 95, 93, 62); let _96: u32 = spv_op4(133, 4, 96, 95, 31)
+    let _97: u32 = spv_op4(129, 4, 97, 33, 96)
+
+    // gl_Position = vec4(x, y, 0.0, 1.0)
+    let _98: u32 = spv_op(7, 80)
+    let _98a: u32 = spv_w(6); let _98b: u32 = spv_w(98)
+    let _98c: u32 = spv_w(91); let _98d: u32 = spv_w(97); let _98e: u32 = spv_w(29); let _98f: u32 = spv_w(30)
+    let _spos: u32 = spv_op2(62, 42, 98)
+
+    // Zero-div Glyph UV: g = w0 & 4095, gx = g & 63, gy = g >> 6, u = (gx + cx) * (1/64), v = (gy + cy) * (1/64)
+    let _99:  u32 = spv_op4(199, 3, 99, 77, 49)
+    let _100: u32 = spv_op4(199, 3, 100, 99, 23)
+    let _101: u32 = spv_op4(194, 3, 101, 99, 24)
+    let _102: u32 = spv_op3(112, 4, 102, 100); let _103: u32 = spv_op4(129, 4, 103, 102, 82)
+    let _105: u32 = spv_op4(133, 4, 105, 103, 37) // u
+    let _106: u32 = spv_op3(112, 4, 106, 101); let _107: u32 = spv_op4(129, 4, 107, 106, 85)
+    let _109: u32 = spv_op4(133, 4, 109, 107, 37) // v
+    let _110: u32 = spv_op4(80, 5, 110, 105, 109)
+    let _suv: u32 = spv_op2(62, 43, 110)
+
+    // Unpack fg(%130) & bg(%142) + cursor highlight swap
+    let _upk: u32 = spv_emit_unpack_uvec2(120, 77, 78)
+    let _111: u32 = spv_op4(170, 8, 111, 54, 68)
+    let _147: u32 = spv_op(7, 80)
+    let _147a: u32 = spv_w(146); let _147b: u32 = spv_w(147)
+    let _147c: u32 = spv_w(111); let _147d: u32 = spv_w(111); let _147e: u32 = spv_w(111); let _147f: u32 = spv_w(111)
+    let _144: u32 = spv_op5(169, 6, 144, 147, 142, 130)
+    let _145: u32 = spv_op5(169, 6, 145, 147, 130, 142)
+    let _sfg: u32 = spv_op2(62, 44, 144)
+    let _sbg: u32 = spv_op2(62, 45, 145)
+    let _ret: u32 = spv_op(1, 253)
+    let _end: u32 = spv_op(1, 56)
+    spv_len[0] * 4
+
+// ---------------------------------------------------------------------------
+// 6. v4.0 5-Instruction Flat-Interpolated Fragment Shader!
+// ---------------------------------------------------------------------------
+fn spv_emit_term_frag_v4() cap(io) -> u32 =
+    let _h: u32 = spv_hdr(40)
+    let _c0: u32 = spv_op1(17, 1)
+    let _mm: u32 = spv_op2(14, 0, 1)
+
+    let _ep: u32 = spv_op(9, 15)
+    let _ep0: u32 = spv_w(4); let _ep1: u32 = spv_w(1); let _ep2: u32 = spv_w(0x6E69616D); let _ep3: u32 = spv_w(0)
+    let _ep4: u32 = spv_w(15); let _ep5: u32 = spv_w(16); let _ep6: u32 = spv_w(17); let _ep7: u32 = spv_w(18)
+    let _em: u32 = spv_op2(16, 1, 7)
+
+    let _d0: u32 = spv_op3(71, 15, 30, 0)
+    let _d1: u32 = spv_op3(71, 16, 30, 1); let _d1f: u32 = spv_op2(71, 16, 14) // Flat
+    let _d2: u32 = spv_op3(71, 17, 30, 2); let _d2f: u32 = spv_op2(71, 17, 14) // Flat
+    let _d3: u32 = spv_op3(71, 18, 30, 0)
+    let _d4: u32 = spv_op3(71, 19, 34, 0)
+    let _d5: u32 = spv_op3(71, 19, 33, 1)
+
+    let _t2:  u32 = spv_op1(19, 2)
+    let _t3:  u32 = spv_op2(22, 3, 32)
+    let _t4:  u32 = spv_op3(23, 4, 3, 2)
+    let _t5:  u32 = spv_op3(23, 5, 3, 4)
+    let _t6:  u32 = spv_op2(33, 6, 2)
+    let _t7:  u32 = spv_op3(32, 7, 1, 4)
+    let _t8:  u32 = spv_op3(32, 8, 1, 5)
+    let _t9:  u32 = spv_op3(32, 9, 3, 5)
+    let _t10: u32 = spv_op(9, 25)
+    let _i0: u32 = spv_w(10); let _i1: u32 = spv_w(3); let _i2: u32 = spv_w(1)
+    let _i3: u32 = spv_w(0);  let _i4: u32 = spv_w(0); let _i5: u32 = spv_w(0); let _i6: u32 = spv_w(1); let _i7: u32 = spv_w(0)
+    let _t11: u32 = spv_op2(27, 11, 10)
+    let _t12: u32 = spv_op3(32, 12, 0, 11)
+
+    let _v15: u32 = spv_op3(59, 7, 15, 1)
+    let _v16: u32 = spv_op3(59, 8, 16, 1)
+    let _v17: u32 = spv_op3(59, 8, 17, 1)
+    let _v18: u32 = spv_op3(59, 9, 18, 3)
+    let _v19: u32 = spv_op3(59, 12, 19, 0)
+
+    let _fn: u32 = spv_op4(54, 2, 1, 0, 6)
+    let _lb: u32 = spv_op1(248, 20)
+    let _21: u32 = spv_op3(61, 4, 21, 15)
+    let _22: u32 = spv_op3(61, 5, 22, 16)
+    let _23: u32 = spv_op3(61, 5, 23, 17)
+    let _24: u32 = spv_op3(61, 11, 24, 19)
+    let _25: u32 = spv_op4(87, 5, 25, 24, 21)
+    let _26: u32 = spv_op4(81, 3, 26, 25, 0)
+    let _27: u32 = spv_op(7, 80)
+    let _27a: u32 = spv_w(5); let _27b: u32 = spv_w(27)
+    let _27c: u32 = spv_w(26); let _27d: u32 = spv_w(26); let _27e: u32 = spv_w(26); let _27f: u32 = spv_w(26)
+    let _28: u32 = spv_op4(131, 5, 28, 22, 23)
+    let _29: u32 = spv_op4(133, 5, 29, 28, 27)
+    let _30: u32 = spv_op4(129, 5, 30, 23, 29)
+    let _st: u32 = spv_op2(62, 18, 30)
+    let _ret: u32 = spv_op(1, 253)
+    let _end: u32 = spv_op(1, 56)
+    spv_len[0] * 4
+
+// ===========================================================================
+// Stage 25: Pure-Velvet VIR4 -> SPIR-V 1.3 Compute Shader Backend & CLI
+// ===========================================================================
+// Compiles Velvet `with GPU(spirv)` VIR4 compute functions into valid
+// Vulkan 1.3 / SPIR-V 1.3 compute shaders using the unified `vk_compute.vlv`
+// ABI:
+//   - Descriptor Set 0, Bindings 0..5: std430 StorageBuffers (`f32[]`)
+//   - Push Constants: 64 bytes (`u32[16]`, bitcast to `f32` where needed)
+//   - Entry point: `"main"`, `LocalSize 64 1 1`
+//
+// Standalone CLI (`build/vlv_spirv_backend`):
+//   ./build/vlv_spirv_backend [input.vir] [--kernel <name>] [-o out.spv]
+// ===========================================================================
+
+state sc_ir_in:      [u8; 5242880]
+state sc_vir_ptr:    [u64; 2]
+// sc_meta: [0]=nf, [1]=ef, [2]=ro_len, [3]=n_insns, [4]=insns_off, [5]=syms_off, [6]=syms_cnt,
+//          [7]=has_target, [8]=err_code, [9]=n_ssbo, [10]=n_pc, [11]=uses_smem, [12]=cur_blk_term
+state sc_meta:       [u32; 16]
+state sc_fn_s:       [u32; 1024]
+state sc_fn_e:       [u32; 1024]
+state sc_fn_seen:    [u8; 1024]
+state sc_fn_noff:    [u32; 1024]
+state sc_fn_nlen:    [u32; 1024]
+state sc_fn_np:      [u8; 1024]
+state sc_fn_pslot:   [u8; 16384]
+state sc_fn_pkind:   [u8; 16384]   // 0=scalar(PC), 1=ssbo_ptr
+state sc_fn_pidx:    [u8; 16384]   // ssbo binding 0..5 or pc index 0..15
+// Immediate constant pool (deduplicated u32 constants emitted in Section 9)
+state sc_imm_v:      [u32; 512]
+state sc_imm_id:     [u32; 512]
+state sc_imm_n:      [u32; 2]
+// Label table for current kernel (up to 512 VIR labels)
+state sc_lbl_pos:    [u32; 512]    // instruction index of LABEL lid (0xFFFFFFFF=absent)
+state sc_lbl_id:     [u32; 512]    // SPIR-V OpLabel ID
+state sc_lbl_isloop: [u8; 512]     // 1 if backward-jump loop header
+state sc_lbl_cont:   [u32; 512]    // SPIR-V continue label ID for loop header
+state sc_lbl_merge:  [u32; 512]    // SPIR-V merge label ID for loop header
+state sc_lbl_hbody:  [u32; 512]    // SPIR-V header-body label ID for loop header
+state sc_lbl_cont_done: [u8; 512]   // 1 once SPIR-V continue block has been emitted
+// SPIR-V preamble & variable IDs
+// sc_id:
+//   0=main, 1=glsl, 2=t_void, 3=t_bool, 4=t_u32, 5=t_i32, 6=t_f32, 7=t_uv3, 8=t_fn0,
+//   9=t_pin_uv3, 10=t_pfn_u32, 11=t_arr_pc, 12=t_st_pc, 13=t_ppc_st, 14=t_ppc_u32,
+//   15=t_rta_f32, 16=t_st_f32, 17=t_psb_st, 18=t_psb_f32,
+//   19=v_pc, 20=v_gid, 21=v_lid, 22=v_wgid, 23=v_nwg,
+//   24..29=v_ssbo[0..5], 30=c_i0, 31=c_u0, 32=c_u1, 33=c_u2, 34=c_u64, 35=c_sem,
+//   36=t_arr_sm, 37=t_pwg_arr, 38=t_pwg_f32, 39=v_smem, 40=c_u256,
+//   41=v_cmp_a, 42=v_cmp_b, 43=c_u16_len
+state sc_id:         [u32; 64]
+state sc_pc_c:       [u32; 16]
+state sc_vreg_var:   [u32; 16]
+state sc_vslot_var:  [u32; 256]
+state sc_slot_used:  [u8; 256]
+state sc_reg_bind:   [u8; 16]      // 0..5 if reg holds SSBO binding, 255 otherwise
+state sc_slot_bind:  [u8; 256]
+state sc_sb_u32:     [u8; 6]       // 1 if SSBO binding uses RuntimeArray<u32> (for atomic_add_u32)
+// CLI scratch buffers
+state sc_cli_arg:    [u8; 4096]
+state sc_in_path:    [u8; 4096]
+state sc_out_path:   [u8; 4096]
+state sc_kern_name:  [u8; 256]
+
+fn sc_ir_u8(off: u32) cap(io) -> u8 =
+    if u64(off) < sc_vir_ptr[1] { ptr_read_u8(sc_vir_ptr[0] + u64(off)) } else { 0 }
+
+fn sc_ir_u16(off: u32) cap(io) -> u32 =
+    u32(sc_ir_u8(off)) | (u32(sc_ir_u8(off + 1)) << 8)
+
+fn sc_ir_u32(off: u32) cap(io) -> u32 =
+    u32(sc_ir_u8(off)) | (u32(sc_ir_u8(off + 1)) << 8) | (u32(sc_ir_u8(off + 2)) << 16) | (u32(sc_ir_u8(off + 3)) << 24)
+
+fn sc_abi_reg(k: u32) -> u8 =
+    if k == 0 { 7 } else if k == 1 { 6 } else if k == 2 { 2 } else if k == 3 { 1 }
+    else if k == 4 { 8 } else if k == 5 { 9 } else if k == 6 { 10 } else { 11 }
+
+fn sc_imm_add(v: u32) cap(io) -> u32 =
+    let n: u32 = sc_imm_n[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if sc_imm_v[i] == v { return i }
+        i = i + 1
+    }
+    if n < 512 {
+        sc_imm_v[n] = v
+        sc_imm_n[0] = n + 1
+        return n
+    }
+    0
+
+fn sc_imm_get(v: u32) cap(io) -> u32 =
+    let n: u32 = sc_imm_n[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if sc_imm_v[i] == v { return sc_imm_id[i] }
+        i = i + 1
+    }
+    sc_id[31]
+
+fn sc_parse_vir(vir_ptr: u64, vir_len: u32) cap(io) -> u32 =
+    sc_vir_ptr[0] = vir_ptr
+    sc_vir_ptr[1] = u64(vir_len)
+    if vir_len < 24 { return 0 }
+    if sc_ir_u8(0) != 0x56 or sc_ir_u8(1) != 0x49 or sc_ir_u8(2) != 0x52 or sc_ir_u8(3) != 0x34 { return 0 }
+    let nf: u32 = sc_ir_u16(4)
+    let ef: u32 = sc_ir_u16(6)
+    let ro_len: u32 = sc_ir_u32(8)
+    let ni: u32 = sc_ir_u32(16)
+    let ioff: u32 = 24 + ro_len
+    if nf > 1024 or ef >= nf { return 0 }
+    if u64(ioff) + u64(ni) * 8 > u64(vir_len) { return 0 }
+    sc_meta[0] = nf; sc_meta[1] = ef; sc_meta[2] = ro_len; sc_meta[3] = ni; sc_meta[4] = ioff
+    sc_meta[5] = 0; sc_meta[6] = 0
+    let ftr: u32 = ioff + ni * 8
+    if ftr + 8 <= vir_len and sc_ir_u8(ftr) == 0x53 and sc_ir_u8(ftr + 1) == 0x59 and sc_ir_u8(ftr + 2) == 0x4D and sc_ir_u8(ftr + 3) == 0x53 {
+        sc_meta[5] = ftr + 8
+        sc_meta[6] = sc_ir_u32(ftr + 4)
+    }
+    let i: u32 = 0
+    loop {
+        if i >= 1024 { break }
+        sc_fn_seen[i] = 0; sc_fn_s[i] = 0; sc_fn_e[i] = 0
+        sc_fn_noff[i] = 0; sc_fn_nlen[i] = 0; sc_fn_np[i] = 0
+        i = i + 1
+    }
+    if sc_meta[5] != 0 {
+        let sp: u32 = sc_meta[5]
+        let sc: u32 = sc_meta[6]
+        let si: u32 = 0
+        loop {
+            if si >= sc or sp >= vir_len { break }
+            let n0: u32 = sp
+            loop {
+                if sp >= vir_len or sc_ir_u8(sp) == 0 { break }
+                sp = sp + 1
+            }
+            if si < 1024 {
+                sc_fn_noff[si] = n0
+                sc_fn_nlen[si] = sp - n0
+            }
+            if sp < vir_len { sp = sp + 1 }
+            si = si + 1
+        }
+    }
+    let cur_f: u32 = 0xFFFFFFFF
+    let k: u32 = 0
+    loop {
+        if k >= ni { break }
+        let p: u32 = ioff + (k << 3)
+        let opc: u8 = sc_ir_u8(p)
+        if opc == 30 {
+            if cur_f < 1024 { sc_fn_e[cur_f] = k }
+            let fid: u32 = u32(sc_ir_u8(p + 1)) | ((u32(sc_ir_u8(p + 2)) & 31) << 8)
+            if fid >= 1024 or sc_fn_seen[fid] != 0 { return 0 }
+            cur_f = fid
+            sc_fn_seen[fid] = 1
+            sc_fn_s[fid] = k
+        }
+        k = k + 1
+    }
+    if cur_f < 1024 { sc_fn_e[cur_f] = ni }
+    1
+
+fn sc_fn_name_eq(fid: u32, cstr: u64) cap(io) -> u32 =
+    let f: u32 = fid & 1023
+    let nl: u32 = sc_fn_nlen[f]
+    let no: u32 = sc_fn_noff[f]
+    if nl == 0 { return 0 }
+    let i: u32 = 0
+    loop {
+        if i >= nl { break }
+        let b: u8 = ptr_read_u8(cstr + u64(i))
+        if b == 0 or b != sc_ir_u8(no + i) { return 0 }
+        i = i + 1
+    }
+    if ptr_read_u8(cstr + u64(nl)) == 0 { 1 } else { 0 }
+
+// Wall-2 GPU sandbox: mirror `vlv_ptx_backend::ptx_is_host_only_op` (plus AVX2 op 179)
+fn spv_is_host_only_op(opc: u8) -> u32 =
+    if opc == 16 or opc == 47 or opc == 48 or opc == 51 or opc == 52
+       or (opc >= 63 and opc <= 71) or opc == 75 or (opc >= 80 and opc <= 84)
+       or (opc >= 87 and opc <= 102) or opc == 104 or opc == 105
+       or (opc >= 108 and opc <= 129) or opc == 135 or (opc >= 146 and opc <= 150)
+       or opc == 157 or opc == 158 or opc == 172 or opc == 178 or opc == 179
+       or opc == 183 or opc == 192
+    { 1 } else { 0 }
+
+fn spv_is_supported_op(opc: u8) -> u32 =
+    if (opc >= 1 and opc <= 10) or opc == 12 or opc == 21 or opc == 22 or opc == 23
+       or (opc >= 24 and opc <= 31) or opc == 33 or opc == 34
+       or opc == 45 or opc == 46 or (opc >= 72 and opc <= 74) or (opc >= 76 and opc <= 79)
+       or opc == 85 or opc == 86
+       or (opc >= 151 and opc <= 156) or opc == 160 or opc == 168 or opc == 169 or opc == 182
+       or opc == 173 or opc == 174
+       or (opc >= 210 and opc <= 214) or opc == 217
+       or (opc >= 220 and opc <= 226) or opc == 229 or opc == 230
+       or opc == 232 or opc == 233 or opc == 234 or opc == 235 or opc == 236 or opc == 237 or opc == 205 or opc == 206
+    { 1 } else { 0 }
+
+fn sc_analyze_fn(fid: u32) cap(io) -> u32 =
+    if fid >= 1024 { sc_meta[8] = 3; return 0 }
+    let f: u32 = fid
+    let fs: u32 = sc_fn_s[f]
+    let fe: u32 = sc_fn_e[f]
+    let ioff: u32 = sc_meta[4]
+    sc_meta[8] = 0
+    // Wall-2 / fail-closed validation on ALL instructions in kernel body (including unreachable code!)
+    let vk: u32 = fs + 1
+    loop {
+        if vk >= fe { break }
+        let vp: u32 = ioff + (vk << 3)
+        let vop: u8 = sc_ir_u8(vp)
+        if spv_is_host_only_op(vop) == 1 { sc_meta[8] = 1; sc_meta[13] = u32(vop); return 0 }
+        if vop == 32 { sc_meta[8] = 2; sc_meta[13] = u32(vop); return 0 }
+        if spv_is_supported_op(vop) == 0 { sc_meta[8] = 3; sc_meta[13] = u32(vop); return 0 }
+        vk = vk + 1
+    }
+    sc_imm_n[0] = 0
+    sc_meta[11] = 0
+    sc_meta[15] = 0
+    _ = sc_imm_add(0); _ = sc_imm_add(1); _ = sc_imm_add(2); _ = sc_imm_add(3); _ = sc_imm_add(64)
+    let li: u32 = 0
+    loop {
+        if li >= 512 { break }
+        sc_lbl_pos[li] = 0xFFFFFFFF; sc_lbl_isloop[li] = 0
+        sc_lbl_id[li] = 0; sc_lbl_cont[li] = 0; sc_lbl_merge[li] = 0; sc_lbl_hbody[li] = 0
+        sc_lbl_cont_done[li] = 0
+        li = li + 1
+    }
+
+    // Detect prologue params (first consecutive STORE_LOCAL of ABI regs r7,r6,r2,r1,r8,r9,r10,r11)
+    let np: u32 = 0
+    let k: u32 = fs + 1
+    loop {
+        if k >= fe or np >= 8 { break }
+        let p: u32 = ioff + (k << 3)
+        let opc: u8 = sc_ir_u8(p)
+        let dst: u8 = sc_ir_u8(p + 1)
+        let src: u8 = sc_ir_u8(p + 2)
+        let imm8: u8 = sc_ir_u8(p + 3)
+        if opc == 34 and src == sc_abi_reg(np) {
+            sc_fn_pslot[f * 16 + np] = imm8
+            np = np + 1
+            k = k + 1
+        } else if opc == 205 and src == 0 and u32(imm8) == np {
+            sc_fn_pslot[f * 16 + np] = dst
+            np = np + 1
+            k = k + 1
+        } else { break }
+    }
+    sc_fn_np[f] = u8(np)
+
+    // Track which params flow into gpu_load_f32 (229) / gpu_store_f32 (230) base pointer (r7)
+    let reg_p:  [u8; 16]
+    let slot_p: [u8; 256]
+    let p_ssbo: [u8; 16]
+    let p_u32_sb: [u8; 16]
+    for ri in 0..16 max 16 { reg_p[ri] = 255; p_ssbo[ri] = 0; p_u32_sb[ri] = 0 }
+    for si in 0..256 max 256 { slot_p[si] = 255; sc_slot_used[si] = 0 }
+    for pi in 0..8 max 8 {
+        if pi < np {
+            reg_p[u32(sc_abi_reg(pi))] = u8(pi)
+            let sl: u32 = u32(sc_fn_pslot[f * 16 + pi])
+            slot_p[sl] = u8(pi)
+            sc_slot_used[sl] = 1
+        }
+    }
+
+    k = fs + 1
+    loop {
+        if k >= fe { break }
+        let p: u32 = ioff + (k << 3)
+        let opc: u8 = sc_ir_u8(p)
+        let dst: u8 = sc_ir_u8(p + 1)
+        let src: u8 = sc_ir_u8(p + 2)
+        let imm8: u8 = sc_ir_u8(p + 3)
+        let imm32: u32 = sc_ir_u32(p + 4)
+        if opc == 24 {
+            if imm32 >= 512 { sc_meta[8] = 3; return 0 }
+            sc_lbl_pos[imm32] = k
+        } else if opc == 1 or opc == 21 or opc == 160 {
+            _ = sc_imm_add(imm32)
+        } else if opc == 85 or opc == 86 {
+            _ = sc_imm_add(if imm32 == 0 { 1 } else { imm32 })
+        } else if opc == 9 or opc == 10 or opc == 74 {
+            _ = sc_imm_add(u32(imm8) & 31)
+        } else if opc == 33 {
+            sc_slot_used[u32(imm8)] = 1
+            reg_p[u32(dst & 15)] = slot_p[u32(imm8)]
+        } else if opc == 34 {
+            sc_slot_used[u32(imm8)] = 1
+            slot_p[u32(imm8)] = reg_p[u32(src & 15)]
+        } else if opc == 205 {
+            if src > 1 or imm8 >= 8 or imm32 != 0 or (src == 1 and dst >= 16) { sc_meta[8] = 3; return 0 }
+            let ar_i: u32 = u32(sc_abi_reg(u32(imm8)))
+            if src == 0 {
+                sc_slot_used[u32(dst)] = 1
+                slot_p[u32(dst)] = reg_p[ar_i]
+            } else {
+                reg_p[u32(dst & 15)] = reg_p[ar_i]
+            }
+        } else if opc == 206 {
+            if dst > 1 or imm8 >= 8 or (dst == 0 and (src != 0 or imm32 > 255)) or (dst == 1 and (src >= 16 or imm32 != 0)) { sc_meta[8] = 3; return 0 }
+            let ar_i: u32 = u32(sc_abi_reg(u32(imm8)))
+            if dst == 0 {
+                sc_slot_used[imm32 & 255] = 1
+                reg_p[ar_i] = slot_p[imm32 & 255]
+            } else {
+                reg_p[ar_i] = reg_p[u32(src & 15)]
+            }
+        } else if opc == 2 {
+            reg_p[u32(dst & 15)] = reg_p[u32(src & 15)]
+        } else if opc == 229 or opc == 230 or opc == 236 or opc == 237 {
+            let p7: u8 = reg_p[7]
+            if p7 < 16 {
+                p_ssbo[u32(p7)] = 1
+                if opc == 237 { p_u32_sb[u32(p7)] = 1 }
+            }
+            if opc == 236 { sc_meta[15] = 1 }
+            reg_p[0] = 255
+        } else if opc >= 231 and opc <= 235 {
+            sc_meta[11] = 1
+            reg_p[0] = 255
+        } else if opc == 22 or opc == 23 or opc == 72 or opc == 85 or opc == 86 or opc == 156 {
+            reg_p[0] = 255
+        } else if opc == 1 or opc == 3 or opc == 4 or opc == 5 or opc == 6 or opc == 7 or opc == 8 or (opc >= 210 and opc <= 228) {
+            reg_p[u32(dst & 15)] = 255
+        }
+        k = k + 1
+    }
+
+    // Validate all jump targets exist and lie in [0..511], and detect backward JMPs -> loop header
+    k = fs + 1
+    loop {
+        if k >= fe { break }
+        let p: u32 = ioff + (k << 3)
+        let opc: u8 = sc_ir_u8(p)
+        let imm32: u32 = sc_ir_u32(p + 4)
+        if opc == 25 or (opc >= 26 and opc <= 29) or opc == 45 or opc == 46 or (opc >= 76 and opc <= 79) {
+            if imm32 >= 512 or sc_lbl_pos[imm32] == 0xFFFFFFFF { sc_meta[8] = 3; return 0 }
+            if opc == 25 and sc_lbl_pos[imm32] < k {
+                sc_lbl_isloop[imm32] = 1
+            }
+        }
+        k = k + 1
+    }
+
+    // Assign SSBO bindings (0..5) and Push Constant slots (0..15)
+    let n_sb: u32 = 0
+    let n_pc: u32 = 0
+    let use_u32_sb: u32 = 0
+    for sbu in 0..6 max 6 { sc_sb_u32[sbu] = 0 }
+    let pi2: u32 = 0
+    loop {
+        if pi2 >= np { break }
+        if p_ssbo[pi2] == 1 and n_sb < 6 {
+            sc_fn_pkind[f * 16 + pi2] = 1
+            sc_fn_pidx[f * 16 + pi2] = u8(n_sb)
+            if p_u32_sb[pi2] == 1 { sc_sb_u32[n_sb] = 1; use_u32_sb = 1 }
+            n_sb = n_sb + 1
+        } else {
+            sc_fn_pkind[f * 16 + pi2] = 0
+            sc_fn_pidx[f * 16 + pi2] = u8(n_pc)
+            n_pc = n_pc + 1
+        }
+        pi2 = pi2 + 1
+    }
+    if n_sb == 0 { n_sb = 1 }
+    sc_meta[9] = n_sb
+    sc_meta[10] = n_pc
+    sc_meta[14] = use_u32_sb
+    1
+
+fn sc_ld_reg(r: u8) cap(io) -> u32 =
+    spv_load(sc_id[4], sc_vreg_var[u32(r & 15)])
+
+fn sc_st_reg(r: u8, val_id: u32) cap(io) -> u32 =
+    spv_store(sc_vreg_var[u32(r & 15)], val_id)
+
+fn sc_u32_to_f32(uid: u32) cap(io) -> u32 =
+    spv_unop(124, sc_id[6], uid)
+
+fn sc_f32_to_u32(fid: u32) cap(io) -> u32 =
+    spv_unop(124, sc_id[4], fid)
+
+fn sc_cmp_cond(jcc_opc: u8, a_u32: u32, b_u32: u32) cap(io) -> u32 =
+    let tb: u32 = sc_id[3]
+    if jcc_opc == 26 { spv_binop(170, tb, a_u32, b_u32) }      // IEqual
+    else if jcc_opc == 27 { spv_binop(171, tb, a_u32, b_u32) } // INotEqual
+    else if jcc_opc == 28 { spv_binop(177, tb, a_u32, b_u32) } // SLessThan
+    else if jcc_opc == 29 { spv_binop(175, tb, a_u32, b_u32) } // SGreaterThanEqual
+    else if jcc_opc == 45 { spv_binop(179, tb, a_u32, b_u32) } // SLessThanEqual
+    else if jcc_opc == 46 { spv_binop(173, tb, a_u32, b_u32) } // SGreaterThan
+    else if jcc_opc == 76 { spv_binop(176, tb, a_u32, b_u32) } // ULessThan
+    else if jcc_opc == 77 { spv_binop(174, tb, a_u32, b_u32) } // UGreaterThanEqual
+    else if jcc_opc == 78 { spv_binop(178, tb, a_u32, b_u32) } // ULessThanEqual
+    else { spv_binop(172, tb, a_u32, b_u32) }                  // UGreaterThan
+
+fn sc_compile_vir_fn(fid: u32) cap(io) -> u32 =
+    let f: u32 = fid & 1023
+    if sc_fn_seen[f] == 0 { return 0 }
+    if sc_analyze_fn(f) == 0 { return 0 }
+    let n_sb: u32 = sc_meta[9]
+    let use_sm: u32 = sc_meta[11]
+    let fs: u32 = sc_fn_s[f]
+    let fe: u32 = sc_fn_e[f]
+    let ioff: u32 = sc_meta[4]
+    let np: u32 = u32(sc_fn_np[f])
+
+    _ = spv_begin_module_ver(0x00010300)
+    // Section 1: Capabilities
+    _ = spv_op1(17, 1) // Shader
+    if sc_meta[15] != 0 {
+        _ = spv_op1(17, 6033) // AtomicFloat32AddEXT
+        // Section 2: OpExtension "SPV_EXT_shader_atomic_float" (28 bytes NUL-terminated)
+        _ = spv_op(8, 10)
+        _ = spv_w(0x5F565053); _ = spv_w(0x5F545845); _ = spv_w(0x64616873); _ = spv_w(0x615F7265)
+        _ = spv_w(0x696D6F74); _ = spv_w(0x6C665F63); _ = spv_w(0x0074616F)
+    }
+    // Section 3: ExtInstImport GLSL.std.450
+    sc_id[1] = spv_ext_import_glsl450()
+    // Section 4: MemoryModel Logical GLSL450
+    _ = spv_op2(14, 0, 1)
+
+    // Pre-allocate preamble IDs
+    sc_id[0] = spv_id() // main
+    sc_id[2] = spv_id(); sc_id[3] = spv_id(); sc_id[4] = spv_id(); sc_id[5] = spv_id(); sc_id[6] = spv_id()
+    sc_id[7] = spv_id(); sc_id[8] = spv_id(); sc_id[9] = spv_id(); sc_id[10] = spv_id()
+    sc_id[11] = spv_id(); sc_id[12] = spv_id(); sc_id[13] = spv_id(); sc_id[14] = spv_id()
+    sc_id[15] = spv_id(); sc_id[16] = spv_id(); sc_id[17] = spv_id(); sc_id[18] = spv_id()
+    sc_id[19] = spv_id(); sc_id[20] = spv_id(); sc_id[21] = spv_id(); sc_id[22] = spv_id(); sc_id[23] = spv_id()
+    let bi: u32 = 0
+    loop { if bi >= n_sb { break }; sc_id[24 + bi] = spv_id(); bi = bi + 1 }
+    sc_id[30] = spv_id(); sc_id[31] = spv_id(); sc_id[32] = spv_id(); sc_id[33] = spv_id()
+    sc_id[34] = spv_id(); sc_id[35] = spv_id(); sc_id[43] = spv_id()
+    for ci in 0..16 max 16 { sc_pc_c[ci] = spv_id() }
+    if use_sm != 0 {
+        sc_id[36] = spv_id(); sc_id[37] = spv_id(); sc_id[38] = spv_id(); sc_id[39] = spv_id(); sc_id[40] = spv_id()
+    }
+    let use_u32_sb_c: u32 = sc_meta[14]
+    if use_u32_sb_c != 0 {
+        sc_id[44] = spv_id(); sc_id[45] = spv_id(); sc_id[46] = spv_id(); sc_id[47] = spv_id()
+    }
+    let ii: u32 = 0
+    loop { if ii >= sc_imm_n[0] { break }; sc_imm_id[ii] = spv_id(); ii = ii + 1 }
+
+    // Section 5: OpEntryPoint GLCompute(5) %main "main" %v_gid %v_lid %v_wgid %v_nwg
+    _ = spv_op(9, 15)
+    _ = spv_w(5); _ = spv_w(sc_id[0]); _ = spv_w(0x6E69616D); _ = spv_w(0)
+    _ = spv_w(sc_id[20]); _ = spv_w(sc_id[21]); _ = spv_w(sc_id[22]); _ = spv_w(sc_id[23])
+    // Section 6: OpExecutionMode %main LocalSize 64 1 1
+    _ = spv_op5(16, sc_id[0], 17, 64, 1, 1)
+
+    // Section 8: Decorations
+    _ = spv_op3(71, sc_id[20], 11, 28) // BuiltIn GlobalInvocationId
+    _ = spv_op3(71, sc_id[21], 11, 27) // BuiltIn LocalInvocationId
+    _ = spv_op3(71, sc_id[22], 11, 26) // BuiltIn WorkgroupId
+    _ = spv_op3(71, sc_id[23], 11, 24) // BuiltIn NumWorkgroups
+    _ = spv_op3(71, sc_id[11], 6, 4)   // ArrayStride 4 (PC u32[16])
+    _ = spv_op2(71, sc_id[12], 2)      // Block (PC struct)
+    _ = spv_op4(72, sc_id[12], 0, 35, 0) // MemberOffset 0
+    _ = spv_op3(71, sc_id[15], 6, 4)   // ArrayStride 4 (SSBO f32[])
+    _ = spv_op2(71, sc_id[16], 2)      // Block (SSBO struct)
+    _ = spv_op4(72, sc_id[16], 0, 35, 0) // MemberOffset 0
+    if use_u32_sb_c != 0 {
+        _ = spv_op3(71, sc_id[44], 6, 4)   // ArrayStride 4 (SSBO u32[])
+        _ = spv_op2(71, sc_id[45], 2)      // Block (SSBO u32 struct)
+        _ = spv_op4(72, sc_id[45], 0, 35, 0) // MemberOffset 0
+    }
+    bi = 0
+    loop {
+        if bi >= n_sb { break }
+        _ = spv_op3(71, sc_id[24 + bi], 34, 0)  // DescriptorSet 0
+        _ = spv_op3(71, sc_id[24 + bi], 33, bi) // Binding bi
+        bi = bi + 1
+    }
+
+    // Section 9: Types, Constants, Global Variables
+    _ = spv_op1(19, sc_id[2])                  // void
+    _ = spv_op1(20, sc_id[3])                  // bool
+    _ = spv_op3(21, sc_id[4], 32, 0)           // u32
+    _ = spv_op3(21, sc_id[5], 32, 1)           // i32
+    _ = spv_op2(22, sc_id[6], 32)              // f32
+    _ = spv_op3(23, sc_id[7], sc_id[4], 3)     // uvec3
+    _ = spv_op2(33, sc_id[8], sc_id[2])        // fn() -> void
+    _ = spv_op3(32, sc_id[9], 1, sc_id[7])     // ptr Input uvec3
+    _ = spv_op3(32, sc_id[10], 7, sc_id[4])    // ptr Function u32
+    _ = spv_op3(43, sc_id[4], sc_id[43], 16)   // u32(16)
+    _ = spv_op3(28, sc_id[11], sc_id[4], sc_id[43]) // u32[16]
+    _ = spv_op2(30, sc_id[12], sc_id[11])      // struct { u32[16] }
+    _ = spv_op3(32, sc_id[13], 9, sc_id[12])   // ptr PushConstant struct
+    _ = spv_op3(32, sc_id[14], 9, sc_id[4])    // ptr PushConstant u32
+    _ = spv_op2(29, sc_id[15], sc_id[6])       // RuntimeArray<f32>
+    _ = spv_op2(30, sc_id[16], sc_id[15])      // struct { RuntimeArray<f32> }
+    _ = spv_op3(32, sc_id[17], 12, sc_id[16])  // ptr StorageBuffer struct
+    _ = spv_op3(32, sc_id[18], 12, sc_id[6])   // ptr StorageBuffer f32
+    if use_sm != 0 {
+        _ = spv_op3(43, sc_id[4], sc_id[40], 256)
+        _ = spv_op3(28, sc_id[36], sc_id[6], sc_id[40])
+        _ = spv_op3(32, sc_id[37], 4, sc_id[36])
+        _ = spv_op3(32, sc_id[38], 4, sc_id[6])
+    }
+    if use_u32_sb_c != 0 {
+        _ = spv_op2(29, sc_id[44], sc_id[4])       // RuntimeArray<u32>
+        _ = spv_op2(30, sc_id[45], sc_id[44])      // struct { RuntimeArray<u32> }
+        _ = spv_op3(32, sc_id[46], 12, sc_id[45])  // ptr StorageBuffer u32 struct
+        _ = spv_op3(32, sc_id[47], 12, sc_id[4])   // ptr StorageBuffer u32
+    }
+    // Constants
+    _ = spv_op3(43, sc_id[5], sc_id[30], 0)    // i32(0)
+    _ = spv_op3(43, sc_id[4], sc_id[31], 0)    // u32(0)
+    _ = spv_op3(43, sc_id[4], sc_id[32], 1)    // u32(1)
+    _ = spv_op3(43, sc_id[4], sc_id[33], 2)    // u32(2)
+    _ = spv_op3(43, sc_id[4], sc_id[34], 64)   // u32(64)
+    _ = spv_op3(43, sc_id[4], sc_id[35], 264)  // u32(0x108) AcquireRelease | WorkgroupMemory
+    for ci2 in 0..16 max 16 { _ = spv_op3(43, sc_id[5], sc_pc_c[ci2], ci2) }
+    ii = 0
+    loop {
+        if ii >= sc_imm_n[0] { break }
+        _ = spv_op3(43, sc_id[4], sc_imm_id[ii], sc_imm_v[ii])
+        ii = ii + 1
+    }
+    // Global interface variables
+    _ = spv_op3(59, sc_id[13], sc_id[19], 9)   // PushConstant var
+    _ = spv_op3(59, sc_id[9],  sc_id[20], 1)   // GlobalInvocationId
+    _ = spv_op3(59, sc_id[9],  sc_id[21], 1)   // LocalInvocationId
+    _ = spv_op3(59, sc_id[9],  sc_id[22], 1)   // WorkgroupId
+    _ = spv_op3(59, sc_id[9],  sc_id[23], 1)   // NumWorkgroups
+    bi = 0
+    loop {
+        if bi >= n_sb { break }
+        let sb_pt: u32 = if use_u32_sb_c != 0 and sc_sb_u32[bi] == 1 { sc_id[46] } else { sc_id[17] }
+        _ = spv_op3(59, sb_pt, sc_id[24 + bi], 12)
+        bi = bi + 1
+    }
+    if use_sm != 0 { _ = spv_op3(59, sc_id[37], sc_id[39], 4) }
+
+    // Pre-allocate SPIR-V label IDs for every VIR LABEL in this function
+    let li2: u32 = 0
+    loop {
+        if li2 >= 512 { break }
+        if sc_lbl_pos[li2] != 0xFFFFFFFF {
+            sc_lbl_id[li2] = spv_id()
+            if sc_lbl_isloop[li2] == 1 {
+                sc_lbl_cont[li2] = spv_id()
+                sc_lbl_hbody[li2] = spv_id()
+            }
+        }
+        li2 = li2 + 1
+    }
+    // Match each loop header with its exit merge label (LABEL right after the last backward JMP to tl)
+    let lk: u32 = fs + 1
+    loop {
+        if lk >= fe { break }
+        let lp: u32 = ioff + (lk << 3)
+        if sc_ir_u8(lp) == 25 {
+            let tl: u32 = sc_ir_u32(lp + 4) & 511
+            if sc_lbl_isloop[tl] == 1 and lk + 1 < fe and sc_ir_u8(ioff + ((lk + 1) << 3)) == 24 {
+                let xl: u32 = sc_ir_u32(ioff + ((lk + 1) << 3) + 4) & 511
+                let has_later: u32 = 0
+                let l2: u32 = lk + 1
+                loop {
+                    if l2 >= fe { break }
+                    let p2: u32 = ioff + (l2 << 3)
+                    if sc_ir_u8(p2) == 25 and (sc_ir_u32(p2 + 4) & 511) == tl {
+                        has_later = 1
+                        break
+                    }
+                    l2 = l2 + 1
+                }
+                if has_later == 0 { sc_lbl_merge[tl] = sc_lbl_id[xl] }
+            }
+        }
+        lk = lk + 1
+    }
+
+    // Section 10: OpFunction %void %main None %fn0
+    _ = spv_op4(54, sc_id[2], sc_id[0], 0, sc_id[8])
+    let _entry_lbl: u32 = spv_label()
+    // Allocate Function-scope variables at entry block top (zero OpPhi needed!)
+    for r in 0..16 max 16 { sc_vreg_var[r] = spv_var(sc_id[10], 7); sc_reg_bind[r] = 255 }
+    for s in 0..256 max 256 {
+        sc_slot_bind[s] = 255
+        if sc_slot_used[s] != 0 { sc_vslot_var[s] = spv_var(sc_id[10], 7) }
+        else { sc_vslot_var[s] = 0 }
+    }
+    sc_id[41] = spv_var(sc_id[10], 7) // cmp_a
+    sc_id[42] = spv_var(sc_id[10], 7) // cmp_b
+
+    // Initialize parameters: PushConstant scalars -> ABI vregs; SSBO bindings -> sc_reg_bind
+    let pi3: u32 = 0
+    loop {
+        if pi3 >= np { break }
+        let ar: u8 = sc_abi_reg(pi3)
+        if sc_fn_pkind[f * 16 + pi3] == 1 {
+            sc_reg_bind[u32(ar)] = sc_fn_pidx[f * 16 + pi3]
+            _ = sc_st_reg(ar, sc_id[31])
+        } else {
+            let pck: u32 = u32(sc_fn_pidx[f * 16 + pi3]) & 15
+            let pcp: u32 = spv_access2(sc_id[14], sc_id[19], sc_id[30], sc_pc_c[pck])
+            let pcv: u32 = spv_load(sc_id[4], pcp)
+            _ = sc_st_reg(ar, pcv)
+        }
+        pi3 = pi3 + 1
+    }
+
+    // Emit SPIR-V instructions for VIR4 body [fs+1 .. fe)
+    sc_meta[12] = 0
+    let k: u32 = fs + 1
+    loop {
+        if k >= fe { break }
+        let p: u32 = ioff + (k << 3)
+        let opc: u8 = sc_ir_u8(p)
+        let dst: u8 = sc_ir_u8(p + 1)
+        let src: u8 = sc_ir_u8(p + 2)
+        let imm8: u8 = sc_ir_u8(p + 3)
+        let imm32: u32 = sc_ir_u32(p + 4)
+
+        if opc == 24 {
+            let lid: u32 = imm32 & 511
+            let lid_id: u32 = sc_lbl_id[lid]
+            if sc_meta[12] == 0 { _ = spv_br(lid_id) }
+            // Emit any loop continue block(s) whose merge label is `lid_id` exactly once.
+            let lci_c: u32 = 0
+            loop {
+                if lci_c >= 512 { break }
+                if sc_lbl_isloop[lci_c] == 1 and sc_lbl_merge[lci_c] == lid_id and sc_lbl_cont_done[lci_c] == 0 {
+                    sc_lbl_cont_done[lci_c] = 1
+                    _ = spv_label_id(sc_lbl_cont[lci_c])
+                    _ = spv_br(sc_lbl_id[lci_c])
+                }
+                lci_c = lci_c + 1
+            }
+            _ = spv_label_id(lid_id)
+            if sc_lbl_isloop[lid] == 1 and sc_lbl_merge[lid] != 0 {
+                _ = spv_loop_merge(sc_lbl_merge[lid], sc_lbl_cont[lid], 0)
+                _ = spv_br(sc_lbl_hbody[lid])
+                _ = spv_label_id(sc_lbl_hbody[lid])
+            }
+            sc_meta[12] = 0
+        } else if sc_meta[12] == 1 {
+            // Unreachable code after unconditional branch/return until next LABEL
+            k = k + 1
+            continue
+        } else if opc == 1 or opc == 160 {
+            _ = sc_st_reg(dst, sc_imm_get(imm32))
+            sc_reg_bind[u32(dst & 15)] = 255
+        } else if opc == 2 {
+            let v: u32 = sc_ld_reg(src)
+            _ = sc_st_reg(dst, v)
+            sc_reg_bind[u32(dst & 15)] = sc_reg_bind[u32(src & 15)]
+        } else if opc == 3 or opc == 4 or opc == 5 or opc == 6 or opc == 7 or opc == 8 {
+            let va: u32 = sc_ld_reg(dst)
+            let vb: u32 = sc_ld_reg(src)
+            // Khronos SPIR-V: OpIAdd=128, OpISub=130, OpIMul=132, OpBitwiseOr=197, OpBitwiseXor=198, OpBitwiseAnd=199
+            // VIR4: 3=ADD, 4=SUB, 5=MUL, 6=XOR, 7=AND, 8=OR
+            let sop: u32 =
+                if opc == 3 { 128 } else if opc == 4 { 130 } else if opc == 5 { 132 }
+                else if opc == 6 { 198 } else if opc == 7 { 199 } else { 197 }
+            let vr: u32 = spv_binop(sop, sc_id[4], va, vb)
+            _ = sc_st_reg(dst, vr)
+            sc_reg_bind[u32(dst & 15)] = 255
+        } else if opc == 9 or opc == 10 or opc == 74 {
+            let va: u32 = sc_ld_reg(dst)
+            // In 32-bit SPIR-V, SHL 32 / SAR 32 (emitted for 64-bit i32 sign-ext) is UB and a 32-bit no-op.
+            if u32(imm8) < 32 {
+                let vs: u32 = sc_imm_get(u32(imm8))
+                let sop: u32 = if opc == 9 { 196 } else if opc == 10 { 194 } else { 195 }
+                let vr: u32 = spv_binop(sop, sc_id[4], va, vs)
+                _ = sc_st_reg(dst, vr)
+            }
+            sc_reg_bind[u32(dst & 15)] = 255
+        } else if opc == 182 {
+            // VIR4 182 = variable shift: SHL/SHR/SAR rax(0) by rcx(1); imm8: 0=shl, 1=shr, 2=sar
+            let va: u32 = sc_ld_reg(0)
+            let vb: u32 = sc_ld_reg(1)
+            let sop: u32 = if imm8 == 0 { 196 } else if imm8 == 2 { 194 } else { 195 }
+            _ = sc_st_reg(0, spv_binop(sop, sc_id[4], va, vb))
+            sc_reg_bind[0] = 255
+        } else if opc == 156 {
+            // VIR4 156 = F32_CMP(r7, r6): 0=NaN, 1=(a<b), 2=(a==b), 3=(a>b)
+            let fa: u32 = sc_u32_to_f32(sc_ld_reg(7))
+            let fb: u32 = sc_u32_to_f32(sc_ld_reg(6))
+            let lt: u32 = spv_binop(184, sc_id[3], fa, fb)
+            let eq: u32 = spv_binop(180, sc_id[3], fa, fb)
+            let gt: u32 = spv_binop(186, sc_id[3], fa, fb)
+            let r1: u32 = spv_select(sc_id[4], lt, sc_id[32], sc_id[31])
+            let r2: u32 = spv_select(sc_id[4], eq, sc_id[33], r1)
+            let r3: u32 = spv_select(sc_id[4], gt, sc_imm_get(3), r2)
+            _ = sc_st_reg(0, r3)
+            sc_reg_bind[0] = 255
+        } else if opc == 73 {
+            // VIR4 73 = NEG dst (in-place two's complement negate)
+            let va: u32 = sc_ld_reg(dst)
+            _ = sc_st_reg(dst, spv_binop(130, sc_id[4], sc_id[31], va))
+            sc_reg_bind[u32(dst & 15)] = 255
+        } else if opc == 72 {
+            // VIR4 72 = signed IDIV/IREM: [dst -> rax]; cqo; idiv src; imm8!=0 -> rdx else rax
+            let va: u32 = sc_ld_reg(if dst != 0 { dst } else { 0 })
+            let vb: u32 = sc_ld_reg(src)
+            let sop: u32 = if imm8 != 0 { 138 } else { 135 }
+            let vr: u32 = spv_binop(sop, sc_id[5], va, vb)
+            _ = sc_st_reg(0, spv_unop(124, sc_id[4], vr))
+            sc_reg_bind[0] = 255
+        } else if opc == 22 or opc == 23 {
+            // VIR4 22=DIV_RR (OpUDiv=134), 23=REM_RR (OpUMod=137): dst /|% src -> r0
+            let va: u32 = sc_ld_reg(dst)
+            let vb: u32 = sc_ld_reg(src)
+            let sop: u32 = if opc == 23 { 137 } else { 134 }
+            let vr: u32 = spv_binop(sop, sc_id[4], va, vb)
+            _ = sc_st_reg(0, vr)
+            sc_reg_bind[0] = 255
+        } else if opc == 85 or opc == 86 {
+            // VIR4 85=UDIV_CONST (OpUDiv=134), 86=UREM_CONST (OpUMod=137): dst /|% imm32 -> r0
+            let va: u32 = sc_ld_reg(dst)
+            let vb: u32 = sc_imm_get(if imm32 == 0 { 1 } else { imm32 })
+            let sop: u32 = if opc == 86 { 137 } else { 134 }
+            let vr: u32 = spv_binop(sop, sc_id[4], va, vb)
+            _ = sc_st_reg(0, vr)
+            sc_reg_bind[0] = 255
+        } else if opc == 21 {
+            let va: u32 = sc_ld_reg(dst)
+            let vr: u32 = spv_binop(128, sc_id[4], va, sc_imm_get(imm32))
+            _ = sc_st_reg(dst, vr)
+        } else if opc == 12 {
+            let va: u32 = sc_ld_reg(dst)
+            let vb: u32 = sc_ld_reg(src)
+            _ = spv_store(sc_id[41], va)
+            _ = spv_store(sc_id[42], vb)
+        } else if opc == 25 {
+            let lid: u32 = imm32 & 511
+            if sc_lbl_isloop[lid] == 1 and sc_lbl_pos[lid] < k {
+                // Loop back-edge / `continue` -> branch to the loop's single continue block
+                _ = spv_br(sc_lbl_cont[lid])
+            } else {
+                _ = spv_br(sc_lbl_id[lid])
+            }
+            sc_meta[12] = 1
+        } else if (opc >= 26 and opc <= 29) or opc == 45 or opc == 46 or (opc >= 76 and opc <= 79) {
+            let lid: u32 = imm32 & 511
+            let tgt_id: u32 = sc_lbl_id[lid]
+            let fall_id: u32 = spv_id()
+            let va: u32 = spv_load(sc_id[4], sc_id[41])
+            let vb: u32 = spv_load(sc_id[4], sc_id[42])
+            let cond: u32 = sc_cmp_cond(opc, va, vb)
+            // Check if this is an `if-else` (JMP right before `tgt` LABEL) vs simple `if` or loop-exit `break`
+            let tgt_pos: u32 = sc_lbl_pos[lid]
+            let merge_id: u32 = tgt_id
+            if tgt_pos != 0xFFFFFFFF and tgt_pos > k and tgt_pos > 0 {
+                let prev_p: u32 = ioff + ((tgt_pos - 1) << 3)
+                if sc_ir_u8(prev_p) == 25 {
+                    let jl: u32 = sc_ir_u32(prev_p + 4) & 511
+                    if sc_lbl_pos[jl] != 0xFFFFFFFF and sc_lbl_pos[jl] > tgt_pos {
+                        merge_id = sc_lbl_id[jl]
+                    }
+                }
+            }
+            // Never share an `OpSelectionMerge` target with an enclosing loop's merge/header/continue block!
+            // If `prev_p` was a loop `break`/`continue`, `merge_id` reverts to `tgt_id` (the in-loop continuation).
+            let is_loop_brk: u32 = 0
+            let mrg_is_loop: u32 = 0
+            let lci: u32 = 0
+            loop {
+                if lci >= 512 { break }
+                if sc_lbl_isloop[lci] == 1 {
+                    if sc_lbl_merge[lci] == tgt_id or sc_lbl_id[lci] == tgt_id or sc_lbl_cont[lci] == tgt_id {
+                        is_loop_brk = 1
+                    }
+                    if sc_lbl_merge[lci] == merge_id or sc_lbl_id[lci] == merge_id or sc_lbl_cont[lci] == merge_id {
+                        mrg_is_loop = 1
+                    }
+                }
+                lci = lci + 1
+            }
+            if mrg_is_loop == 1 { merge_id = tgt_id }
+            if is_loop_brk == 0 {
+                _ = spv_sel_merge(merge_id, 0)
+            }
+            _ = spv_br_cond(cond, tgt_id, fall_id)
+            _ = spv_label_id(fall_id)
+            sc_meta[12] = 0
+        } else if opc == 31 {
+            _ = spv_op(1, 253) // OpReturn
+            sc_meta[12] = 1
+        } else if opc == 33 {
+            let v: u32 = spv_load(sc_id[4], sc_vslot_var[u32(imm8)])
+            _ = sc_st_reg(dst, v)
+            sc_reg_bind[u32(dst & 15)] = sc_slot_bind[u32(imm8)]
+        } else if opc == 34 {
+            let v: u32 = sc_ld_reg(src)
+            _ = spv_store(sc_vslot_var[u32(imm8)], v)
+            sc_slot_bind[u32(imm8)] = sc_reg_bind[u32(src & 15)]
+        } else if opc == 205 {
+            let ar: u8 = sc_abi_reg(u32(imm8))
+            let v: u32 = sc_ld_reg(ar)
+            if src == 0 {
+                _ = spv_store(sc_vslot_var[u32(dst)], v)
+                sc_slot_bind[u32(dst)] = sc_reg_bind[u32(ar)]
+            } else {
+                _ = sc_st_reg(dst, v)
+                sc_reg_bind[u32(dst & 15)] = sc_reg_bind[u32(ar)]
+            }
+        } else if opc == 206 {
+            let ar: u8 = sc_abi_reg(u32(imm8))
+            if dst == 0 {
+                let sl: u32 = imm32 & 255
+                let v: u32 = spv_load(sc_id[4], sc_vslot_var[sl])
+                _ = sc_st_reg(ar, v)
+                sc_reg_bind[u32(ar)] = sc_slot_bind[sl]
+            } else {
+                let v: u32 = sc_ld_reg(src)
+                _ = sc_st_reg(ar, v)
+                sc_reg_bind[u32(ar)] = sc_reg_bind[u32(src & 15)]
+            }
+        } else if opc >= 151 and opc <= 155 {
+            let fa: u32 = sc_u32_to_f32(sc_ld_reg(7))
+            let fr: u32 = 0
+            if opc == 155 {
+                fr = spv_ext1(sc_id[6], sc_id[1], SPV_GLSL_SQRT, fa)
+            } else {
+                let fb: u32 = sc_u32_to_f32(sc_ld_reg(6))
+                let fop: u32 = if opc == 151 { 129 } else if opc == 152 { 131 } else if opc == 153 { 133 } else { 136 }
+                fr = spv_binop(fop, sc_id[6], fa, fb)
+            }
+            _ = sc_st_reg(0, sc_f32_to_u32(fr))
+        } else if opc == 168 {
+            let ia: u32 = sc_ld_reg(7)
+            let fr: u32 = spv_unop(111, sc_id[6], ia)
+            _ = sc_st_reg(0, sc_f32_to_u32(fr))
+        } else if opc == 169 {
+            let fa: u32 = sc_u32_to_f32(sc_ld_reg(7))
+            let ir: u32 = spv_unop(110, sc_id[5], fa)
+            _ = sc_st_reg(0, spv_unop(124, sc_id[4], ir))
+        } else if opc == 173 {
+            let va: u32 = sc_ld_reg(dst)
+            _ = sc_st_reg(dst, spv_binop(130, sc_id[4], sc_id[31], va))
+        } else if opc == 174 {
+            let va: u32 = sc_ld_reg(dst)
+            _ = sc_st_reg(dst, spv_unop(200, sc_id[4], va))
+        } else if opc == 210 or opc == 211 or opc == 213 or opc == 214 {
+            let ax: u32 = u32(imm8) & 3
+            if ax > 2 { ax = 0 }
+            let vid_in: u32 =
+                if opc == 210 { sc_id[21] }
+                else if opc == 211 { sc_id[22] }
+                else if opc == 213 { sc_id[23] }
+                else { sc_id[20] }
+            let vec3: u32 = spv_load(sc_id[7], vid_in)
+            let comp: u32 = spv_extract(sc_id[4], vec3, ax)
+            _ = sc_st_reg(0, comp)
+        } else if opc == 212 {
+            let ax: u32 = u32(imm8) & 3
+            _ = sc_st_reg(0, if ax == 0 { sc_id[34] } else { sc_id[32] })
+        } else if opc == 217 {
+            _ = spv_workgroup_barrier(sc_id[33], sc_id[33], sc_id[35])
+            _ = sc_st_reg(0, sc_id[31])
+        } else if opc == 220 {
+            let fa: u32 = sc_u32_to_f32(sc_ld_reg(7))
+            let fb: u32 = sc_u32_to_f32(sc_ld_reg(6))
+            let fc: u32 = sc_u32_to_f32(sc_ld_reg(2))
+            let fr: u32 = spv_ext3(sc_id[6], sc_id[1], SPV_GLSL_FMA, fa, fb, fc)
+            _ = sc_st_reg(0, sc_f32_to_u32(fr))
+        } else if opc == 221 or opc == 222 {
+            let fa: u32 = sc_u32_to_f32(sc_ld_reg(7))
+            let fb: u32 = sc_u32_to_f32(sc_ld_reg(6))
+            let fr: u32 = spv_ext2(sc_id[6], sc_id[1], if opc == 221 { SPV_GLSL_FMAX } else { SPV_GLSL_FMIN }, fa, fb)
+            _ = sc_st_reg(0, sc_f32_to_u32(fr))
+        } else if opc == 223 or opc == 224 {
+            let fa: u32 = sc_u32_to_f32(sc_ld_reg(7))
+            let fr: u32 = spv_ext1(sc_id[6], sc_id[1], if opc == 223 { 29 } else { SPV_GLSL_INVERSE_SQRT }, fa)
+            _ = sc_st_reg(0, sc_f32_to_u32(fr))
+        } else if opc == 225 {
+            let ia: u32 = spv_unop(124, sc_id[5], sc_ld_reg(7))
+            let fr: u32 = spv_unop(111, sc_id[6], ia)
+            _ = sc_st_reg(0, sc_f32_to_u32(fr))
+        } else if opc == 226 {
+            let fa: u32 = sc_u32_to_f32(sc_ld_reg(7))
+            let ir: u32 = spv_unop(110, sc_id[5], fa)
+            _ = sc_st_reg(0, spv_unop(124, sc_id[4], ir))
+        } else if opc == 229 {
+            // gpu_load_f32(base: r7, idx: r6)
+            let b_idx: u32 = u32(sc_reg_bind[7])
+            if b_idx >= n_sb { b_idx = 0 }
+            let idx_u: u32 = sc_ld_reg(6)
+            let ptr_f: u32 = spv_access2(sc_id[18], sc_id[24 + b_idx], sc_id[30], idx_u)
+            let fv: u32 = spv_load(sc_id[6], ptr_f)
+            _ = sc_st_reg(0, sc_f32_to_u32(fv))
+        } else if opc == 230 {
+            // gpu_store_f32(base: r7, idx: r6, val: r2)
+            let b_idx: u32 = u32(sc_reg_bind[7])
+            if b_idx >= n_sb { b_idx = 0 }
+            let idx_u: u32 = sc_ld_reg(6)
+            let fv: u32 = sc_u32_to_f32(sc_ld_reg(2))
+            let ptr_f: u32 = spv_access2(sc_id[18], sc_id[24 + b_idx], sc_id[30], idx_u)
+            _ = spv_store(ptr_f, fv)
+            _ = sc_st_reg(0, sc_id[31])
+        } else if opc == 232 and use_sm != 0 {
+            let idx_u: u32 = sc_ld_reg(7)
+            let ptr_s: u32 = spv_access1(sc_id[38], sc_id[39], idx_u)
+            let fv: u32 = spv_load(sc_id[6], ptr_s)
+            _ = sc_st_reg(0, sc_f32_to_u32(fv))
+        } else if opc == 233 and use_sm != 0 {
+            let idx_u: u32 = sc_ld_reg(7)
+            let fv: u32 = sc_u32_to_f32(sc_ld_reg(6))
+            let ptr_s: u32 = spv_access1(sc_id[38], sc_id[39], idx_u)
+            _ = spv_store(ptr_s, fv)
+            _ = sc_st_reg(0, sc_id[31])
+        } else if opc == 234 and use_sm != 0 {
+            let idx_u: u32 = sc_ld_reg(7)
+            let ptr_s: u32 = spv_access1(sc_id[38], sc_id[39], idx_u)
+            let fv: u32 = spv_load(sc_id[6], ptr_s)
+            _ = sc_st_reg(0, sc_f32_to_u32(fv))
+        } else if opc == 235 and use_sm != 0 {
+            let idx_u: u32 = sc_ld_reg(7)
+            let fv: u32 = sc_u32_to_f32(sc_ld_reg(6))
+            let ptr_s: u32 = spv_access1(sc_id[38], sc_id[39], idx_u)
+            _ = spv_store(ptr_s, fv)
+            _ = sc_st_reg(0, sc_id[31])
+        } else if opc == 236 {
+            // gpu_atomic_add_f32(base: r7, val: r6) -> OpAtomicFAddEXT (6035) on SSBO f32[0]
+            let b_idx: u32 = u32(sc_reg_bind[7])
+            if b_idx >= n_sb { b_idx = 0 }
+            let val_f: u32 = sc_u32_to_f32(sc_ld_reg(6))
+            let ptr_f: u32 = spv_access2(sc_id[18], sc_id[24 + b_idx], sc_id[30], sc_id[31])
+            let old_f: u32 = spv_id()
+            _ = spv_op(7, 6035)
+            _ = spv_w(sc_id[6]); _ = spv_w(old_f); _ = spv_w(ptr_f)
+            _ = spv_w(sc_id[32]); _ = spv_w(sc_id[31]); _ = spv_w(val_f)
+            _ = sc_st_reg(0, sc_f32_to_u32(old_f))
+            sc_reg_bind[0] = 255
+        } else if opc == 237 and use_u32_sb_c != 0 {
+            // gpu_atomic_add_u32(base: r7, val: r6) -> OpAtomicIAdd on SSBO u32[0]
+            let b_idx: u32 = u32(sc_reg_bind[7])
+            if b_idx >= n_sb { b_idx = 0 }
+            let val_u: u32 = sc_ld_reg(6)
+            let ptr_u: u32 = spv_access2(sc_id[47], sc_id[24 + b_idx], sc_id[30], sc_id[31])
+            let old_v: u32 = spv_id()
+            _ = spv_op(7, 234)
+            _ = spv_w(sc_id[4]); _ = spv_w(old_v); _ = spv_w(ptr_u)
+            _ = spv_w(sc_id[32]); _ = spv_w(sc_id[31]); _ = spv_w(val_u)
+            _ = sc_st_reg(0, old_v)
+            sc_reg_bind[0] = 255
+        }
+        k = k + 1
+    }
+
+    if sc_meta[12] == 0 { _ = spv_op(1, 253) }
+    _ = spv_op(1, 56) // OpFunctionEnd
+    spv_end_module()
+
+fn sc_cstr_eq(a: u64, b: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        let ca: u8 = ptr_read_u8(a + i)
+        let cb: u8 = ptr_read_u8(b + i)
+        if ca != cb { return 0 }
+        if ca == 0 { return 1 }
+        i = i + 1
+    }
+    0
+
+// Standalone CLI entry point (no `fn main`, so `include "vlv_spirv_backend.vlv"` has zero collisions!)
+fn spv_be_main(arg_off: u64) cap(io) -> i64 =
+    let has_in: u32 = 0
+    let has_out: u32 = 0
+    sc_meta[7] = 0
+    sc_in_path[0] = 0; sc_out_path[0] = 0; sc_kern_name[0] = 0
+    let ai: u32 = 1 + u32(arg_off)
+    let ai_lim: u32 = 32 + u32(arg_off)
+    loop {
+        if ai >= ai_lim { break }
+        let al: i64 = sys_argv_copy(ai, sc_cli_arg, 4095)
+        if al <= 0 { break }
+        if sc_cstr_eq(ptr_of(sc_cli_arg), "--kernel") == 1 {
+            ai = ai + 1
+            let kl: i64 = sys_argv_copy(ai, sc_kern_name, 255)
+            if kl > 0 { sc_meta[7] = 1 }
+        } else if sc_cstr_eq(ptr_of(sc_cli_arg), "-o") == 1 {
+            ai = ai + 1
+            let ol: i64 = sys_argv_copy(ai, sc_out_path, 4095)
+            if ol > 0 { has_out = 1 }
+        } else if sc_cli_arg[0] != 45 and has_in == 0 {
+            sc_in_path.copy_from(0, sc_cli_arg, 0, u32(al) + 1)
+            has_in = 1
+        }
+        ai = ai + 1
+    }
+
+    let in_fd: i64 = 0
+    if has_in == 1 {
+        in_fd = sys_open_file(sc_in_path, 0, 0)
+        if in_fd < 0 { return 4 }
+    }
+    let vlen: u32 = 0
+    loop {
+        if vlen >= 5242880 { break }
+        let nr: i64 = sys_read_buf(in_fd, sc_ir_in, vlen, 5242880 - vlen)
+        if nr <= 0 { break }
+        vlen = vlen + u32(nr)
+    }
+    if in_fd > 0 { let _ci: i64 = sys_close(in_fd) }
+
+    if sc_parse_vir(ptr_of(sc_ir_in), vlen) == 0 {
+        _ = sys_write_buf(2, "REJECTED [spirv_backend:bad_vir4_header]\n", 0, 41)
+        return 2
+    }
+    let target_fid: u32 = 0xFFFFFFFF
+    let fi: u32 = 0
+    loop {
+        if fi >= 1024 { break }
+        if sc_fn_seen[fi] == 1 {
+            if sc_meta[7] == 1 {
+                if sc_fn_name_eq(fi, ptr_of(sc_kern_name)) == 1 { target_fid = fi; break }
+            } else {
+                target_fid = fi; break
+            }
+        }
+        fi = fi + 1
+    }
+    if target_fid == 0xFFFFFFFF { return 3 }
+
+    let spv_bytes: u32 = sc_compile_vir_fn(target_fid)
+    if spv_bytes < 20 {
+        if sc_meta[8] == 1 {
+            _ = sys_write_buf(2, "REJECTED [spirv_backend:host_only_op] kernel=", 0, 45)
+        } else if sc_meta[8] == 2 {
+            _ = sys_write_buf(2, "REJECTED [spirv_backend:unresolved_call] kernel=", 0, 48)
+        } else if sc_meta[8] == 3 {
+            _ = sys_write_buf(2, "REJECTED [spirv_backend:unsupported_op] kernel=", 0, 47)
+        } else {
+            _ = sys_write_buf(2, "ERROR [spirv_backend:compile_failed] kernel=", 0, 44)
+        }
+        let fnl: u32 = sc_fn_nlen[target_fid & 1023]
+        let fno: u32 = sc_fn_noff[target_fid & 1023]
+        if fnl > 0 { _ = sys_write_buf(2, ptr_of(sc_ir_in) + u64(fno), 0, fnl) }
+        if sc_meta[8] >= 1 and sc_meta[8] <= 3 {
+            _ = sys_write_buf(2, " opc=", 0, 5)
+            let ov: u32 = sc_meta[13]
+            let dbuf: [u8; 4]
+            let dl: u32 = 0
+            if ov >= 100 { dbuf[dl] = u8(48 + ov / 100); dl = dl + 1 }
+            if ov >= 10 { dbuf[dl] = u8(48 + (ov / 10) % 10); dl = dl + 1 }
+            dbuf[dl] = u8(48 + ov % 10); dl = dl + 1
+            _ = sys_write_buf(2, ptr_of(dbuf), 0, dl)
+        }
+        _ = sys_write_buf(2, "\n", 0, 1)
+        return 3
+    }
+    let vrc: u32 = spv_validate()
+    if vrc != 0 { return i64(10 + vrc) }
+
+    let out_fd: i64 = 1
+    if has_out == 1 {
+        out_fd = sys_open_file(sc_out_path, 577, 420)
+        if out_fd < 0 { return 4 }
+    }
+    let off: u32 = 0
+    loop {
+        if off >= spv_bytes { break }
+        let nw: i64 = sys_write_buf(out_fd, ptr_of(spv_words) + u64(off), 0, spv_bytes - off)
+        if nw <= 0 { break }
+        off = off + u32(nw)
+    }
+    if out_fd > 1 { let _co: i64 = sys_close(out_fd) }
+    if off == spv_bytes { 0 } else { 4 }
+
+fn spv_backend_cli() cap(io) -> i64 = spv_be_main(0)

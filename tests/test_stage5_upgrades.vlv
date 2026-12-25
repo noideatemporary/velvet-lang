@@ -1,0 +1,163 @@
+// ===========================================================================
+// Stage 5 Compiler Upgrades End-to-End 100% Velvet Verification Suite
+// (`test_stage5_upgrades.vlv`)
+// ===========================================================================
+// Verifies:
+//   1. Native unsigned 64-bit jump opcodes (JB/JAE/JBE/JA) with >= 2^63 values
+//      AND preserved signed i64 comparisons (<, <=, >, >= with negatives)
+//   2. Callee-saved hardware register caching (rbx/r13/r14/r15 across calls)
+//   3. sys_clock_gettime_ms() monotonic non-zero millisecond timestamps
+//   4. sys_connect_ipv4(fd, 0x7F000001, port) real loopback TCP connect + I/O
+//   5. Multi-function Wall 1 formal proving over multiple pure defs & forbids
+// ===========================================================================
+
+include "std/linux.vlv"
+
+const MSG_PING: [u8; 4] = "PING"
+const MSG_OK:   [u8; 28] = "STAGE5_UPGRADES_ALL_PASSED!\n"
+const MSG_FAIL: [u8; 21] = "STAGE5_UPGRADES_FAIL\n"
+
+state rx_buf: [u8; 64]
+
+// Pure helper 1 (proved by Wall 1 in NDJSON line 1)
+fn u64_is_20_digits(v: u64) -> u32
+    ensures result <= 1
+=
+    if v >= 10000000000000000000 { 1 } else { 0 }
+
+// Pure helper 2 (proved by Wall 1 in NDJSON line 2)
+fn clamp_u64_hi(x: u64) -> u64
+    ensures result <= 10000000000000000000
+=
+    if x > 10000000000000000000 { 10000000000000000000 } else { x }
+
+// Pure helper 3 (proved by Wall 1 in NDJSON line 3)
+fn reg_acc4(a: u64 in 0..=1000000, b: u64 in 0..=1000000, c: u64 in 0..=1000000, d: u64 in 0..=1000000) -> u64
+    ensures result == a + b + c + d
+=
+    let s0: u64 = a + b
+    let s1: u64 = c + d
+    s0 + s1
+
+law u64_digits_oob(v: u64):
+    not (u64_is_20_digits(v) > 1)
+
+// Exercise unsigned u64 comparisons >= 2^63 + signed i64 comparisons + callee-saved regs
+fn test_cmp_and_regs() cap(io) -> u32 =
+    let ok: u32 = 1
+    let big1: u64 = 10000000000000000000
+    let big2: u64 = 0xFFFFFFFFFFFFFFFF
+    let half: u64 = 0x7FFFFFFFFFFFFFFF
+    let half_p1: u64 = 0x8000000000000000
+    let five: u64 = 5
+
+    // Unsigned >= 2^63 branch comparisons (if statements)
+    if not (big1 > five) { ok = 0 }
+    if not (big2 > half) { ok = 0 }
+    if not (half < half_p1) { ok = 0 }
+    if not (big1 >= 10000000000000000000) { ok = 0 }
+    if not (five <= big1) { ok = 0 }
+    if big1 < five { ok = 0 }
+    if big2 <= half { ok = 0 }
+    if half >= half_p1 { ok = 0 }
+    if half > big2 { ok = 0 }
+
+    // Unsigned value-producing comparisons & pure helper calls (preserving rbx/r13/r14/r15!)
+    if u64_is_20_digits(big1) != 1 { ok = 0 }
+    if u64_is_20_digits(big2) != 1 { ok = 0 }
+    if u64_is_20_digits(half) != 0 { ok = 0 }
+    if u64_is_20_digits(five) != 0 { ok = 0 }
+    if clamp_u64_hi(big2) != big1 { ok = 0 }
+    if clamp_u64_hi(half) != half { ok = 0 }
+
+    let cmp_gt: u64 = big2 > half
+    let cmp_lt: u64 = half < half_p1
+    let cmp_ge: u64 = big1 >= 10000000000000000000
+    let cmp_le: u64 = big1 <= big2
+    if cmp_gt != 1 or cmp_lt != 1 or cmp_ge != 1 or cmp_le != 1 { ok = 0 }
+
+    // Signed i64 comparisons (must keep JL/JGE/JLE/JG!)
+    let neg5: i64 = -5
+    let neg10: i64 = -10
+    let pos3: i64 = 3
+    if not (neg5 < pos3) { ok = 0 }
+    if not (neg10 < neg5) { ok = 0 }
+    if not (neg5 <= -5) { ok = 0 }
+    if not (pos3 > neg5) { ok = 0 }
+    if not (neg5 >= neg10) { ok = 0 }
+    if neg5 > pos3 { ok = 0 }
+    if pos3 < neg10 { ok = 0 }
+
+    // Nested calls verifying rbx/r13/r14/r15 preservation across call frames
+    let sum: u64 = reg_acc4(11, 22, 33, 44)
+    if sum != 110 { ok = 0 }
+    if big1 != 10000000000000000000 or big2 != 0xFFFFFFFFFFFFFFFF { ok = 0 }
+    if half != 0x7FFFFFFFFFFFFFFF or ok != 1 { ok = 0 }
+    ok
+
+// Exercise sys_clock_gettime_ms() monotonic non-zero timestamp
+fn test_clock_ms() cap(io) -> u32 =
+    let t0: u64 = sys_clock_gettime_ms()
+    // Burn a few cycles
+    let acc: u64 = 0
+    for i in 0..50000 max 50000 {
+        acc = acc + i
+    }
+    let t1: u64 = sys_clock_gettime_ms()
+    let ok: u32 = 1
+    if t0 == 0 { ok = 0 }
+    if t1 < t0 { ok = 0 }
+    if acc == 0 { ok = 0 }
+    ok
+
+// Exercise sys_connect_ipv4 loopback TCP round-trip
+fn test_connect_ipv4(port: u32) cap(io) -> u32 =
+    let ok: u32 = 0
+    let lfd: i64 = sys_socket(2, 1, 0)
+    if lfd >= 0 {
+        let _ru: i64 = sys_setsockopt_reuseaddr(lfd)
+        let br: i64 = sys_bind_ipv4(lfd, 0x7F000001, port)
+        let lr: i64 = if br == 0 { sys_listen(lfd, 8) } else { -1 }
+        if lr == 0 {
+            let pid: i64 = sys_fork()
+            if pid == 0 {
+                let _cl: i64 = sys_close(lfd)
+                let cfd: i64 = sys_socket(2, 1, 0)
+                if cfd >= 0 {
+                    let cr: i64 = sys_connect_ipv4(cfd, 0x7F000001, port)
+                    if cr == 0 {
+                        let _w: i64 = sys_write_buf(cfd, MSG_PING, 0, 4)
+                    }
+                    let _cc: i64 = sys_close(cfd)
+                }
+                let _ex: i64 = sys_exit(0)
+            } else if pid > 0 {
+                let afd: i64 = sys_accept(lfd)
+                if afd >= 0 {
+                    let nr: i64 = sys_read_buf(afd, rx_buf, 0, 16)
+                    if nr == 4 and rx_buf[0] == 80 and rx_buf[1] == 73 and rx_buf[2] == 78 and rx_buf[3] == 71 {
+                        ok = 1
+                    }
+                    let _ca: i64 = sys_close(afd)
+                }
+                let _wp: i64 = sys_waitpid(pid)
+            }
+        }
+        let _cl2: i64 = sys_close(lfd)
+    }
+    ok
+
+fn main(port_arg: u32) cap(io) -> i64 =
+    let port: u32 = if port_arg >= 1024 and port_arg <= 65000 { port_arg } else { 19876 }
+    let r1: u32 = test_cmp_and_regs()
+    let r2: u32 = test_clock_ms()
+    let r3: u32 = test_connect_ipv4(port)
+    let rc: i64 = 1
+    if r1 == 1 and r2 == 1 and r3 == 1 {
+        let _w: i64 = sys_write_buf(1, MSG_OK, 0, 28)
+        rc = 0
+    } else {
+        let _w: i64 = sys_write_buf(2, MSG_FAIL, 0, 21)
+        rc = i64(10 + (r1 * 1) + (r2 * 2) + (r3 * 4))
+    }
+    rc

@@ -1,0 +1,541 @@
+// ===========================================================================
+// Velvet Standard Library: Bit-Exact Software IEEE-754 (`std/ieee754.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet software binary32 (`f32`) and binary64 (`f64`) arithmetic
+// with zero host FPU instructions (safe for symbolic & cross-target code).
+//
+// Semantics:
+//   - Round-to-nearest-even (RNE) exact rounding with G/R/S sticky bit.
+//   - Full subnormal, signed zero (`+0.0` / `-0.0`), ±Infinity, and NaN
+//     (quiet/signaling NaN propagation, quieting payload bit).
+//   - Exact 64x64 -> 128-bit product (`mul_hi_u64`) for `f64_mul_bits`.
+//   - Exact restoring long division (56 bits + sticky) for `f64_div_bits`,
+//     (27 bits + sticky) for `f32_div_bits`.
+//   - `f32_to_i64_trunc` / `f64_to_i64_trunc` match x86-64 `cvttss2si` /
+//     `cvttsd2si`: NaN, ±Inf, and out-of-range return `0x8000000000000000`
+//     (INT64_MIN indefinite integer value).
+//   - `ucomisd_flags` / `ucomiss_flags` return packed x86 flags bitmask:
+//       bit 0 = CF (1), bit 2 = PF (4), bit 6 = ZF (64)
+//       unordered (NaN) -> 69 (ZF=1, PF=1, CF=1)
+//       equal (-0 == +0) -> 64 (ZF=1, PF=0, CF=0)
+//       a < b -> 1 (ZF=0, PF=0, CF=1)
+//       a > b -> 0 (ZF=0, PF=0, CF=0)
+// ===========================================================================
+
+const F32_SIGN_MASK: u32 = 0x80000000
+const F32_EXP_MASK:  u32 = 0x7F800000
+const F32_FRAC_MASK: u32 = 0x007FFFFF
+const F32_IMP_BIT:   u64 = 0x00800000
+const F32_QNAN_BIT:  u32 = 0x00400000
+const F32_QNAN:      u32 = 0x7FC00000
+
+const F64_SIGN_MASK: u64 = 0x8000000000000000
+const F64_EXP_MASK:  u64 = 0x7FF0000000000000
+const F64_FRAC_MASK: u64 = 0x000FFFFFFFFFFFFF
+const F64_IMP_BIT:   u64 = 0x0010000000000000
+const F64_QNAN_BIT:  u64 = 0x0008000000000000
+const F64_QNAN:      u64 = 0x7FF8000000000000
+
+const I64_IND: i64 = -9223372036854775808
+
+fn ieee_shift_right_jam_u64(val: u64, shift: u64) with Inline -> u64 =
+    if shift == 0 { return val }
+    if shift >= 64 {
+        if val != 0 { return 1 } else { return 0 }
+    }
+    let mask: u64 = (u64(1) << shift) - 1
+    let sticky: u64 = if (val & mask) != 0 { 1 } else { 0 }
+    (val >> shift) | sticky
+
+// --- Packing / RNE Rounding ---
+
+// `sig` holds 24 significand bits + 3 GRS bits (normal MSB at bit 26).
+// `exp_in` is biased exponent (1..254 for normal).
+fn f32_pack_round(sign: u32, exp_in: i64, sig_in: u64) with Inline -> u32 =
+    if sig_in == 0 { return sign }
+    let exp: i64 = exp_in
+    let sig: u64 = sig_in
+    let lz: i64 = i64(clz_u64(sig))
+    if lz < 37 {
+        let sh: i64 = 37 - lz
+        sig = ieee_shift_right_jam_u64(sig, u64(sh))
+        exp = exp + sh
+    } else if lz > 37 {
+        let sh: i64 = lz - 37
+        sig = sig << u64(sh)
+        exp = exp - sh
+    }
+    if exp <= 0 {
+        let sh: u64 = u64(1 - exp)
+        sig = ieee_shift_right_jam_u64(sig, sh)
+        exp = 0
+    }
+    let grs: u64 = sig & 7
+    let mant: u64 = sig >> 3
+    let rup: u64 = if grs > 4 or (grs == 4 and (mant & 1) != 0) { 1 } else { 0 }
+    let rmant: u64 = mant + rup
+    if exp == 0 {
+        return sign | u32(rmant)
+    }
+    if rmant >= 0x01000000 {
+        rmant = rmant >> 1
+        exp = exp + 1
+    }
+    if exp >= 255 {
+        return sign | F32_EXP_MASK
+    }
+    sign | (u32(exp) << 23) | u32(rmant & 0x007FFFFF)
+
+// `sig` holds 53 significand bits + 3 GRS bits (normal MSB at bit 55).
+// `exp_in` is biased exponent (1..2046 for normal).
+fn f64_pack_round(sign: u64, exp_in: i64, sig_in: u64) with Inline -> u64 =
+    if sig_in == 0 { return sign }
+    let exp: i64 = exp_in
+    let sig: u64 = sig_in
+    let lz: i64 = i64(clz_u64(sig))
+    if lz < 8 {
+        let sh: i64 = 8 - lz
+        sig = ieee_shift_right_jam_u64(sig, u64(sh))
+        exp = exp + sh
+    } else if lz > 8 {
+        let sh: i64 = lz - 8
+        sig = sig << u64(sh)
+        exp = exp - sh
+    }
+    if exp <= 0 {
+        let sh: u64 = u64(1 - exp)
+        sig = ieee_shift_right_jam_u64(sig, sh)
+        exp = 0
+    }
+    let grs: u64 = sig & 7
+    let mant: u64 = sig >> 3
+    let rup: u64 = if grs > 4 or (grs == 4 and (mant & 1) != 0) { 1 } else { 0 }
+    let rmant: u64 = mant + rup
+    if exp == 0 {
+        return sign | rmant
+    }
+    if rmant >= 0x0020000000000000 {
+        rmant = rmant >> 1
+        exp = exp + 1
+    }
+    if exp >= 2047 {
+        return sign | F64_EXP_MASK
+    }
+    sign | (u64(exp) << 52) | (rmant & F64_FRAC_MASK)
+
+// --- binary32 (f32) operations ---
+
+fn f32_add_signed(a: u32, b: u32, flip_b: u32) -> u32 =
+    let sa: u32 = a >> 31
+    let sb: u32 = (b >> 31) ^ (flip_b & 1)
+    let raw_ea: u32 = (a >> 23) & 0xFF
+    let raw_eb: u32 = (b >> 23) & 0xFF
+    let fa: u32 = a & F32_FRAC_MASK
+    let fb: u32 = b & F32_FRAC_MASK
+    if raw_ea == 0xFF and fa != 0 { return a | F32_QNAN_BIT }
+    if raw_eb == 0xFF and fb != 0 { return b | F32_QNAN_BIT }
+    if raw_ea == 0xFF {
+        if raw_eb == 0xFF and sa != sb { return F32_QNAN }
+        return (sa << 31) | F32_EXP_MASK
+    }
+    if raw_eb == 0xFF {
+        return (sb << 31) | F32_EXP_MASK
+    }
+    if raw_ea == 0 and fa == 0 and raw_eb == 0 and fb == 0 {
+        if sa == sb { return sa << 31 } else { return 0 }
+    }
+    let ea: i64 = if raw_ea == 0 { 1 } else { i64(raw_ea) }
+    let eb: i64 = if raw_eb == 0 { 1 } else { i64(raw_eb) }
+    let ma: u64 = if raw_ea == 0 { u64(fa) } else { F32_IMP_BIT | u64(fa) }
+    let mb: u64 = if raw_eb == 0 { u64(fb) } else { F32_IMP_BIT | u64(fb) }
+    let s_big: u32 = sa
+    let s_sml: u32 = sb
+    let e_big: i64 = ea
+    let e_sml: i64 = eb
+    let m_big: u64 = ma
+    let m_sml: u64 = mb
+    if eb > ea or (eb == ea and mb > ma) {
+        s_big = sb
+        s_sml = sa
+        e_big = eb
+        e_sml = ea
+        m_big = mb
+        m_sml = ma
+    }
+    let diff: u64 = u64(e_big - e_sml)
+    let sig_big: u64 = m_big << 3
+    let sig_sml: u64 = ieee_shift_right_jam_u64(m_sml << 3, diff)
+    if s_big == s_sml {
+        return f32_pack_round(s_big << 31, e_big, sig_big + sig_sml)
+    }
+    let res_sig: u64 = sig_big - sig_sml
+    if res_sig == 0 { return 0 }
+    f32_pack_round(s_big << 31, e_big, res_sig)
+
+fn f32_add_bits(a: u32, b: u32) -> u32 =
+    f32_add_signed(a, b, 0)
+
+fn f32_sub_bits(a: u32, b: u32) -> u32 =
+    f32_add_signed(a, b, 1)
+
+fn f32_mul_bits(a: u32, b: u32) -> u32 =
+    let sign: u32 = (a ^ b) & F32_SIGN_MASK
+    let raw_ea: u32 = (a >> 23) & 0xFF
+    let raw_eb: u32 = (b >> 23) & 0xFF
+    let fa: u32 = a & F32_FRAC_MASK
+    let fb: u32 = b & F32_FRAC_MASK
+    if raw_ea == 0xFF and fa != 0 { return a | F32_QNAN_BIT }
+    if raw_eb == 0xFF and fb != 0 { return b | F32_QNAN_BIT }
+    let a_inf: u32 = if raw_ea == 0xFF { 1 } else { 0 }
+    let b_inf: u32 = if raw_eb == 0xFF { 1 } else { 0 }
+    let a_zero: u32 = if raw_ea == 0 and fa == 0 { 1 } else { 0 }
+    let b_zero: u32 = if raw_eb == 0 and fb == 0 { 1 } else { 0 }
+    if (a_inf != 0 and b_zero != 0) or (a_zero != 0 and b_inf != 0) { return F32_QNAN }
+    if a_inf != 0 or b_inf != 0 { return sign | F32_EXP_MASK }
+    if a_zero != 0 or b_zero != 0 { return sign }
+    let ea: i64 = i64(raw_ea)
+    let ma: u64 = 0
+    if raw_ea == 0 {
+        let sh: u64 = clz_u64(u64(fa)) - 40
+        ma = u64(fa) << sh
+        ea = 1 - i64(sh)
+    } else {
+        ma = F32_IMP_BIT | u64(fa)
+    }
+    let eb: i64 = i64(raw_eb)
+    let mb: u64 = 0
+    if raw_eb == 0 {
+        let sh: u64 = clz_u64(u64(fb)) - 40
+        mb = u64(fb) << sh
+        eb = 1 - i64(sh)
+    } else {
+        mb = F32_IMP_BIT | u64(fb)
+    }
+    let prod: u64 = ma * mb
+    let sig: u64 = ieee_shift_right_jam_u64(prod, 20)
+    f32_pack_round(sign, ea + eb - 127, sig)
+
+fn f32_div_bits(a: u32, b: u32) -> u32 =
+    let sign: u32 = (a ^ b) & F32_SIGN_MASK
+    let raw_ea: u32 = (a >> 23) & 0xFF
+    let raw_eb: u32 = (b >> 23) & 0xFF
+    let fa: u32 = a & F32_FRAC_MASK
+    let fb: u32 = b & F32_FRAC_MASK
+    if raw_ea == 0xFF and fa != 0 { return a | F32_QNAN_BIT }
+    if raw_eb == 0xFF and fb != 0 { return b | F32_QNAN_BIT }
+    let a_inf: u32 = if raw_ea == 0xFF { 1 } else { 0 }
+    let b_inf: u32 = if raw_eb == 0xFF { 1 } else { 0 }
+    let a_zero: u32 = if raw_ea == 0 and fa == 0 { 1 } else { 0 }
+    let b_zero: u32 = if raw_eb == 0 and fb == 0 { 1 } else { 0 }
+    if (a_inf != 0 and b_inf != 0) or (a_zero != 0 and b_zero != 0) { return F32_QNAN }
+    if a_inf != 0 or b_zero != 0 { return sign | F32_EXP_MASK }
+    if b_inf != 0 or a_zero != 0 { return sign }
+    let ea: i64 = i64(raw_ea)
+    let ma: u64 = 0
+    if raw_ea == 0 {
+        let sh: u64 = clz_u64(u64(fa)) - 40
+        ma = u64(fa) << sh
+        ea = 1 - i64(sh)
+    } else {
+        ma = F32_IMP_BIT | u64(fa)
+    }
+    let eb: i64 = i64(raw_eb)
+    let mb: u64 = 0
+    if raw_eb == 0 {
+        let sh: u64 = clz_u64(u64(fb)) - 40
+        mb = u64(fb) << sh
+        eb = 1 - i64(sh)
+    } else {
+        mb = F32_IMP_BIT | u64(fb)
+    }
+    let exp: i64 = ea - eb + 127
+    if ma < mb {
+        ma = ma << 1
+        exp = exp - 1
+    }
+    let rem: u64 = ma
+    let q: u64 = 0
+    for _i in 0..27 {
+        q = q << 1
+        if rem >= mb {
+            rem = rem - mb
+            q = q | 1
+        }
+        rem = rem << 1
+    }
+    if rem != 0 {
+        q = q | 1
+    }
+    f32_pack_round(sign, exp, q)
+
+// --- binary64 (f64) operations ---
+
+fn f64_add_signed(a: u64, b: u64, flip_b: u64) -> u64 =
+    let sa: u64 = a >> 63
+    let sb: u64 = (b >> 63) ^ (flip_b & 1)
+    let raw_ea: u64 = (a >> 52) & 0x7FF
+    let raw_eb: u64 = (b >> 52) & 0x7FF
+    let fa: u64 = a & F64_FRAC_MASK
+    let fb: u64 = b & F64_FRAC_MASK
+    if raw_ea == 0x7FF and fa != 0 { return a | F64_QNAN_BIT }
+    if raw_eb == 0x7FF and fb != 0 { return b | F64_QNAN_BIT }
+    if raw_ea == 0x7FF {
+        if raw_eb == 0x7FF and sa != sb { return F64_QNAN }
+        return (sa << 63) | F64_EXP_MASK
+    }
+    if raw_eb == 0x7FF {
+        return (sb << 63) | F64_EXP_MASK
+    }
+    if raw_ea == 0 and fa == 0 and raw_eb == 0 and fb == 0 {
+        if sa == sb { return sa << 63 } else { return 0 }
+    }
+    let ea: i64 = if raw_ea == 0 { 1 } else { i64(raw_ea) }
+    let eb: i64 = if raw_eb == 0 { 1 } else { i64(raw_eb) }
+    let ma: u64 = if raw_ea == 0 { fa } else { F64_IMP_BIT | fa }
+    let mb: u64 = if raw_eb == 0 { fb } else { F64_IMP_BIT | fb }
+    let s_big: u64 = sa
+    let s_sml: u64 = sb
+    let e_big: i64 = ea
+    let e_sml: i64 = eb
+    let m_big: u64 = ma
+    let m_sml: u64 = mb
+    if eb > ea or (eb == ea and mb > ma) {
+        s_big = sb
+        s_sml = sa
+        e_big = eb
+        e_sml = ea
+        m_big = mb
+        m_sml = ma
+    }
+    let diff: u64 = u64(e_big - e_sml)
+    let sig_big: u64 = m_big << 3
+    let sig_sml: u64 = ieee_shift_right_jam_u64(m_sml << 3, diff)
+    if s_big == s_sml {
+        return f64_pack_round(s_big << 63, e_big, sig_big + sig_sml)
+    }
+    let res_sig: u64 = sig_big - sig_sml
+    if res_sig == 0 { return 0 }
+    f64_pack_round(s_big << 63, e_big, res_sig)
+
+fn f64_add_bits(a: u64, b: u64) -> u64 =
+    f64_add_signed(a, b, 0)
+
+fn f64_sub_bits(a: u64, b: u64) -> u64 =
+    f64_add_signed(a, b, 1)
+
+fn f64_mul_bits(a: u64, b: u64) -> u64 =
+    let sign: u64 = (a ^ b) & F64_SIGN_MASK
+    let raw_ea: u64 = (a >> 52) & 0x7FF
+    let raw_eb: u64 = (b >> 52) & 0x7FF
+    let fa: u64 = a & F64_FRAC_MASK
+    let fb: u64 = b & F64_FRAC_MASK
+    if raw_ea == 0x7FF and fa != 0 { return a | F64_QNAN_BIT }
+    if raw_eb == 0x7FF and fb != 0 { return b | F64_QNAN_BIT }
+    let a_inf: u32 = if raw_ea == 0x7FF { 1 } else { 0 }
+    let b_inf: u32 = if raw_eb == 0x7FF { 1 } else { 0 }
+    let a_zero: u32 = if raw_ea == 0 and fa == 0 { 1 } else { 0 }
+    let b_zero: u32 = if raw_eb == 0 and fb == 0 { 1 } else { 0 }
+    if (a_inf != 0 and b_zero != 0) or (a_zero != 0 and b_inf != 0) { return F64_QNAN }
+    if a_inf != 0 or b_inf != 0 { return sign | F64_EXP_MASK }
+    if a_zero != 0 or b_zero != 0 { return sign }
+    let ea: i64 = i64(raw_ea)
+    let ma: u64 = 0
+    if raw_ea == 0 {
+        let sh: u64 = clz_u64(fa) - 11
+        ma = fa << sh
+        ea = 1 - i64(sh)
+    } else {
+        ma = F64_IMP_BIT | fa
+    }
+    let eb: i64 = i64(raw_eb)
+    let mb: u64 = 0
+    if raw_eb == 0 {
+        let sh: u64 = clz_u64(fb) - 11
+        mb = fb << sh
+        eb = 1 - i64(sh)
+    } else {
+        mb = F64_IMP_BIT | fb
+    }
+    let prod_lo: u64.wrap = ma * mb
+    let prod_hi: u64 = mul_hi_u64(ma, mb)
+    let sticky: u64 = if (prod_lo & 0x0001FFFFFFFFFFFF) != 0 { 1 } else { 0 }
+    let sig: u64 = (prod_hi << 15) | (prod_lo >> 49) | sticky
+    f64_pack_round(sign, ea + eb - 1023, sig)
+
+fn f64_div_bits(a: u64, b: u64) -> u64 =
+    let sign: u64 = (a ^ b) & F64_SIGN_MASK
+    let raw_ea: u64 = (a >> 52) & 0x7FF
+    let raw_eb: u64 = (b >> 52) & 0x7FF
+    let fa: u64 = a & F64_FRAC_MASK
+    let fb: u64 = b & F64_FRAC_MASK
+    if raw_ea == 0x7FF and fa != 0 { return a | F64_QNAN_BIT }
+    if raw_eb == 0x7FF and fb != 0 { return b | F64_QNAN_BIT }
+    let a_inf: u32 = if raw_ea == 0x7FF { 1 } else { 0 }
+    let b_inf: u32 = if raw_eb == 0x7FF { 1 } else { 0 }
+    let a_zero: u32 = if raw_ea == 0 and fa == 0 { 1 } else { 0 }
+    let b_zero: u32 = if raw_eb == 0 and fb == 0 { 1 } else { 0 }
+    if (a_inf != 0 and b_inf != 0) or (a_zero != 0 and b_zero != 0) { return F64_QNAN }
+    if a_inf != 0 or b_zero != 0 { return sign | F64_EXP_MASK }
+    if b_inf != 0 or a_zero != 0 { return sign }
+    let ea: i64 = i64(raw_ea)
+    let ma: u64 = 0
+    if raw_ea == 0 {
+        let sh: u64 = clz_u64(fa) - 11
+        ma = fa << sh
+        ea = 1 - i64(sh)
+    } else {
+        ma = F64_IMP_BIT | fa
+    }
+    let eb: i64 = i64(raw_eb)
+    let mb: u64 = 0
+    if raw_eb == 0 {
+        let sh: u64 = clz_u64(fb) - 11
+        mb = fb << sh
+        eb = 1 - i64(sh)
+    } else {
+        mb = F64_IMP_BIT | fb
+    }
+    let exp: i64 = ea - eb + 1023
+    if ma < mb {
+        ma = ma << 1
+        exp = exp - 1
+    }
+    let rem: u64 = ma
+    let q: u64 = 0
+    for _i in 0..56 {
+        q = q << 1
+        if rem >= mb {
+            rem = rem - mb
+            q = q | 1
+        }
+        rem = rem << 1
+    }
+    if rem != 0 {
+        q = q | 1
+    }
+    f64_pack_round(sign, exp, q)
+
+// --- Integer <-> Float conversions ---
+
+fn i64_to_f32_bits(x: i64) -> u32 =
+    if x == 0 { return 0 }
+    let sign: u32 = if x < 0 { F32_SIGN_MASK } else { 0 }
+    let mag: u64.wrap = u64(x)
+    if x < 0 { mag = 0 - mag }
+    let lz: u64 = clz_u64(mag)
+    let exp: i64 = 127 + (63 - i64(lz))
+    let sig: u64 = if lz <= 37 {
+        ieee_shift_right_jam_u64(mag, 37 - lz)
+    } else {
+        mag << (lz - 37)
+    }
+    f32_pack_round(sign, exp, sig)
+
+fn i64_to_f64_bits(x: i64) -> u64 =
+    if x == 0 { return 0 }
+    let sign: u64 = if x < 0 { F64_SIGN_MASK } else { 0 }
+    let mag: u64.wrap = u64(x)
+    if x < 0 { mag = 0 - mag }
+    let lz: u64 = clz_u64(mag)
+    let exp: i64 = 1023 + (63 - i64(lz))
+    let sig: u64 = if lz <= 8 {
+        ieee_shift_right_jam_u64(mag, 8 - lz)
+    } else {
+        mag << (lz - 8)
+    }
+    f64_pack_round(sign, exp, sig)
+
+// Matches x86-64 `cvttss2si`: NaN, ±Inf, and OOB return `0x8000000000000000`.
+fn f32_to_i64_trunc(a: u32) -> i64 =
+    let sign: u32 = a >> 31
+    let raw_exp: u32 = (a >> 23) & 0xFF
+    let frac: u32 = a & F32_FRAC_MASK
+    if raw_exp == 0xFF { return I64_IND }
+    let unbiased: i64 = i64(raw_exp) - 127
+    if unbiased < 0 { return 0 }
+    if unbiased >= 63 {
+        if sign == 1 and unbiased == 63 and frac == 0 { return I64_IND }
+        return I64_IND
+    }
+    let sig: u64 = F32_IMP_BIT | u64(frac)
+    let mag: u64 = if unbiased >= 23 {
+        sig << u64(unbiased - 23)
+    } else {
+        sig >> u64(23 - unbiased)
+    }
+    if sign == 1 {
+        let neg: u64.wrap = 0 - mag
+        return i64(neg)
+    }
+    i64(mag)
+
+// Matches x86-64 `cvttsd2si`: NaN, ±Inf, and OOB return `0x8000000000000000`.
+fn f64_to_i64_trunc(a: u64) -> i64 =
+    let sign: u64 = a >> 63
+    let raw_exp: u64 = (a >> 52) & 0x7FF
+    let frac: u64 = a & F64_FRAC_MASK
+    if raw_exp == 0x7FF { return I64_IND }
+    let unbiased: i64 = i64(raw_exp) - 1023
+    if unbiased < 0 { return 0 }
+    if unbiased >= 63 {
+        if sign == 1 and unbiased == 63 and frac == 0 { return I64_IND }
+        return I64_IND
+    }
+    let sig: u64 = F64_IMP_BIT | frac
+    let mag: u64 = if unbiased >= 52 {
+        sig << u64(unbiased - 52)
+    } else {
+        sig >> u64(52 - unbiased)
+    }
+    if sign == 1 {
+        let neg: u64.wrap = 0 - mag
+        return i64(neg)
+    }
+    i64(mag)
+
+// --- x86-64 `ucomiss` / `ucomisd` flag comparison ---
+// Returns packed flags: bit 0 = CF (1), bit 2 = PF (4), bit 6 = ZF (64).
+
+fn ucomiss_flags(a: u32, b: u32) -> u32 =
+    let ea: u32 = (a >> 23) & 0xFF
+    let eb: u32 = (b >> 23) & 0xFF
+    let fa: u32 = a & F32_FRAC_MASK
+    let fb: u32 = b & F32_FRAC_MASK
+    if (ea == 0xFF and fa != 0) or (eb == 0xFF and fb != 0) {
+        return 69
+    }
+    let amag: u32 = a & 0x7FFFFFFF
+    let bmag: u32 = b & 0x7FFFFFFF
+    if amag == 0 and bmag == 0 { return 64 }
+    if a == b { return 64 }
+    let sa: u32 = a >> 31
+    let sb: u32 = b >> 31
+    if sa != sb {
+        if sa == 1 { return 1 } else { return 0 }
+    }
+    if sa == 0 {
+        if amag < bmag { return 1 } else { return 0 }
+    }
+    if amag > bmag { return 1 } else { return 0 }
+
+fn ucomisd_flags(a: u64, b: u64) -> u32 =
+    let ea: u64 = (a >> 52) & 0x7FF
+    let eb: u64 = (b >> 52) & 0x7FF
+    let fa: u64 = a & F64_FRAC_MASK
+    let fb: u64 = b & F64_FRAC_MASK
+    if (ea == 0x7FF and fa != 0) or (eb == 0x7FF and fb != 0) {
+        return 69
+    }
+    let amag: u64 = a & 0x7FFFFFFFFFFFFFFF
+    let bmag: u64 = b & 0x7FFFFFFFFFFFFFFF
+    if amag == 0 and bmag == 0 { return 64 }
+    if a == b { return 64 }
+    let sa: u64 = a >> 63
+    let sb: u64 = b >> 63
+    if sa != sb {
+        if sa == 1 { return 1 } else { return 0 }
+    }
+    if sa == 0 {
+        if amag < bmag { return 1 } else { return 0 }
+    }
+    if amag > bmag { return 1 } else { return 0 }

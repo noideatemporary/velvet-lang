@@ -1,0 +1,271 @@
+// ===========================================================================
+// Browser-Wasm Pure-Velvet SMT Prover (`prove_cli.wasm`)
+// (`velvetc/browser/browser_prove_cli.vlv`) — ZERO Linux Syscalls!
+// ===========================================================================
+// Standardized Browser Wasm ABI: main(cmd, a0, a1, a2)
+//   cmd = 0 : in_buf_ptr  (in_mem, 4 MiB Math-IR NDJSON)
+//   cmd = 1 : out_buf_ptr (out_mem, 4 MiB JSON verdict lines)
+//   cmd = 2 : err_buf_ptr (bp_err, 512 B)
+//   cmd = 3 : out_len
+//   cmd = 4 : err_len
+//   cmd = 5 : run(in_len = a0) -> exit_code (0=all proved, 1=disproved, 2=unknown/error)
+//   cmd = 6 : in2_buf_ptr (0)
+//   cmd = 7 : in_buf_cap  (4194304)
+//   cmd = 8 : in2_buf_cap (0)
+// ===========================================================================
+
+include "std/arena.vlv"
+include "prover/soundness_mods.vlv"
+include "prover/prover_types.vlv"
+include "prover/prover_f64.vlv"
+include "prover/prover_u128_howell.vlv"
+include "prover/prover_domain.vlv"
+include "prover/prover_farkas.vlv"
+include "prover/prover_json.vlv"
+include "prover/prover_refute.vlv"
+include "prover/prover_solver.vlv"
+include "prover/prover_checker.vlv"
+
+// Static linear-memory arenas (zero mmap/fork syscalls!)
+state expr_mem: [u8; 4194304]
+state var_mem:  [u8; 65536]
+state in_mem:   [u8; 4194304]
+state out_mem:  [u8; 4194304]
+state bp_err:   [u8; 512]
+state bp_meta:  [u32; 4] // [0]=inited, [1]=out_len, [2]=err_len
+
+// Pre-scanned query line slices & dedup cache (max 4096 lines per batch)
+state line_s:    [u64; 4096]
+state line_e:    [u64; 4096]
+state line_te:   [u64; 4096]
+state line_hash: [u64; 4096]
+state dedup_src: [u32; 4096]
+state ht_slot:   [u32; 8192]
+state seq_off:   [u64; 4096]
+state seq_len:   [u64; 4096]
+state seq_rc:    [u8; 4096]
+
+fn browser_prover_init() cap(io) -> u64 =
+    if bp_meta[0] == 0 {
+        let _t: u64 = prover_init_tables()
+        expr_arena[0] = ptr_of(expr_mem); expr_arena[1] = 4194304
+        var_arena[0]  = ptr_of(var_mem);  var_arena[1]  = 65536
+        in_arena[0]   = ptr_of(in_mem);   in_arena[1]   = 4194304
+        out_arena[0]  = ptr_of(out_mem);  out_arena[1]  = 4194304
+        bp_meta[0] = 1
+    }
+    1
+
+fn hash_line_bytes(s: u64, e: u64) cap(io) -> u64 =
+    let h: u64.wrap = 14695981039346656037
+    let p: u64 = s
+    loop {
+        if p + 8 > e { break }
+        let w: u64 = mmap_load_u64(in_arena, p)
+        h = (h ^ w) * 1099511628211
+        p = p + 8
+    }
+    loop {
+        if p >= e { break }
+        let b: u64 = mmap_load_u8(in_arena, p)
+        h = (h ^ b) * 1099511628211
+        p = p + 1
+    }
+    h ^ (h >> 33)
+
+fn line_bytes_eq(s1: u64, e1: u64, s2: u64, e2: u64) cap(io) -> u64 =
+    let len1: u64 = e1 - s1
+    if len1 != e2 - s2 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i + 8 > len1 { break }
+        if mmap_load_u64(in_arena, s1 + i) != mmap_load_u64(in_arena, s2 + i) { return 0 }
+        i = i + 8
+    }
+    loop {
+        if i >= len1 { break }
+        if mmap_load_u8(in_arena, s1 + i) != mmap_load_u8(in_arena, s2 + i) { return 0 }
+        i = i + 1
+    }
+    1
+
+fn solve_one_line(trim_s: u64, lend: u64) cap(io) -> u64 =
+    let ok: u64 = json_parse_query_line(trim_s, lend)
+    if ok == 0 or qm[11] != 0 {
+        let _ee: u64 = out_emit_error()
+        return 2
+    }
+    let _sv: u64 = solve_current_query()
+    let sealed: CheckedVerdict = tcb_seal_verdict()
+    let v: u64 = CheckedVerdict.raw(sealed)
+    if v == VerdictKind.Proved {
+        let _e: u64 = out_emit_proved(qm[14])
+        0
+    } else if v == VerdictKind.Disproved {
+        let _e: u64 = out_emit_disproved()
+        1
+    } else {
+        let code: u64 = if cert[5] == 0 { 1 } else if cert[6] == 1 { 2 } else { 3 }
+        let _e: u64 = out_emit_unknown(code)
+        2
+    }
+
+fn run_prover(in_len_u32: u32) cap(io) -> i64 =
+    let _in: u64 = browser_prover_init()
+    bp_meta[1] = 0
+    bp_meta[2] = 0
+    let in_len: u64 = u64(in_len_u32)
+    if in_len > 4194304 { return 2 }
+    qm[9] = in_len
+    qm[10] = 0
+    qm[17] = 0
+    qm[18] = 0
+
+    let n_lines: u64 = 0
+    let overflow_lines: u64 = 0
+    let pos: u64 = 0
+    loop {
+        if pos >= in_len { break }
+        let lstart: u64 = pos
+        loop {
+            if pos >= in_len { break }
+            let ch: u64 = mmap_load_u8(in_arena, pos)
+            pos = pos + 1
+            if ch == 10 { break }
+        }
+        let lend: u64 = pos
+        let trim_s: u64 = lstart
+        loop {
+            if trim_s >= lend { break }
+            let ch: u64 = mmap_load_u8(in_arena, trim_s)
+            if ch == 32 or ch == 9 or ch == 10 or ch == 13 { trim_s = trim_s + 1 }
+            else { break }
+        }
+        let trim_e: u64 = lend
+        loop {
+            if trim_e <= trim_s { break }
+            let ch: u64 = mmap_load_u8(in_arena, trim_e - 1)
+            if ch == 32 or ch == 9 or ch == 10 or ch == 13 { trim_e = trim_e - 1 }
+            else { break }
+        }
+        if trim_s < trim_e {
+            if n_lines < 4096 {
+                line_s[n_lines] = trim_s
+                line_e[n_lines] = lend
+                line_te[n_lines] = trim_e
+                n_lines = n_lines + 1
+            } else {
+                overflow_lines = 1
+            }
+        }
+    }
+
+    if overflow_lines == 0 {
+        ht_slot.fill(0, 8192, 0)
+        let li: u64 = 0
+        loop {
+            if li >= n_lines { break }
+            let s: u64 = line_s[li]
+            let e: u64 = line_te[li]
+            let h: u64 = hash_line_bytes(s, e)
+            line_hash[li] = h
+            let dup: u32 = 4294967295
+            let p: u64 = 0
+            loop {
+                if p >= 16 { break }
+                let slot: u64 = (h + p) & 8191
+                let ent: u32 = ht_slot[slot]
+                if ent == 0 {
+                    ht_slot[slot] = u32(li + 1)
+                    break
+                }
+                let cand: u64 = u64(ent - 1)
+                if line_hash[cand] == h and line_bytes_eq(line_s[cand], line_te[cand], s, e) == 1 {
+                    dup = u32(cand)
+                    break
+                }
+                p = p + 1
+            }
+            dedup_src[li] = dup
+            li = li + 1
+        }
+        let any_disproved: u64 = 0
+        let any_unknown: u64 = 0
+        li = 0
+        loop {
+            if li >= n_lines { break }
+            let src_i: u32 = dedup_src[li]
+            if src_i == 4294967295 {
+                let s0: u64 = qm[10]
+                let r: u64 = solve_one_line(line_s[li], line_e[li])
+                seq_off[li] = s0
+                seq_len[li] = qm[10] - s0
+                seq_rc[li] = u8(r)
+                if r == 1 { any_disproved = 1 }
+                else if r == 2 { any_unknown = 1 }
+            } else {
+                let si: u64 = u64(src_i)
+                let slen: u64 = seq_len[si]
+                let dst: u64 = qm[10]
+                if slen <= 4194304 - dst {
+                    let _cp: u64 = mmap_copy(out_arena, dst, out_arena, seq_off[si], slen)
+                    qm[10] = dst + slen
+                } else {
+                    qm[18] = 1
+                }
+                let sr: u8 = seq_rc[si]
+                if sr == 1 { any_disproved = 1 }
+                else if sr == 2 { any_unknown = 1 }
+            }
+            li = li + 1
+        }
+        bp_meta[1] = u32(qm[10])
+        if qm[18] != 0 { return 2 }
+        if any_disproved == 1 { return 1 }
+        else if any_unknown == 1 { return 2 }
+        else { return 0 }
+    }
+
+    let any_disproved: u64 = 0
+    let any_unknown: u64 = 0
+    let p2: u64 = 0
+    loop {
+        if p2 >= in_len { break }
+        let ls: u64 = p2
+        loop {
+            if p2 >= in_len { break }
+            let ch: u64 = mmap_load_u8(in_arena, p2)
+            p2 = p2 + 1
+            if ch == 10 { break }
+        }
+        let le: u64 = p2
+        let ts: u64 = ls
+        loop {
+            if ts >= le { break }
+            let ch: u64 = mmap_load_u8(in_arena, ts)
+            if ch == 32 or ch == 9 or ch == 10 or ch == 13 { ts = ts + 1 }
+            else { break }
+        }
+        if ts < le {
+            let r: u64 = solve_one_line(ts, le)
+            if r == 1 { any_disproved = 1 }
+            else if r == 2 { any_unknown = 1 }
+        }
+    }
+    bp_meta[1] = u32(qm[10])
+    if qm[18] != 0 { return 2 }
+    if any_disproved == 1 { 1 }
+    else if any_unknown == 1 { 2 }
+    else { 0 }
+
+fn main(cmd: u32, a0: u32, a1: u32, a2: u32) cap(io) -> i64 =
+    if cmd == 0 { i64(ptr_of(in_mem)) }
+    else if cmd == 1 { i64(ptr_of(out_mem)) }
+    else if cmd == 2 { i64(ptr_of(bp_err)) }
+    else if cmd == 3 { i64(bp_meta[1]) }
+    else if cmd == 4 { i64(bp_meta[2]) }
+    else if cmd == 5 { run_prover(a0) }
+    else if cmd == 6 { 0 }
+    else if cmd == 7 { 4194304 }
+    else if cmd == 8 { 0 }
+    else { -1 }

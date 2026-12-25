@@ -1,0 +1,177 @@
+// ===========================================================================
+// End-to-End Verification: `std/proc.vlv` (100% Pure Velvet)
+// Covers:
+//   - `proc_resolve_sibling`: invalid args, tiny buffer, embedded NUL,
+//     live `/proc/self/exe` sibling path resolution + NUL termination
+//   - `proc_run_capture`: invalid args, /bin/true, /bin/false, /bin/echo,
+//     truncated capture buffer draining, stdin_path redirection (/bin/cat),
+//     stderr capture (/bin/ls on missing path), missing binary (exit 127),
+//     self-re-exec >64KB stderr + stdout (no pipe deadlock!), and SIGKILL (-2)
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/bytes.vlv"
+include "std/proc.vlv"
+
+const PASS_MSG:       [u8] = "STD_PROC_PASS\n"
+const SELF_NAME:      [u8] = "test_std_proc"
+const SELF_SFX:       [u8] = "/test_std_proc"
+const OTHER_NAME:     [u8] = "other_tool"
+const OTHER_SFX:      [u8] = "/other_tool"
+const BAD_NUL_NAME:   [u8] = "a\u0000b"
+const BIN_TRUE:       [u8] = "/bin/true\u0000"
+const BIN_FALSE:      [u8] = "/bin/false\u0000"
+const BIN_ECHO:       [u8] = "/bin/echo\u0000"
+const BIN_CAT:        [u8] = "/bin/cat\u0000"
+const BIN_LS:         [u8] = "/bin/ls\u0000"
+const BIN_MISSING:    [u8] = "/nonexistent_velvet_bin_98765\u0000"
+const ARG_HELLO:      [u8] = "hello proc\u0000"
+const EXP_HELLO:      [u8] = "hello proc\n"
+const ARG_LONG:       [u8] = "abcdefghij\u0000"
+const EXP_TRUNC:      [u8] = "abcd"
+const ARG_MISSING_P:  [u8] = "/nonexistent_velvet_proc_test_path_98765\u0000"
+const STDIN_TMP:      [u8] = "/tmp/velvet_test_std_proc_in.txt\u0000"
+const STDIN_DATA:     [u8] = "stdin-via-file\n"
+const MODE_BIG_ERR:   [u8] = "big-err\u0000"
+const MODE_SIGKILL:   [u8] = "sigkill\u0000"
+const BIG_OUT_MSG:    [u8] = "OUT_OK_123"
+
+state sib_buf:  [u8; 4096]
+state out_buf:  [u8; 4096]
+state err_buf:  [u8; 4096]
+state err_blk:  [u8; 4096]
+state arg1_buf: [u8; 32]
+state argv_buf: [u64; 4]
+
+fn run_child_big_err() cap(io) -> i64 =
+    _ = bytes_fill(ptr_of(err_blk), 69, 4096) // 'E'
+    let k: u64 = 0
+    loop {
+        if k >= 20 { break } // 80 KB > 64 KB pipe capacity
+        let _w: i64 = sys_write_buf(2, ptr_of(err_blk), 0, 4096)
+        k = k + 1
+    }
+    let _o: i64 = sys_write_buf(1, ptr_of(BIG_OUT_MSG), 0, BIG_OUT_MSG.len)
+    42
+
+fn run_child_sigkill() cap(io) -> i64 =
+    let me: i64 = sys_syscall(39) // getpid
+    let _k: i64 = sys_syscall(62, me, 9) // kill(self, SIGKILL)
+    99
+
+fn main() cap(io) -> i64 =
+    let al: i64 = sys_argv_copy(1, ptr_of(arg1_buf), 31)
+    if al > 0 {
+        if cstr_eq(ptr_of(arg1_buf), ptr_of(MODE_BIG_ERR), 16) != 0 {
+            return run_child_big_err()
+        }
+        if cstr_eq(ptr_of(arg1_buf), ptr_of(MODE_SIGKILL), 16) != 0 {
+            return run_child_sigkill()
+        }
+    }
+
+    // 1. proc_resolve_sibling validation & live resolution
+    assert(proc_resolve_sibling(0, 128, slice(SELF_NAME)) == 0, 1)
+    assert(proc_resolve_sibling(ptr_of(sib_buf), 0, slice(SELF_NAME)) == 0, 2)
+    assert(proc_resolve_sibling(ptr_of(sib_buf), 4096, "") == 0, 3)
+    assert(proc_resolve_sibling(ptr_of(sib_buf), 4, slice(SELF_NAME)) == 0, 4)
+    assert(sib_buf[0] == 0, 5)
+    assert(proc_resolve_sibling(ptr_of(sib_buf), 4096, slice(BAD_NUL_NAME)) == 0, 6)
+    assert(sib_buf[0] == 0, 7)
+
+    let o_len: u32 = proc_resolve_sibling(ptr_of(sib_buf), 4096, slice(OTHER_NAME))
+    assert(o_len > u32(OTHER_SFX.len), 8)
+    assert(sib_buf[u64(o_len)] == 0, 9)
+    assert(bytes_ends_with(ptr_of(sib_buf), u64(o_len), ptr_of(OTHER_SFX), OTHER_SFX.len) == 1, 10)
+
+    let s_len: u32 = proc_resolve_sibling(ptr_of(sib_buf), 4096, slice(SELF_NAME))
+    assert(s_len > u32(SELF_SFX.len), 11)
+    assert(sib_buf[u64(s_len)] == 0, 12)
+    assert(bytes_ends_with(ptr_of(sib_buf), u64(s_len), ptr_of(SELF_SFX), SELF_SFX.len) == 1, 13)
+    assert(sys_access(ptr_of(sib_buf), 1) == 0, 14) // X_OK on live self binary
+
+    // 2. proc_run_capture invalid arguments & missing stdin_path
+    argv_buf[0] = ptr_of(BIN_TRUE)
+    argv_buf[1] = 0
+    let (e1, o1, r1) = proc_run_capture(0, ptr_of(argv_buf), 0, ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(e1 == -1 and o1 == 0 and r1 == 0, 20)
+    let (e2, o2, r2) = proc_run_capture(ptr_of(BIN_TRUE), 0, 0, ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(e2 == -1 and o2 == 0 and r2 == 0, 21)
+    let (e3, o3, r3) = proc_run_capture(ptr_of(BIN_TRUE), ptr_of(argv_buf), 0, 0, 16, ptr_of(err_buf), 4096)
+    assert(e3 == -1 and o3 == 0 and r3 == 0, 22)
+    let (e4, o4, r4) = proc_run_capture(ptr_of(BIN_TRUE), ptr_of(argv_buf), 0, ptr_of(out_buf), 4096, 0, 16)
+    assert(e4 == -1 and o4 == 0 and r4 == 0, 23)
+    let (e5, o5, r5) = proc_run_capture(ptr_of(BIN_TRUE), ptr_of(argv_buf), ptr_of(ARG_MISSING_P), ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(e5 == -1 and o5 == 0 and r5 == 0, 24)
+
+    // 3. /bin/true and /bin/false
+    let (rc_t, ot, et) = proc_run_capture(ptr_of(BIN_TRUE), ptr_of(argv_buf), 0, ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(rc_t == 0 and ot == 0 and et == 0, 30)
+
+    argv_buf[0] = ptr_of(BIN_FALSE)
+    argv_buf[1] = 0
+    let (rc_f, ofl, efl) = proc_run_capture(ptr_of(BIN_FALSE), ptr_of(argv_buf), 0, ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(rc_f == 1 and ofl == 0 and efl == 0, 31)
+
+    // 4. /bin/echo stdout capture + small buffer truncation drain
+    argv_buf[0] = ptr_of(BIN_ECHO)
+    argv_buf[1] = ptr_of(ARG_HELLO)
+    argv_buf[2] = 0
+    let (rc_e, oe, ee) = proc_run_capture(ptr_of(BIN_ECHO), ptr_of(argv_buf), 0, ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(rc_e == 0 and ee == 0 and u64(oe) == EXP_HELLO.len, 32)
+    assert(bytes_eq(ptr_of(out_buf), ptr_of(EXP_HELLO), EXP_HELLO.len) == 1, 33)
+
+    argv_buf[0] = ptr_of(BIN_ECHO)
+    argv_buf[1] = ptr_of(ARG_LONG)
+    argv_buf[2] = 0
+    let (rc_tr, otr, etr) = proc_run_capture(ptr_of(BIN_ECHO), ptr_of(argv_buf), 0, ptr_of(out_buf), 4, ptr_of(err_buf), 4096)
+    assert(rc_tr == 0 and etr == 0 and otr == 4, 34)
+    assert(bytes_eq(ptr_of(out_buf), ptr_of(EXP_TRUNC), EXP_TRUNC.len) == 1, 35)
+
+    // 5. stdin_path redirection via /bin/cat
+    let fd_tmp: i64 = sys_open_file(ptr_of(STDIN_TMP), 577, 420) // O_WRONLY|O_CREAT|O_TRUNC, 0644
+    assert(fd_tmp >= 0, 40)
+    let w_tmp: i64 = sys_write_buf(fd_tmp, ptr_of(STDIN_DATA), 0, STDIN_DATA.len)
+    _ = sys_close(fd_tmp)
+    assert(w_tmp == i64(STDIN_DATA.len), 41)
+
+    argv_buf[0] = ptr_of(BIN_CAT)
+    argv_buf[1] = 0
+    let (rc_c, oc, ec) = proc_run_capture(ptr_of(BIN_CAT), ptr_of(argv_buf), ptr_of(STDIN_TMP), ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    _ = sys_unlink(ptr_of(STDIN_TMP))
+    assert(rc_c == 0 and ec == 0 and u64(oc) == STDIN_DATA.len, 42)
+    assert(bytes_eq(ptr_of(out_buf), ptr_of(STDIN_DATA), STDIN_DATA.len) == 1, 43)
+
+    // 6. stderr capture (/bin/ls on nonexistent path)
+    argv_buf[0] = ptr_of(BIN_LS)
+    argv_buf[1] = ptr_of(ARG_MISSING_P)
+    argv_buf[2] = 0
+    let (rc_ls, ols, els) = proc_run_capture(ptr_of(BIN_LS), ptr_of(argv_buf), 0, ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(rc_ls != 0 and ols == 0 and els > 0, 50)
+
+    // 7. Missing executable -> child exit 127
+    argv_buf[0] = ptr_of(BIN_MISSING)
+    argv_buf[1] = 0
+    let (rc_m, om, em) = proc_run_capture(ptr_of(BIN_MISSING), ptr_of(argv_buf), 0, ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(rc_m == 127 and om == 0 and em == 0, 51)
+
+    // 8. Concurrent >64KB stderr + stdout via self-re-exec (proves no pipe deadlock)
+    argv_buf[0] = ptr_of(sib_buf)
+    argv_buf[1] = ptr_of(MODE_BIG_ERR)
+    argv_buf[2] = 0
+    let (rc_be, obe, ebe) = proc_run_capture(ptr_of(sib_buf), ptr_of(argv_buf), 0, ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(rc_be == 42, 60)
+    assert(u64(obe) == BIG_OUT_MSG.len, 61)
+    assert(bytes_eq(ptr_of(out_buf), ptr_of(BIG_OUT_MSG), BIG_OUT_MSG.len) == 1, 62)
+    assert(ebe == 4096, 63)
+    assert(err_buf[0] == 69 and err_buf[4095] == 69, 64)
+
+    // 9. Signal kill -> -2
+    argv_buf[0] = ptr_of(sib_buf)
+    argv_buf[1] = ptr_of(MODE_SIGKILL)
+    argv_buf[2] = 0
+    let (rc_sk, osk, esk) = proc_run_capture(ptr_of(sib_buf), ptr_of(argv_buf), 0, ptr_of(out_buf), 4096, ptr_of(err_buf), 4096)
+    assert(rc_sk == -2 and osk == 0 and esk == 0, 70)
+
+    let _w: i64 = sys_write_buf(1, ptr_of(PASS_MSG), 0, PASS_MSG.len)
+    0

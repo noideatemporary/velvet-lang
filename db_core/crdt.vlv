@@ -1,0 +1,155 @@
+// VelvetDB Phase 1: Formally Proved Add-Wins Hybrid LWW + Wrapping-Delta CRDT
+// 128-bit RowIDs (replica:64 | seq:64) and modular Z/2^128 delta algebra.
+//
+// Stage 17 port: Velvet has no `u128` sort any more (machine atoms are
+// u1..u64 / i1..i64), so every 128-bit quantity is carried as an explicit
+// (hi: u64, lo: u64) limb pair. Each 128-bit operation is split into a
+// `_lo` and a `_hi` limb function with explicit carry / borrow so that both
+// limbs stay plain scalars the Wall-1 prover (and callers) can consume.
+
+// --- 128-bit RowID Packing & Unpacking ---
+// RowID = (replica << 64) | seq  ==>  hi limb = replica, lo limb = seq.
+
+fn make_rowid_hi(replica: u64, seq: u64) with Inline -> u64
+    ensures result == replica
+=
+    replica
+
+fn make_rowid_lo(replica: u64, seq: u64) with Inline -> u64
+    ensures result == seq
+=
+    seq
+
+fn rowid_replica(rid_hi: u64, rid_lo: u64) with Inline -> u64 =
+    rid_hi
+
+fn rowid_seq(rid_hi: u64, rid_lo: u64) with Inline -> u64 =
+    rid_lo
+
+// --- Wrapping-Delta CRDT Arithmetic (Z / 2^128 Z) on (hi, lo) limbs ---
+
+// Carry out of the low limb of a + b: 1 iff a_lo + b_lo >= 2^64, i.e. iff
+// a_lo > MAX - b_lo (equivalently b_lo > MAX - a_lo). Both disjuncts are
+// tested so the formula is syntactically symmetric, which lets the prover
+// discharge commutativity and identity of the high limb.
+fn add_carry(a_lo: u64, b_lo: u64) with Inline -> u64
+    ensures result <= 1
+=
+    if a_lo > 18446744073709551615 - b_lo or b_lo > 18446744073709551615 - a_lo { 1 } else { 0 }
+
+// Borrow out of the low limb of a - b (1 iff a_lo < b_lo).
+fn sub_borrow(a_lo: u64, b_lo: u64) with Inline -> u64
+    ensures result <= 1
+=
+    if a_lo < b_lo { 1 } else { 0 }
+
+fn crdt_delta_add_lo(d_hi: u64, d_lo: u64, x_hi: u64, x_lo: u64) with Inline -> u64 =
+    let r: u64.wrap = d_lo + x_lo
+    r
+
+fn crdt_delta_add_hi(d_hi: u64, d_lo: u64, x_hi: u64, x_lo: u64) with Inline -> u64 =
+    let h: u64.wrap = d_hi + x_hi
+    let r: u64.wrap = h + add_carry(d_lo, x_lo)
+    r
+
+// visible = base + dsum (mod 2^128)
+fn crdt_visible_lo(b_hi: u64, b_lo: u64, s_hi: u64, s_lo: u64) with Inline -> u64 =
+    crdt_delta_add_lo(b_hi, b_lo, s_hi, s_lo)
+
+fn crdt_visible_hi(b_hi: u64, b_lo: u64, s_hi: u64, s_lo: u64) with Inline -> u64 =
+    crdt_delta_add_hi(b_hi, b_lo, s_hi, s_lo)
+
+// local base = intended - observed_dsum (mod 2^128)
+fn crdt_local_base_lo(i_hi: u64, i_lo: u64, o_hi: u64, o_lo: u64) with Inline -> u64 =
+    let r: u64.wrap = i_lo - o_lo
+    r
+
+fn crdt_local_base_hi(i_hi: u64, i_lo: u64, o_hi: u64, o_lo: u64) with Inline -> u64 =
+    let h: u64.wrap = i_hi - o_hi
+    let r: u64.wrap = h - sub_borrow(i_lo, o_lo)
+    r
+
+// --- Deterministic LWW Register Merge & Bitflag Join ---
+
+// 128-bit unsigned s1 >= s2 / s1 > s2 on (hi, lo) limbs.
+fn stamp_ge(s1_hi: u64, s1_lo: u64, s2_hi: u64, s2_lo: u64) with Inline -> u64
+    ensures result <= 1
+=
+    if s1_hi > s2_hi { 1 } else if s1_hi < s2_hi { 0 } else if s1_lo >= s2_lo { 1 } else { 0 }
+
+fn stamp_gt(s1_hi: u64, s1_lo: u64, s2_hi: u64, s2_lo: u64) with Inline -> u64
+    ensures result <= 1
+=
+    if s1_hi > s2_hi { 1 } else if s1_hi < s2_hi { 0 } else if s1_lo > s2_lo { 1 } else { 0 }
+
+fn crdt_lww_stamp_hi(s1_hi: u64, s1_lo: u64, s2_hi: u64, s2_lo: u64) with Inline -> u64 =
+    if stamp_ge(s1_hi, s1_lo, s2_hi, s2_lo) == 1 { s1_hi } else { s2_hi }
+
+fn crdt_lww_stamp_lo(s1_hi: u64, s1_lo: u64, s2_hi: u64, s2_lo: u64) with Inline -> u64 =
+    if stamp_ge(s1_hi, s1_lo, s2_hi, s2_lo) == 1 { s1_lo } else { s2_lo }
+
+fn crdt_lww_val(s1_hi: u64, s1_lo: u64, v1: u64, s2_hi: u64, s2_lo: u64, v2: u64) with Inline -> u64 =
+    if stamp_gt(s1_hi, s1_lo, s2_hi, s2_lo) == 1 { v1 }
+    else if stamp_gt(s2_hi, s2_lo, s1_hi, s1_lo) == 1 { v2 }
+    else if v1 >= v2 { v1 }
+    else { v2 }
+
+fn crdt_merge_flags(a: u64, b: u64) with Inline -> u64 =
+    a | b
+
+// --- Formally Proved Algebraic Laws (Across All 2^128 Inputs) ---
+// Proved in-tree by `velvetc --check db_core/crdt.vlv`.
+
+law rowid_roundtrip_replica(r: u64, s: u64):
+    rowid_replica(make_rowid_hi(r, s), make_rowid_lo(r, s)) == r
+
+law rowid_roundtrip_seq(r: u64, s: u64):
+    rowid_seq(make_rowid_hi(r, s), make_rowid_lo(r, s)) == s
+
+law delta_commutative_lo(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64):
+    crdt_delta_add_lo(a_hi, a_lo, b_hi, b_lo) == crdt_delta_add_lo(b_hi, b_lo, a_hi, a_lo)
+
+law delta_commutative_hi(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64):
+    crdt_delta_add_hi(a_hi, a_lo, b_hi, b_lo) == crdt_delta_add_hi(b_hi, b_lo, a_hi, a_lo)
+
+law delta_identity_lo(a_hi: u64, a_lo: u64):
+    crdt_delta_add_lo(a_hi, a_lo, 0, 0) == a_lo
+
+law delta_identity_hi(a_hi: u64, a_lo: u64):
+    crdt_delta_add_hi(a_hi, a_lo, 0, 0) == a_hi
+
+law lww_stamp_idempotent_hi(s_hi: u64, s_lo: u64):
+    crdt_lww_stamp_hi(s_hi, s_lo, s_hi, s_lo) == s_hi
+
+law lww_stamp_idempotent_lo(s_hi: u64, s_lo: u64):
+    crdt_lww_stamp_lo(s_hi, s_lo, s_hi, s_lo) == s_lo
+
+law lww_val_idempotent(s_hi: u64, s_lo: u64, v: u64):
+    crdt_lww_val(s_hi, s_lo, v, s_hi, s_lo, v) == v
+
+law merge_flags_commutative(a: u64, b: u64):
+    crdt_merge_flags(a, b) == crdt_merge_flags(b, a)
+
+// --- Modular-Inverse / Associativity Laws (externally machine-checked) ---
+// The in-tree Wall-1 prover abstains (`unknown`, code "unproved") on every
+// law that needs modular cancellation or re-association, e.g. it cannot show
+// ((i - o) + o) mod 2^64 == i even for a single limb. As active `law`s they
+// would make this file fail closed, so they are kept verbatim below behind a
+// `//z3 ` prefix and are discharged by Z3 on the compiler's own QF_BV export
+// (all six `unsat` = PROVED as of 2026-12-20, together with a disproved
+// mutant). Re-check with:
+//   sed -n 's,^//z3 ,,p' db_core/crdt.vlv | cat db_core/crdt.vlv - \
+//     | build/velvetc --export-smt2 - | z3 -in
+// Every check must print `unsat`.
+//z3 law add_wins_local_roundtrip_lo(i_hi: u64, i_lo: u64, o_hi: u64, o_lo: u64):
+//z3     crdt_visible_lo(crdt_local_base_hi(i_hi, i_lo, o_hi, o_lo), crdt_local_base_lo(i_hi, i_lo, o_hi, o_lo), o_hi, o_lo) == i_lo
+//z3 law add_wins_local_roundtrip_hi(i_hi: u64, i_lo: u64, o_hi: u64, o_lo: u64):
+//z3     crdt_visible_hi(crdt_local_base_hi(i_hi, i_lo, o_hi, o_lo), crdt_local_base_lo(i_hi, i_lo, o_hi, o_lo), o_hi, o_lo) == i_hi
+//z3 law delta_associative_lo(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64, c_hi: u64, c_lo: u64):
+//z3     crdt_delta_add_lo(crdt_delta_add_hi(a_hi, a_lo, b_hi, b_lo), crdt_delta_add_lo(a_hi, a_lo, b_hi, b_lo), c_hi, c_lo) == crdt_delta_add_lo(a_hi, a_lo, crdt_delta_add_hi(b_hi, b_lo, c_hi, c_lo), crdt_delta_add_lo(b_hi, b_lo, c_hi, c_lo))
+//z3 law delta_associative_hi(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64, c_hi: u64, c_lo: u64):
+//z3     crdt_delta_add_hi(crdt_delta_add_hi(a_hi, a_lo, b_hi, b_lo), crdt_delta_add_lo(a_hi, a_lo, b_hi, b_lo), c_hi, c_lo) == crdt_delta_add_hi(a_hi, a_lo, crdt_delta_add_hi(b_hi, b_lo, c_hi, c_lo), crdt_delta_add_lo(b_hi, b_lo, c_hi, c_lo))
+//z3 law add_wins_concurrent_delta_lo(i_hi: u64, i_lo: u64, o_hi: u64, o_lo: u64, c_hi: u64, c_lo: u64):
+//z3     crdt_visible_lo(crdt_local_base_hi(i_hi, i_lo, o_hi, o_lo), crdt_local_base_lo(i_hi, i_lo, o_hi, o_lo), crdt_delta_add_hi(o_hi, o_lo, c_hi, c_lo), crdt_delta_add_lo(o_hi, o_lo, c_hi, c_lo)) == crdt_delta_add_lo(i_hi, i_lo, c_hi, c_lo)
+//z3 law add_wins_concurrent_delta_hi(i_hi: u64, i_lo: u64, o_hi: u64, o_lo: u64, c_hi: u64, c_lo: u64):
+//z3     crdt_visible_hi(crdt_local_base_hi(i_hi, i_lo, o_hi, o_lo), crdt_local_base_lo(i_hi, i_lo, o_hi, o_lo), crdt_delta_add_hi(o_hi, o_lo, c_hi, c_lo), crdt_delta_add_lo(o_hi, o_lo, c_hi, c_lo)) == crdt_delta_add_hi(i_hi, i_lo, c_hi, c_lo)

@@ -1,0 +1,384 @@
+// ===========================================================================
+// Velvet Standard Library: FIPS 180-4 SHA-512 (`std/sha512.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet, zero-allocation, reentrant streaming SHA-512 library.
+// Zero libc, zero syscall dependencies.
+//
+// Context handle ABI (`ctx: u64` -> 216 bytes, e.g. `state ctx: [u64; 27]`
+// or stack `let ctx: [u64; 27]`):
+//   [ctx +   0 .. + 64)  H[0..7]  : 8 x u64 running hash state
+//   [ctx +  64 .. + 72)  len_lo   : u64 low 64 bits of total input bytes
+//   [ctx +  72 .. + 80)  len_hi   : u64 high 64 bits of total input bytes
+//   [ctx +  80 .. + 88)  buf_len  : u64 buffered bytes in block (0..127)
+//   [ctx +  88 .. +216)  block    : 128-byte partial input block buffer
+//
+// Public API:
+//   sha512_init(ctx)                      -> u32 (1)
+//   sha512_update(ctx, data, len)         -> u32 (1)
+//   sha512_final(ctx, out64)              -> u32 (1)
+//   sha512_hash(msg_ptr, msg_len, out_ptr)-> u32 (1; writes 64-byte BE digest)
+//   sha512_bytes(data, len, out64)        -> u32 (1; alias for sha512_hash)
+//   sha512_to_hex(digest64, hex129)       -> u32 (128; NUL at hex129+128)
+//   sha512_self_test()                    -> u64 (1 iff all FIPS 180-4 KATs pass)
+// ===========================================================================
+
+const SHA512_K: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
+]
+
+// NIST FIPS 180-4 KAT for "" (empty, 0 bits):
+// cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce
+// 47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e
+const SHA512_KAT_EMPTY: [u8; 64] = [
+    0xcf, 0x83, 0xe1, 0x35, 0x7e, 0xef, 0xb8, 0xbd, 0xf1, 0x54, 0x28, 0x50, 0xd6, 0x6d, 0x80, 0x07,
+    0xd6, 0x20, 0xe4, 0x05, 0x0b, 0x57, 0x15, 0xdc, 0x83, 0xf4, 0xa9, 0x21, 0xd3, 0x6c, 0xe9, 0xce,
+    0x47, 0xd0, 0xd1, 0x3c, 0x5d, 0x85, 0xf2, 0xb0, 0xff, 0x83, 0x18, 0xd2, 0x87, 0x7e, 0xec, 0x2f,
+    0x63, 0xb9, 0x31, 0xbd, 0x47, 0x41, 0x7a, 0x81, 0xa5, 0x38, 0x32, 0x7a, 0xf9, 0x27, 0xda, 0x3e
+]
+
+// NIST FIPS 180-4 KAT for "abc" (3 bytes, 24 bits):
+// ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a
+// 2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+const SHA512_KAT_ABC: [u8; 64] = [
+    0xdd, 0xaf, 0x35, 0xa1, 0x93, 0x61, 0x7a, 0xba, 0xcc, 0x41, 0x73, 0x49, 0xae, 0x20, 0x41, 0x31,
+    0x12, 0xe6, 0xfa, 0x4e, 0x89, 0xa9, 0x7e, 0xa2, 0x0a, 0x9e, 0xee, 0xe6, 0x4b, 0x55, 0xd3, 0x9a,
+    0x21, 0x92, 0x99, 0x2a, 0x27, 0x4f, 0xc1, 0xa8, 0x36, 0xba, 0x3c, 0x23, 0xa3, 0xfe, 0xeb, 0xbd,
+    0x45, 0x4d, 0x44, 0x23, 0x64, 0x3c, 0xe8, 0x0e, 0x2a, 0x9a, 0xc9, 0x4f, 0xa5, 0x4c, 0xa4, 0x9f
+]
+
+// NIST FIPS 180-4 KAT for 112-byte (896-bit, 2-block) message:
+// "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+// "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+// 8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018
+// 501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909
+const SHA512_KAT_112: [u8; 64] = [
+    0x8e, 0x95, 0x9b, 0x75, 0xda, 0xe3, 0x13, 0xda, 0x8c, 0xf4, 0xf7, 0x28, 0x14, 0xfc, 0x14, 0x3f,
+    0x8f, 0x77, 0x79, 0xc6, 0xeb, 0x9f, 0x7f, 0xa1, 0x72, 0x99, 0xae, 0xad, 0xb6, 0x88, 0x90, 0x18,
+    0x50, 0x1d, 0x28, 0x9e, 0x49, 0x00, 0xf7, 0xe4, 0x33, 0x1b, 0x99, 0xde, 0xc4, 0xb5, 0x43, 0x3a,
+    0xc7, 0xd3, 0x29, 0xee, 0xb6, 0xdd, 0x26, 0x54, 0x5e, 0x96, 0xe5, 0x5b, 0x87, 0x4b, 0xe9, 0x09
+]
+
+fn sha512_read_be64(p: u64) with Inline cap(io) -> u64.wrap =
+    let b0: u64.wrap = u64(ptr_read_u8(p))
+    let b1: u64.wrap = u64(ptr_read_u8(p + 1))
+    let b2: u64.wrap = u64(ptr_read_u8(p + 2))
+    let b3: u64.wrap = u64(ptr_read_u8(p + 3))
+    let b4: u64.wrap = u64(ptr_read_u8(p + 4))
+    let b5: u64.wrap = u64(ptr_read_u8(p + 5))
+    let b6: u64.wrap = u64(ptr_read_u8(p + 6))
+    let b7: u64.wrap = u64(ptr_read_u8(p + 7))
+    (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) |
+    (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
+
+fn sha512_write_be64(p: u64, v: u64.wrap) with Inline cap(io) -> u32 =
+    _ = ptr_write_u8(p,     (v >> 56) & 255)
+    _ = ptr_write_u8(p + 1, (v >> 48) & 255)
+    _ = ptr_write_u8(p + 2, (v >> 40) & 255)
+    _ = ptr_write_u8(p + 3, (v >> 32) & 255)
+    _ = ptr_write_u8(p + 4, (v >> 24) & 255)
+    _ = ptr_write_u8(p + 5, (v >> 16) & 255)
+    _ = ptr_write_u8(p + 6, (v >> 8) & 255)
+    _ = ptr_write_u8(p + 7, v & 255)
+    1
+
+fn sha512_compress_block(ctx: u64, blk: u64) cap(io) -> u32 =
+    let w: [u64; 80]
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        w[i] = sha512_read_be64(blk + i * 8)
+        i = i + 1
+    }
+    i = 16
+    loop {
+        if i >= 80 { break }
+        let w15: u64.wrap = w[i - 15]
+        let w2:  u64.wrap = w[i - 2]
+        let w16: u64.wrap = w[i - 16]
+        let w7:  u64.wrap = w[i - 7]
+        let s0: u64.wrap = ((w15 >> 1) | (w15 << 63)) ^ ((w15 >> 8) | (w15 << 56)) ^ (w15 >> 7)
+        let s1: u64.wrap = ((w2 >> 19) | (w2 << 45)) ^ ((w2 >> 61) | (w2 << 3)) ^ (w2 >> 6)
+        w[i] = w16 + s0 + w7 + s1
+        i = i + 1
+    }
+    let a: u64.wrap = ptr_read_u64(ctx)
+    let b: u64.wrap = ptr_read_u64(ctx + 8)
+    let c: u64.wrap = ptr_read_u64(ctx + 16)
+    let d: u64.wrap = ptr_read_u64(ctx + 24)
+    let e: u64.wrap = ptr_read_u64(ctx + 32)
+    let f: u64.wrap = ptr_read_u64(ctx + 40)
+    let g: u64.wrap = ptr_read_u64(ctx + 48)
+    let h: u64.wrap = ptr_read_u64(ctx + 56)
+    i = 0
+    loop {
+        if i >= 80 { break }
+        let s1r: u64.wrap = ((e >> 14) | (e << 50)) ^ ((e >> 18) | (e << 46)) ^ ((e >> 41) | (e << 23))
+        let ch:  u64.wrap = (e & f) ^ ((e ^ 0xFFFFFFFFFFFFFFFF) & g)
+        let ki:  u64.wrap = SHA512_K[i]
+        let wi:  u64.wrap = w[i]
+        let t1:  u64.wrap = h + s1r + ch + ki + wi
+        let s0r: u64.wrap = ((a >> 28) | (a << 36)) ^ ((a >> 34) | (a << 30)) ^ ((a >> 39) | (a << 25))
+        let maj: u64.wrap = (a & b) ^ (a & c) ^ (b & c)
+        let t2:  u64.wrap = s0r + maj
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        i = i + 1
+    }
+    let h0: u64.wrap = ptr_read_u64(ctx)
+    let h1: u64.wrap = ptr_read_u64(ctx + 8)
+    let h2: u64.wrap = ptr_read_u64(ctx + 16)
+    let h3: u64.wrap = ptr_read_u64(ctx + 24)
+    let h4: u64.wrap = ptr_read_u64(ctx + 32)
+    let h5: u64.wrap = ptr_read_u64(ctx + 40)
+    let h6: u64.wrap = ptr_read_u64(ctx + 48)
+    let h7: u64.wrap = ptr_read_u64(ctx + 56)
+    _ = ptr_write_u64(ctx,      h0 + a)
+    _ = ptr_write_u64(ctx + 8,  h1 + b)
+    _ = ptr_write_u64(ctx + 16, h2 + c)
+    _ = ptr_write_u64(ctx + 24, h3 + d)
+    _ = ptr_write_u64(ctx + 32, h4 + e)
+    _ = ptr_write_u64(ctx + 40, h5 + f)
+    _ = ptr_write_u64(ctx + 48, h6 + g)
+    _ = ptr_write_u64(ctx + 56, h7 + h)
+    1
+
+fn sha512_init(ctx: u64) with Inline cap(io) -> u32 =
+    if ctx == 0 { return 0 }
+    _ = ptr_write_u64(ctx,      0x6a09e667f3bcc908)
+    _ = ptr_write_u64(ctx + 8,  0xbb67ae8584caa73b)
+    _ = ptr_write_u64(ctx + 16, 0x3c6ef372fe94f82b)
+    _ = ptr_write_u64(ctx + 24, 0xa54ff53a5f1d36f1)
+    _ = ptr_write_u64(ctx + 32, 0x510e527fade682d1)
+    _ = ptr_write_u64(ctx + 40, 0x9b05688c2b3e6c1f)
+    _ = ptr_write_u64(ctx + 48, 0x1f83d9abfb41bd6b)
+    _ = ptr_write_u64(ctx + 56, 0x5be0cd19137e2179)
+    _ = ptr_write_u64(ctx + 64, 0)
+    _ = ptr_write_u64(ctx + 72, 0)
+    _ = ptr_write_u64(ctx + 80, 0)
+    1
+
+fn sha512_update(ctx: u64, data: u64, len: u64) cap(io) -> u32 =
+    if ctx == 0 { return 0 }
+    if len == 0 { return 1 }
+    if data == 0 { return 0 }
+    let len_lo: u64.wrap = ptr_read_u64(ctx + 64)
+    let len_hi: u64.wrap = ptr_read_u64(ctx + 72)
+    let blen: u64 = ptr_read_u64(ctx + 80)
+    let blk: u64 = ctx + 88
+    let off: u64 = 0
+    let new_lo: u64.wrap = len_lo + len
+    let carry: u64.wrap = if new_lo < len_lo { 1 } else { 0 }
+    len_hi = len_hi + carry
+    _ = ptr_write_u64(ctx + 64, new_lo)
+    _ = ptr_write_u64(ctx + 72, len_hi)
+
+    // Fill partial buffered block first if non-empty
+    if blen > 0 {
+        let need: u64 = 128 - blen
+        let take: u64 = if len < need { len } else { need }
+        let i: u64 = 0
+        loop {
+            if i >= take { break }
+            _ = ptr_write_u8(blk + blen + i, u64(ptr_read_u8(data + i)))
+            i = i + 1
+        }
+        blen = blen + take
+        off = take
+        if blen == 128 {
+            _ = sha512_compress_block(ctx, blk)
+            blen = 0
+        }
+    }
+
+    // Compress full 128-byte blocks directly from caller buffer
+    loop {
+        if len - off < 128 { break }
+        _ = sha512_compress_block(ctx, data + off)
+        off = off + 128
+    }
+
+    // Buffer trailing bytes (< 128)
+    let rem: u64 = len - off
+    if rem > 0 {
+        let j: u64 = 0
+        loop {
+            if j >= rem { break }
+            _ = ptr_write_u8(blk + blen + j, u64(ptr_read_u8(data + off + j)))
+            j = j + 1
+        }
+        blen = blen + rem
+    }
+    _ = ptr_write_u64(ctx + 80, blen)
+    1
+
+fn sha512_final(ctx: u64, out64: u64) cap(io) -> u32 =
+    if ctx == 0 or out64 == 0 { return 0 }
+    let len_lo: u64.wrap = ptr_read_u64(ctx + 64)
+    let len_hi: u64.wrap = ptr_read_u64(ctx + 72)
+    let blen: u64 = ptr_read_u64(ctx + 80)
+    if blen >= 128 { return 0 }
+    let blk: u64 = ctx + 88
+    _ = ptr_write_u8(blk + blen, 0x80)
+    blen = blen + 1
+    if blen > 112 {
+        loop {
+            if blen >= 128 { break }
+            _ = ptr_write_u8(blk + blen, 0)
+            blen = blen + 1
+        }
+        _ = sha512_compress_block(ctx, blk)
+        blen = 0
+    }
+    loop {
+        if blen >= 112 { break }
+        _ = ptr_write_u8(blk + blen, 0)
+        blen = blen + 1
+    }
+    let bits_lo: u64.wrap = len_lo << 3
+    let bits_hi: u64.wrap = (len_hi << 3) | (len_lo >> 61)
+    _ = sha512_write_be64(blk + 112, bits_hi)
+    _ = sha512_write_be64(blk + 120, bits_lo)
+    _ = sha512_compress_block(ctx, blk)
+    let j: u64 = 0
+    loop {
+        if j >= 8 { break }
+        let w: u64.wrap = ptr_read_u64(ctx + j * 8)
+        _ = sha512_write_be64(out64 + j * 8, w)
+        j = j + 1
+    }
+    _ = ptr_write_u64(ctx + 80, 0)
+    1
+
+fn sha512_hash(msg_ptr: u64, msg_len: u64, out_ptr: u64) cap(io) -> u32 =
+    if out_ptr == 0 { return 0 }
+    let ctx: [u64; 27]
+    let cp: u64 = ptr_of(ctx)
+    if sha512_init(cp) == 0 { return 0 }
+    if msg_len > 0 {
+        if sha512_update(cp, msg_ptr, msg_len) == 0 { return 0 }
+    }
+    sha512_final(cp, out_ptr)
+
+fn sha512_bytes(data: u64, len: u64, out64: u64) cap(io) -> u32 =
+    sha512_hash(data, len, out64)
+
+fn sha512_hex_digit(n: u64) with Inline -> u64 =
+    let d: u64 = n & 15
+    if d < 10 { 48 + d } else { 87 + d }
+
+fn sha512_to_hex(digest64: u64, hex129: u64) cap(io) -> u32 =
+    if digest64 == 0 or hex129 == 0 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        let b: u64 = u64(ptr_read_u8(digest64 + i))
+        _ = ptr_write_u8(hex129 + i * 2,     sha512_hex_digit(b >> 4))
+        _ = ptr_write_u8(hex129 + i * 2 + 1, sha512_hex_digit(b & 15))
+        i = i + 1
+    }
+    _ = ptr_write_u8(hex129 + 128, 0)
+    128
+
+fn sha512_self_test() cap(io) -> u64 =
+    let out: [u8; 64]
+    let ctx: [u64; 27]
+    let cp: u64 = ptr_of(ctx)
+    let outp: u64 = ptr_of(out)
+
+    // 1. Empty string "" (0 bytes)
+    let dummy: [u8; 1]
+    if sha512_hash(ptr_of(dummy), 0, outp) == 0 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        if out[i] != SHA512_KAT_EMPTY[i] { return 0 }
+        i = i + 1
+    }
+
+    // 2. "abc" (3 bytes) — one-shot
+    let abc: [u8; 4]
+    abc[0] = 97
+    abc[1] = 98
+    abc[2] = 99
+    if sha512_hash(ptr_of(abc), 3, outp) == 0 { return 0 }
+    i = 0
+    loop {
+        if i >= 64 { break }
+        if out[i] != SHA512_KAT_ABC[i] { return 0 }
+        i = i + 1
+    }
+
+    // 3. "abc" — streaming 1 byte at a time
+    if sha512_init(cp) == 0 { return 0 }
+    if sha512_update(cp, ptr_of(abc), 1) == 0 { return 0 }
+    if sha512_update(cp, ptr_of(abc) + 1, 1) == 0 { return 0 }
+    if sha512_update(cp, ptr_of(abc) + 2, 1) == 0 { return 0 }
+    if sha512_final(cp, outp) == 0 { return 0 }
+    i = 0
+    loop {
+        if i >= 64 { break }
+        if out[i] != SHA512_KAT_ABC[i] { return 0 }
+        i = i + 1
+    }
+
+    // 4. 112-byte 2-block FIPS 180-4 KAT:
+    // "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+    // "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    let msg112: [u8; 112]
+    let g: u64 = 0
+    loop {
+        if g >= 14 { break }
+        let k: u64 = 0
+        loop {
+            if k >= 8 { break }
+            msg112[g * 8 + k] = u8(97 + g + k)
+            k = k + 1
+        }
+        g = g + 1
+    }
+    if sha512_hash(ptr_of(msg112), 112, outp) == 0 { return 0 }
+    i = 0
+    loop {
+        if i >= 64 { break }
+        if out[i] != SHA512_KAT_112[i] { return 0 }
+        i = i + 1
+    }
+
+    // 5. 112-byte 2-block KAT — streaming split across chunks (50 + 62)
+    if sha512_init(cp) == 0 { return 0 }
+    if sha512_update(cp, ptr_of(msg112), 50) == 0 { return 0 }
+    if sha512_update(cp, ptr_of(msg112) + 50, 62) == 0 { return 0 }
+    if sha512_final(cp, outp) == 0 { return 0 }
+    i = 0
+    loop {
+        if i >= 64 { break }
+        if out[i] != SHA512_KAT_112[i] { return 0 }
+        i = i + 1
+    }
+
+    1

@@ -1,0 +1,327 @@
+// ===========================================================================
+// Velvet Phase 1 Prover: Core Types, Enum Opcodes, Arena Layouts & TCB Seal
+// (`velvet/prover/prover_types.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+
+enum OpKind {
+    None = 0,
+    ConstInt = 1,
+    ConstBool = 2,
+    Var = 3,
+    BNot = 4,
+    BAnd = 5,
+    BOr = 6,
+    Implies = 7,
+    If = 8,
+    Eq = 9,
+    Ne = 10,
+    Lt = 11,
+    Le = 12,
+    Gt = 13,
+    Ge = 14,
+    Add = 15,
+    Sub = 16,
+    Mul = 17,
+    Div = 18,
+    Rem = 19,
+    BitAnd = 20,
+    BitOr = 21,
+    BitXor = 22,
+    Shl = 23,
+    Shr = 24,
+    Neg = 25,
+    Not = 26,
+    Min = 27,
+    Max = 28,
+    ConstFloat = 29,
+    FAdd = 30,
+    FSub = 31,
+    FMul = 32,
+    FDiv = 33,
+    FSqrt = 34,
+    FAbs = 35,
+    FNeg = 36,
+    Finite = 37,
+    IsNan = 38
+}
+
+enum TyKind {
+    U64 = 0,
+    U32 = 1,
+    I64 = 2,
+    U8 = 3,
+    Bool = 4,
+    I32 = 5,
+    U16 = 6,
+    F64 = 7,
+    F32 = 8
+}
+
+enum ArithMode {
+    Wrap = 0,
+    Checked = 1,
+    Sat = 2
+}
+
+enum VerdictKind {
+    Proved = 1,
+    Disproved = 2,
+    Unknown = 3
+}
+
+// Nominal TCB Proof-Verdict Seal:
+// ONLY functions annotated `trust(CheckedVerdict)` in `prover_checker.vlv`
+// may call `CheckedVerdict.seal(...)`. No heuristic solver can forge Proved.
+opaque CheckedVerdict = u64
+
+// Flat AST node stored in RW mmap arena `expr_arena` (64 bytes per node)
+// Uses Stage 8E context-sensitive keyword field name `op`!
+struct ExprNode {
+    op: u64,
+    ty: u64,
+    mode: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    val: u64,
+    branch_id: u64
+}
+
+// Per-variable metadata stored in RW mmap arena `var_arena` (40 bytes per slot)
+struct VarSlot {
+    name_off: u64,
+    name_len: u64,
+    ty: u64,
+    is_param: u64,
+    let_expr: u64
+}
+
+// ---------------------------------------------------------------------------
+// Global Prover Memory & RW mmap Arenas (0 bytes on disk)
+// ---------------------------------------------------------------------------
+
+state expr_arena: [u64; 4]
+state var_arena:  [u64; 4]
+state in_arena:   [u64; 4]
+state out_arena:  [u64; 4]
+
+// Query metadata scalars:
+//   qm[0] = n_exprs (node 0 = null; 1..n_exprs valid)
+//   qm[1] = n_vars  (max 32 per query)
+//   qm[2] = n_params
+//   qm[3] = n_assumes
+//   qm[4] = n_lets
+//   qm[5] = n_asserts
+//   qm[6] = n_forbids
+//   qm[7] = query_name_off
+//   qm[8] = query_name_len
+//   qm[9] = in_len
+//   qm[10] = out_len
+//   qm[11] = parse_err
+//   qm[12] = cur_pos
+//   qm[13] = cur_line_end
+//   qm[14] = paths_explored
+//   qm[15] = witness_found
+state qm: [u64; 32]
+
+// Top-level query lists (expr node IDs, max 64 each)
+state q_assumes: [u64; 64]
+state q_lets:    [u64; 64]
+state q_asserts: [u64; 64]
+state q_forbids: [u64; 64]
+
+// Witness concrete values (indexed by var slot 0..31)
+state wit_val: [u64; 32]
+
+// Phase 2D: Proved facts — dead-branch reachability tracker (max 32 branch_ids per query)
+//   pf_reach[k] bit 0 = then taken on >=1 feasible leaf; bit 1 = else taken on >=1 feasible leaf
+state pf_bid:   [u64; 32]
+state pf_reach: [u8; 32]
+
+// ---------------------------------------------------------------------------
+// Pure Type-Width & Mask Helpers (Wall-1 Verified via Stage 8D Modifiers!)
+// Arbitrary bitwidth encoding (Stage 12):
+//   0..8     = legacy TyKind (U64, U32, I64, U8, Bool, I32, U16, F64, F32)
+//   17..80   = unsigned u<w> where w = ty - 16 (1 <= w <= 64)
+//   129..192 = signed   i<w> where w = ty - 128 (1 <= w <= 64)
+// ---------------------------------------------------------------------------
+
+fn ty_bits(ty: u64) with BoundedU64(1, 64) -> u64 =
+    if ty == TyKind.U8 { 8 }
+    else if ty == TyKind.U16 { 16 }
+    else if ty == TyKind.U32 or ty == TyKind.I32 or ty == TyKind.F32 { 32 }
+    else if ty == TyKind.Bool { 1 }
+    else if ty >= 17 and ty <= 80 { ty - 16 }
+    else if ty >= 129 and ty <= 192 { ty - 128 }
+    else { 64 }
+
+fn ty_is_signed(ty: u64) with TotalBool -> u64 =
+    if ty == TyKind.I32 or ty == TyKind.I64 or (ty >= 129 and ty <= 192) { 1 } else { 0 }
+
+fn ty_is_float(ty: u64) with TotalBool -> u64 =
+    if ty == TyKind.F64 or ty == TyKind.F32 { 1 } else { 0 }
+
+fn ty_mask_u64(ty: u64) -> u64
+    ensures result >= 1
+=
+    let bw: u64 = ty_bits(ty)
+    if bw >= 64 { 18446744073709551615 }
+    else { (u64(1) << bw) - 1 }
+
+fn ty_max_u64(ty: u64) -> u64
+    ensures ty_is_signed(ty) == 1 or result >= 1
+=
+    let bw: u64 = ty_bits(ty)
+    if ty_is_signed(ty) == 1 { (u64(1) << (bw - 1)) - 1 }
+    else if bw >= 64 { 18446744073709551615 }
+    else { (u64(1) << bw) - 1 }
+
+fn ty_min_i64(ty: u64) -> i64 =
+    if ty_is_signed(ty) == 0 {
+        0
+    } else {
+        let bw: u64 = ty_bits(ty)
+        let z: u64.wrap = 0
+        let m: u64.wrap = z - (u64(1) << (bw - 1))
+        i64(m)
+    }
+
+fn ty_max_i64(ty: u64) -> i64 =
+    let bw: u64 = ty_bits(ty)
+    if ty_is_signed(ty) == 1 { i64((u64(1) << (bw - 1)) - 1) }
+    else if bw >= 63 { 9223372036854775807 }
+    else { i64((u64(1) << bw) - 1) }
+
+fn ty_sign_ext(v: u64, ty: u64) -> i64 =
+    let bw: u64 = ty_bits(ty)
+    if bw >= 64 {
+        i64(v)
+    } else {
+        let mask: u64 = (u64(1) << bw) - 1
+        let low: u64 = v & mask
+        let sign_bit: u64 = u64(1) << (bw - 1)
+        if (low & sign_bit) != 0 { i64(low | (18446744073709551615 ^ mask)) } else { i64(low) }
+    }
+
+fn i64_asr_u(a: i64, k: u64) -> i64 =
+    if k >= 64 {
+        if a < 0 { -1 } else { 0 }
+    } else if a >= 0 {
+        i64(u64(a) >> k)
+    } else {
+        let inv: u64 = u64(a) ^ 18446744073709551615
+        i64((inv >> k) ^ 18446744073709551615)
+    }
+
+fn i64_add_exact(a: i64, b: i64) -> (i64, u64) =
+    let s_u: u64.wrap = u64(a) + u64(b)
+    let s: i64 = i64(s_u)
+    if (b > 0 and s < a) or (b < 0 and s > a) { return (0, 0) }
+    return (s, 1)
+
+fn i64_sub_exact(a: i64, b: i64) -> (i64, u64) =
+    let d_u: u64.wrap = u64(a) - u64(b)
+    let d: i64 = i64(d_u)
+    if (b > 0 and d > a) or (b < 0 and d < a) { return (0, 0) }
+    return (d, 1)
+
+// Stage 19: Precomputed 256-entry type metadata tables (populated once in prover_init_tables
+// from the Wall-1 verified pure `ty_*` functions above -> 1-cycle lookup in hot solver loops!)
+state ty_tbl_bits: [u64; 256]
+state ty_tbl_sig:  [u8; 256]
+state ty_tbl_flt:  [u8; 256]
+state ty_tbl_max:  [u64; 256]
+state ty_tbl_mask: [u64; 256]
+state ty_tbl_smin: [i64; 256]
+state ty_tbl_smax: [i64; 256]
+
+// Stage 19: Per-query bottom-up AST hash-consing table (8192 slots, generation-tagged for O(1) reset)
+state hc_gen: [u32; 8192]
+state hc_id:  [u32; 8192]
+state hc_cur: [u32; 2]
+
+// Stage 19: Tracked If-nodes with non-zero branch_id (eliminates O(n_exprs) scan in pf_record_leaf)
+state pf_if_nd: [u64; 64]
+
+// Stage 19: Bottom-up per-node `contains OpKind.If` flag (eliminates O(N) guard walks in abs_eval_expr_rec_guard!)
+state expr_has_if: [u8; 65536]
+
+fn ft_bits(ty: u64) with Inline cap(io) -> u64 =
+    ty_tbl_bits[if ty < 256 { ty } else { 0 }]
+
+fn ft_sig(ty: u64) with Inline cap(io) -> u64 =
+    u64(ty_tbl_sig[if ty < 256 { ty } else { 0 }])
+
+fn ft_flt(ty: u64) with Inline cap(io) -> u64 =
+    u64(ty_tbl_flt[if ty < 256 { ty } else { 0 }])
+
+fn ft_mask(ty: u64) with Inline cap(io) -> u64 =
+    ty_tbl_mask[if ty < 256 { ty } else { 0 }]
+
+fn ft_max(ty: u64) with Inline cap(io) -> u64 =
+    ty_tbl_max[if ty < 256 { ty } else { 0 }]
+
+fn ft_smin(ty: u64) with Inline cap(io) -> i64 =
+    ty_tbl_smin[if ty < 256 { ty } else { 0 }]
+
+fn ft_smax(ty: u64) with Inline cap(io) -> i64 =
+    ty_tbl_smax[if ty < 256 { ty } else { 0 }]
+
+// Initialize 256-entry type metadata tables and hash-consing generation (pure, zero syscalls)
+fn prover_init_tables() cap(io) -> u64 =
+    let ti: u64 = 0
+    loop {
+        if ti >= 256 { break }
+        ty_tbl_bits[ti] = ty_bits(ti)
+        ty_tbl_sig[ti]  = u8(ty_is_signed(ti))
+        ty_tbl_flt[ti]  = u8(ty_is_float(ti))
+        ty_tbl_max[ti]  = ty_max_u64(ti)
+        ty_tbl_mask[ti] = ty_mask_u64(ti)
+        ty_tbl_smin[ti] = ty_min_i64(ti)
+        ty_tbl_smax[ti] = ty_max_i64(ti)
+        ti = ti + 1
+    }
+    hc_cur[0] = 0
+    1
+
+fn prover_reset_query() cap(io) -> u64 =
+    qm[0] = 0
+    qm[1] = 0
+    qm[2] = 0
+    qm[3] = 0
+    qm[4] = 0
+    qm[5] = 0
+    qm[6] = 0
+    qm[7] = 0
+    qm[8] = 0
+    qm[11] = 0
+    qm[14] = 0
+    qm[15] = 0
+    qm[16] = 0
+    qm[21] = 0
+    let ng: u32.wrap = hc_cur[0] + 1
+    if ng == 0 {
+        hc_gen.fill(0, 8192, 0)
+        hc_cur[0] = 1
+    } else {
+        hc_cur[0] = ng
+    }
+    1
+
+fn expr_alloc(opk: u64, ty: u64, mode: u64, a: u64, b: u64, c: u64, val: u64, bid: u64) cap(io) -> u64 =
+    let id: u64 = qm[0] + 1
+    if id < 65535 {
+        qm[0] = id
+        ExprNode.set(expr_arena, id, op, opk)
+        ExprNode.set(expr_arena, id, ty, ty)
+        ExprNode.set(expr_arena, id, mode, mode)
+        ExprNode.set(expr_arena, id, a, a)
+        ExprNode.set(expr_arena, id, b, b)
+        ExprNode.set(expr_arena, id, c, c)
+        ExprNode.set(expr_arena, id, val, val)
+        ExprNode.set(expr_arena, id, branch_id, bid)
+        id
+    } else {
+        qm[11] = 1
+        0
+    }

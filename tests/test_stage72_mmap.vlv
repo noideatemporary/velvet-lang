@@ -1,0 +1,213 @@
+// ===========================================================================
+// Stage 7.2 Zero-Copy `mmap` Read & AVX2 Scan E2E Verification Suite
+// (`test_stage72_mmap.vlv`) — 100% Velvet! Zero Python! Zero C!
+// ===========================================================================
+// Tests all 5 Stage 7.2 VIR4.3 opcodes (98..102):
+//   98  = mmap_load_u8(mmap_meta, byte_off) -> u8
+//   99  = mmap_load_u64(mmap_meta, byte_off) -> u64
+//   100 = mmap_load_u32(mmap_meta, byte_off) -> u32
+//   101 = mmap_find_byte32(mmap_meta, byte_off, needle_u8) -> u32
+//   102 = mmap_eq_bss(mmap_meta, byte_off, bss_buf, bss_off, len) -> u32
+// Plus out-of-bounds, 64-bit wraparound, and null-pointer safety!
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+
+const RO_PASS:   [u8; 17] = "STAGE72_MMAP_PASS"
+const RO_NL:     [u8; 1]  = "\n"
+const RO_PATH:   [u8; 25] = "/tmp/velvet_s72_mmap.bin\u0000"
+const RO_RM:     [u8; 8]  = "/bin/rm\u0000"
+const RO_EMPTY:  [u8; 1]  = "\u0000"
+
+const RO_BLK0:   [u8; 32] = "Hamburg;12.0\nSan Francisco;18.5\n"
+const RO_BLK2:   [u8; 32] = "Bridgetown;26.9\nTokyo;-0.5\nZ;0!\n"
+
+const RO_K_HAM7: [u8; 7]  = "Hamburg"
+const RO_K_HAMX: [u8; 7]  = "Hamburx"
+const RO_K_HAM8: [u8; 8]  = "Hamburg;"
+const RO_K_SF13: [u8; 13] = "San Francisco"
+const RO_K_SFQ:  [u8; 13] = "San_Francisco"
+const RO_K_SFT:  [u8; 13] = "San Franciscc"
+const RO_K_BT16: [u8; 16] = "Bridgetown;26.9\n"
+
+state file_buf:  [u8; 80].align(64)
+state bss_keys:  [u8; 128].align(64)
+state mmap_meta: [u64; 2].align(64)
+state null_meta: [u64; 2].align(64)
+
+// Pure proved helper (verified by Wall 1 `prove-cli math -`)
+fn check_bitmask_pair(a: u64 in 0..=31, b: u64 in 0..=31) -> u64
+    ensures result > 0
+=
+    (u64(1) << a) | (u64(1) << b)
+
+fn verify_loads() cap(io) -> u64 =
+    let ok: u64 = 1
+
+    // 1. mmap_load_u8 (op 98): valid + boundary + OOB + wraparound
+    let b0: u64 = mmap_load_u8(mmap_meta, 0)
+    let b7: u64 = mmap_load_u8(mmap_meta, 7)
+    let b79: u64 = mmap_load_u8(mmap_meta, 79)
+    let b_oob0: u64 = mmap_load_u8(mmap_meta, 80)
+    let b_oob1: u64 = mmap_load_u8(mmap_meta, 81)
+    let b_wrap: u64 = mmap_load_u8(mmap_meta, 0xFFFFFFFFFFFFFFFF)
+    if b0 != 72 or b7 != 59 or b79 != 10 { ok = 0 }
+    if b_oob0 != 0 or b_oob1 != 0 or b_wrap != 0 { ok = 0 }
+
+    // 2. mmap_load_u32 (op 100): valid (with bit 31 set!) + unaligned + last valid + OOB + wraparound
+    let w32: u64 = mmap_load_u32(mmap_meta, 32)
+    let w36: u64 = mmap_load_u32(mmap_meta, 36)
+    let w33: u64 = mmap_load_u32(mmap_meta, 33)
+    let w76: u64 = mmap_load_u32(mmap_meta, 76)
+    let w_oob1: u64 = mmap_load_u32(mmap_meta, 77)
+    let w_oob2: u64 = mmap_load_u32(mmap_meta, 80)
+    let w_wrap: u64 = mmap_load_u32(mmap_meta, 0xFFFFFFFFFFFFFFFC)
+    if w32 != 0xDEADBEEF or w36 != 0x12345678 or w33 != 0x78DEADBE or w76 != 0x0A21303B { ok = 0 }
+    if w_oob1 != 0 or w_oob2 != 0 or w_wrap != 0 { ok = 0 }
+
+    // 3. mmap_load_u64 (op 99): valid (with bit 63 set! + logical >> check) + boundary + OOB + wraparound
+    let q40: u64 = mmap_load_u64(mmap_meta, 40)
+    let q40_hi: u64 = mmap_load_u64(mmap_meta, 40) >> 56
+    let q0: u64 = mmap_load_u64(mmap_meta, 0)
+    let q72: u64 = mmap_load_u64(mmap_meta, 72)
+    let q_oob1: u64 = mmap_load_u64(mmap_meta, 73)
+    let q_oob2: u64 = mmap_load_u64(mmap_meta, 80)
+    let q_wrap: u64 = mmap_load_u64(mmap_meta, 0xFFFFFFFFFFFFFFF8)
+    let exp_q40: u64 = (u64(0xFEDCBA98) << 32) | u64(0x76543210)
+    let exp_q0: u64  = (u64(0x3B677275) << 32) | u64(0x626D6148)
+    let exp_q72: u64 = (u64(0x0A21303B) << 32) | u64(0x5A0A352E)
+    if q40 != exp_q40 or q40_hi != 0xFE or q0 != exp_q0 or q72 != exp_q72 { ok = 0 }
+    if q_oob1 != 0 or q_oob2 != 0 or q_wrap != 0 { ok = 0 }
+
+    ok
+
+fn verify_avx2_find() cap(io) -> u64 =
+    let ok: u64 = 1
+
+    // 4. mmap_find_byte32 (op 101): `;` (59) & `\n` (10) in block 0, unaligned, block 2, OOB, wraparound
+    let m_semi0: u64 = mmap_find_byte32(mmap_meta, 0, 59)
+    let m_nl0: u64   = mmap_find_byte32(mmap_meta, 0, 10)
+    let m_semi_u: u64 = mmap_find_byte32(mmap_meta, 13, 59)
+    let m_semi2: u64 = mmap_find_byte32(mmap_meta, 48, 59)
+    let m_nl2: u64   = mmap_find_byte32(mmap_meta, 48, 10)
+    let m_none: u64  = mmap_find_byte32(mmap_meta, 0, 0xFF)
+    let m_oob1: u64  = mmap_find_byte32(mmap_meta, 49, 59)
+    let m_oob2: u64  = mmap_find_byte32(mmap_meta, 80, 59)
+    let m_wrap: u64  = mmap_find_byte32(mmap_meta, 0xFFFFFFFFFFFFFFE0, 59)
+
+    let exp_semi0: u64 = check_bitmask_pair(7, 26)
+    let exp_nl0: u64   = check_bitmask_pair(12, 31)
+    let exp_semi2: u64 = (u64(1) << 10) | (u64(1) << 21) | (u64(1) << 28)
+    let exp_nl2: u64   = (u64(1) << 15) | (u64(1) << 26) | (u64(1) << 31)
+
+    if m_semi0 != exp_semi0 { ok = 0 }
+    if m_nl0 != exp_nl0 { ok = 0 }
+    if m_semi_u != (u64(1) << 13) { ok = 0 }
+    if m_semi2 != exp_semi2 { ok = 0 }
+    if m_nl2 != exp_nl2 { ok = 0 }
+    if m_none != 0 or m_oob1 != 0 or m_oob2 != 0 or m_wrap != 0 { ok = 0 }
+
+    ok
+
+fn verify_eq_and_null() cap(io) -> u64 =
+    let ok: u64 = 1
+
+    // Populate bss_keys at non-zero offsets to test bss_off handling
+    bss_keys.copy_from(0,  RO_K_HAM7, 0, 7)
+    bss_keys.copy_from(10, RO_K_HAMX, 0, 7)
+    bss_keys.copy_from(20, RO_K_HAM8, 0, 8)
+    bss_keys.copy_from(32, RO_K_SF13, 0, 13)
+    bss_keys.copy_from(48, RO_K_SFQ,  0, 13)
+    bss_keys.copy_from(64, RO_K_SFT,  0, 13)
+    bss_keys.copy_from(80, RO_K_BT16, 0, 16)
+
+    // 5. mmap_eq_bss (op 102): <8B, ==8B, >8B, ==16B, mismatches, const, len=0, OOB, wraparound
+    if mmap_eq_bss(mmap_meta, 0,  bss_keys, 0,  7)  != 1 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 0,  bss_keys, 10, 7)  != 0 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 0,  bss_keys, 20, 8)  != 1 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 13, bss_keys, 32, 13) != 1 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 13, bss_keys, 48, 13) != 0 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 13, bss_keys, 64, 13) != 0 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 48, bss_keys, 80, 16) != 1 { ok = 0 }
+    // Direct .rodata const buffer comparison
+    if mmap_eq_bss(mmap_meta, 13, RO_K_SF13, 0, 13) != 1 { ok = 0 }
+    // Zero-length slice: in-bounds returns 1, out-of-bounds returns 0
+    if mmap_eq_bss(mmap_meta, 0,  bss_keys, 0,  0)  != 1 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 80, bss_keys, 0,  0)  != 1 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 81, bss_keys, 0,  0)  != 0 { ok = 0 }
+    // OOB & wraparound safety
+    if mmap_eq_bss(mmap_meta, 75, bss_keys, 0,  6)  != 0 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 0,  bss_keys, 0,  81) != 0 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 0xFFFFFFFFFFFFFFFC, bss_keys, 0, 8) != 0 { ok = 0 }
+    if mmap_eq_bss(mmap_meta, 0,  bss_keys, 0,  0xFFFFFFFFFFFFFFFF) != 0 { ok = 0 }
+
+    // 6. Null base_ptr safety across ALL 5 primitives (even with non-zero file_len!)
+    null_meta[0] = 0
+    null_meta[1] = 4096
+    if mmap_load_u8(null_meta, 0) != 0 { ok = 0 }
+    if mmap_load_u64(null_meta, 0) != 0 { ok = 0 }
+    if mmap_load_u32(null_meta, 0) != 0 { ok = 0 }
+    if mmap_find_byte32(null_meta, 0, 59) != 0 { ok = 0 }
+    if mmap_eq_bss(null_meta, 0, bss_keys, 0, 4) != 0 { ok = 0 }
+
+    ok
+
+fn cleanup_file() cap(io) -> i64 =
+    let pid: i64 = sys_fork()
+    if pid == 0 {
+        let _ex: i64 = sys_execve_3(RO_RM, RO_PATH, RO_EMPTY)
+        sys_exit(127)
+    }
+    if pid > 0 {
+        let _w: i64 = sys_waitpid(pid)
+    }
+    0
+
+fn main() cap(io) -> i64 =
+    let rc: i64 = 0
+
+    // Assemble 80-byte test payload
+    file_buf.copy_from(0, RO_BLK0, 0, 32)
+    // [32..36] = 0xDEADBEEF LE
+    file_buf[32] = 0xEF; file_buf[33] = 0xBE; file_buf[34] = 0xAD; file_buf[35] = 0xDE
+    // [36..40] = 0x12345678 LE
+    file_buf[36] = 0x78; file_buf[37] = 0x56; file_buf[38] = 0x34; file_buf[39] = 0x12
+    // [40..48] = 0xFEDCBA9876543210 LE
+    file_buf[40] = 0x10; file_buf[41] = 0x32; file_buf[42] = 0x54; file_buf[43] = 0x76
+    file_buf[44] = 0x98; file_buf[45] = 0xBA; file_buf[46] = 0xDC; file_buf[47] = 0xFE
+    file_buf.copy_from(48, RO_BLK2, 0, 32)
+
+    // Create /tmp/velvet_s72_mmap.bin (O_RDWR|O_CREAT|O_TRUNC=578, mode=0644=420)
+    let fd: i64 = sys_open_file(RO_PATH, 578, 420)
+    if fd < 0 {
+        rc = 10
+    } else {
+        let pw: i64 = sys_pwrite_buf(fd, file_buf, 0, 80, 0)
+        if pw != 80 {
+            rc = 11
+        } else {
+            let ptr: i64 = sys_mmap_ro_file(fd, 80)
+            if ptr <= 0 {
+                rc = 12
+            } else {
+                mmap_meta[0] = u64(ptr)
+                mmap_meta[1] = 80
+
+                if verify_loads() != 1 { rc = 21 }
+                if rc == 0 and verify_avx2_find() != 1 { rc = 22 }
+                if rc == 0 and verify_eq_and_null() != 1 { rc = 23 }
+
+                let um: i64 = sys_munmap(u64(ptr), 80)
+                if rc == 0 and um != 0 { rc = 24 }
+            }
+        }
+        let _cl: i64 = sys_close(fd)
+        let _rm: i64 = cleanup_file()
+    }
+
+    if rc == 0 {
+        let _w1: i64 = sys_write_buf(1, RO_PASS, 0, 17)
+        let _w2: i64 = sys_write_buf(1, RO_NL, 0, 1)
+    }
+    rc

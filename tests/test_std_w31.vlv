@@ -1,0 +1,452 @@
+// ===========================================================================
+// Wave 31 stdlib test suite (tests/test_std_w31.vlv)
+// Covers:
+//   - std/linux.vlv  : sys_mprotect, sys_lseek, PROT_*, SEEK_*
+//   - std/math.vlv   : math_log10 (f32)
+//   - std/math64.vlv : f64_to_bits, bits_to_f64, math64_* classification/logs
+//   - std/fmt.vlv    : fmt_f64, fmt_f64_sci (exact round-half-even)
+//   - std/sha1.vlv   : FIPS 180-4 SHA-1 ("", "abc", 448-bit, 896-bit, 1M 'a')
+//   - std/base64.vlv : RFC 4648 standard + URL-safe encode/decode + rejections
+//
+// Build & run:
+//   ./build/velvetc --allow-cap --no-cache -I . tests/test_std_w31.vlv -o /tmp/w31_std_test
+//   /tmp/w31_std_test
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/math.vlv"
+include "std/math64.vlv"
+include "std/fmt.vlv"
+include "std/sha1.vlv"
+include "std/base64.vlv"
+
+state g_pass: [u64; 1]
+state g_total: [u64; 1]
+state g_fail_printed: [u64; 1]
+
+fn w31_print(s: slice[u8]) cap(io) -> u32 =
+    let n: u64 = s.len
+    if n > 0 {
+        _ = sys_write_buf(1, ptr_of(s), 0, n)
+    }
+    1
+
+fn w31_print_u64(v: u64) cap(io) -> u32 =
+    let buf: [u8; 24]
+    let n: u64 = fmt_u64_dec(ptr_of(buf), 24, v)
+    _ = sys_write_buf(1, ptr_of(buf), 0, n)
+    1
+
+fn w31_check(cond: u32, name: slice[u8]) cap(io) -> u32 =
+    g_total[0] = g_total[0] + 1
+    if cond != 0 {
+        g_pass[0] = g_pass[0] + 1
+        return 1
+    }
+    _ = w31_print("FAIL: ")
+    _ = w31_print(name)
+    _ = w31_print("\n")
+    g_fail_printed[0] = g_fail_printed[0] + 1
+    0
+
+fn w31_bytes_eq(a: u64, b: u64, n: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if ptr_read_u8(a + i) != ptr_read_u8(b + i) { return 0 }
+        i = i + 1
+    }
+    1
+
+fn w31_slice_eq_ptr(p: u64, plen: u64, expected: slice[u8]) cap(io) -> u32 =
+    if plen != expected.len { return 0 }
+    if plen == 0 { return 1 }
+    w31_bytes_eq(p, ptr_of(expected), plen)
+
+fn w31_fmt_eq(h: u64, expected: slice[u8]) cap(io) -> u32 =
+    w31_slice_eq_ptr(fmt_ptr(h), fmt_len(h), expected)
+
+fn w31_check_f64_fmt(v: f64, prec: u64, expected: slice[u8], name: slice[u8]) cap(io) -> u32 =
+    let h: [u64; 4]
+    let hp: u64 = ptr_of(h)
+    _ = fmt_init(hp, 128)
+    let ok: u32 = fmt_f64(hp, v, prec)
+    let eq: u32 = if ok != 0 { w31_fmt_eq(hp, expected) } else { 0 }
+    if eq == 0 {
+        _ = w31_print("  got: '")
+        _ = sys_write_buf(1, fmt_ptr(hp), 0, fmt_len(hp))
+        _ = w31_print("' expected: '")
+        _ = w31_print(expected)
+        _ = w31_print("'\n")
+    }
+    _ = fmt_free(hp)
+    w31_check(eq, name)
+
+fn w31_check_f64_sci(v: f64, prec: u64, expected: slice[u8], name: slice[u8]) cap(io) -> u32 =
+    let h: [u64; 4]
+    let hp: u64 = ptr_of(h)
+    _ = fmt_init(hp, 128)
+    let ok: u32 = fmt_f64_sci(hp, v, prec)
+    let eq: u32 = if ok != 0 { w31_fmt_eq(hp, expected) } else { 0 }
+    if eq == 0 {
+        _ = w31_print("  got: '")
+        _ = sys_write_buf(1, fmt_ptr(hp), 0, fmt_len(hp))
+        _ = w31_print("' expected: '")
+        _ = w31_print(expected)
+        _ = w31_print("'\n")
+    }
+    _ = fmt_free(hp)
+    w31_check(eq, name)
+
+fn w31_check_sha1(data: u64, len: u64, expected_hex: slice[u8], name: slice[u8]) cap(io) -> u32 =
+    let dig: [u8; 20]
+    let hex: [u8; 41]
+    let ok: u32 = sha1_bytes(data, len, ptr_of(dig))
+    let hn: u32 = if ok != 0 { sha1_to_hex(ptr_of(dig), ptr_of(hex)) } else { 0 }
+    let eq: u32 = if hn == 40 and hex[40] == 0 { w31_slice_eq_ptr(ptr_of(hex), 40, expected_hex) } else { 0 }
+    if eq == 0 {
+        _ = w31_print("  got: ")
+        _ = sys_write_buf(1, ptr_of(hex), 0, 40)
+        _ = w31_print(" expected: ")
+        _ = w31_print(expected_hex)
+        _ = w31_print("\n")
+    }
+    w31_check(eq, name)
+
+fn w31_check_b64_roundtrip(plain: slice[u8], enc_expected: slice[u8], url_safe: u32, pad: u32, name: slice[u8]) cap(io) -> u32 =
+    let eb: [u8; 128]
+    let db: [u8; 128]
+    let (eok: u32, elen: u64) = b64_encode_raw(ptr_of(plain), plain.len, ptr_of(eb), 128, url_safe, pad)
+    let enc_ok: u32 = if eok != 0 { w31_slice_eq_ptr(ptr_of(eb), elen, enc_expected) } else { 0 }
+    let (dok: u32, dlen: u64) = b64_decode_raw(ptr_of(eb), elen, ptr_of(db), 128, url_safe, pad)
+    let dec_ok: u32 = if dok != 0 { w31_slice_eq_ptr(ptr_of(db), dlen, plain) } else { 0 }
+    w31_check(if enc_ok != 0 and dec_ok != 0 { 1 } else { 0 }, name)
+
+fn w31_check_b64_reject(inp: slice[u8], url_safe: u32, require_pad: u32, name: slice[u8]) cap(io) -> u32 =
+    let db: [u8; 128]
+    let (ok: u32, n: u64) = b64_decode_raw(ptr_of(inp), inp.len, ptr_of(db), 128, url_safe, require_pad)
+    w31_check(if ok == 0 and n == 0 { 1 } else { 0 }, name)
+
+// ===========================================================================
+// 1. std/linux.vlv tests
+// ===========================================================================
+fn test_linux() cap(io) -> u32 =
+    _ = w31_check(if PROT_NONE == 0 and PROT_READ == 1 and PROT_WRITE == 2 and PROT_EXEC == 4 { 1 } else { 0 }, "linux.PROT_consts")
+    _ = w31_check(if SEEK_SET == 0 and SEEK_CUR == 1 and SEEK_END == 2 { 1 } else { 0 }, "linux.SEEK_consts")
+
+    // sys_mprotect positive + negative
+    let page: i64 = sys_mmap_anon_rw(4096)
+    _ = w31_check(if mmap_ptr_ok(u64(page)) != 0 { 1 } else { 0 }, "linux.mmap_anon")
+    if mmap_ptr_ok(u64(page)) != 0 {
+        let p: u64 = u64(page)
+        _ = ptr_write_u64(p, 0xCAFEBABE12345678)
+        let r_ro: i64 = sys_mprotect(p, 4096, PROT_READ)
+        _ = w31_check(if r_ro == 0 { 1 } else { 0 }, "linux.mprotect_ro")
+        let val_ro: u64 = ptr_read_u64(p)
+        _ = w31_check(if val_ro == 0xCAFEBABE12345678 { 1 } else { 0 }, "linux.mprotect_ro_read")
+        let r_rw: i64 = sys_mprotect(p, 4096, PROT_READ | PROT_WRITE)
+        _ = w31_check(if r_rw == 0 { 1 } else { 0 }, "linux.mprotect_rw")
+        _ = ptr_write_u64(p, 0x0102030405060708)
+        _ = w31_check(if ptr_read_u64(p) == 0x0102030405060708 { 1 } else { 0 }, "linux.mprotect_rw_write")
+        // Unaligned address must fail with EINVAL (-22)
+        let r_bad: i64 = sys_mprotect(p + 1, 4096, PROT_READ)
+        _ = w31_check(if r_bad == -22 { 1 } else { 0 }, "linux.mprotect_unaligned_einval")
+        _ = sys_munmap(p, 4096)
+    }
+
+    // sys_lseek positive + negative
+    let path: slice[u8] = "/tmp/w31_std_lseek_test.bin\x00"
+    let fd: i64 = sys_open_file(ptr_of(path), 0x242, 384) // O_RDWR|O_CREAT|O_TRUNC, mode 0600
+    _ = w31_check(if fd >= 0 { 1 } else { 0 }, "linux.lseek_open")
+    if fd >= 0 {
+        let data: slice[u8] = "0123456789"
+        let nw: i64 = sys_write_buf(fd, ptr_of(data), 0, 10)
+        _ = w31_check(if nw == 10 { 1 } else { 0 }, "linux.lseek_write")
+        _ = w31_check(if sys_lseek(fd, 0, SEEK_SET) == 0 { 1 } else { 0 }, "linux.lseek_set_0")
+        _ = w31_check(if sys_lseek(fd, 3, SEEK_CUR) == 3 { 1 } else { 0 }, "linux.lseek_cur_3")
+        let rbuf: [u8; 4]
+        let nr: i64 = sys_read_buf(fd, ptr_of(rbuf), 0, 4)
+        _ = w31_check(if nr == 4 and w31_slice_eq_ptr(ptr_of(rbuf), 4, "3456") != 0 { 1 } else { 0 }, "linux.lseek_read_3456")
+        _ = w31_check(if sys_lseek(fd, 0, SEEK_END) == 10 { 1 } else { 0 }, "linux.lseek_end_10")
+        _ = w31_check(if sys_lseek(fd, -2, SEEK_END) == 8 { 1 } else { 0 }, "linux.lseek_end_m2")
+        // Negative cases
+        _ = w31_check(if sys_lseek(fd, -1, SEEK_SET) == -22 { 1 } else { 0 }, "linux.lseek_neg_einval")
+        _ = w31_check(if sys_lseek(fd, 0, 3) == -22 { 1 } else { 0 }, "linux.lseek_bad_whence_3")
+        _ = w31_check(if sys_lseek(fd, 0, 99) == -22 { 1 } else { 0 }, "linux.lseek_bad_whence_99")
+        _ = w31_check(if sys_lseek(-1, 0, SEEK_SET) == -9 { 1 } else { 0 }, "linux.lseek_bad_fd_ebadf")
+        _ = sys_close(fd)
+        _ = sys_unlink(ptr_of(path))
+    }
+    1
+
+// ===========================================================================
+// 2. std/math.vlv & std/math64.vlv tests
+// ===========================================================================
+fn f32_near(a: f32, b: f32, tol: f32) with Inline -> u32 =
+    let d: f32 = a - b
+    let ad: f32 = if d < 0.0 { 0.0 - d } else { d }
+    if ad <= tol { 1 } else { 0 }
+
+fn f64_near(a: f64, b: f64, tol: f64) with Inline -> u32 =
+    let d: f64 = a - b
+    let ad: f64 = if d < 0.0 { 0.0 - d } else { d }
+    if ad <= tol { 1 } else { 0 }
+
+fn test_math() cap(io) -> u32 =
+    // f32 math_log10
+    _ = w31_check(f32_near(math_log10(1.0), 0.0, 0.000001), "math.log10_1")
+    _ = w31_check(f32_near(math_log10(10.0), 1.0, 0.000002), "math.log10_10")
+    _ = w31_check(f32_near(math_log10(1000.0), 3.0, 0.000005), "math.log10_1000")
+    _ = w31_check(f32_near(math_log10(0.01), -2.0, 0.000005), "math.log10_0p01")
+    // f32 special / negative cases
+    _ = w31_check(if math_log10(0.0) == math_f32_ninf() { 1 } else { 0 }, "math.log10_zero_ninf")
+    _ = w31_check(math_is_nan(math_log10(-1.0)), "math.log10_neg_nan")
+    _ = w31_check(if math_log10(math_f32_pinf()) == math_f32_pinf() { 1 } else { 0 }, "math.log10_pinf")
+    _ = w31_check(math_is_nan(math_log10(math_f32_nan())), "math.log10_nan")
+
+    // f64 bitcasts
+    _ = w31_check(if f64_to_bits(0.0) == 0x0000000000000000 { 1 } else { 0 }, "math64.bits_pzero")
+    _ = w31_check(if f64_to_bits(bits_to_f64(0x8000000000000000)) == 0x8000000000000000 { 1 } else { 0 }, "math64.bits_nzero")
+    _ = w31_check(if f64_to_bits(1.0) == 0x3FF0000000000000 { 1 } else { 0 }, "math64.bits_one")
+    _ = w31_check(if f64_to_bits(-1.0) == 0xBFF0000000000000 { 1 } else { 0 }, "math64.bits_mone")
+    _ = w31_check(if f64_to_bits(bits_to_f64(0x0000000000000001)) == 0x0000000000000001 { 1 } else { 0 }, "math64.bits_subnormal")
+    _ = w31_check(if f64_to_bits(bits_to_f64(0x7FEFFFFFFFFFFFFF)) == 0x7FEFFFFFFFFFFFFF { 1 } else { 0 }, "math64.bits_max_finite")
+    _ = w31_check(if f64_to_bits(math64_pinf()) == 0x7FF0000000000000 { 1 } else { 0 }, "math64.bits_pinf")
+    _ = w31_check(if f64_to_bits(math64_ninf()) == 0xFFF0000000000000 { 1 } else { 0 }, "math64.bits_ninf")
+    _ = w31_check(if math64_is_nan(math64_nan()) != 0 { 1 } else { 0 }, "math64.is_nan")
+    _ = w31_check(if math64_is_nan(1.0) == 0 { 1 } else { 0 }, "math64.is_nan_false")
+    _ = w31_check(if math64_is_inf(math64_pinf()) != 0 and math64_is_inf(math64_ninf()) != 0 and math64_is_inf(1.0) == 0 { 1 } else { 0 }, "math64.is_inf")
+    _ = w31_check(if math64_is_finite(1.0) != 0 and math64_is_finite(math64_pinf()) == 0 and math64_is_finite(math64_nan()) == 0 { 1 } else { 0 }, "math64.is_finite")
+    _ = w31_check(if math64_signbit(bits_to_f64(0x8000000000000000)) != 0 and math64_signbit(0.0) == 0 { 1 } else { 0 }, "math64.signbit")
+    _ = w31_check(if f64_to_bits(math64_abs(-3.5)) == f64_to_bits(3.5) { 1 } else { 0 }, "math64.abs")
+
+    // math64_pow10_exact
+    _ = w31_check(if math64_pow10_exact(0) == 1.0 { 1 } else { 0 }, "math64.pow10_0")
+    _ = w31_check(if math64_pow10_exact(22) == bits_to_f64(0x4480F0CF064DD592) { 1 } else { 0 }, "math64.pow10_22")
+    _ = w31_check(if math64_is_inf(math64_pow10_exact(23)) != 0 { 1 } else { 0 }, "math64.pow10_23_inf")
+
+    // math64_log10 exact for all powers of 10 in -22..=22
+    let exact_ok: u32 = 1
+    let n: u64 = 0
+    loop {
+        if n > 22 { break }
+        let p: f64 = math64_pow10_exact(n)
+        let nf: f64 = f64_from_i64(i64(n))
+        if f64_to_bits(math64_log10(p)) != f64_to_bits(nf) {
+            exact_ok = 0
+        }
+        if n > 0 {
+            let neg_nf: f64 = 0.0 - nf
+            if f64_to_bits(math64_log10(1.0 / p)) != f64_to_bits(neg_nf) {
+                exact_ok = 0
+            }
+        }
+        n = n + 1
+    }
+    _ = w31_check(exact_ok, "math64.log10_exact_pow10_all")
+
+    // math64_log, math64_log2, math64_log10 accuracy
+    _ = w31_check(if f64_to_bits(math64_log(1.0)) == 0 { 1 } else { 0 }, "math64.log_1_exact_pzero")
+    _ = w31_check(f64_near(math64_log(10.0), bits_to_f64(0x40026BB1BBB55516), 1e-15), "math64.log_10")
+    _ = w31_check(if f64_to_bits(math64_log2(8.0)) == f64_to_bits(3.0) { 1 } else { 0 }, "math64.log2_8")
+    _ = w31_check(if f64_to_bits(math64_log2(0.5)) == f64_to_bits(-1.0) { 1 } else { 0 }, "math64.log2_half")
+    // log10(2) = 0.3010299956639812
+    _ = w31_check(f64_near(math64_log10(2.0), bits_to_f64(0x3FD34413509F79FF), 1e-15), "math64.log10_2")
+    // log10(5e-324) = -323.3062153431158
+    _ = w31_check(f64_near(math64_log10(bits_to_f64(1)), -323.3062153431158, 1e-12), "math64.log10_subnormal")
+    // negative / special cases
+    _ = w31_check(if f64_to_bits(math64_log10(0.0)) == f64_to_bits(math64_ninf()) { 1 } else { 0 }, "math64.log10_pzero_ninf")
+    _ = w31_check(if f64_to_bits(math64_log10(bits_to_f64(0x8000000000000000))) == f64_to_bits(math64_ninf()) { 1 } else { 0 }, "math64.log10_nzero_ninf")
+    _ = w31_check(math64_is_nan(math64_log10(-1.0)), "math64.log10_neg_nan")
+    _ = w31_check(if f64_to_bits(math64_log10(math64_pinf())) == f64_to_bits(math64_pinf()) { 1 } else { 0 }, "math64.log10_pinf")
+    _ = w31_check(math64_is_nan(math64_log10(math64_nan())), "math64.log10_nan")
+    1
+
+// ===========================================================================
+// 3. std/fmt.vlv exact f64 tests
+// ===========================================================================
+fn test_fmt_f64() cap(io) -> u32 =
+    _ = w31_check_f64_fmt(0.0, 0, "0", "fmt.f64_zero_0")
+    _ = w31_check_f64_fmt(0.0, 3, "0.000", "fmt.f64_zero_3")
+    _ = w31_check_f64_fmt(bits_to_f64(0x8000000000000000), 2, "-0.00", "fmt.f64_nzero_2")
+    _ = w31_check_f64_fmt(0.5, 0, "0", "fmt.f64_half_even_0")
+    _ = w31_check_f64_fmt(1.5, 0, "2", "fmt.f64_half_even_1")
+    _ = w31_check_f64_fmt(2.5, 0, "2", "fmt.f64_half_even_2")
+    _ = w31_check_f64_fmt(3.5, 0, "4", "fmt.f64_half_even_3")
+    _ = w31_check_f64_fmt(3.141592653589793, 6, "3.141593", "fmt.f64_pi_6")
+    _ = w31_check_f64_fmt(-123.456, 2, "-123.46", "fmt.f64_neg_2")
+    _ = w31_check_f64_fmt(9.999, 2, "10.00", "fmt.f64_carry_round")
+    _ = w31_check_f64_fmt(0.1, 20, "0.10000000000000000555", "fmt.f64_0p1_exact_20")
+    _ = w31_check_f64_fmt(0.00001, 3, "0.000", "fmt.f64_tiny_underflow")
+    _ = w31_check_f64_fmt(math64_nan(), 2, "nan", "fmt.f64_nan")
+    _ = w31_check_f64_fmt(math64_pinf(), 2, "inf", "fmt.f64_pinf")
+    _ = w31_check_f64_fmt(math64_ninf(), 2, "-inf", "fmt.f64_ninf")
+    // Scientific notation
+    _ = w31_check_f64_sci(0.0, 2, "0.00e+00", "fmt.f64_sci_zero")
+    _ = w31_check_f64_sci(bits_to_f64(0x8000000000000000), 0, "-0e+00", "fmt.f64_sci_nzero")
+    _ = w31_check_f64_sci(1.0, 3, "1.000e+00", "fmt.f64_sci_one")
+    _ = w31_check_f64_sci(9.99, 1, "1.0e+01", "fmt.f64_sci_carry")
+    _ = w31_check_f64_sci(1234.5, 4, "1.2345e+03", "fmt.f64_sci_1234p5")
+    _ = w31_check_f64_sci(-0.0005, 2, "-5.00e-04", "fmt.f64_sci_neg_small")
+    _ = w31_check_f64_sci(1e100, 2, "1.00e+100", "fmt.f64_sci_1e100")
+    _ = w31_check_f64_sci(bits_to_f64(1), 2, "4.94e-324", "fmt.f64_sci_subnormal")
+    _ = w31_check_f64_sci(math64_nan(), 2, "nan", "fmt.f64_sci_nan")
+    _ = w31_check_f64_sci(math64_pinf(), 2, "inf", "fmt.f64_sci_pinf")
+    _ = w31_check_f64_sci(math64_ninf(), 2, "-inf", "fmt.f64_sci_ninf")
+    // Null handle rejected
+    _ = w31_check(if fmt_f64(0, 1.0, 2) == 0 { 1 } else { 0 }, "fmt.f64_null_handle")
+    _ = w31_check(if fmt_f64_sci(0, 1.0, 2) == 0 { 1 } else { 0 }, "fmt.f64_sci_null_handle")
+    1
+
+// ===========================================================================
+// 4. std/sha1.vlv tests (FIPS 180-4)
+// ===========================================================================
+fn test_sha1() cap(io) -> u32 =
+    _ = w31_check(sha1_self_test(), "sha1.self_test")
+    _ = w31_check_sha1(0, 0, "da39a3ee5e6b4b0d3255bfef95601890afd80709", "sha1.kat_empty")
+    let abc: slice[u8] = "abc"
+    _ = w31_check_sha1(ptr_of(abc), 3, "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1.kat_abc")
+    let v448: slice[u8] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    _ = w31_check_sha1(ptr_of(v448), v448.len, "84983e441c3bd26ebaae4aa1f95129e5e54670f1", "sha1.kat_448bit")
+    let v896: slice[u8] = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    _ = w31_check_sha1(ptr_of(v896), v896.len, "a49b2446a02c645bf419f995b67091253a04a259", "sha1.kat_896bit")
+
+    // Streaming 448-bit vector with uneven chunk sizes
+    let ctx: [u64; 13]
+    let dig: [u8; 20]
+    let hex: [u8; 41]
+    _ = sha1_init(ptr_of(ctx))
+    _ = sha1_update(ptr_of(ctx), ptr_of(v448), 7)
+    _ = sha1_update(ptr_of(ctx), ptr_of(v448) + 7, 25)
+    _ = sha1_update(ptr_of(ctx), ptr_of(v448) + 32, 0)
+    _ = sha1_update(ptr_of(ctx), ptr_of(v448) + 32, 24)
+    _ = sha1_final(ptr_of(ctx), ptr_of(dig))
+    _ = sha1_to_hex(ptr_of(dig), ptr_of(hex))
+    _ = w31_check(w31_slice_eq_ptr(ptr_of(hex), 40, "84983e441c3bd26ebaae4aa1f95129e5e54670f1"), "sha1.stream_448bit")
+
+    // 1,000,000 'a' vector (1000 x 1000-byte chunks)
+    let chunk: [u8; 1000]
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        chunk[i] = 97
+        i = i + 1
+    }
+    _ = sha1_init(ptr_of(ctx))
+    let rep: u64 = 0
+    let ok_m: u32 = 1
+    loop {
+        if rep >= 1000 { break }
+        if sha1_update(ptr_of(ctx), ptr_of(chunk), 1000) == 0 { ok_m = 0; break }
+        rep = rep + 1
+    }
+    if ok_m != 0 { ok_m = sha1_final(ptr_of(ctx), ptr_of(dig)) }
+    if ok_m != 0 { _ = sha1_to_hex(ptr_of(dig), ptr_of(hex)) }
+    _ = w31_check(if ok_m != 0 and w31_slice_eq_ptr(ptr_of(hex), 40, "34aa973cd4c4daa4f61eeb2bdbad27316534016f") != 0 { 1 } else { 0 }, "sha1.kat_1m_a")
+
+    // Negative cases
+    _ = w31_check(if sha1_init(0) == 0 { 1 } else { 0 }, "sha1.init_null")
+    _ = w31_check(if sha1_update(0, ptr_of(abc), 3) == 0 { 1 } else { 0 }, "sha1.update_null_ctx")
+    _ = sha1_init(ptr_of(ctx))
+    _ = w31_check(if sha1_update(ptr_of(ctx), 0, 3) == 0 { 1 } else { 0 }, "sha1.update_null_data")
+    _ = w31_check(if sha1_update(ptr_of(ctx), 0, 0) == 1 { 1 } else { 0 }, "sha1.update_zero_len_ok")
+    _ = w31_check(if sha1_update(ptr_of(ctx), ptr_of(abc), SHA1_MAX_BYTES + 1) == 0 { 1 } else { 0 }, "sha1.update_len_overflow")
+    _ = w31_check(if sha1_final(0, ptr_of(dig)) == 0 { 1 } else { 0 }, "sha1.final_null_ctx")
+    _ = w31_check(if sha1_final(ptr_of(ctx), 0) == 0 { 1 } else { 0 }, "sha1.final_null_out")
+    _ = ptr_write_u64(ptr_of(ctx) + 32, 64) // corrupt buf_len
+    _ = w31_check(if sha1_final(ptr_of(ctx), ptr_of(dig)) == 0 { 1 } else { 0 }, "sha1.final_corrupt_blen")
+    _ = w31_check(if sha1_bytes(0, 3, ptr_of(dig)) == 0 { 1 } else { 0 }, "sha1.bytes_null_data")
+    _ = w31_check(if sha1_bytes(ptr_of(abc), 3, 0) == 0 { 1 } else { 0 }, "sha1.bytes_null_out")
+    _ = w31_check(if sha1_to_hex(0, ptr_of(hex)) == 0 and sha1_to_hex(ptr_of(dig), 0) == 0 { 1 } else { 0 }, "sha1.to_hex_null")
+    1
+
+// ===========================================================================
+// 5. std/base64.vlv tests (RFC 4648)
+// ===========================================================================
+fn test_base64() cap(io) -> u32 =
+    // Pure sizing helpers
+    _ = w31_check(if b64_enc_len(0) == 0 and b64_enc_len(1) == 4 and b64_enc_len(2) == 4 and b64_enc_len(3) == 4 and b64_enc_len(4) == 8 { 1 } else { 0 }, "b64.enc_len")
+    _ = w31_check(if b64_enc_len_nopad(0) == 0 and b64_enc_len_nopad(1) == 2 and b64_enc_len_nopad(2) == 3 and b64_enc_len_nopad(3) == 4 and b64_enc_len_nopad(4) == 6 { 1 } else { 0 }, "b64.enc_len_nopad")
+    _ = w31_check(if b64_enc_len(B64_MAX_SRC_LEN + 1) == 0 { 1 } else { 0 }, "b64.enc_len_overflow")
+
+    // RFC 4648 Section 10 test vectors (standard padded)
+    _ = w31_check_b64_roundtrip("", "", 0, 1, "b64.rfc_empty")
+    _ = w31_check_b64_roundtrip("f", "Zg==", 0, 1, "b64.rfc_f")
+    _ = w31_check_b64_roundtrip("fo", "Zm8=", 0, 1, "b64.rfc_fo")
+    _ = w31_check_b64_roundtrip("foo", "Zm9v", 0, 1, "b64.rfc_foo")
+    _ = w31_check_b64_roundtrip("foob", "Zm9vYg==", 0, 1, "b64.rfc_foob")
+    _ = w31_check_b64_roundtrip("fooba", "Zm9vYmE=", 0, 1, "b64.rfc_fooba")
+    _ = w31_check_b64_roundtrip("foobar", "Zm9vYmFy", 0, 1, "b64.rfc_foobar")
+
+    // Standard unpadded
+    _ = w31_check_b64_roundtrip("f", "Zg", 0, 0, "b64.nopad_f")
+    _ = w31_check_b64_roundtrip("fo", "Zm8", 0, 0, "b64.nopad_fo")
+    _ = w31_check_b64_roundtrip("foo", "Zm9v", 0, 0, "b64.nopad_foo")
+
+    // URL-safe vs standard (+ / vs - _)
+    let raw3: [u8; 3]
+    raw3[0] = 0xfb
+    raw3[1] = 0xff
+    raw3[2] = 0xfe
+    let eb: [u8; 16]
+    let db: [u8; 16]
+    let (e1: u32, l1: u64) = b64_encode(ptr_of(raw3), 3, ptr_of(eb), 16)
+    _ = w31_check(if e1 != 0 and w31_slice_eq_ptr(ptr_of(eb), l1, "+//+") != 0 { 1 } else { 0 }, "b64.std_plus_slash")
+    let (e2: u32, l2: u64) = b64_encode_url(ptr_of(raw3), 3, ptr_of(eb), 16)
+    _ = w31_check(if e2 != 0 and w31_slice_eq_ptr(ptr_of(eb), l2, "-__-") != 0 { 1 } else { 0 }, "b64.url_dash_under")
+    let (d2: u32, dl2: u64) = b64_decode_url(ptr_of(eb), l2, ptr_of(db), 16)
+    _ = w31_check(if d2 != 0 and dl2 == 3 and w31_bytes_eq(ptr_of(raw3), ptr_of(db), 3) != 0 { 1 } else { 0 }, "b64.url_roundtrip")
+    let (e3: u32, l3: u64) = b64_encode_url_nopad(ptr_of(raw3), 2, ptr_of(eb), 16)
+    _ = w31_check(if e3 != 0 and w31_slice_eq_ptr(ptr_of(eb), l3, "-_8") != 0 { 1 } else { 0 }, "b64.url_nopad_enc")
+    let (d3: u32, dl3: u64) = b64_decode_url_nopad(ptr_of(eb), l3, ptr_of(db), 16)
+    _ = w31_check(if d3 != 0 and dl3 == 2 and w31_bytes_eq(ptr_of(raw3), ptr_of(db), 2) != 0 { 1 } else { 0 }, "b64.url_nopad_dec")
+
+    // Invalid-input rejections
+    _ = w31_check_b64_reject("Zg", 0, 1, "b64.rej_bad_len_2")
+    _ = w31_check_b64_reject("Zg=", 0, 1, "b64.rej_bad_len_3")
+    _ = w31_check_b64_reject("Z", 0, 0, "b64.rej_nopad_len_1")
+    _ = w31_check_b64_reject("Zg==", 0, 0, "b64.rej_nopad_has_pad")
+    _ = w31_check_b64_reject("Zm8=", 0, 0, "b64.rej_nopad_has_pad1")
+    _ = w31_check_b64_reject("AA=A", 0, 1, "b64.rej_pad_before_end")
+    _ = w31_check_b64_reject("====", 0, 1, "b64.rej_all_pad")
+    _ = w31_check_b64_reject("Zg==Zg==", 0, 1, "b64.rej_mid_pad")
+    _ = w31_check_b64_reject("Zh==", 0, 1, "b64.rej_noncanon_pad2")
+    _ = w31_check_b64_reject("Zm9=", 0, 1, "b64.rej_noncanon_pad1")
+    _ = w31_check_b64_reject("Zh", 0, 0, "b64.rej_nopad_noncanon2")
+    _ = w31_check_b64_reject("Zm9", 0, 0, "b64.rej_nopad_noncanon1")
+    _ = w31_check_b64_reject("-__-", 0, 1, "b64.rej_url_chars_in_std")
+    _ = w31_check_b64_reject("+//+", 1, 1, "b64.rej_std_chars_in_url")
+    _ = w31_check_b64_reject("Z g=", 0, 1, "b64.rej_whitespace")
+    _ = w31_check_b64_reject(" Zg==", 0, 1, "b64.rej_leading_space")
+    _ = w31_check_b64_reject("Zg\x00=", 0, 1, "b64.rej_nul")
+
+    // Capacity and null pointer checks
+    let (ce: u32, cl: u64) = b64_encode(ptr_of("foo"), 3, ptr_of(eb), 3)
+    _ = w31_check(if ce == 0 and cl == 0 { 1 } else { 0 }, "b64.enc_short_cap")
+    let (cd: u32, cdl: u64) = b64_decode(ptr_of("Zm9v"), 4, ptr_of(db), 2)
+    _ = w31_check(if cd == 0 and cdl == 0 { 1 } else { 0 }, "b64.dec_short_cap")
+    let (ne: u32, nl: u64) = b64_encode(0, 0, 0, 0)
+    _ = w31_check(if ne == 1 and nl == 0 { 1 } else { 0 }, "b64.enc_empty_null_ok")
+    let (nd: u32, ndl: u64) = b64_decode(0, 0, 0, 0)
+    _ = w31_check(if nd == 1 and ndl == 0 { 1 } else { 0 }, "b64.dec_empty_null_ok")
+    let (be: u32, bl: u64) = b64_encode(0, 3, ptr_of(eb), 16)
+    _ = w31_check(if be == 0 and bl == 0 { 1 } else { 0 }, "b64.enc_null_src")
+    let (bd: u32, bdl: u64) = b64_decode(ptr_of("Zg=="), 4, 0, 16)
+    _ = w31_check(if bd == 0 and bdl == 0 { 1 } else { 0 }, "b64.dec_null_dst")
+    1
+
+fn main() cap(io) -> i64 =
+    g_pass[0] = 0
+    g_total[0] = 0
+    g_fail_printed[0] = 0
+    _ = test_linux()
+    _ = test_math()
+    _ = test_fmt_f64()
+    _ = test_sha1()
+    _ = test_base64()
+    _ = w31_print("PASS ")
+    _ = w31_print_u64(g_pass[0])
+    _ = w31_print("/")
+    _ = w31_print_u64(g_total[0])
+    _ = w31_print("\n")
+    if g_pass[0] == g_total[0] { 0 } else { 1 }

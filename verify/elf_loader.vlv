@@ -1,0 +1,608 @@
+// ===========================================================================
+// Velvet Phase 3A: Bounds-Proved ELF64 Binary Loader & Symbol/Section Parser
+// (`velvet/prover/prover_elf.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Loads arbitrary Linux x86_64 ELF64 binaries via `sys_mmap_ro_file`, parses
+// `PT_LOAD` program headers, `.symtab`/`.dynsym` function symbols, `.text` /
+// `.rodata` ranges, and synthesizes `_start` + `call rel32` function entries
+// even on stripped zero-section binaries (such as `velvetc`-emitted ELFs).
+//
+// All offset/length/vaddr arithmetic is Wall-1 verified overflow-free!
+// ===========================================================================
+
+// ELF64 Program Header (`PT_LOAD`) stored in `elf_phdr_arena` (40 bytes each)
+struct ElfPhdr {
+    vaddr: u64,
+    offset: u64,
+    filesz: u64,
+    memsz: u64,
+    flags: u64
+}
+
+// ELF64 Function Symbol stored in `elf_sym_arena` (56 bytes each)
+struct ElfSym {
+    name_off: u64,
+    name_len: u64,
+    vaddr: u64,
+    size: u64,
+    file_off: u64,
+    flags: u64,
+    synth_id: u64
+}
+
+// Arena handles for loaded ELF binary & parsed tables
+state elf_file_arena: [u64; 4]
+state elf_phdr_arena: [u64; 4]
+state elf_sym_arena:  [u64; 4]
+
+// ELF metadata scalars:
+//   elf_m[0] = loaded (1 = ok, 0 = none/error)
+//   elf_m[1] = file_size
+//   elf_m[2] = e_entry
+//   elf_m[3] = n_phdrs (PT_LOAD count)
+//   elf_m[4] = n_syms  (function symbol count)
+//   elf_m[5] = text_vaddr
+//   elf_m[6] = text_size
+//   elf_m[7] = text_file_off
+//   elf_m[8] = rodata_vaddr
+//   elf_m[9] = rodata_size
+//   elf_m[10] = rodata_file_off
+//   elf_m[11] = e_type (2=ET_EXEC, 3=ET_DYN)
+//   elf_m[12] = err_code (0=ok, 1=open, 2=size, 3=mmap, 4=magic, 5=class/endian/arch, 6=phdr)
+state elf_m: [u64; 16]
+
+// ---------------------------------------------------------------------------
+// Wall-1 Verified Overflow-Safe Bounds Arithmetic (Stage 8D/8E Modifiers!)
+// ---------------------------------------------------------------------------
+
+modifier SoundElfRange() {
+    ensures result <= 1
+    law valid_implies_le_size(off: u64, len: u64, sz: u64)
+        requires proceed(off, len, sz) == 1
+        : off <= sz and len <= sz - off
+    law oob_rejected(off: u64, len: u64, sz: u64)
+        requires off > sz
+        : proceed(off, len, sz) == 0
+    witness accepts_valid(off: u64, len: u64, sz: u64):
+        proceed(off, len, sz) == 1
+    witness rejects_invalid(off: u64, len: u64, sz: u64):
+        proceed(off, len, sz) == 0
+}
+
+fn elf_range_ok(off: u64, len: u64, file_sz: u64) with SoundElfRange -> u64 =
+    if off <= file_sz and len <= file_sz - off { 1 } else { 0 }
+
+law elf_range_rejects_short_tail(off: u64 in 0..1048576, sz: u64 in 64..1048576)
+    requires off + 8 == sz
+    : elf_range_ok(off, 16, sz) == 0
+
+// Overflow-safe virtual-address to file-offset translation (returns file_sz on miss)
+fn elf_vaddr_in_seg(vaddr: u64, seg_va: u64, seg_fsz: u64, seg_off: u64, file_sz: u64) -> u64
+    ensures result <= file_sz
+=
+    if vaddr >= seg_va {
+        let delta: u64 = vaddr - seg_va
+        if delta < seg_fsz and seg_off <= file_sz and delta < file_sz - seg_off {
+            seg_off + delta
+        } else {
+            file_sz
+        }
+    } else {
+        file_sz
+    }
+
+law elf_vaddr_never_oob(va: u64, sva: u64, sfsz: u64, soff: u64, fsz: u64):
+    not (elf_vaddr_in_seg(va, sva, sfsz, soff, fsz) > fsz)
+
+// ---------------------------------------------------------------------------
+// Safe ELF File & Virtual-Address Readers
+// ---------------------------------------------------------------------------
+
+fn elf_init_arenas() cap(io) -> u64 =
+    if elf_phdr_arena[0] == 0 {
+        let p0: u64 = sys_mmap_anon_rw(65536)    // up to 1600 PT_LOADs
+        let p1: u64 = sys_mmap_anon_rw(1048576)  // up to 18000 symbols
+        elf_phdr_arena[0] = p0; elf_phdr_arena[1] = 65536
+        elf_sym_arena[0] = p1;  elf_sym_arena[1] = 1048576
+        if p0 != 0 and p1 != 0 { 1 } else { 0 }
+    } else {
+        1
+    }
+
+fn elf_u8(off: u64) cap(io) -> u64 =
+    if elf_range_ok(off, 1, elf_m[1]) == 1 { mmap_load_u8(elf_file_arena, off) } else { 0 }
+
+fn elf_u16(off: u64) cap(io) -> u64 =
+    if elf_range_ok(off, 2, elf_m[1]) == 1 { mmap_load_u16(elf_file_arena, off) } else { 0 }
+
+fn elf_u32(off: u64) cap(io) -> u64 =
+    if elf_range_ok(off, 4, elf_m[1]) == 1 { mmap_load_u32(elf_file_arena, off) } else { 0 }
+
+fn elf_u64(off: u64) cap(io) -> u64 =
+    if elf_range_ok(off, 8, elf_m[1]) == 1 { mmap_load_u64(elf_file_arena, off) } else { 0 }
+
+// Translate vaddr -> file offset (returns elf_m[1] on unmapped vaddr)
+fn elf_vaddr_to_off(vaddr: u64) cap(io) -> u64 =
+    let fsz: u64 = elf_m[1]
+    let n: u64 = elf_m[3]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let sva: u64 = ElfPhdr.get(elf_phdr_arena, i, vaddr)
+        let sfsz: u64 = ElfPhdr.get(elf_phdr_arena, i, filesz)
+        let soff: u64 = ElfPhdr.get(elf_phdr_arena, i, offset)
+        let fo: u64 = elf_vaddr_in_seg(vaddr, sva, sfsz, soff, fsz)
+        if fo < fsz { return fo }
+        i = i + 1
+    }
+    fsz
+
+// Translate vaddr -> remaining readable bytes in that PT_LOAD segment (0 if unmapped)
+fn elf_vaddr_avail(vaddr: u64) cap(io) -> u64 =
+    let fsz: u64 = elf_m[1]
+    let n: u64 = elf_m[3]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let sva: u64 = ElfPhdr.get(elf_phdr_arena, i, vaddr)
+        let sfsz: u64 = ElfPhdr.get(elf_phdr_arena, i, filesz)
+        let soff: u64 = ElfPhdr.get(elf_phdr_arena, i, offset)
+        let fo: u64 = elf_vaddr_in_seg(vaddr, sva, sfsz, soff, fsz)
+        if fo < fsz {
+            let rem_seg: u64 = sfsz - (vaddr - sva)
+            let rem_file: u64 = fsz - fo
+            return if rem_seg < rem_file { rem_seg } else { rem_file }
+        }
+        i = i + 1
+    }
+    0
+
+// Check if vaddr is in ANY mapped PT_LOAD segment (including writable .data/.bss!)
+fn elf_vaddr_is_mapped(vaddr: u64) cap(io) -> u64 =
+    let n: u64 = elf_m[3]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let sva: u64 = ElfPhdr.get(elf_phdr_arena, i, vaddr)
+        let smsz: u64 = ElfPhdr.get(elf_phdr_arena, i, memsz)
+        if vaddr >= sva and (vaddr - sva) < smsz { return 1 }
+        i = i + 1
+    }
+    0
+
+// Check if vaddr is in a read-only (non-writable) mapped PT_LOAD segment
+fn elf_vaddr_is_ro(vaddr: u64) cap(io) -> u64 =
+    let fsz: u64 = elf_m[1]
+    let n: u64 = elf_m[3]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let sva: u64 = ElfPhdr.get(elf_phdr_arena, i, vaddr)
+        let sfsz: u64 = ElfPhdr.get(elf_phdr_arena, i, filesz)
+        let soff: u64 = ElfPhdr.get(elf_phdr_arena, i, offset)
+        let fl: u64 = ElfPhdr.get(elf_phdr_arena, i, flags)
+        let fo: u64 = elf_vaddr_in_seg(vaddr, sva, sfsz, soff, fsz)
+        if fo < fsz {
+            // PF_W = 2, PF_R = 4
+            return if (fl & 2) == 0 and (fl & 4) != 0 { 1 } else { 0 }
+        }
+        i = i + 1
+    }
+    0
+
+// Check if vaddr is executable (PF_X = 1)
+fn elf_vaddr_is_exec(vaddr: u64) cap(io) -> u64 =
+    let fsz: u64 = elf_m[1]
+    let n: u64 = elf_m[3]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let sva: u64 = ElfPhdr.get(elf_phdr_arena, i, vaddr)
+        let sfsz: u64 = ElfPhdr.get(elf_phdr_arena, i, filesz)
+        let soff: u64 = ElfPhdr.get(elf_phdr_arena, i, offset)
+        let fl: u64 = ElfPhdr.get(elf_phdr_arena, i, flags)
+        let fo: u64 = elf_vaddr_in_seg(vaddr, sva, sfsz, soff, fsz)
+        if fo < fsz {
+            return if (fl & 1) != 0 { 1 } else { 0 }
+        }
+        i = i + 1
+    }
+    0
+
+fn elf_read_va_u64(vaddr: u64) cap(io) -> u64 =
+    let fo: u64 = elf_vaddr_to_off(vaddr)
+    if fo < elf_m[1] { elf_u64(fo) } else { 0 }
+
+fn elf_read_va_u32(vaddr: u64) cap(io) -> u64 =
+    let fo: u64 = elf_vaddr_to_off(vaddr)
+    if fo < elf_m[1] { elf_u32(fo) } else { 0 }
+
+fn elf_read_va_u8(vaddr: u64) cap(io) -> u64 =
+    let fo: u64 = elf_vaddr_to_off(vaddr)
+    if fo < elf_m[1] { elf_u8(fo) } else { 0 }
+
+// ---------------------------------------------------------------------------
+// Symbol Table Management & Lookup
+// ---------------------------------------------------------------------------
+
+fn elf_add_sym(name_off: u64, name_len: u64, va: u64, sz: u64, fo: u64, fl: u64, synth: u64) cap(io) -> u64 =
+    let n: u64 = elf_m[4]
+    if n >= 16384 { return 0 }
+    // Deduplicate by vaddr
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if ElfSym.get(elf_sym_arena, i, vaddr) == va {
+            // Upgrade synthetic symbol with real symbol name/size if available
+            if ElfSym.get(elf_sym_arena, i, synth_id) != 0 and synth == 0 {
+                ElfSym.set(elf_sym_arena, i, name_off, name_off)
+                ElfSym.set(elf_sym_arena, i, name_len, name_len)
+                ElfSym.set(elf_sym_arena, i, size, sz)
+                ElfSym.set(elf_sym_arena, i, synth_id, 0)
+            }
+            return i
+        }
+        i = i + 1
+    }
+    ElfSym.set(elf_sym_arena, n, name_off, name_off)
+    ElfSym.set(elf_sym_arena, n, name_len, name_len)
+    ElfSym.set(elf_sym_arena, n, vaddr, va)
+    ElfSym.set(elf_sym_arena, n, size, sz)
+    ElfSym.set(elf_sym_arena, n, file_off, fo)
+    ElfSym.set(elf_sym_arena, n, flags, fl)
+    ElfSym.set(elf_sym_arena, n, synth_id, synth)
+    elf_m[4] = n + 1
+    n
+
+fn elf_cstr_len(off: u64, max_end: u64) cap(io) -> u64 =
+    let p: u64 = off
+    let lim: u64 = if max_end <= elf_m[1] { max_end } else { elf_m[1] }
+    loop {
+        if p >= lim { break }
+        if p - off >= 256 { break }
+        if mmap_load_u8(elf_file_arena, p) == 0 { break }
+        p = p + 1
+    }
+    p - off
+
+fn elf_sec_name_eq5(off: u64, c0: u64, c1: u64, c2: u64, c3: u64, c4: u64) cap(io) -> u64 =
+    if elf_range_ok(off, 6, elf_m[1]) == 0 { return 0 }
+    if mmap_load_u8(elf_file_arena, off) == c0
+       and mmap_load_u8(elf_file_arena, off + 1) == c1
+       and mmap_load_u8(elf_file_arena, off + 2) == c2
+       and mmap_load_u8(elf_file_arena, off + 3) == c3
+       and mmap_load_u8(elf_file_arena, off + 4) == c4
+       and mmap_load_u8(elf_file_arena, off + 5) == 0
+    { 1 } else { 0 }
+
+fn elf_sec_name_eq7(off: u64, c0: u64, c1: u64, c2: u64, c3: u64, c4: u64, c5: u64, c6: u64) cap(io) -> u64 =
+    if elf_range_ok(off, 8, elf_m[1]) == 0 { return 0 }
+    if mmap_load_u8(elf_file_arena, off) == c0
+       and mmap_load_u8(elf_file_arena, off + 1) == c1
+       and mmap_load_u8(elf_file_arena, off + 2) == c2
+       and mmap_load_u8(elf_file_arena, off + 3) == c3
+       and mmap_load_u8(elf_file_arena, off + 4) == c4
+       and mmap_load_u8(elf_file_arena, off + 5) == c5
+       and mmap_load_u8(elf_file_arena, off + 6) == c6
+       and mmap_load_u8(elf_file_arena, off + 7) == 0
+    { 1 } else { 0 }
+
+// Match symbol name at index `si` against `buf[0..blen]`
+state elf_query_buf: [u8; 256]
+
+fn elf_sym_matches_query(si: u64, qlen: u64) cap(io) -> u64 =
+    let sid: u64 = ElfSym.get(elf_sym_arena, si, synth_id)
+    if sid == 1 {
+        // Synthetic "_start"
+        if qlen == 6 and elf_query_buf[0] == 95 and elf_query_buf[1] == 115
+           and elf_query_buf[2] == 116 and elf_query_buf[3] == 97
+           and elf_query_buf[4] == 114 and elf_query_buf[5] == 116
+        { 1 } else { 0 }
+    } else if sid >= 2 {
+        // Synthetic "fn_<hex>"
+        if qlen < 4 or elf_query_buf[0] != 102 or elf_query_buf[1] != 110 or elf_query_buf[2] != 95 {
+            return 0
+        }
+        let parsed: u64 = 0
+        let k: u64 = 3
+        loop {
+            if k >= qlen { break }
+            let ch: u64 = u64(elf_query_buf[k])
+            let d: u64 =
+                if ch >= 48 and ch <= 57 { ch - 48 }
+                else if ch >= 97 and ch <= 102 { ch - 87 }
+                else if ch >= 65 and ch <= 70 { ch - 55 }
+                else { 99 }
+            if d >= 16 { return 0 }
+            parsed = (parsed << 4) | d
+            k = k + 1
+        }
+        if parsed == ElfSym.get(elf_sym_arena, si, vaddr) { 1 } else { 0 }
+    } else {
+        let nlen: u64 = ElfSym.get(elf_sym_arena, si, name_len)
+        if nlen != qlen { return 0 }
+        let noff: u64 = ElfSym.get(elf_sym_arena, si, name_off)
+        if elf_range_ok(noff, nlen, elf_m[1]) == 0 { return 0 }
+        let i: u64 = 0
+        loop {
+            if i >= qlen { break }
+            if mmap_load_u8(elf_file_arena, noff + i) != u64(elf_query_buf[i]) { return 0 }
+            i = i + 1
+        }
+        1
+    }
+
+// Find symbol index by name in `elf_query_buf[0..qlen]` (returns 18446744073709551615 on miss)
+fn elf_find_sym(qlen: u64) cap(io) -> u64 =
+    let n: u64 = elf_m[4]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if elf_sym_matches_query(i, qlen) == 1 { return i }
+        i = i + 1
+    }
+    18446744073709551615
+
+// Find symbol index by exact vaddr (returns 18446744073709551615 on miss)
+fn elf_find_sym_by_vaddr(va: u64) cap(io) -> u64 =
+    let n: u64 = elf_m[4]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if ElfSym.get(elf_sym_arena, i, vaddr) == va { return i }
+        i = i + 1
+    }
+    18446744073709551615
+
+fn out_byte(b: u64) cap(io) -> u64 = out_push_u8(b)
+fn out_u64(v: u64) cap(io) -> u64 = out_push_dec(v)
+
+const HEX_DIGITS: [u8; 16] = "0123456789abcdef"
+
+fn elf_emit_hex_u64(v: u64) cap(io) -> u64 =
+    if v == 0 { return out_byte(48) }
+    let shift: u64 = 60
+    let started: u64 = 0
+    loop {
+        let nib: u64 = (v >> shift) & 15
+        if nib != 0 or started == 1 {
+            started = 1
+            let _b: u64 = out_byte(u64(HEX_DIGITS[nib]))
+        }
+        if shift == 0 { break }
+        shift = shift - 4
+    }
+    1
+
+// Emit symbol name into `out_arena` (for JSON / disassembly output)
+fn elf_emit_sym_name(si: u64) cap(io) -> u64 =
+    let sid: u64 = ElfSym.get(elf_sym_arena, si, synth_id)
+    if sid == 1 {
+        // "_start"
+        let _0: u64 = out_byte(95); let _1: u64 = out_byte(115)
+        let _2: u64 = out_byte(116); let _3: u64 = out_byte(97)
+        let _4: u64 = out_byte(114); let _5: u64 = out_byte(116)
+        6
+    } else if sid >= 2 {
+        // "fn_" + hex(vaddr)
+        let _0: u64 = out_byte(102); let _1: u64 = out_byte(110); let _2: u64 = out_byte(95)
+        let va: u64 = ElfSym.get(elf_sym_arena, si, vaddr)
+        let _h: u64 = elf_emit_hex_u64(va)
+        3
+    } else {
+        let noff: u64 = ElfSym.get(elf_sym_arena, si, name_off)
+        let nlen: u64 = ElfSym.get(elf_sym_arena, si, name_len)
+        if elf_range_ok(noff, nlen, elf_m[1]) == 0 { return 0 }
+        let i: u64 = 0
+        loop {
+            if i >= nlen { break }
+            let ch: u64 = mmap_load_u8(elf_file_arena, noff + i)
+            if ch == 34 or ch == 92 { let _b: u64 = out_byte(95) }
+            else if ch >= 32 and ch < 127 { let _b: u64 = out_byte(ch) }
+            i = i + 1
+        }
+        nlen
+    }
+
+// ---------------------------------------------------------------------------
+// Parse Section Headers & Symbol Tables
+// ---------------------------------------------------------------------------
+
+fn elf_parse_symtab(sh_off: u64, sh_sz: u64, sh_entsz: u64, str_off: u64, str_sz: u64) cap(io) -> u64 =
+    if sh_entsz < 24 { return 0 }
+    if elf_range_ok(sh_off, sh_sz, elf_m[1]) == 0 { return 0 }
+    if elf_range_ok(str_off, str_sz, elf_m[1]) == 0 { return 0 }
+    let n_ent: u64 = sh_sz / sh_entsz
+    let str_end: u64 = str_off + str_sz
+    let i: u64 = 0
+    loop {
+        if i >= n_ent { break }
+        let eoff: u64 = sh_off + i * sh_entsz
+        let st_name: u64 = elf_u32(eoff)
+        let st_info: u64 = elf_u8(eoff + 4)
+        let st_shndx: u64 = elf_u16(eoff + 6)
+        let st_value: u64 = elf_u64(eoff + 8)
+        let st_size: u64 = elf_u64(eoff + 16)
+        let st_type: u64 = st_info & 15
+        // STT_FUNC = 2, defined section (st_shndx != 0), executable vaddr
+        if st_type == 2 and st_shndx != 0 and st_value != 0 and elf_vaddr_is_exec(st_value) == 1 {
+            let fo: u64 = elf_vaddr_to_off(st_value)
+            if fo < elf_m[1] and st_name < str_sz {
+                let noff: u64 = str_off + st_name
+                let nlen: u64 = elf_cstr_len(noff, str_end)
+                if nlen > 0 {
+                    let _a: u64 = elf_add_sym(noff, nlen, st_value, st_size, fo, st_info, 0)
+                }
+            }
+        }
+        i = i + 1
+    }
+    1
+
+// Scan an executable code region for `E8 rel32` (`call rel32`) targets so
+// stripped ELFs (like `velvetc` outputs) expose every internal function!
+fn elf_scan_stripped_calls(base_va: u64, base_fo: u64, region_sz: u64) cap(io) -> u64 =
+    let fsz: u64 = elf_m[1]
+    if elf_range_ok(base_fo, region_sz, fsz) == 0 { return 0 }
+    let cap_sz: u64 = if region_sz > 262144 { 262144 } else { region_sz }
+    let i: u64 = 0
+    loop {
+        if i + 5 > cap_sz { break }
+        if mmap_load_u8(elf_file_arena, base_fo + i) == 232 {
+            // 0xE8 rel32
+            let rel32: u64 = elf_u32(base_fo + i + 1)
+            let rel64: u64 = if rel32 >= 2147483648 { rel32 | 18446744069414584320 } else { rel32 }
+            let tgt: u64 = base_va + i + 5 + rel64
+            if tgt >= base_va and tgt < base_va + region_sz {
+                let tfo: u64 = elf_vaddr_to_off(tgt)
+                if tfo < fsz {
+                    // Confirm plausible function prologue (push rbp=0x55, sub rsp=0x48 0x81/0x83, endbr64=0xF3, mov=0x48/0x89)
+                    let b0: u64 = mmap_load_u8(elf_file_arena, tfo)
+                    if b0 == 85 or b0 == 72 or b0 == 243 or b0 == 65 or b0 == 83 {
+                        let _a: u64 = elf_add_sym(0, 0, tgt, 0, tfo, 0, 2)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// Main ELF64 File Loader Entrypoint
+// ---------------------------------------------------------------------------
+
+state elf_path_buf: [u8; 512]
+
+fn elf_load_path() cap(io) -> u64 =
+    elf_m[0] = 0; elf_m[1] = 0; elf_m[2] = 0; elf_m[3] = 0; elf_m[4] = 0
+    elf_m[5] = 0; elf_m[6] = 0; elf_m[7] = 0; elf_m[8] = 0; elf_m[9] = 0
+    elf_m[10] = 0; elf_m[11] = 0; elf_m[12] = 0
+    if elf_init_arenas() == 0 { elf_m[12] = 3; return 0 }
+
+    let fd: i64 = sys_open_file(elf_path_buf, 0, 0)
+    if fd < 0 { elf_m[12] = 1; return 0 }
+    let fsz_i: i64 = sys_file_size(fd)
+    if fsz_i < 64 {
+        let _c: i64 = sys_close(fd)
+        elf_m[12] = 2
+        return 0
+    }
+    let fsz: u64 = u64(fsz_i)
+    let ptr_i: i64 = sys_mmap_ro_file(fd, fsz)
+    let _c2: i64 = sys_close(fd)
+    if ptr_i <= 0 { elf_m[12] = 3; return 0 }
+
+    elf_file_arena[0] = u64(ptr_i)
+    elf_file_arena[1] = fsz
+    elf_m[1] = fsz
+
+    // Validate ELF64 header: 0x7F 'E' 'L' 'F', class=2 (64-bit), data=1 (LE), machine=62 (x86_64)
+    if elf_u8(0) != 127 or elf_u8(1) != 69 or elf_u8(2) != 76 or elf_u8(3) != 70 {
+        elf_m[12] = 4; return 0
+    }
+    if elf_u8(4) != 2 or elf_u8(5) != 1 or elf_u16(18) != 62 {
+        elf_m[12] = 5; return 0
+    }
+
+    let e_type: u64 = elf_u16(16)
+    let e_entry: u64 = elf_u64(24)
+    let e_phoff: u64 = elf_u64(32)
+    let e_shoff: u64 = elf_u64(40)
+    let e_phentsz: u64 = elf_u16(54)
+    let e_phnum: u64 = elf_u16(56)
+    let e_shentsz: u64 = elf_u16(58)
+    let e_shnum: u64 = elf_u16(60)
+    let e_shstrndx: u64 = elf_u16(62)
+    elf_m[2] = e_entry
+    elf_m[11] = e_type
+
+    // Parse PT_LOAD program headers
+    if e_phnum > 0 and e_phentsz >= 56 and elf_range_ok(e_phoff, e_phnum * e_phentsz, fsz) == 1 {
+        let i: u64 = 0
+        loop {
+            if i >= e_phnum { break }
+            let poff: u64 = e_phoff + i * e_phentsz
+            let p_type: u64 = elf_u32(poff)
+            let p_flags: u64 = elf_u32(poff + 4)
+            let p_offset: u64 = elf_u64(poff + 8)
+            let p_vaddr: u64 = elf_u64(poff + 16)
+            let p_filesz: u64 = elf_u64(poff + 32)
+            let p_memsz: u64 = elf_u64(poff + 40)
+            if p_type == 1 and elf_m[3] < 1024 {
+                let idx: u64 = elf_m[3]
+                ElfPhdr.set(elf_phdr_arena, idx, vaddr, p_vaddr)
+                ElfPhdr.set(elf_phdr_arena, idx, offset, p_offset)
+                ElfPhdr.set(elf_phdr_arena, idx, filesz, p_filesz)
+                ElfPhdr.set(elf_phdr_arena, idx, memsz, p_memsz)
+                ElfPhdr.set(elf_phdr_arena, idx, flags, p_flags)
+                elf_m[3] = idx + 1
+                // Default text range from first executable PT_LOAD
+                if (p_flags & 1) != 0 and elf_m[6] == 0 {
+                    elf_m[5] = p_vaddr
+                    elf_m[6] = p_filesz
+                    elf_m[7] = p_offset
+                }
+            }
+            i = i + 1
+        }
+    }
+    if elf_m[3] == 0 { elf_m[12] = 6; return 0 }
+
+    // Parse Section Headers if present (.text, .rodata, .symtab, .dynsym)
+    if e_shnum > 0 and e_shentsz >= 64 and elf_range_ok(e_shoff, e_shnum * e_shentsz, fsz) == 1 {
+        let shstr_off: u64 = 0
+        let shstr_sz: u64 = 0
+        if e_shstrndx < e_shnum {
+            let so: u64 = e_shoff + e_shstrndx * e_shentsz
+            shstr_off = elf_u64(so + 24)
+            shstr_sz = elf_u64(so + 32)
+        }
+        let s: u64 = 0
+        loop {
+            if s >= e_shnum { break }
+            let soff: u64 = e_shoff + s * e_shentsz
+            let sh_name: u64 = elf_u32(soff)
+            let sh_type: u64 = elf_u32(soff + 4)
+            let sh_addr: u64 = elf_u64(soff + 16)
+            let sh_offset: u64 = elf_u64(soff + 24)
+            let sh_size: u64 = elf_u64(soff + 32)
+            let sh_link: u64 = elf_u32(soff + 40)
+            let sh_entsz: u64 = elf_u64(soff + 56)
+
+            // Check section name for .text (46,116,101,120,116) and .rodata (46,114,111,100,97,116,97)
+            if shstr_sz > 0 and sh_name < shstr_sz {
+                let noff: u64 = shstr_off + sh_name
+                if elf_sec_name_eq5(noff, 46, 116, 101, 120, 116) == 1 {
+                    elf_m[5] = sh_addr; elf_m[6] = sh_size; elf_m[7] = sh_offset
+                } else if elf_sec_name_eq7(noff, 46, 114, 111, 100, 97, 116, 97) == 1 {
+                    elf_m[8] = sh_addr; elf_m[9] = sh_size; elf_m[10] = sh_offset
+                }
+            }
+
+            // SHT_SYMTAB (2) or SHT_DYNSYM (11)
+            if (sh_type == 2 or sh_type == 11) and sh_link < e_shnum {
+                let l_off: u64 = e_shoff + sh_link * e_shentsz
+                let str_off: u64 = elf_u64(l_off + 24)
+                let str_sz: u64 = elf_u64(l_off + 32)
+                let _ps: u64 = elf_parse_symtab(sh_offset, sh_size, sh_entsz, str_off, str_sz)
+            }
+            s = s + 1
+        }
+    }
+
+    // Always register e_entry as synthetic `_start` if executable and not already named
+    if e_entry != 0 and elf_vaddr_is_exec(e_entry) == 1 {
+        let efo: u64 = elf_vaddr_to_off(e_entry)
+        if efo < fsz {
+            let _es: u64 = elf_add_sym(0, 0, e_entry, 0, efo, 0, 1)
+        }
+    }
+
+    // If stripped (no real symbols, only `_start`), scan `call rel32` targets in executable segment
+    if elf_m[4] <= 1 and elf_m[6] > 0 {
+        let _sc: u64 = elf_scan_stripped_calls(elf_m[5], elf_m[7], elf_m[6])
+    }
+
+    elf_m[0] = 1
+    1

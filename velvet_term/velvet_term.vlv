@@ -1,0 +1,1989 @@
+// ===========================================================================
+// VelvetTerm v2 — Ghostty-Parity, Formally Proved GPU Terminal Emulator
+// 100% Pure Velvet (`.vlv`) — Zero C / Zero Zig / Zero Rust / Zero GLSL
+// ===========================================================================
+// Architecture:
+//   - VT Core     : `vt_core.vlv` (Wall-1 SMT proved, AVX2 `simd_ascii_blast`,
+//                   UAX #29 grapheme clusters, wide CJK, 10 MB 4,096-row ring,
+//                   soft-wrap reflow, DECSTBM, CPR/DA1, Kitty keys, ?2026 sync)
+//   - Shaders     : `vlv_spirv_backend.vlv` (pure-Velvet Khronos SPIR-V 1.3)
+//   - Font Engine : Dynamic 4,096-slot (640x1280 R8) FreeType2 Unicode atlas
+//                   with Regular (JetBrainsMono/DejaVu) + Bold + NotoSansCJK
+//                   fallback, 2-cell wide glyph splitting, underline & strike!
+//   - Concurrency : Decoupled PTY I/O thread (`sys_clone_thread`) + hardware
+//                   atomic spinlock (`mmap_atomic_cmpxchg_u64`) + Vulkan 1.3
+//                   double-buffered 1-draw-call instanced render thread!
+//   - Desktop UX  : Live resize + soft-wrap reflow + swapchain recreate,
+//                   4,096-row mouse wheel scrollback, mouse drag selection,
+//                   X11 Clipboard (Ctrl+Shift+C/V + ?2004 bracketed paste),
+//                   dynamic OSC 0/2 window title, full xterm/Kitty keyboard!
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "../gpu/backends/vlv_spirv_backend.vlv"
+include "vt_core.vlv"
+include "../platform/hw_gpu.vlv"
+include "../platform/os_window.vlv"
+
+// ---------------------------------------------------------------------------
+// 1. Dynamic Library / Symbol Strings & Font Fallback Paths
+// ---------------------------------------------------------------------------
+const S_LIBC:     [u8] = "libc.so.6\u0000"
+const S_LIBVK:    [u8] = "libvulkan.so.1\u0000"
+const S_LIBX11:   [u8] = "libX11.so.6\u0000"
+const S_LIBFT:    [u8] = "libfreetype.so.6\u0000"
+const S_MEMCPY:   [u8] = "memcpy\u0000"
+const S_USLEEP:   [u8] = "usleep\u0000"
+const S_TERM_ENV: [u8] = "TERM=xterm-256color\u0000"
+const S_CTRM_ENV: [u8] = "COLORTERM=truecolor\u0000"
+
+const S_FONT_JB:  [u8] = "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf\u0000"
+const S_FONT_DJ:  [u8] = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf\u0000"
+const S_FONT_LB:  [u8] = "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf\u0000"
+const S_FONT_BLD: [u8] = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf\u0000"
+const S_FONT_CJK: [u8] = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc\u0000"
+const S_FONT_DRD: [u8] = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf\u0000"
+
+const S_FT_INIT:  [u8] = "FT_Init_FreeType\u0000"
+const S_FT_FACE:  [u8] = "FT_New_Face\u0000"
+const S_FT_SIZE:  [u8] = "FT_Set_Pixel_Sizes\u0000"
+const S_FT_LOAD:  [u8] = "FT_Load_Char\u0000"
+const S_FT_GCI:   [u8] = "FT_Get_Char_Index\u0000"
+
+const S_XOPEN:    [u8] = "XOpenDisplay\u0000"
+const S_XDSCR:    [u8] = "XDefaultScreen\u0000"
+const S_XROOT:    [u8] = "XRootWindow\u0000"
+const S_XCSWIN:   [u8] = "XCreateSimpleWindow\u0000"
+const S_XNAME:    [u8] = "XStoreName\u0000"
+const S_XSEL:     [u8] = "XSelectInput\u0000"
+const S_XMAP:     [u8] = "XMapWindow\u0000"
+const S_XFLUSH:   [u8] = "XFlush\u0000"
+const S_XPEND:    [u8] = "XPending\u0000"
+const S_XNEXT:    [u8] = "XNextEvent\u0000"
+const S_XLOOK:    [u8] = "XLookupString\u0000"
+const S_XATOM:    [u8] = "XInternAtom\u0000"
+const S_XSSO:     [u8] = "XSetSelectionOwner\u0000"
+const S_XCS:      [u8] = "XConvertSelection\u0000"
+const S_XCP:      [u8] = "XChangeProperty\u0000"
+const S_XGWP:     [u8] = "XGetWindowProperty\u0000"
+const S_XSE:      [u8] = "XSendEvent\u0000"
+const S_XFREE:    [u8] = "XFree\u0000"
+const S_A_CLIP:   [u8] = "CLIPBOARD\u0000"
+const S_A_UTF8:   [u8] = "UTF8_STRING\u0000"
+const S_A_PROP:   [u8] = "VELVET_SEL\u0000"
+const S_BP_START: [u8] = "\u001b[200~"
+const S_BP_END:   [u8] = "\u001b[201~"
+const S_WTITLE:   [u8] = "VelvetTerm v4.0 — 100% Pure Velvet Vulkan 1.3\u0000"
+
+const S_VK_EXT0:  [u8] = "VK_KHR_surface\u0000"
+const S_VK_EXT1:  [u8] = "VK_KHR_xlib_surface\u0000"
+const S_VK_DEXT0: [u8] = "VK_KHR_swapchain\u0000"
+const S_MAIN:     [u8] = "main\u0000"
+
+const S_VK_CI:    [u8] = "vkCreateInstance\u0000"
+const S_VK_EPD:   [u8] = "vkEnumeratePhysicalDevices\u0000"
+const S_VK_GPDP:  [u8] = "vkGetPhysicalDeviceProperties\u0000"
+const S_VK_GPDMP: [u8] = "vkGetPhysicalDeviceMemoryProperties\u0000"
+const S_VK_CD:    [u8] = "vkCreateDevice\u0000"
+const S_VK_GDQ:   [u8] = "vkGetDeviceQueue\u0000"
+const S_VK_CXS:   [u8] = "vkCreateXlibSurfaceKHR\u0000"
+const S_VK_GSC:   [u8] = "vkGetPhysicalDeviceSurfaceCapabilitiesKHR\u0000"
+const S_VK_GSF:   [u8] = "vkGetPhysicalDeviceSurfaceFormatsKHR\u0000"
+const S_VK_GPM:   [u8] = "vkGetPhysicalDeviceSurfacePresentModesKHR\u0000"
+const S_VK_CSW:   [u8] = "vkCreateSwapchainKHR\u0000"
+const S_VK_DSW:   [u8] = "vkDestroySwapchainKHR\u0000"
+const S_VK_GSI:   [u8] = "vkGetSwapchainImagesKHR\u0000"
+const S_VK_CIV:   [u8] = "vkCreateImageView\u0000"
+const S_VK_DIV:   [u8] = "vkDestroyImageView\u0000"
+const S_VK_CRP:   [u8] = "vkCreateRenderPass\u0000"
+const S_VK_CFB:   [u8] = "vkCreateFramebuffer\u0000"
+const S_VK_DFB:   [u8] = "vkDestroyFramebuffer\u0000"
+const S_VK_CSM:   [u8] = "vkCreateShaderModule\u0000"
+const S_VK_CB:    [u8] = "vkCreateBuffer\u0000"
+const S_VK_GBMR:  [u8] = "vkGetBufferMemoryRequirements\u0000"
+const S_VK_AM:    [u8] = "vkAllocateMemory\u0000"
+const S_VK_BBM:   [u8] = "vkBindBufferMemory\u0000"
+const S_VK_MM:    [u8] = "vkMapMemory\u0000"
+const S_VK_CIM:   [u8] = "vkCreateImage\u0000"
+const S_VK_GIMR:  [u8] = "vkGetImageMemoryRequirements\u0000"
+const S_VK_BIM:   [u8] = "vkBindImageMemory\u0000"
+const S_VK_CSMP:  [u8] = "vkCreateSampler\u0000"
+const S_VK_CDSL:  [u8] = "vkCreateDescriptorSetLayout\u0000"
+const S_VK_CDP:   [u8] = "vkCreateDescriptorPool\u0000"
+const S_VK_ADS:   [u8] = "vkAllocateDescriptorSets\u0000"
+const S_VK_UDS:   [u8] = "vkUpdateDescriptorSets\u0000"
+const S_VK_CPL:   [u8] = "vkCreatePipelineLayout\u0000"
+const S_VK_CGP:   [u8] = "vkCreateGraphicsPipelines\u0000"
+const S_VK_DP:    [u8] = "vkDestroyPipeline\u0000"
+const S_VK_CCP:   [u8] = "vkCreateCommandPool\u0000"
+const S_VK_ACB:   [u8] = "vkAllocateCommandBuffers\u0000"
+const S_VK_CS:    [u8] = "vkCreateSemaphore\u0000"
+const S_VK_CF:    [u8] = "vkCreateFence\u0000"
+const S_VK_WFF:   [u8] = "vkWaitForFences\u0000"
+const S_VK_RF:    [u8] = "vkResetFences\u0000"
+const S_VK_ANI:   [u8] = "vkAcquireNextImageKHR\u0000"
+const S_VK_RCB:   [u8] = "vkResetCommandBuffer\u0000"
+const S_VK_BCB:   [u8] = "vkBeginCommandBuffer\u0000"
+const S_VK_ECB:   [u8] = "vkEndCommandBuffer\u0000"
+const S_VK_BRP:   [u8] = "vkCmdBeginRenderPass\u0000"
+const S_VK_ERP:   [u8] = "vkCmdEndRenderPass\u0000"
+const S_VK_BP:    [u8] = "vkCmdBindPipeline\u0000"
+const S_VK_BDS:   [u8] = "vkCmdBindDescriptorSets\u0000"
+const S_VK_PC:    [u8] = "vkCmdPushConstants\u0000"
+const S_VK_DRW:   [u8] = "vkCmdDraw\u0000"
+const S_VK_PB:    [u8] = "vkCmdPipelineBarrier\u0000"
+const S_VK_CBI:   [u8] = "vkCmdCopyBufferToImage\u0000"
+const S_VK_QS:    [u8] = "vkQueueSubmit\u0000"
+const S_VK_QWI:   [u8] = "vkQueueWaitIdle\u0000"
+const S_VK_QP:    [u8] = "vkQueuePresentKHR\u0000"
+const S_VK_DWI:   [u8] = "vkDeviceWaitIdle\u0000"
+
+struct VkShaderModuleCreateInfo {
+    sType: u32,
+    pNext: u64,
+    flags: u32,
+    codeSize: u64,
+    pCode: u64,
+}
+
+const S_VK_CACHE:    [u8] = "/tmp/velvet_term_vk_v4b.cache\u0000"
+const S_ATLAS_CACHE: [u8] = "/tmp/velvet_term_atlas.cache\u0000"
+const S_PTMX:     [u8] = "/dev/ptmx\u0000"
+const S_PTS_PFX:  [u8] = "/dev/pts/"
+const S_BASH:     [u8] = "/bin/bash\u0000"
+const S_BASH_A1:  [u8] = "-i\u0000"
+const S_SH:       [u8] = "/bin/sh\u0000"
+const S_SH_C:     [u8] = "-c\u0000"
+const S_EMPTY:    [u8] = "\u0000"
+
+const M_GPU_HDR:  [u8] = "=== VelvetTerm v4.0 Vulkan 1.3 GPU Benchmark (4096-slot Cached Atlas + Zero-Div SPIR-V 1.3 + Pre-Recorded Static CBufs) ===\nGPU: "
+const M_NL:       [u8] = "\n"
+const M_START_X:  [u8] = "Cold startup -> X11 + Cached Atlas + Auto-ICD Vulkan 1.3 + PipelineCache + 1st frame: "
+const M_START_W:  [u8] = "Cold startup -> Wayland + Cached Atlas + Auto-ICD Vulkan 1.3 + PipelineCache + 1st frame: "
+const M_MS:       [u8] = " ms\n"
+const M_FRAMES:   [u8] = "2000 real Vulkan 1.3 frames (120x40 Unicode+CJK+Bold+TrueColor, 1 draw call/frame): "
+const M_FPS_S:    [u8] = " ms  |  "
+const M_FPS_E:    [u8] = " FPS  |  "
+const M_US_E:     [u8] = " us/frame\n"
+const M_PTY_H:    [u8] = "=== VelvetTerm v4.0 Real Linux Kernel PTY End-to-End Benchmark (10MB Scrollback + UAX#29 ACTIVE) ===\n"
+const M_PTY_1:    [u8] = "1. Cooked PTY ASCII   (OPOST|ONLCR, 100 MB): "
+const M_PTY_2:    [u8] = "2. Raw PTY ASCII      (~OPOST,      100 MB): "
+const M_PTY_3:    [u8] = "3. Raw PTY TrueColor  (~OPOST,       50 MB): "
+const M_PTY_4:    [u8] = "4. Raw PTY CJK+Emoji  (UAX#29 ZWJ,   50 MB): "
+const M_MBS:      [u8] = " MB/s\n"
+const M_ERR:      [u8] = "ERR step="
+const M_DEMO:     [u8] = "\u001b[1;1H\u001b[1;38;2;122;162;247mVelvetTerm v2\u001b[0m — \u001b[4mČeská\u001b[0m | 日本語 | ───██ | 10MB Scrollback | Vulkan 1.3 SPIR-V\r\n"
+const P_SGR:      [u8] = "\u001b[38;2;120;210;255mHelloVelvet!\u001b[0m "
+const P_CJK:      [u8] = "日本語 👨‍👩‍👦 🇨🇿 Česká ─── Velvet!\r\n"
+
+// ---------------------------------------------------------------------------
+// 2. Global Handles, Dynamic 4,096-Slot Unicode Atlas, Threading & Selection
+// ---------------------------------------------------------------------------
+state fa:         [u64; 12]
+state num_b:      [u8; 32]
+state arg_b:      [u8; 64]
+state cmd_b:      [u8; 1024]
+state pts_path:   [u8; 32]
+state key_buf:    [u8; 32]
+state xev:        [u8; 192]
+
+// Function pointer tables
+state fp:         [u64; 64]
+state fp2:        [u64; 32]  // [0..8]=vk cmds, [9]=FT_Get_Char_Index, [10..16]=X11 clipboard, [17..20]=vkDestroy*
+
+// Vulkan, X11, FreeType2 handles (`vk[0..64]`):
+//  [0]=dpy, [1]=win, [2]=inst, [3]=phys, [4]=dev, [5]=queue, [6]=surf, [7]=swap
+//  [8]=rpass, [9]=dsl, [10]=dpool, [11]=dset, [12]=playout, [13]=pipe, [14]=cpool, [15]=cbuf0
+//  [16]=ssbo_buf, [17]=ssbo_mem, [18]=ssbo_ptr, [19]=atlas_img, [20]=atlas_mem, [21]=atlas_view, [22]=atlas_samp
+//  [23]=sem_avail0, [24]=sem_done0, [25]=fence0, [26]=vert_mod, [27]=frag_mod, [28]=stg_buf, [29]=stg_mem, [30]=stg_ptr
+//  [31]=swap_cnt, [32]=surf_fmt, [33]=present_mode, [34]=host_mem_type, [35]=dev_mem_type
+//  [36]=win_w, [37]=win_h, [38]=cols, [39]=rows, [40]=cell_w, [41]=cell_h
+//  [42]=cbuf1, [43]=sem_avail1, [44]=sem_done1, [45]=fence1, [46]=frame_slot
+//  [47]=ft_lib, [48]=ft_reg, [49]=ft_bold, [50]=ft_cjk, [51]=atom_clip, [52]=atom_utf8, [53]=atom_prop
+//  [54]=surf_cspace, [55]=last_title_gen, [56]=dset1, [57..62]=dirty versions, [63]=lazy_fonts
+//  [64]=pipeline_cache, [65]=font_zoom_idx (default 2 = 10x20)
+//  [66]=cbuf2, [67]=sem_avail2, [68]=sem_done2, [69]=fence2, [70]=dset2, [71]=ssbo_ver2
+state vk:         [u64; 80]
+state vk_pcache:  [u8; 262144]
+
+state swap_imgs:  [u64; 8]
+state swap_views: [u64; 8]
+state swap_fbs:   [u64; 8]
+state pre_cbufs:  [u64; 24]    // Pre-recorded static reusable VkCommandBuffers: slot(0..2) * 8 + img_idx(0..7)!
+
+// Dynamic 4,096-slot Unicode Glyph Atlas: 64x64 grid x 10x20 px = 640x1280 = 819,200 bytes R8!
+state atlas_px:   [u8; 819200]
+state atlas_key:  [u64; 8192]  // Hash table key: (cp << 8) | style_flags (0 = empty)
+state atlas_val:  [u16; 8192]  // Assigned slot (128..4094); wide chars own (slot, slot+1)!
+state atlas_st:   [u32; 8]     // [0]=next_slot, [1]=dirty, [2]=min_row, [3]=max_row, [4]=inited
+state ft_face_s:  [u64; 32]
+state ft_glyph_s: [u32; 64]
+state ft_bmp_tmp: [u8; 4096]
+
+// Render SSBO staging snapshot + pre-baked zero-alloc Vulkan per-frame structs
+state ssbo_stage: [u64; 16384]
+state vk_cbi:     [u8; 64]
+state vk_rpi:     [u8; 64]
+state vk_sub0:    [u8; 128]
+state vk_sub1:    [u8; 128]
+state vk_sub2:    [u8; 128]
+state vk_pres0:   [u8; 64]
+state vk_pres1:   [u8; 64]
+state vk_pres2:   [u8; 64]
+state vk_wmask:   [u32; 4]     // [0]=0x400 waitStageMask, [1]=img_idx
+
+// Decoupled PTY I/O thread state (shared memory lock + zero-copy direct vt_in read!)
+state th_lock_m:  [u64; 2]     // mmap metadata for hardware LOCK CMPXCHG spinlock
+state th_stk_m:   [u64; 2]     // mmap stack for PTY reader thread
+state th_state:   [u64; 4]     // [0]=ptm_fd, [1]=running(1/0), [2]=eof(0/1)
+
+// Mouse Selection & X11 Clipboard buffers
+// sel[0]=active(0/1), [1]=dragging(0/1), [2]=start_r, [3]=start_c, [4]=end_r, [5]=end_c
+state sel:        [u32; 8]
+state clip_buf:   [u8; 16384]
+state clip_len:   [u32; 2]
+state title_safe: [u8; 256]   // UTF-8-validated, NUL-terminated copy of vt_title for the window system
+
+// Generic struct scratch
+state st_a:       [u8; 2048]
+state st_b:       [u8; 512]
+state st_c:       [u8; 512]
+state st_d:       [u8; 512]
+state st_e:       [u8; 512]
+state st_f:       [u8; 512]
+state st_g:       [u8; 512]
+state st_h:       [u8; 512]
+state pc_buf:     [u32; 8]
+state pty_tmp:    [u32; 8]
+state env_ptrs:   [u64; 512]
+state sh_argv:    [u64; 4]
+
+// ---------------------------------------------------------------------------
+// 3. Stage 10A Direct-Register FFI Helpers, Atomic Lock & Struct Writers
+// ---------------------------------------------------------------------------
+fn call0(f: u64) cap(io) -> u64 = ffi_invoke(f)
+fn call1(f: u64, a0: u64) cap(io) -> u64 = ffi_invoke(f, a0)
+fn call2(f: u64, a0: u64, a1: u64) cap(io) -> u64 = ffi_invoke(f, a0, a1)
+fn call3(f: u64, a0: u64, a1: u64, a2: u64) cap(io) -> u64 = ffi_invoke(f, a0, a1, a2)
+fn call4(f: u64, a0: u64, a1: u64, a2: u64, a3: u64) cap(io) -> u64 = ffi_invoke(f, a0, a1, a2, a3)
+fn call5(f: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) cap(io) -> u64 = ffi_invoke(f, a0, a1, a2, a3, a4)
+fn call_fa(f: u64) cap(io) -> u64 = ffi_invoke(f, fa[0], fa[1], fa[2], fa[3], fa[4], fa[5], fa[6], fa[7], fa[8], fa[9], fa[10], fa[11])
+
+fn vt_lock() cap(io) -> u32 =
+    loop {
+        if atomic_cmpxchg_u64(th_lock_m, 0, 0, 1) == 0 { break }
+        cpu_pause()
+    }
+    0
+
+fn vt_unlock() cap(io) -> u32 =
+    let _s: u32 = mmap_store_u64(th_lock_m, 0, 0)
+    0
+
+fn zero_a(n: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop { if i >= n or i >= 2048 { break }; st_a[i] = 0; i = i + 1 }
+    0
+
+fn zero_512(which: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        if i >= 512 { break }
+        if which == 1 { st_b[i] = 0 } else if which == 2 { st_c[i] = 0 }
+        else if which == 3 { st_d[i] = 0 } else if which == 4 { st_e[i] = 0 }
+        else if which == 5 { st_f[i] = 0 } else if which == 6 { st_g[i] = 0 }
+        else { st_h[i] = 0 }
+        i = i + 1
+    }
+    0
+
+fn wa32(o: u32, v: u32) cap(io) -> u32 =
+    if o + 4 <= 2048 { st_a[o] = u8(v & 255); st_a[o+1] = u8((v >> 8) & 255); st_a[o+2] = u8((v >> 16) & 255); st_a[o+3] = u8((v >> 24) & 255) }
+    0
+fn wa64(o: u32, v: u64) cap(io) -> u32 = let _l: u32 = wa32(o, u32(v & 0xFFFFFFFF)); wa32(o + 4, u32(v >> 32))
+fn ra32(o: u32) cap(io) -> u32 =
+    if o + 4 <= 2048 { u32(st_a[o]) | (u32(st_a[o+1]) << 8) | (u32(st_a[o+2]) << 16) | (u32(st_a[o+3]) << 24) } else { 0 }
+fn ra64(o: u32) cap(io) -> u64 = u64(ra32(o)) | (u64(ra32(o + 4)) << 32)
+fn wb32(o: u32, v: u32) cap(io) -> u32 =
+    if o + 4 <= 512 { st_b[o] = u8(v & 255); st_b[o+1] = u8((v >> 8) & 255); st_b[o+2] = u8((v >> 16) & 255); st_b[o+3] = u8((v >> 24) & 255) }
+    0
+fn wb64(o: u32, v: u64) cap(io) -> u32 = let _l: u32 = wb32(o, u32(v & 0xFFFFFFFF)); wb32(o + 4, u32(v >> 32))
+fn wc32(o: u32, v: u32) cap(io) -> u32 =
+    if o + 4 <= 512 { st_c[o] = u8(v & 255); st_c[o+1] = u8((v >> 8) & 255); st_c[o+2] = u8((v >> 16) & 255); st_c[o+3] = u8((v >> 24) & 255) }
+    0
+fn wc64(o: u32, v: u64) cap(io) -> u32 = let _l: u32 = wc32(o, u32(v & 0xFFFFFFFF)); wc32(o + 4, u32(v >> 32))
+fn wd32(o: u32, v: u32) cap(io) -> u32 =
+    if o + 4 <= 512 { st_d[o] = u8(v & 255); st_d[o+1] = u8((v >> 8) & 255); st_d[o+2] = u8((v >> 16) & 255); st_d[o+3] = u8((v >> 24) & 255) }
+    0
+fn wd64(o: u32, v: u64) cap(io) -> u32 = let _l: u32 = wd32(o, u32(v & 0xFFFFFFFF)); wd32(o + 4, u32(v >> 32))
+fn we32(o: u32, v: u32) cap(io) -> u32 =
+    if o + 4 <= 512 { st_e[o] = u8(v & 255); st_e[o+1] = u8((v >> 8) & 255); st_e[o+2] = u8((v >> 16) & 255); st_e[o+3] = u8((v >> 24) & 255) }
+    0
+fn we64(o: u32, v: u64) cap(io) -> u32 = let _l: u32 = we32(o, u32(v & 0xFFFFFFFF)); we32(o + 4, u32(v >> 32))
+fn wf32(o: u32, v: u32) cap(io) -> u32 =
+    if o + 4 <= 512 { st_f[o] = u8(v & 255); st_f[o+1] = u8((v >> 8) & 255); st_f[o+2] = u8((v >> 16) & 255); st_f[o+3] = u8((v >> 24) & 255) }
+    0
+fn wf64(o: u32, v: u64) cap(io) -> u32 = let _l: u32 = wf32(o, u32(v & 0xFFFFFFFF)); wf32(o + 4, u32(v >> 32))
+
+fn rx32(o: u32) cap(io) -> u32 =
+    if o + 4 <= 192 { u32(xev[o]) | (u32(xev[o+1]) << 8) | (u32(xev[o+2]) << 16) | (u32(xev[o+3]) << 24) } else { 0 }
+fn rx64(o: u32) cap(io) -> u64 = u64(rx32(o)) | (u64(rx32(o + 4)) << 32)
+
+fn init_child_env() cap(io) -> u32 =
+    env_ptrs[0] = ptr_of(S_TERM_ENV)
+    env_ptrs[1] = ptr_of(S_CTRM_ENV)
+    let ecnt: u32 = 2
+    let ep: u64 = sys_envp()
+    if ep != 0 {
+        let i: u64 = 0
+        loop {
+            if ecnt >= 510 { break }
+            let s: u64 = ptr_read_u64(ep + (i << 3))
+            if s == 0 { break }
+            i = i + 1
+            let is_term: u32 = if ptr_read_u8(s) == 84 and ptr_read_u8(s + 1) == 69 and ptr_read_u8(s + 2) == 82 and ptr_read_u8(s + 3) == 77 and ptr_read_u8(s + 4) == 61 { 1 } else { 0 }
+            let is_ctrm: u32 = if ptr_read_u8(s) == 67 and ptr_read_u8(s + 1) == 79 and ptr_read_u8(s + 2) == 76 and ptr_read_u8(s + 3) == 79 and ptr_read_u8(s + 4) == 82 and ptr_read_u8(s + 5) == 84 and ptr_read_u8(s + 6) == 69 and ptr_read_u8(s + 7) == 82 and ptr_read_u8(s + 8) == 77 and ptr_read_u8(s + 9) == 61 { 1 } else { 0 }
+            if is_term == 1 or is_ctrm == 1 { continue }
+            env_ptrs[ecnt] = s
+            ecnt = ecnt + 1
+        }
+    }
+    env_ptrs[ecnt] = 0
+    ecnt
+
+fn print_u64(v: u64) cap(io) -> u32 =
+    let n: u64 = v; let d: u32 = 0
+    if n == 0 { num_b[0] = 48; d = 1 }
+    else {
+        loop { if n == 0 or d >= 24 { break }; num_b[d] = u8(48 + (n % 10)); n = n / 10; d = d + 1 }
+        let i: u32 = 0; let j: u32 = d - 1
+        loop { if i >= j { break }; let t: u8 = num_b[i]; num_b[i] = num_b[j]; num_b[j] = t; i = i + 1; j = j - 1 }
+    }
+    let _w: i64 = sys_write_buf(1, num_b, 0, d)
+    0
+
+fn fail(step: u32) cap(io) -> u32 =
+    let _w: i64 = sys_write_buf(1, M_ERR, 0, M_ERR.len)
+    let _p: u32 = print_u64(u64(step))
+    let _n: i64 = sys_write_buf(1, M_NL, 0, 1)
+    step
+
+// ---------------------------------------------------------------------------
+// 4. Load Dynamic Libraries (libc, FreeType2, X11, Vulkan 1.3)
+// ---------------------------------------------------------------------------
+fn load_libs() with CpuPortable, GpuPortable, OsWindow cap(io) -> u32 =
+    _ = hw_cpu_init()
+    let lc: u64 = ffi_dlopen(ptr_of(S_LIBC), 1)
+    if lc == 0 { return fail(1) }
+    vk[72] = lc
+    fp[0] = ffi_dlsym(lc, ptr_of(S_MEMCPY))
+    fp[1] = ffi_dlsym(lc, ptr_of(S_USLEEP))
+    _ = init_child_env()
+    // Platform GpuPortable modifier: auto-pin Intel HasVK/ANV or AMD RADV ICD & disable implicit layers
+    _ = hw_gpu_prepare_env(lc)
+    // Defer libfreetype.so.6 dlopen until first cache miss or non-ASCII/Bold/CJK glyph!
+    let bk: u32 = os_win_detect_backend(lc, u32(vk[74]))
+    let lx: u64 = if bk == 1 { ffi_dlopen(ptr_of(S_LIBX11), 1) } else { 0 }
+    let lv: u64 = ffi_dlopen(ptr_of(S_LIBVK), 1)
+    if lv == 0 { return fail(1) }
+    vk[73] = lv
+    vk[75] = ffi_dlsym(lv, "vkDestroyInstance")
+    vk[76] = ffi_dlsym(lv, "vkDestroySurfaceKHR")
+    if lx != 0 {
+        fp[6] = ffi_dlsym(lx, ptr_of(S_XOPEN)); fp[7] = ffi_dlsym(lx, ptr_of(S_XDSCR))
+        fp[8] = ffi_dlsym(lx, ptr_of(S_XROOT)); fp[9] = ffi_dlsym(lx, ptr_of(S_XCSWIN))
+        fp[10] = ffi_dlsym(lx, ptr_of(S_XNAME)); fp[11] = ffi_dlsym(lx, ptr_of(S_XSEL))
+        fp[12] = ffi_dlsym(lx, ptr_of(S_XMAP)); fp[13] = ffi_dlsym(lx, ptr_of(S_XFLUSH))
+        fp[14] = ffi_dlsym(lx, ptr_of(S_XPEND)); fp[15] = ffi_dlsym(lx, ptr_of(S_XNEXT))
+        fp[16] = ffi_dlsym(lx, ptr_of(S_XLOOK))
+        fp2[10] = ffi_dlsym(lx, ptr_of(S_XATOM)); fp2[11] = ffi_dlsym(lx, ptr_of(S_XSSO))
+        fp2[12] = ffi_dlsym(lx, ptr_of(S_XCS)); fp2[13] = ffi_dlsym(lx, ptr_of(S_XCP))
+        fp2[14] = ffi_dlsym(lx, ptr_of(S_XGWP)); fp2[15] = ffi_dlsym(lx, ptr_of(S_XSE))
+        fp2[16] = ffi_dlsym(lx, ptr_of(S_XFREE))
+    }
+
+    fp[20] = ffi_dlsym(lv, ptr_of(S_VK_CI)); fp[21] = ffi_dlsym(lv, ptr_of(S_VK_EPD))
+    fp[22] = ffi_dlsym(lv, ptr_of(S_VK_GPDP)); fp[23] = ffi_dlsym(lv, ptr_of(S_VK_GPDMP))
+    fp[24] = ffi_dlsym(lv, ptr_of(S_VK_CD)); fp[25] = ffi_dlsym(lv, ptr_of(S_VK_GDQ))
+    fp[26] = ffi_dlsym(lv, ptr_of(S_VK_CXS)); fp[27] = ffi_dlsym(lv, ptr_of(S_VK_GSC))
+    fp[28] = ffi_dlsym(lv, ptr_of(S_VK_GSF)); fp[29] = ffi_dlsym(lv, ptr_of(S_VK_GPM))
+    fp[30] = ffi_dlsym(lv, ptr_of(S_VK_CSW)); fp[31] = ffi_dlsym(lv, ptr_of(S_VK_GSI))
+    fp[32] = ffi_dlsym(lv, ptr_of(S_VK_CIV)); fp[33] = ffi_dlsym(lv, ptr_of(S_VK_CRP))
+    fp[34] = ffi_dlsym(lv, ptr_of(S_VK_CFB)); fp[35] = ffi_dlsym(lv, ptr_of(S_VK_CSM))
+    fp[36] = ffi_dlsym(lv, ptr_of(S_VK_CB)); fp[37] = ffi_dlsym(lv, ptr_of(S_VK_GBMR))
+    fp[38] = ffi_dlsym(lv, ptr_of(S_VK_AM)); fp[39] = ffi_dlsym(lv, ptr_of(S_VK_BBM))
+    fp[40] = ffi_dlsym(lv, ptr_of(S_VK_MM)); fp[41] = ffi_dlsym(lv, ptr_of(S_VK_CIM))
+    fp[42] = ffi_dlsym(lv, ptr_of(S_VK_GIMR)); fp[43] = ffi_dlsym(lv, ptr_of(S_VK_BIM))
+    fp[44] = ffi_dlsym(lv, ptr_of(S_VK_CSMP)); fp[45] = ffi_dlsym(lv, ptr_of(S_VK_CDSL))
+    fp[46] = ffi_dlsym(lv, ptr_of(S_VK_CDP)); fp[47] = ffi_dlsym(lv, ptr_of(S_VK_ADS))
+    fp[48] = ffi_dlsym(lv, ptr_of(S_VK_UDS)); fp[49] = ffi_dlsym(lv, ptr_of(S_VK_CPL))
+    fp[50] = ffi_dlsym(lv, ptr_of(S_VK_CGP)); fp[51] = ffi_dlsym(lv, ptr_of(S_VK_CCP))
+    fp[52] = ffi_dlsym(lv, ptr_of(S_VK_ACB)); fp[53] = ffi_dlsym(lv, ptr_of(S_VK_CS))
+    fp[54] = ffi_dlsym(lv, ptr_of(S_VK_CF)); fp[55] = ffi_dlsym(lv, ptr_of(S_VK_WFF))
+    fp[56] = ffi_dlsym(lv, ptr_of(S_VK_RF)); fp[57] = ffi_dlsym(lv, ptr_of(S_VK_ANI))
+    fp[58] = ffi_dlsym(lv, ptr_of(S_VK_RCB)); fp[59] = ffi_dlsym(lv, ptr_of(S_VK_BCB))
+    fp[60] = ffi_dlsym(lv, ptr_of(S_VK_ECB)); fp[61] = ffi_dlsym(lv, ptr_of(S_VK_BRP))
+    fp[62] = ffi_dlsym(lv, ptr_of(S_VK_ERP)); fp[63] = ffi_dlsym(lv, ptr_of(S_VK_BP))
+
+    fp2[0] = ffi_dlsym(lv, ptr_of(S_VK_BDS)); fp2[1] = ffi_dlsym(lv, ptr_of(S_VK_PC))
+    fp2[2] = ffi_dlsym(lv, ptr_of(S_VK_DRW)); fp2[3] = ffi_dlsym(lv, ptr_of(S_VK_PB))
+    fp2[4] = ffi_dlsym(lv, ptr_of(S_VK_CBI)); fp2[5] = ffi_dlsym(lv, ptr_of(S_VK_QS))
+    fp2[6] = ffi_dlsym(lv, ptr_of(S_VK_QWI)); fp2[7] = ffi_dlsym(lv, ptr_of(S_VK_QP))
+    fp2[8] = ffi_dlsym(lv, ptr_of(S_VK_DWI)); fp2[17] = ffi_dlsym(lv, ptr_of(S_VK_DSW))
+    fp2[18] = ffi_dlsym(lv, ptr_of(S_VK_DIV)); fp2[19] = ffi_dlsym(lv, ptr_of(S_VK_DFB))
+    fp2[20] = ffi_dlsym(lv, ptr_of(S_VK_DP))
+    // Stage 10A inline C string literals for Vulkan Pipeline Cache!
+    fp2[21] = ffi_dlsym(lv, "vkCreatePipelineCache")
+    fp2[22] = ffi_dlsym(lv, "vkGetPipelineCacheData")
+    0
+
+// ---------------------------------------------------------------------------
+// 5. Dynamic 4,096-Slot FreeType2 Unicode + Bold + CJK + Attrs Glyph Atlas!
+//    Layout: 64x64 slots (10x20 px each -> 640x1280 = 819,200 bytes R8)
+//    - Slots 32..126: Pre-warmed Regular ASCII (zero hash lookup!)
+//    - Slots 128..4094: Dynamic hash-cached Unicode/Bold/Italic/Underline/Strike/Wide!
+//    - Wide 2-cell chars own adjacent `(slot, slot+1)` -> left 10x20 & right 10x20!
+// ---------------------------------------------------------------------------
+fn atlas_raster_slot(face: u64, cp: u32, slot: u32, is_wide: u32, attr_b: u8) cap(io) -> u32 =
+    if face == 0 or slot >= 4095 { return 0 }
+    let lr: u64 = ffi_invoke(fp[5], face, u64(cp), 4) // FT_LOAD_RENDER = 4
+    if lr != 0 { return 0 }
+    // Direct zero-copy FreeType struct reads (eliminates 2x memcpy FFI calls per glyph!)
+    let gptr: u64 = ptr_read_u64(face + 152)
+    if gptr == 0 { return 0 }
+    let rows: u32 = u32(ptr_read_u32(gptr + 152))
+    let width: u32 = u32(ptr_read_u32(gptr + 156))
+    let pitch: u32 = u32(ptr_read_u32(gptr + 160))
+    let bptr: u64 = ptr_read_u64(gptr + 168)
+    let bleft: i32 = i32(ptr_read_u32(gptr + 192))
+    let btop: i32 = i32(ptr_read_u32(gptr + 196))
+
+    let gx0: u32 = (slot & 63) * 10
+    let gy0: u32 = (slot >> 6) * 20
+    let gx1: u32 = ((slot + 1) & 63) * 10
+    let gy1: u32 = ((slot + 1) >> 6) * 20
+    // Clear target slot(s)
+    let cy: u32 = 0
+    loop {
+        if cy >= 20 { break }
+        let off0: u32 = (gy0 + cy) * 640 + gx0
+        let off1: u32 = (gy1 + cy) * 640 + gx1
+        let cx: u32 = 0
+        loop {
+            if cx >= 10 { break }
+            if off0 + cx < 819200 { atlas_px[off0 + cx] = 0 }
+            if is_wide == 1 and off1 + cx < 819200 { atlas_px[off1 + cx] = 0 }
+            cx = cx + 1
+        }
+        cy = cy + 1
+    }
+
+    let max_w: i32 = if is_wide == 1 { 20 } else { 10 }
+    if rows > 0 and width > 0 and rows <= 24 and width <= 24 and pitch > 0 and pitch <= 32 and bptr != 0 {
+        let bytes: u32 = rows * pitch
+        if bytes <= 4096 {
+            let _mc3: u64 = call3(fp[0], ptr_of(ft_bmp_tmp), bptr, u64(bytes))
+            let base_y: i32 = 15 - btop
+            let ry: u32 = 0
+            loop {
+                if ry >= rows { break }
+                let dy: i32 = base_y + i32(ry)
+                if dy >= 0 and dy < 20 {
+                    let rx: u32 = 0
+                    loop {
+                        if rx >= width { break }
+                        let dx: i32 = bleft + i32(rx)
+                        if dx >= 0 and dx < max_w {
+                            let cov: u8 = ft_bmp_tmp[ry * pitch + rx]
+                            if dx < 10 {
+                                let di: u32 = (gy0 + u32(dy)) * 640 + (gx0 + u32(dx))
+                                if di < 819200 { atlas_px[di] = cov }
+                            } else if is_wide == 1 {
+                                let di2: u32 = (gy1 + u32(dy)) * 640 + (gx1 + u32(dx - 10))
+                                if di2 < 819200 { atlas_px[di2] = cov }
+                            }
+                        }
+                        rx = rx + 1
+                    }
+                }
+                ry = ry + 1
+            }
+        }
+    }
+    // Crisp 1px Underline (bit 2 -> row 18) & Strikethrough (bit 3 -> row 10)!
+    if (attr_b & 4) != 0 {
+        let u0: u32 = (gy0 + 18) * 640 + gx0
+        let u1: u32 = (gy1 + 18) * 640 + gx1
+        for ux in 0..10 max 10 {
+            if u0 + ux < 819200 { atlas_px[u0 + ux] = 220 }
+            if is_wide == 1 and u1 + ux < 819200 { atlas_px[u1 + ux] = 220 }
+        }
+    }
+    if (attr_b & 8) != 0 {
+        let s0: u32 = (gy0 + 10) * 640 + gx0
+        let s1: u32 = (gy1 + 10) * 640 + gx1
+        for sx in 0..10 max 10 {
+            if s0 + sx < 819200 { atlas_px[s0 + sx] = 220 }
+            if is_wide == 1 and s1 + sx < 819200 { atlas_px[s1 + sx] = 220 }
+        }
+    }
+    let gr0: u32 = slot >> 6
+    let gr1: u32 = if is_wide == 1 { (slot + 1) >> 6 } else { gr0 }
+    if atlas_st[1] == 0 {
+        atlas_st[2] = gr0; atlas_st[3] = gr1
+    } else {
+        if gr0 < atlas_st[2] { atlas_st[2] = gr0 }
+        if gr1 > atlas_st[3] { atlas_st[3] = gr1 }
+    }
+    atlas_st[1] = 1
+    0
+
+fn atlas_ensure_ft() cap(io) -> u32 =
+    if vk[47] != 0 { return 0 }
+    if fp[2] == 0 {
+        let lft: u64 = ffi_dlopen(ptr_of(S_LIBFT), 1)
+        if lft == 0 { return 1 }
+        fp[2] = ffi_dlsym(lft, ptr_of(S_FT_INIT)); fp[3] = ffi_dlsym(lft, ptr_of(S_FT_FACE))
+        fp[4] = ffi_dlsym(lft, ptr_of(S_FT_SIZE)); fp[5] = ffi_dlsym(lft, ptr_of(S_FT_LOAD))
+        fp2[9] = ffi_dlsym(lft, ptr_of(S_FT_GCI))
+    }
+    if fp[2] == 0 { return 1 }
+    _ = zero_a(64)
+    if call1(fp[2], ptr_of(st_a)) != 0 { return 1 }
+    let ft_lib: u64 = ra64(0); vk[47] = ft_lib
+    let r1: u64 = call4(fp[3], ft_lib, ptr_of(S_FONT_JB), 0, ptr_of(vk) + 384)
+    if r1 != 0 { r1 = call4(fp[3], ft_lib, ptr_of(S_FONT_DJ), 0, ptr_of(vk) + 384) }
+    if r1 != 0 { r1 = call4(fp[3], ft_lib, ptr_of(S_FONT_LB), 0, ptr_of(vk) + 384) }
+    if vk[48] != 0 { _ = call3(fp[4], vk[48], 0, 15) }
+    0
+
+fn atlas_ensure_bold() cap(io) -> u64 =
+    if vk[47] == 0 { _ = atlas_ensure_ft() }
+    if (vk[63] & 1) == 0 {
+        vk[63] = vk[63] | 1
+        if vk[47] != 0 and call4(fp[3], vk[47], ptr_of(S_FONT_BLD), 0, ptr_of(vk) + 392) == 0 {
+            _ = call3(fp[4], vk[49], 0, 15)
+        } else { vk[49] = vk[48] }
+    }
+    vk[49]
+
+fn atlas_ensure_cjk() cap(io) -> u64 =
+    if vk[47] == 0 { _ = atlas_ensure_ft() }
+    if (vk[63] & 2) == 0 {
+        vk[63] = vk[63] | 2
+        if vk[47] != 0 and (call4(fp[3], vk[47], ptr_of(S_FONT_CJK), 0, ptr_of(vk) + 400) == 0 or call4(fp[3], vk[47], ptr_of(S_FONT_DRD), 0, ptr_of(vk) + 400) == 0) {
+            _ = call3(fp[4], vk[50], 0, 16)
+        } else { vk[50] = vk[48] }
+    }
+    vk[50]
+
+fn atlas_init() cap(io) -> u32 =
+    // BSS is already zeroed by the kernel — skip touching 819 KB of unused atlas pages!
+    atlas_st[0] = 128; atlas_st[1] = 0; atlas_st[2] = 0; atlas_st[3] = 1; atlas_st[4] = 0
+    vk[47] = 0; vk[48] = 0; vk[49] = 0; vk[50] = 0; vk[63] = 0
+    // Warm ASCII atlas cache hit (25.6 KB): skips libfreetype dlopen + TTF parse + 95 glyph hint/raster!
+    let cfd: i64 = sys_open_file(S_ATLAS_CACHE, 0, 0)
+    if cfd >= 0 {
+        let nr: i64 = sys_read_buf(cfd, atlas_px, 0, 25600)
+        _ = sys_close(cfd)
+        if nr == 25600 {
+            atlas_st[1] = 1; atlas_st[2] = 0; atlas_st[3] = 1
+            return 0
+        }
+    }
+    if atlas_ensure_ft() != 0 { return 0 }
+    // Pre-warm Regular ASCII 32..126 directly into slots 32..126 (rows 0..1 = only 25.6 KB!)
+    let ch: u32 = 32
+    loop {
+        if ch > 126 { break }
+        _ = atlas_raster_slot(vk[48], ch, ch, 0, 0)
+        ch = ch + 1
+    }
+    let wfd: i64 = sys_open_file(S_ATLAS_CACHE, 577, 420)
+    if wfd >= 0 {
+        _ = sys_write_buf(wfd, atlas_px, 0, 25600)
+        _ = sys_close(wfd)
+    }
+    0
+
+// O(1) Dynamic Unicode + Style + Wide Glyph Lookup/Rasterizer!
+fn atlas_resolve(gid: u32, attr_b: u8) cap(io) -> u32 =
+    let st_bits: u8 = attr_b & 15 // bold|italic|underline|strike
+    // Ultra-fast direct path: unstyled printable ASCII 32..126 -> slot == gid!
+    if gid >= 32 and gid <= 126 and st_bits == 0 { return gid }
+    if gid == 0 or gid == 32 {
+        if (st_bits & 12) == 0 { return 32 } // Plain space
+    }
+    // Resolve grapheme cluster side-table ID -> base Unicode codepoint
+    let cp: u32 = gid
+    if gid >= 0xF000 and gid < 0xFFFC {
+        let gslot: u32 = vt_gpool_slot(gid - 0xF000)
+        cp = vt_gpool[(gslot << 3) + 1]
+    }
+    let is_wide: u32 = if (attr_b & 32) != 0 { 1 } else { 0 }
+    let key: u64 = (u64(cp) << 8) | u64(st_bits) | (u64(is_wide) << 4)
+    let h: u32 = u32((key * 0x9E3779B97F4A7C15) >> 51) & 8191
+    let probe: u32 = 0
+    loop {
+        if probe >= 32 { break }
+        let idx: u32 = (h + probe) & 8191
+        let k: u64 = atlas_key[idx]
+        if k == key { return u32(atlas_val[idx]) }
+        if k == 0 {
+            let slot: u32 = atlas_st[0]
+            let need: u32 = if is_wide == 1 { 2 } else { 1 }
+            if slot + need >= 4095 { return 63 } // Atlas full fallback '?'
+            atlas_st[0] = slot + need
+            atlas_key[idx] = key
+            atlas_val[idx] = u16(slot)
+            // Select best font face via FT_Get_Char_Index (lazy-loading FreeType, Bold & CJK on first use!)
+            if vk[47] == 0 { _ = atlas_ensure_ft() }
+            let face: u64 = if (st_bits & 1) != 0 { atlas_ensure_bold() } else { vk[48] }
+            if fp2[9] != 0 and face != 0 {
+                if call2(fp2[9], face, u64(cp)) == 0 {
+                    if vk[48] != 0 and call2(fp2[9], vk[48], u64(cp)) != 0 { face = vk[48] }
+                    else {
+                        let cjk_f: u64 = atlas_ensure_cjk()
+                        if cjk_f != 0 and call2(fp2[9], cjk_f, u64(cp)) != 0 { face = cjk_f }
+                    }
+                }
+            }
+            _ = atlas_raster_slot(face, cp, slot, is_wide, st_bits)
+            return slot
+        }
+        probe = probe + 1
+    }
+    63
+
+// ---------------------------------------------------------------------------
+// 6. Vulkan 1.3 Setup, Dynamic Atlas Upload & Live Swapchain Recreate
+// ---------------------------------------------------------------------------
+fn vk_find_mem(type_bits: u32, req_flags: u32) cap(io) -> u32 =
+    let _z: u32 = zero_a(540)
+    let _mp: u64 = call2(fp[23], vk[3], ptr_of(st_a))
+    let cnt: u32 = ra32(0)
+    let i: u32 = 0
+    loop {
+        if i >= cnt or i >= 32 { break }
+        if ((type_bits >> i) & 1) != 0 {
+            if (ra32(4 + i * 8) & req_flags) == req_flags { return i }
+        }
+        i = i + 1
+    }
+    0
+
+fn vk_upload_atlas_gpu() cap(io) -> u32 =
+    if atlas_st[1] == 0 { return 0 }
+    // Partial dirty-band upload: only copy dirty glyph rows [min_row..max_row] (25.6 KB at startup vs 819 KB!)
+    let r0: u32 = if atlas_st[2] <= 63 { atlas_st[2] } else { 0 }
+    let r1: u32 = if atlas_st[3] <= 63 { atlas_st[3] } else { 63 }
+    let y0: u32 = r0 * 20
+    let y1: u32 = (r1 + 1) * 20
+    let bh: u32 = if y1 > y0 { y1 - y0 } else { 20 }
+    let boff: u64 = u64(y0) * 640
+    let blen: u64 = u64(bh) * 640
+    _ = call3(fp[0], vk[30] + boff, ptr_of(atlas_px) + boff, blen)
+    let old_lay: u32 = if atlas_st[4] == 1 { 5 } else { 0 }
+    let src_stg: u32 = if atlas_st[4] == 1 { 0x80 } else { 1 }
+    let src_acc: u32 = if atlas_st[4] == 1 { 0x20 } else { 0 }
+    let acb: u64 = vk[72]
+    if atlas_st[4] == 1 { _ = call1(fp2[8], vk[4]) }
+    _ = call2(fp[58], acb, 0)
+    _ = zero_a(128)
+    _ = wa32(0, 42); _ = wa32(16, 1)
+    _ = call2(fp[59], acb, ptr_of(st_a))
+    // old_lay -> TRANSFER_DST_OPTIMAL(7)
+    _ = zero_a(128)
+    _ = wa32(0, 45); _ = wa32(16, src_acc); _ = wa32(20, 0x1000); _ = wa32(24, old_lay); _ = wa32(28, 7)
+    _ = wa32(32, 0xFFFFFFFF); _ = wa32(36, 0xFFFFFFFF); _ = wa64(40, vk[19])
+    _ = wa32(48, 1); _ = wa32(56, 1); _ = wa32(64, 1)
+    _ = ffi_invoke(fp2[3], acb, u64(src_stg), 0x1000, 0, 0, 0, 0, 0, 1, ptr_of(st_a))
+    // CopyBufferToImage (dirty band 640 x bh at imageOffset.y = y0)
+    _ = zero_a(64)
+    _ = wa64(0, boff); _ = wa32(16, 1); _ = wa32(28, 1)
+    _ = wa32(36, y0); _ = wa32(44, 640); _ = wa32(48, bh); _ = wa32(52, 1)
+    _ = ffi_invoke(fp2[4], acb, vk[28], vk[19], 7, 1, ptr_of(st_a))
+    // TRANSFER_DST_OPTIMAL(7) -> SHADER_READ_ONLY_OPTIMAL(5)
+    _ = zero_a(128)
+    _ = wa32(0, 45); _ = wa32(16, 0x1000); _ = wa32(20, 0x20); _ = wa32(24, 7); _ = wa32(28, 5)
+    _ = wa32(32, 0xFFFFFFFF); _ = wa32(36, 0xFFFFFFFF); _ = wa64(40, vk[19])
+    _ = wa32(48, 1); _ = wa32(56, 1); _ = wa32(64, 1)
+    _ = ffi_invoke(fp2[3], acb, 0x1000, 0x80, 0, 0, 0, 0, 0, 1, ptr_of(st_a))
+    _ = call1(fp[60], acb)
+    _ = zero_a(128)
+    _ = wa32(0, 4); _ = wa32(40, 1); _ = wa64(48, ptr_of(vk) + 576)
+    if call4(fp2[5], vk[5], 1, ptr_of(st_a), 0) != 0 { return fail(34) }
+    // Skip vkQueueWaitIdle at initial startup — Vulkan FIFO queue + pipeline barrier orders it before 1st draw!
+    if atlas_st[4] == 1 { _ = call1(fp2[6], vk[5]) }
+    atlas_st[1] = 0; atlas_st[4] = 1
+    0
+
+fn vk_build_graphics_pipeline(sw_w: u32, sw_h: u32) cap(io) -> u32 =
+    let _z17: u32 = zero_a(256)
+    let _zb8: u32 = zero_512(1); let _zc8: u32 = zero_512(2); let _zd8: u32 = zero_512(3)
+    let _ze8: u32 = zero_512(4); let _zf8: u32 = zero_512(5)
+    let _s00: u32 = wb32(0, 18); let _s01: u32 = wb32(20, 1); let _s02: u32 = wb64(24, vk[26]); let _s03: u32 = wb64(32, ptr_of(S_MAIN))
+    let _s10: u32 = wb32(48, 18); let _s11: u32 = wb32(68, 16); let _s12: u32 = wb64(72, vk[27]); let _s13: u32 = wb64(80, ptr_of(S_MAIN))
+    let _vi0: u32 = wc32(0, 19)
+    let _ia_0: u32 = wc32(64, 20); let _ia_1: u32 = wc32(84, 4) // VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP = 4!
+    let f_w: u32 = u32(f32(sw_w))
+    let f_h: u32 = u32(f32(sw_h))
+    let _vp0: u32 = wd32(8, f_w); let _vp1: u32 = wd32(12, f_h); let _vp2: u32 = wd32(20, 0x3F800000)
+    let _sc0: u32 = wd32(40, sw_w); let _sc1: u32 = wd32(44, sw_h)
+    let _vs0: u32 = wd32(64, 22); let _vs1: u32 = wd32(84, 1); let _vs2: u32 = wd64(88, ptr_of(st_d))
+    let _vs3: u32 = wd32(96, 1); let _vs4: u32 = wd64(104, ptr_of(st_d) + 32)
+    let _rs0: u32 = we32(0, 23); let _rs1: u32 = we32(56, 0x3F800000)
+    let _ms0: u32 = we32(64, 24); let _ms1: u32 = we32(84, 1)
+    let _ba0: u32 = wf32(28, 15)
+    let _bs0: u32 = wf32(64, 26); let _bs1: u32 = wf32(92, 1); let _bs2: u32 = wf64(96, ptr_of(st_f))
+
+    let _gp0: u32 = wa32(0, 28); let _gp1: u32 = wa32(20, 2)
+    let _gp2: u32 = wa64(24, ptr_of(st_b)); let _gp3: u32 = wa64(32, ptr_of(st_c))
+    let _gp4: u32 = wa64(40, ptr_of(st_c) + 64); let _gp5: u32 = wa64(56, ptr_of(st_d) + 64)
+    let _gp6: u32 = wa64(64, ptr_of(st_e)); let _gp7: u32 = wa64(72, ptr_of(st_e) + 64)
+    let _gp8: u32 = wa64(88, ptr_of(st_f) + 64); let _gp9: u32 = wa64(104, vk[12]); let _gpA: u32 = wa64(112, vk[8])
+    let gpr: u64 = ffi_invoke(fp[50], vk[4], vk[64], 1, ptr_of(st_a), 0, ptr_of(vk) + 104)
+    if (gpr & 0xFFFFFFFF) != 0 { return fail(43) }
+    0
+
+fn vk_create_swapchain_fbs(win_w: u32, win_h: u32) cap(io) -> u32 =
+    let _z4c: u32 = zero_a(128)
+    let _gsc: u64 = call3(fp[27], vk[3], vk[6], ptr_of(st_a))
+    let min_imgs: u32 = ra32(0); let max_imgs: u32 = ra32(4)
+    let want_imgs: u32 = min_imgs + 2
+    if max_imgs > 0 and want_imgs > max_imgs { want_imgs = max_imgs }
+    if want_imgs > 8 { want_imgs = 8 }
+    let cur_w: u32 = ra32(8); let cur_h: u32 = ra32(12)
+    let sw_w: u32 = if cur_w != 0xFFFFFFFF and cur_w > 0 { cur_w } else { win_w }
+    let sw_h: u32 = if cur_h != 0xFFFFFFFF and cur_h > 0 { cur_h } else { win_h }
+    vk[36] = u64(sw_w); vk[37] = u64(sw_h)
+    let fmt: u32 = u32(vk[32]); let cspace: u32 = u32(vk[54]); let pmode: u32 = u32(vk[33])
+
+    let _z5: u32 = zero_a(128)
+    let _sw0: u32 = wa32(0, 1000001000); let _sw1: u32 = wa64(24, vk[6])
+    let _sw2: u32 = wa32(32, want_imgs); let _sw3: u32 = wa32(36, fmt); let _sw4: u32 = wa32(40, cspace)
+    let _sw5: u32 = wa32(44, sw_w); let _sw6: u32 = wa32(48, sw_h); let _sw7: u32 = wa32(52, 1)
+    let _sw8: u32 = wa32(56, 16); let _sw9: u32 = wa32(60, 0); let _swA: u32 = wa32(80, 1)
+    let _swB: u32 = wa32(84, 1); let _swC: u32 = wa32(88, pmode); let _swD: u32 = wa32(92, 1)
+    if call4(fp[30], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 56) != 0 { return fail(16) }
+
+    let _z5b: u32 = zero_a(32); let _si0: u32 = wa32(0, 8)
+    if call4(fp[31], vk[4], vk[7], ptr_of(st_a), ptr_of(swap_imgs)) != 0 { return fail(17) }
+    let scnt: u32 = ra32(0); vk[31] = u64(scnt)
+
+    let ii: u32 = 0
+    loop {
+        if ii >= scnt or ii >= 8 { break }
+        let _z7: u32 = zero_a(128)
+        let _iv0: u32 = wa32(0, 15); let _iv1: u32 = wa64(24, swap_imgs[ii]); let _iv2: u32 = wa32(32, 1); let _iv3: u32 = wa32(36, fmt)
+        let _iv4: u32 = wa32(56, 1); let _iv5: u32 = wa32(64, 1); let _iv6: u32 = wa32(72, 1)
+        if call4(fp[32], vk[4], ptr_of(st_a), 0, ptr_of(swap_views) + u64(ii) * 8) != 0 { return fail(19) }
+        let _z7b: u32 = zero_a(128)
+        let _fb0: u32 = wa32(0, 37); let _fb1: u32 = wa64(24, vk[8]); let _fb2: u32 = wa32(32, 1)
+        let _fb3: u32 = wa64(40, ptr_of(swap_views) + u64(ii) * 8); let _fb4: u32 = wa32(48, sw_w)
+        let _fb5: u32 = wa32(52, sw_h); let _fb6: u32 = wa32(56, 1)
+        if call4(fp[34], vk[4], ptr_of(st_a), 0, ptr_of(swap_fbs) + u64(ii) * 8) != 0 { return fail(20) }
+        ii = ii + 1
+    }
+    0
+
+fn vk_record_static_cbufs() cap(io) -> u32 =
+    if vk[77] == 0 { vk[77] = u64(vt_s[0] * vt_s[1]) }
+    let scnt: u32 = u32(vk[31])
+    let sw_w: u32 = u32(vk[36]); let sw_h: u32 = u32(vk[37])
+    let vk_base: u64 = ptr_of(vk)
+    let prpi: u64 = ptr_of(vk_rpi)
+    ptr_write_u32(ptr_of(vk_cbi), 42); ptr_write_u32(ptr_of(vk_cbi) + 16, 0)
+    ptr_write_u32(prpi, 43); ptr_write_u64(prpi + 16, vk[8])
+    ptr_write_u32(prpi + 40, sw_w); ptr_write_u32(prpi + 44, sw_h)
+    let s: u32 = 0
+    loop {
+        if s >= 3 { break }
+        let dset_off: u64 = if s == 0 { 88 } else if s == 1 { 448 } else { 560 }
+        let img: u32 = 0
+        loop {
+            if img >= scnt or img >= 8 { break }
+            let cb: u64 = pre_cbufs[s * 8 + img]
+            _ = ffi_invoke(fp[58], cb, 0)
+            _ = ffi_invoke(fp[59], cb, ptr_of(vk_cbi))
+            ptr_write_u64(prpi + 24, swap_fbs[img])
+            _ = ffi_invoke(fp[61], cb, prpi, 0)
+            _ = ffi_invoke(fp[63], cb, 0, vk[13])
+            _ = ffi_invoke(fp2[0], cb, 0, vk[12], 0, 1, vk_base + dset_off, 0, 0)
+            // 4-vertex TRIANGLE_STRIP instanced draw (33% fewer verts, Flat fg/bg, zero divisions, zero push constants!)
+            // Instance count = vk[77] (cells of the last uploaded grid); vk_present_frame re-records on mismatch.
+            _ = ffi_invoke(fp2[2], cb, 4, vk[77], 0, 0)
+            _ = ffi_invoke(fp[62], cb)
+            _ = ffi_invoke(fp[60], cb)
+            img = img + 1
+        }
+        s = s + 1
+    }
+    0
+
+fn vk_recreate_swapchain(new_w: u32, new_h: u32) cap(io) -> u32 =
+    let _dwi: u64 = call1(fp2[8], vk[4])
+    let scnt: u32 = u32(vk[31])
+    let ii: u32 = 0
+    loop {
+        if ii >= scnt or ii >= 8 { break }
+        if swap_fbs[ii] != 0 { let _df: u64 = call3(fp2[19], vk[4], swap_fbs[ii], 0); swap_fbs[ii] = 0 }
+        if swap_views[ii] != 0 { let _dv: u64 = call3(fp2[18], vk[4], swap_views[ii], 0); swap_views[ii] = 0 }
+        ii = ii + 1
+    }
+    if vk[13] != 0 { let _dp: u64 = call3(fp2[20], vk[4], vk[13], 0); vk[13] = 0 }
+    if vk[7] != 0 { let _ds: u64 = call3(fp2[17], vk[4], vk[7], 0); vk[7] = 0 }
+    if vk_create_swapchain_fbs(new_w, new_h) != 0 { return 1 }
+    if vk_build_graphics_pipeline(u32(vk[36]), u32(vk[37])) != 0 { return 1 }
+    vk_record_static_cbufs()
+
+fn vk_init_surface_swap(cols: u32, rows: u32, uncapped: u32, print_gpu: u32) with GpuPortable, OsWindow cap(io) -> u32 =
+    vk[38] = u64(cols); vk[39] = u64(rows); vk[40] = 10; vk[41] = 20; vk[65] = 2
+    let win_w: u32 = cols * 10; let win_h: u32 = rows * 20
+    vk[36] = u64(win_w); vk[37] = u64(win_h)
+    os_win_s[0] = 0
+
+    let bk: u32 = os_win_detect_backend(vk[72], u32(vk[74]))
+    if bk == 1 and fp[6] != 0 {
+        let dpy: u64 = call1(fp[6], 0)
+        if dpy != 0 {
+            vk[0] = dpy
+            let scr: u64 = call1(fp[7], dpy); let root: u64 = call2(fp[8], dpy, scr)
+            let win: u64 = ffi_invoke(fp[9], dpy, root, 0, 0, u64(win_w), u64(win_h), 0, 0, 0x101114)
+            if win == 0 { return fail(11) }
+            vk[1] = win
+            let _sn2: u64 = call3(fp[10], dpy, win, ptr_of(S_WTITLE))
+            let _si: u64 = call3(fp[11], dpy, win, 0x2810D) // KeyPress|ButtonPress|ButtonRelease|Button1Motion|Exposure|StructureNotify
+            let _mw: u64 = call2(fp[12], dpy, win); let _fl: u64 = call1(fp[13], dpy)
+            vk[51] = call3(fp2[10], dpy, ptr_of(S_A_CLIP), 0)
+            vk[52] = call3(fp2[10], dpy, ptr_of(S_A_UTF8), 0)
+            vk[53] = call3(fp2[10], dpy, ptr_of(S_A_PROP), 0)
+            os_win_s[0] = 1; os_win_s[1] = u64(win_w); os_win_s[2] = u64(win_h)
+            os_win_s[3] = dpy; os_win_s[4] = win
+        }
+    }
+    if os_win_s[0] == 0 {
+        if os_win_open_wayland(vk[72], ptr_of(S_WTITLE), win_w, win_h) != 2 { return fail(10) }
+        vk[0] = os_win_s[3]; vk[1] = os_win_s[4]
+        win_w = u32(os_win_s[1]); win_h = u32(os_win_s[2])
+        vk[36] = u64(win_w); vk[37] = u64(win_h)
+    }
+
+    let surf_ext: u64 = os_win_vk_surface_ext()
+    let try_n: u32 = 0
+    loop {
+        let _z0: u32 = zero_a(256); let _zb: u32 = zero_512(1); let _zc: u32 = zero_512(2)
+        let _b0: u32 = wb32(0, 0); let _b1: u32 = wb32(44, 0x00403000)
+        let _c0: u32 = wc64(0, ptr_of(S_VK_EXT0)); let _c1: u32 = wc64(8, surf_ext)
+        let _a0: u32 = wa32(0, 1); let _a1: u32 = wa64(24, ptr_of(st_b)); let _a2: u32 = wa32(48, 2); let _a3: u32 = wa64(56, ptr_of(st_c))
+        if call3(fp[20], ptr_of(st_a), 0, ptr_of(vk) + 16) != 0 { return fail(12) }
+
+        if os_win_create_vk_surface(vk[73], vk[2], ptr_of(vk) + 48) != 0 { return fail(13) }
+
+        let _z2: u32 = zero_a(128); let _p0: u32 = wa32(0, 8)
+        let epd_rc: u64 = call3(fp[21], vk[2], ptr_of(st_a), ptr_of(st_a) + 8)
+        let dev_cnt: u32 = if (epd_rc & 0xFFFFFFFF) == 0 { ra32(0) } else { 0 }
+        if dev_cnt > 0 { break }
+        if try_n == 0 and hw_gpu_fallback_unpin(vk[72], 0) == 1 {
+            if vk[6] != 0 and vk[76] != 0 { _ = call3(vk[76], vk[2], vk[6], 0); vk[6] = 0 }
+            if vk[2] != 0 and vk[75] != 0 { _ = call2(vk[75], vk[2], 0); vk[2] = 0 }
+            try_n = 1
+        } else {
+            return fail(14)
+        }
+    }
+    vk[3] = ra64(8)
+    if print_gpu == 1 {
+        let _z2b: u32 = zero_a(1024); let _gp: u64 = call2(fp[22], vk[3], ptr_of(st_a))
+        let nlen: u32 = 0
+        loop { if nlen >= 255 or st_a[20 + nlen] == 0 { break }; nlen = nlen + 1 }
+        let _w0: i64 = sys_write_buf(1, M_GPU_HDR, 0, M_GPU_HDR.len)
+        let _w1: i64 = sys_write_buf(1, st_a, 20, nlen)
+        let _w2: i64 = sys_write_buf(1, M_NL, 0, 1)
+    }
+
+    let _z3: u32 = zero_a(128); let _zb2: u32 = zero_512(1); let _zc2: u32 = zero_512(2); let _zd2: u32 = zero_512(3)
+    let _d0: u32 = wd32(0, 0x3F800000)
+    let _q0: u32 = wb32(0, 2); let _q1: u32 = wb32(20, 0); let _q2: u32 = wb32(24, 1); let _q3: u32 = wb64(32, ptr_of(st_d))
+    let _de: u32 = wc64(0, ptr_of(S_VK_DEXT0))
+    let _dv0: u32 = wa32(0, 3); let _dv1: u32 = wa32(20, 1); let _dv2: u32 = wa64(24, ptr_of(st_b)); let _dv3: u32 = wa32(48, 1); let _dv4: u32 = wa64(56, ptr_of(st_c))
+    if call4(fp[24], vk[3], ptr_of(st_a), 0, ptr_of(vk) + 32) != 0 { return fail(15) }
+    let _gq: u64 = call4(fp[25], vk[4], 0, 0, ptr_of(vk) + 40)
+
+    let _z4: u32 = zero_a(512); let _sf0: u32 = wa32(0, 32)
+    let _gsf: u64 = call4(fp[28], vk[3], vk[6], ptr_of(st_a), ptr_of(st_a) + 8)
+    let fmt: u32 = ra32(8); let cspace: u32 = ra32(12); let sf_cnt: u32 = ra32(0); let fi: u32 = 0
+    loop { if fi >= sf_cnt or fi >= 32 { break }; if ra32(8 + fi * 8) == 44 { fmt = 44; cspace = ra32(12 + fi * 8); break }; fi = fi + 1 }
+    vk[32] = u64(fmt); vk[54] = u64(cspace)
+
+    let pmode: u32 = 2
+    let _z4b: u32 = zero_a(128); let _pm0: u32 = wa32(0, 16)
+    let _gpm: u64 = call4(fp[29], vk[3], vk[6], ptr_of(st_a), ptr_of(st_a) + 8)
+    let pm_cnt: u32 = ra32(0); let pi: u32 = 0
+    if uncapped == 1 {
+        loop { if pi >= pm_cnt or pi >= 16 { break }; let m: u32 = ra32(8 + pi * 4); if m == 0 { pmode = 0; break }; if m == 1 { pmode = 1 }; pi = pi + 1 }
+    } else {
+        // Interactive mode: prefer tear-free non-blocking MAILBOX (1), fallback to FIFO (2)
+        loop { if pi >= pm_cnt or pi >= 16 { break }; let m: u32 = ra32(8 + pi * 4); if m == 1 { pmode = 1; break }; pi = pi + 1 }
+    }
+    vk[33] = u64(pmode)
+
+    // RenderPass
+    let _z6: u32 = zero_a(128); let _zb3: u32 = zero_512(1); let _zc3: u32 = zero_512(2); let _zd3: u32 = zero_512(3)
+    let _at0: u32 = wb32(4, fmt); let _at1: u32 = wb32(8, 1); let _at2: u32 = wb32(12, 2); let _at3: u32 = wb32(16, 0)
+    let _at4: u32 = wb32(20, 2); let _at5: u32 = wb32(24, 1); let _at6: u32 = wb32(28, 0); let _at7: u32 = wb32(32, 1000001002)
+    let _ar0: u32 = wc32(0, 0); let _ar1: u32 = wc32(4, 2)
+    let _sp0: u32 = wd32(4, 0); let _sp1: u32 = wd32(24, 1); let _sp2: u32 = wd64(32, ptr_of(st_c))
+    let _rp0: u32 = wa32(0, 38); let _rp1: u32 = wa32(20, 1); let _rp2: u32 = wa64(24, ptr_of(st_b)); let _rp3: u32 = wa32(32, 1); let _rp4: u32 = wa64(40, ptr_of(st_d))
+    if call4(fp[33], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 64) != 0 { return fail(18) }
+
+    if vk_create_swapchain_fbs(win_w, win_h) != 0 { return 1 }
+
+    // CommandPool + 1 dedicated atlas cbuf (vk[72]) + 24 pre-recorded reusable static cbufs (3 slots x 8 swap imgs)!
+    let _z8: u32 = zero_a(64); let _cp0: u32 = wa32(0, 39); let _cp1: u32 = wa32(16, 2)
+    if call4(fp[51], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 112) != 0 { return fail(21) }
+    let _z8b: u32 = zero_a(64); let _cb0: u32 = wa32(0, 40); let _cb1: u32 = wa64(16, vk[14]); let _cb2: u32 = wa32(28, 1)
+    if call3(fp[52], vk[4], ptr_of(st_a), ptr_of(vk) + 576) != 0 { return fail(22) }
+    _ = wa32(28, 24)
+    if call3(fp[52], vk[4], ptr_of(st_a), ptr_of(pre_cbufs)) != 0 { return fail(22) }
+    0
+
+fn vk_init_resources() cap(io) -> u32 =
+    // Triple-buffered persistently mapped cell SSBO: 3 slices x 135,168 B (32 B header + 16,384 cells x 8 B
+    // = 131,104 B, rounded up to 4 KiB so every slice offset meets minStorageBufferOffsetAlignment).
+    let ssbo_sz: u64 = 405504
+    let _z9: u32 = zero_a(64); let _bf0: u32 = wa32(0, 12); let _bf1: u32 = wa64(24, ssbo_sz); let _bf2: u32 = wa32(32, 32)
+    if call4(fp[36], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 128) != 0 { return fail(23) }
+    let _z9b: u32 = zero_a(64); let _mr0: u64 = call3(fp[37], vk[4], vk[16], ptr_of(st_a))
+    let req_sz: u64 = ra64(0); let hmt: u32 = vk_find_mem(ra32(16), 6); vk[34] = u64(hmt)
+    let _z9c: u32 = zero_a(64); let _ma0: u32 = wa32(0, 5); let _ma1: u32 = wa64(16, req_sz); let _ma2: u32 = wa32(24, hmt)
+    if call4(fp[38], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 136) != 0 { return fail(24) }
+    if call4(fp[39], vk[4], vk[16], vk[17], 0) != 0 { return fail(25) }
+    if ffi_invoke(fp[40], vk[4], vk[17], 0, ssbo_sz, 0, ptr_of(vk) + 144) != 0 { return fail(26) }
+
+    // 4,096-slot Dynamic FreeType2 Unicode Atlas (640x1280 = 819,200 bytes R8)
+    let _ga: u32 = atlas_init()
+    let _z10: u32 = zero_a(64); let _sb0: u32 = wa32(0, 12); let _sb1: u32 = wa64(24, 819200); let _sb2: u32 = wa32(32, 1)
+    if call4(fp[36], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 224) != 0 { return fail(27) }
+    let _z10b: u32 = zero_a(64); let _mr1: u64 = call3(fp[37], vk[4], vk[28], ptr_of(st_a))
+    let s_sz: u64 = ra64(0); let s_mt: u32 = vk_find_mem(ra32(16), 6)
+    let _z10c: u32 = zero_a(64); let _sm0: u32 = wa32(0, 5); let _sm1: u32 = wa64(16, s_sz); let _sm2: u32 = wa32(24, s_mt)
+    if call4(fp[38], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 232) != 0 { return fail(28) }
+    if call4(fp[39], vk[4], vk[28], vk[29], 0) != 0 { return fail(29) }
+    if ffi_invoke(fp[40], vk[4], vk[29], 0, 819200, 0, ptr_of(vk) + 240) != 0 { return fail(30) }
+
+    // VkImage (R8_UNORM = 9, 640x1280, TRANSFER_DST|SAMPLED = 6)
+    let _z11: u32 = zero_a(128)
+    let _im0: u32 = wa32(0, 14); let _im1: u32 = wa32(20, 1); let _im2: u32 = wa32(24, 9)
+    let _im3: u32 = wa32(28, 640); let _im4: u32 = wa32(32, 1280); let _im5: u32 = wa32(36, 1)
+    let _im6: u32 = wa32(40, 1); let _im7: u32 = wa32(44, 1); let _im8: u32 = wa32(48, 1); let _im9: u32 = wa32(52, 0); let _imA: u32 = wa32(56, 6)
+    if call4(fp[41], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 152) != 0 { return fail(31) }
+    let _z11b: u32 = zero_a(64); let _mr2: u64 = call3(fp[42], vk[4], vk[19], ptr_of(st_a))
+    let i_sz: u64 = ra64(0); let i_mt: u32 = vk_find_mem(ra32(16), 1)
+    let _z11c: u32 = zero_a(64); let _ia0: u32 = wa32(0, 5); let _ia1: u32 = wa64(16, i_sz); let _ia2: u32 = wa32(24, i_mt)
+    if call4(fp[38], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 160) != 0 { return fail(32) }
+    if call4(fp[43], vk[4], vk[19], vk[20], 0) != 0 { return fail(33) }
+    if vk_upload_atlas_gpu() != 0 { return fail(34) }
+
+    let _z13: u32 = zero_a(128)
+    let _av0: u32 = wa32(0, 15); let _av1: u32 = wa64(24, vk[19]); let _av2: u32 = wa32(32, 1); let _av3: u32 = wa32(36, 9)
+    let _av4: u32 = wa32(56, 1); let _av5: u32 = wa32(64, 1); let _av6: u32 = wa32(72, 1)
+    if call4(fp[32], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 168) != 0 { return fail(35) }
+    let _z13b: u32 = zero_a(128); let _sp_s: u32 = wa32(0, 31); let _sp_u: u32 = wa32(32, 2); let _sp_v: u32 = wa32(36, 2); let _sp_w: u32 = wa32(40, 2)
+    if call4(fp[44], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 176) != 0 { return fail(36) }
+    0
+
+fn vk_init_pipeline() cap(io) -> u32 =
+    let ssbo_sz: u64 = 135168
+    let _z14: u32 = zero_a(128); let _zb4: u32 = zero_512(1)
+    let _lb0: u32 = wb32(0, 0); let _lb1: u32 = wb32(4, 7); let _lb2: u32 = wb32(8, 1); let _lb3: u32 = wb32(12, 1)
+    let _lb4: u32 = wb32(24, 1); let _lb5: u32 = wb32(28, 1); let _lb6: u32 = wb32(32, 1); let _lb7: u32 = wb32(36, 16)
+    let _dl0: u32 = wa32(0, 32); let _dl1: u32 = wa32(20, 2); let _dl2: u32 = wa64(24, ptr_of(st_b))
+    if call4(fp[45], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 72) != 0 { return fail(37) }
+
+    // DescriptorPool (maxSets=3, 3 SSBO + 3 CombinedImageSampler) + 3 DescriptorSets (triple-buffered SSBO!)
+    let _z14b: u32 = zero_a(64); let _zb5: u32 = zero_512(1)
+    let _ps0: u32 = wb32(0, 7); let _ps1: u32 = wb32(4, 3); let _ps2: u32 = wb32(8, 1); let _ps3: u32 = wb32(12, 3)
+    let _dp0: u32 = wa32(0, 33); let _dp1: u32 = wa32(20, 3); let _dp2: u32 = wa32(24, 2); let _dp3: u32 = wa64(32, ptr_of(st_b))
+    if call4(fp[46], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 80) != 0 { return fail(38) }
+
+    let _z14c: u32 = zero_a(64)
+    let _da0: u32 = wa32(0, 34); let _da1: u32 = wa64(16, vk[10]); let _da2: u32 = wa32(24, 1); let _da3: u32 = wa64(32, ptr_of(vk) + 72)
+    if call3(fp[47], vk[4], ptr_of(st_a), ptr_of(vk) + 88) != 0 { return fail(39) }
+    if call3(fp[47], vk[4], ptr_of(st_a), ptr_of(vk) + 448) != 0 { return fail(39) }
+    if call3(fp[47], vk[4], ptr_of(st_a), ptr_of(vk) + 560) != 0 { return fail(39) }
+
+    // Update dset0 (offset 0), dset1 (offset 135168) & dset2 (offset 270336), range 135168 each
+    let _z14d: u32 = zero_a(256); let _zb6: u32 = zero_512(1); let _zc6: u32 = zero_512(2)
+    let _bi0: u32 = wb64(0, vk[16]); let _bi1: u32 = wb64(8, 0); let _bi2: u32 = wb64(16, ssbo_sz)
+    let _ii0: u32 = wc64(0, vk[22]); let _ii1: u32 = wc64(8, vk[21]); let _ii2: u32 = wc32(16, 5)
+    let _w00: u32 = wa32(0, 35); let _w01: u32 = wa64(16, vk[11]); let _w02: u32 = wa32(24, 0); let _w03: u32 = wa32(32, 1); let _w04: u32 = wa32(36, 7); let _w05: u32 = wa64(48, ptr_of(st_b))
+    let _w10: u32 = wa32(64, 35); let _w11: u32 = wa64(80, vk[11]); let _w12: u32 = wa32(88, 1); let _w13: u32 = wa32(96, 1); let _w14: u32 = wa32(100, 1); let _w15: u32 = wa64(104, ptr_of(st_c))
+    _ = call5(fp[48], vk[4], 2, ptr_of(st_a), 0, 0)
+    _ = wb64(8, ssbo_sz)
+    _ = wa64(16, vk[56]); _ = wa64(80, vk[56])
+    _ = call5(fp[48], vk[4], 2, ptr_of(st_a), 0, 0)
+    _ = wb64(8, ssbo_sz * 2)
+    _ = wa64(16, vk[70]); _ = wa64(80, vk[70])
+    _ = call5(fp[48], vk[4], 2, ptr_of(st_a), 0, 0)
+
+    // Disk-persisted VkPipelineCache (/tmp/velvet_term_vk.cache -> skips SPIR-V compile after 1st launch!)
+    vk[64] = 0
+    let pc_loaded: u64 = 0
+    let pcfd: i64 = sys_open_file(S_VK_CACHE, 0, 0)
+    if pcfd >= 0 {
+        let nr_pc: i64 = sys_read_buf(pcfd, vk_pcache, 0, 262144)
+        _ = sys_close(pcfd)
+        if nr_pc > 0 { pc_loaded = u64(nr_pc) }
+    }
+    if fp2[21] != 0 {
+        _ = zero_a(64)
+        _ = wa32(0, 17) // VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+        _ = wa64(24, pc_loaded)
+        _ = wa64(32, if pc_loaded > 0 { ptr_of(vk_pcache) } else { 0 })
+        _ = ffi_invoke(fp2[21], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 512)
+    }
+
+    let vlen: u32 = spv_emit_term_vert_v4()
+    if spv_validate() != 0 { return fail(40) }
+    let sm_p: u64 = ptr_of(st_a)
+    _ = VkShaderModuleCreateInfo.zero(sm_p)
+    _ = VkShaderModuleCreateInfo.write(sm_p, sType, 16)
+    _ = VkShaderModuleCreateInfo.write(sm_p, codeSize, u64(vlen))
+    _ = VkShaderModuleCreateInfo.write(sm_p, pCode, ptr_of(spv_words))
+    if call4(fp[35], vk[4], sm_p, 0, ptr_of(vk) + 208) != 0 { return fail(40) }
+    let flen: u32 = spv_emit_term_frag_v4()
+    if spv_validate() != 0 { return fail(41) }
+    _ = VkShaderModuleCreateInfo.zero(sm_p)
+    _ = VkShaderModuleCreateInfo.write(sm_p, sType, 16)
+    _ = VkShaderModuleCreateInfo.write(sm_p, codeSize, u64(flen))
+    _ = VkShaderModuleCreateInfo.write(sm_p, pCode, ptr_of(spv_words))
+    if call4(fp[35], vk[4], sm_p, 0, ptr_of(vk) + 216) != 0 { return fail(41) }
+
+    let _z16: u32 = zero_a(64)
+    let _pl0: u32 = wa32(0, 30); let _pl1: u32 = wa32(20, 1); let _pl2: u32 = wa64(24, ptr_of(vk) + 72)
+    if call4(fp[49], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 96) != 0 { return fail(42) }
+
+    if vk_build_graphics_pipeline(u32(vk[36]), u32(vk[37])) != 0 { return 1 }
+
+    // Persist newly compiled SPIR-V pipeline ISA to /tmp/velvet_term_vk.cache on cold miss!
+    if pc_loaded == 0 and vk[64] != 0 and fp2[22] != 0 {
+        _ = zero_a(16)
+        if ffi_invoke(fp2[22], vk[4], vk[64], ptr_of(st_a), 0) == 0 {
+            let pcsz: u64 = ra64(0)
+            if pcsz > 0 and pcsz <= 262144 {
+                if ffi_invoke(fp2[22], vk[4], vk[64], ptr_of(st_a), ptr_of(vk_pcache)) == 0 {
+                    let wfd: i64 = sys_open_file(S_VK_CACHE, 577, 420)
+                    if wfd >= 0 {
+                        _ = sys_write_buf(wfd, vk_pcache, 0, u32(pcsz))
+                        _ = sys_close(wfd)
+                    }
+                }
+            }
+        }
+    }
+
+    // Triple-buffered sync objects (3 in-flight frames!)
+    let _z18: u32 = zero_a(32); let _sm_0: u32 = wa32(0, 9)
+    if call4(fp[53], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 184) != 0 { return fail(44) }
+    if call4(fp[53], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 192) != 0 { return fail(45) }
+    if call4(fp[53], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 344) != 0 { return fail(44) }
+    if call4(fp[53], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 352) != 0 { return fail(45) }
+    if call4(fp[53], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 536) != 0 { return fail(44) }
+    if call4(fp[53], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 544) != 0 { return fail(45) }
+    let _z18b: u32 = zero_a(32); let _fn_0: u32 = wa32(0, 8); let _fn_1: u32 = wa32(16, 1)
+    if call4(fp[54], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 200) != 0 { return fail(46) }
+    if call4(fp[54], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 360) != 0 { return fail(46) }
+    if call4(fp[54], vk[4], ptr_of(st_a), 0, ptr_of(vk) + 552) != 0 { return fail(46) }
+    vk[46] = 0; vk[57] = 0xFFFFFFFF; vk[58] = 0xFFFFFFFF; vk[59] = 0; vk[60] = 0; vk[61] = 0xFFFFFFFF; vk[62] = 0xFFFFFFFF; vk[71] = 0xFFFFFFFF
+    // Pre-bake per-frame Vulkan structs ONCE (eliminates 6 struct zero/rebuild passes per frame!)
+    vk_wmask[0] = 0x400; vk_wmask[1] = 0
+    ptr_write_u32(ptr_of(vk_cbi), 42); ptr_write_u32(ptr_of(vk_cbi) + 16, 1)
+    ptr_write_u32(ptr_of(vk_rpi), 43); ptr_write_u64(ptr_of(vk_rpi) + 16, vk[8])
+    let ps0: u64 = ptr_of(vk_sub0)
+    ptr_write_u32(ps0, 4); ptr_write_u32(ps0 + 16, 1); ptr_write_u64(ps0 + 24, ptr_of(vk) + 184)
+    ptr_write_u64(ps0 + 32, ptr_of(vk_wmask)); ptr_write_u32(ps0 + 40, 1); ptr_write_u64(ps0 + 48, ptr_of(vk) + 120)
+    ptr_write_u32(ps0 + 56, 1); ptr_write_u64(ps0 + 64, ptr_of(vk) + 192)
+    let ps1: u64 = ptr_of(vk_sub1)
+    ptr_write_u32(ps1, 4); ptr_write_u32(ps1 + 16, 1); ptr_write_u64(ps1 + 24, ptr_of(vk) + 344)
+    ptr_write_u64(ps1 + 32, ptr_of(vk_wmask)); ptr_write_u32(ps1 + 40, 1); ptr_write_u64(ps1 + 48, ptr_of(vk) + 336)
+    ptr_write_u32(ps1 + 56, 1); ptr_write_u64(ps1 + 64, ptr_of(vk) + 352)
+    let ps2: u64 = ptr_of(vk_sub2)
+    ptr_write_u32(ps2, 4); ptr_write_u32(ps2 + 16, 1); ptr_write_u64(ps2 + 24, ptr_of(vk) + 536)
+    ptr_write_u64(ps2 + 32, ptr_of(vk_wmask)); ptr_write_u32(ps2 + 40, 1); ptr_write_u64(ps2 + 48, ptr_of(vk) + 528)
+    ptr_write_u32(ps2 + 56, 1); ptr_write_u64(ps2 + 64, ptr_of(vk) + 544)
+    let pp0: u64 = ptr_of(vk_pres0)
+    ptr_write_u32(pp0, 1000001001); ptr_write_u32(pp0 + 16, 1); ptr_write_u64(pp0 + 24, ptr_of(vk) + 192)
+    ptr_write_u32(pp0 + 32, 1); ptr_write_u64(pp0 + 40, ptr_of(vk) + 56); ptr_write_u64(pp0 + 48, ptr_of(vk_wmask) + 4)
+    let pp1: u64 = ptr_of(vk_pres1)
+    ptr_write_u32(pp1, 1000001001); ptr_write_u32(pp1 + 16, 1); ptr_write_u64(pp1 + 24, ptr_of(vk) + 352)
+    ptr_write_u32(pp1 + 32, 1); ptr_write_u64(pp1 + 40, ptr_of(vk) + 56); ptr_write_u64(pp1 + 48, ptr_of(vk_wmask) + 4)
+    let pp2: u64 = ptr_of(vk_pres2)
+    ptr_write_u32(pp2, 1000001001); ptr_write_u32(pp2 + 16, 1); ptr_write_u64(pp2 + 24, ptr_of(vk) + 544)
+    ptr_write_u32(pp2 + 32, 1); ptr_write_u64(pp2 + 40, ptr_of(vk) + 56); ptr_write_u64(pp2 + 48, ptr_of(vk_wmask) + 4)
+    // Pre-record ALL (3 slots x swap_cnt) reusable static fullscreen-triangle command buffers ONCE!
+    _ = vk_record_static_cbufs()
+    0
+
+fn vk_init_all(cols: u32, rows: u32, uncapped: u32, print_gpu: u32) cap(io) -> u32 =
+    if vk_init_surface_swap(cols, rows, uncapped, print_gpu) != 0 { return 1 }
+    if vk_init_resources() != 0 { return 2 }
+    if vk_init_pipeline() != 0 { return 3 }
+    0
+
+// ---------------------------------------------------------------------------
+// 7. 1-Draw-Call Instanced Vulkan 1.3 Frame Renderer (Unicode + Wide + Selection!)
+// ---------------------------------------------------------------------------
+fn sel_contains(r: u32, c: u32) cap(io) -> u32 =
+    if sel[0] == 0 { return 0 }
+    let r0: u32 = sel[2]; let c0: u32 = sel[3]; let r1: u32 = sel[4]; let c1: u32 = sel[5]
+    if r0 > r1 or (r0 == r1 and c0 > c1) { let tr: u32 = r0; r0 = r1; r1 = tr; let tc: u32 = c0; c0 = c1; c1 = tc }
+    if r < r0 or r > r1 { return 0 }
+    if r == r0 and c < c0 { return 0 }
+    if r == r1 and c > c1 { return 0 }
+    1
+
+// OSC 0/2 titles are raw PTY bytes (any program can set them) and vt_core cuts them at 255 bytes,
+// possibly mid-sequence. xdg_toplevel.set_title requires UTF-8, so copy only well-formed scalars
+// (no overlongs, surrogates or > U+10FFFF), map C0/DEL/C1 and every invalid byte to '?'.
+fn title_sanitize() cap(io) -> u64 =
+    let n: u32 = if vt_title_s[0] < 255 { vt_title_s[0] } else { 255 }
+    let i: u32 = 0
+    let o: u32 = 0
+    loop {
+        if i >= n or o >= 255 { break }
+        let b: u32 = u32(vt_title[i])
+        let need: u32 = if b >= 0xC2 and b <= 0xDF { 1 } else if b >= 0xE0 and b <= 0xEF { 2 } else if b >= 0xF0 and b <= 0xF4 { 3 } else { 0 }
+        let ok: u32 = 0
+        if need > 0 and i + need < n and o + need < 255 {
+            let c1: u32 = u32(vt_title[i + 1])
+            let c2: u32 = if need >= 2 { u32(vt_title[i + 2]) } else { 0x80 }
+            let c3: u32 = if need >= 3 { u32(vt_title[i + 3]) } else { 0x80 }
+            let lo1: u32 = if b == 0xC2 or b == 0xE0 { 0xA0 } else if b == 0xF0 { 0x90 } else { 0x80 }   // 0xC2 0x80..0x9F = C1 controls
+            let hi1: u32 = if b == 0xED { 0x9F } else if b == 0xF4 { 0x8F } else { 0xBF }
+            if c1 >= lo1 and c1 <= hi1 and (c2 & 0xC0) == 0x80 and (c3 & 0xC0) == 0x80 { ok = 1 }
+        }
+        if ok == 1 {
+            let k: u32 = 0
+            loop { if k > need { break }; title_safe[o + k] = vt_title[i + k]; k = k + 1 }
+            o = o + need + 1; i = i + need + 1
+        } else {
+            title_safe[o] = if b >= 0x20 and b <= 0x7E { u8(b) } else { 63 }
+            o = o + 1; i = i + 1
+        }
+    }
+    title_safe[o] = 0
+    ptr_of(title_safe)
+
+fn vk_upload_grid() cap(io) -> u32 =
+    let cols: u32 = vt_s[0]; let rows: u32 = vt_s[1]
+    let vo: u32 = vt_s[26]; let sb_cnt: u32 = vt_s[25]
+    if vo > sb_cnt { vo = sb_cnt }
+    let sel_on: u32 = sel[0]
+    let cur_gen: u64 = u64(vt_s[17])
+    // Fast skip when grid cells did NOT change since last snapshot (e.g. cursor-only move / expose!)
+    if cur_gen != vk[57] or u64(vo) != vk[58] or u64(sel_on) != vk[59] or sel_on != 0 {
+        vk[57] = cur_gen; vk[58] = u64(vo); vk[59] = u64(sel_on); vk[60] = vk[60] + 1
+        let head: u32 = vt_s[4] & 4095
+        let stg_base: u64 = ptr_of(ssbo_stage)
+        let cells_base: u64 = ptr_of(vt_cells)
+        let out_i: u32 = 0
+        let r: u32 = 0
+        loop {
+            if r >= rows { break }
+            let rr: u32 = (head + 4096 - vo + r) & 4095
+            if (vt_row_flags[rr] & 40) != 0 { _ = vt_row_expand_compact(rr) }
+            let rl: u32 = u32(vt_row_len[rr])
+            let rs: u32 = u32(vt_row_start[rr])
+            let blk: u64 = vt_row_bg[rr]
+            let fl: u8 = vt_row_flags[rr]
+            if (fl & 6) == 0 and sel_on == 0 {
+                // Stage 9E/10B Zero-Repack AVX2 Row Fast-Path: direct memcpy + lazy left/right blank fill!
+                let rs_c: u32 = if rs <= cols { rs } else { cols }
+                let rl_c: u32 = if rl <= cols { rl } else { cols }
+                let dst_r: u64 = stg_base + (u64(out_i) << 3)
+                if rs_c > 0 { _ = hw_fill_u64(dst_r, blk, u64(rs_c)) }
+                if rl_c > rs_c { _ = call3(fp[0], dst_r + (u64(rs_c) << 3), cells_base + (u64(rr) << 11) + (u64(rs_c) << 3), u64(rl_c - rs_c) << 3) }
+                if rl_c < cols { _ = hw_fill_u64(dst_r + (u64(rl_c) << 3), blk, u64(cols - rl_c)) }
+                out_i = out_i + cols
+            } else {
+                let base: u32 = rr << 8
+                let has_a: u32 = u32(fl) & 2
+                let prev_wide_slot: u32 = 32
+                let c: u32 = 0
+                loop {
+                    if c >= cols { break }
+                    let cell: u64 = if c >= rs and c < rl { vt_cells[base + c] } else { blk }
+                    let ab: u8 = if c >= rs and c < rl and has_a != 0 { vt_attrs[base + c] } else { 0 }
+                    let gid: u32 = u32(cell & 0xFFFF)
+                    let slot: u32 = 32
+                    if gid >= 32 and gid <= 126 and (ab & 15) == 0 {
+                        slot = gid
+                    } else if gid == 0 or (gid == 32 and (ab & 12) == 0) {
+                        slot = 32
+                    } else if gid == 0xFFFE {
+                        slot = if prev_wide_slot + 1 < 4095 { prev_wide_slot + 1 } else { 32 }
+                    } else {
+                        slot = atlas_resolve(gid, ab)
+                        if (ab & 32) != 0 { prev_wide_slot = slot }
+                    }
+                    let out_c: u64 = (cell & 0xFFFFFFFFFFFF0000) | u64(slot & 4095)
+                    if sel_on == 1 and sel_contains(r, c) == 1 {
+                        let fg: u64 = (out_c >> 16) & 0xFFFFFF
+                        let bg: u64 = (out_c >> 40) & 0xFFFFFF
+                        out_c = (out_c & 0xFFFF) | (bg << 16) | (fg << 40)
+                    }
+                    ssbo_stage[out_i] = out_c
+                    out_i = out_i + 1
+                    c = c + 1
+                }
+            }
+            r = r + 1
+        }
+    }
+    // Snapshot push constants while lock is held (cols, rows, cursor_idx)
+    pc_buf[0] = cols; pc_buf[1] = rows; pc_buf[2] = 64; pc_buf[3] = 64
+    pc_buf[4] = 0; pc_buf[5] = 255
+    pc_buf[6] = if vt_s[9] != 0 and vt_s[26] == 0 { vt_s[3] * cols + vt_s[2] } else { 0xFFFFFFFF }
+    pc_buf[7] = 0
+    0
+
+fn vk_present_frame() cap(io) -> u32 =
+    let cols: u32 = pc_buf[0]; let rows: u32 = pc_buf[1]
+    if atlas_st[1] == 1 { _ = vk_upload_atlas_gpu() }
+
+    // v4.0 Zero-Record Vulkan 1.3 Present: 5 API calls total, 3 vertices, 1 fullscreen triangle!
+    let slot: u64 = vk[46]
+    let n_in_fl: u64 = if vk[31] >= 3 { 3 } else { 2 }
+    vk[46] = if slot + 1 < n_in_fl { slot + 1 } else { 0 }
+    let fn_off: u64 = if slot == 0 { 200 } else if slot == 1 { 360 } else { 552 }
+    let sem_av: u64 = if slot == 0 { vk[23] } else if slot == 1 { vk[43] } else { vk[67] }
+    let fence: u64 = if slot == 0 { vk[25] } else if slot == 1 { vk[45] } else { vk[69] }
+    let vk_base: u64 = ptr_of(vk)
+    let dev: u64 = vk[4]
+
+    // Wait for this slot's prior frame before touching its dedicated mapped SSBO slice!
+    _ = ffi_invoke(fp[55], dev, 1, vk_base + fn_off, 1, 0xFFFFFFFFFFFFFFFF)
+    _ = ffi_invoke(fp[56], dev, 1, vk_base + fn_off)
+
+    // Write mapped SSBO header + cells ONLY if changed (cursor-only move = 1 single 4-byte write!)
+    let ssbo_dst: u64 = vk[18] + slot * 135168
+    let cur_ver: u64 = vk[60]
+    let slot_ver: u64 = if slot == 0 { vk[61] } else if slot == 1 { vk[62] } else { vk[71] }
+    if cur_ver != slot_ver {
+        let inv_c: u32 = u32(1.0 / f32(cols))
+        let inv_r: u32 = u32(1.0 / f32(rows))
+        ptr_write_u32(ssbo_dst, cols)
+        ptr_write_u32(ssbo_dst + 4, rows)
+        ptr_write_u32(ssbo_dst + 8, inv_c)
+        ptr_write_u32(ssbo_dst + 12, inv_r)
+        ptr_write_u32(ssbo_dst + 16, pc_buf[6])
+        ptr_write_u32(ssbo_dst + 20, 0)
+        _ = ffi_invoke(fp[0], ssbo_dst + 32, ptr_of(ssbo_stage), u64(cols * rows) * 8)
+        if slot == 0 { vk[61] = cur_ver } else if slot == 1 { vk[62] = cur_ver } else { vk[71] = cur_ver }
+    } else {
+        ptr_write_u32(ssbo_dst + 16, pc_buf[6])
+    }
+
+    let ar: u64 = ffi_invoke(fp[57], dev, vk[7], 0xFFFFFFFFFFFFFFFF, sem_av, 0, ptr_of(vk_wmask) + 4)
+    if ar != 0 and ar != 1000001003 { return 1 }
+    let img_idx: u64 = u64(vk_wmask[1] & 7)
+
+    // Grid size changed without a window event (CSI 8;r;c t, DECCOLM, CSI t lines): the static
+    // cbufs still draw the old instance count -> wait idle and re-record them once.
+    if u64(cols * rows) != vk[77] {
+        _ = call1(fp2[8], vk[4])
+        vk[77] = u64(cols * rows)
+        _ = vk_record_static_cbufs()
+    }
+    // Submit pre-recorded static command buffer for (slot, img_idx) — ZERO command recording per frame!
+    let sub_p: u64 = if slot == 0 { ptr_of(vk_sub0) } else if slot == 1 { ptr_of(vk_sub1) } else { ptr_of(vk_sub2) }
+    let pres_p: u64 = if slot == 0 { ptr_of(vk_pres0) } else if slot == 1 { ptr_of(vk_pres1) } else { ptr_of(vk_pres2) }
+    ptr_write_u64(sub_p + 48, ptr_of(pre_cbufs) + ((slot << 3) + img_idx) * 8)
+    _ = ffi_invoke(fp2[5], vk[5], 1, sub_p, fence)
+    _ = ffi_invoke(fp2[7], vk[5], pres_p)
+    0
+
+fn vk_render_frame() cap(io) -> u32 =
+    let _up: u32 = vk_upload_grid()
+    vk_present_frame()
+
+// ---------------------------------------------------------------------------
+// 8. Selection Extract -> UTF-8 X11 Clipboard & Bracketed Paste Helper
+// ---------------------------------------------------------------------------
+fn clip_push_utf8(cp: u32) cap(io) -> u32 =
+    let l: u32 = clip_len[0]
+    if cp < 0x80 and l + 1 < 16380 {
+        clip_buf[l] = u8(cp); clip_len[0] = l + 1
+    } else if cp < 0x800 and l + 2 < 16380 {
+        clip_buf[l] = u8(0xC0 | (cp >> 6)); clip_buf[l + 1] = u8(0x80 | (cp & 0x3F)); clip_len[0] = l + 2
+    } else if cp < 0x10000 and l + 3 < 16380 {
+        clip_buf[l] = u8(0xE0 | (cp >> 12)); clip_buf[l + 1] = u8(0x80 | ((cp >> 6) & 0x3F)); clip_buf[l + 2] = u8(0x80 | (cp & 0x3F)); clip_len[0] = l + 3
+    } else if l + 4 < 16380 {
+        clip_buf[l] = u8(0xF0 | (cp >> 18)); clip_buf[l + 1] = u8(0x80 | ((cp >> 12) & 0x3F))
+        clip_buf[l + 2] = u8(0x80 | ((cp >> 6) & 0x3F)); clip_buf[l + 3] = u8(0x80 | (cp & 0x3F)); clip_len[0] = l + 4
+    }
+    0
+
+fn copy_selection_to_clipboard() cap(io) -> u32 =
+    if sel[0] == 0 { return 0 }
+    let r0: u32 = sel[2]; let c0: u32 = sel[3]; let r1: u32 = sel[4]; let c1: u32 = sel[5]
+    if r0 > r1 or (r0 == r1 and c0 > c1) { let tr: u32 = r0; r0 = r1; r1 = tr; let tc: u32 = c0; c0 = c1; c1 = tc }
+    let cols: u32 = vt_s[0]; clip_len[0] = 0
+    let r: u32 = r0
+    loop {
+        if r > r1 or r >= vt_s[1] { break }
+        let sc: u32 = if r == r0 { c0 } else { 0 }
+        let ec: u32 = if r == r1 { c1 } else { cols - 1 }
+        let c: u32 = sc
+        loop {
+            if c > ec or c >= cols { break }
+            let gid: u32 = u32(vt_get_visible_cell(r, c) & 0xFFFF)
+            if gid != 0xFFFE {
+                if gid >= 0xF000 and gid < 0xFFFC {
+                    let gs: u32 = vt_gpool_slot(gid - 0xF000) << 3
+                    let cnt: u32 = vt_gpool[gs]; let k: u32 = 0
+                    loop { if k >= cnt { break }; let _p: u32 = clip_push_utf8(vt_gpool[gs + 1 + k]); k = k + 1 }
+                } else {
+                    let _p: u32 = clip_push_utf8(if gid >= 32 { gid } else { 32 })
+                }
+            }
+            c = c + 1
+        }
+        // Trim trailing spaces on line + append '\n' between lines
+        loop { if clip_len[0] == 0 or clip_buf[clip_len[0] - 1] != 32 { break }; clip_len[0] = clip_len[0] - 1 }
+        if r < r1 { let _nl: u32 = clip_push_utf8(10) }
+        r = r + 1
+    }
+    if clip_len[0] > 0 {
+        let _so: u64 = call4(fp2[11], vk[0], vk[51], vk[1], 0) // XSetSelectionOwner(dpy, CLIPBOARD, win, CurrentTime)
+        let _fl: u64 = call1(fp[13], vk[0])
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 9. Real Linux Kernel PTY + Decoupled PTY Reader Thread (`sys_clone_thread`)
+// ---------------------------------------------------------------------------
+fn build_pts_path(num: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    loop { if i >= S_PTS_PFX.len { break }; pts_path[i] = S_PTS_PFX[i]; i = i + 1 }
+    let n: u32 = num; let d: u32 = 0
+    if n == 0 { num_b[0] = 48; d = 1 }
+    else {
+        loop { if n == 0 or d >= 12 { break }; num_b[d] = u8(48 + (n % 10)); n = n / 10; d = d + 1 }
+        let a: u32 = 0; let b: u32 = d - 1
+        loop { if a >= b { break }; let t: u8 = num_b[a]; num_b[a] = num_b[b]; num_b[b] = t; a = a + 1; b = b - 1 }
+    }
+    let j: u32 = 0
+    loop { if j >= d { break }; pts_path[i + j] = num_b[j]; j = j + 1 }
+    pts_path[i + d] = 0
+    i + d
+
+fn pty_set_winsize(ptm: i64, cols: u32, rows: u32) cap(io) -> i64 =
+    let cw: u32 = if vk[40] > 0 { u32(vk[40]) } else { 10 }
+    let ch: u32 = if vk[41] > 0 { u32(vk[41]) } else { 20 }
+    pty_tmp[2] = (rows & 0xFFFF) | ((cols & 0xFFFF) << 16)
+    pty_tmp[3] = ((cols * cw) & 0xFFFF) | (((rows * ch) & 0xFFFF) << 16)
+    sys_ioctl(ptm, 0x5414, ptr_of(pty_tmp) + 8) // TIOCSWINSZ
+
+fn pty_open_master(cols: u32, rows: u32) cap(io) -> i64 =
+    let ptm: i64 = sys_open_file(S_PTMX, 258, 0)
+    if ptm < 0 { return -1 }
+    pty_tmp[0] = 0
+    let _u: i64 = sys_ioctl(ptm, 0x40045431, ptr_of(pty_tmp)) // TIOCSPTLCK
+    pty_tmp[1] = 0
+    let _g: i64 = sys_ioctl(ptm, 0x80045430, ptr_of(pty_tmp) + 4) // TIOCGPTN
+    let _pp: u32 = build_pts_path(pty_tmp[1])
+    let _ws: i64 = pty_set_winsize(ptm, cols, rows)
+    ptm
+
+// Dedicated Decoupled Zero-Copy 256 KB PTY I/O Worker Thread (NEVER blocked by Vulkan!)
+fn pty_io_worker(arg_fd: u64) cap(io) -> i64 =
+    let ptm: i64 = i64(arg_fd)
+    loop {
+        if th_state[1] == 0 { break }
+        // Read directly into vt_in (render thread never touches vt_in -> zero copy, 256 KB burst!)
+        let nr: i64 = sys_read_buf(ptm, vt_in, 0, 262144)
+        if nr <= 0 { th_state[2] = 1; break }
+        _ = vt_lock()
+        _ = vt_feed(u32(nr))
+        // Flush any CPR / DA1 / Kitty keyboard protocol replies straight back to PTY!
+        let rlen: u32 = vt_reply_len[0]
+        if rlen > 0 {
+            _ = sys_write_buf(ptm, vt_reply, 0, rlen)
+            vt_reply_len[0] = 0
+        }
+        _ = vt_unlock()
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 10. Benchmarks (Real Kernel PTY 4-Workload + Real Vulkan 1.3 Unicode GPU)
+// ---------------------------------------------------------------------------
+fn bench_pty_one(mode: u32) cap(io) -> i64 =
+    let _i: u32 = vt_init(120, 40)
+    let ptm: i64 = pty_open_master(120, 40)
+    if ptm < 0 { return 1 }
+
+    let plen: u32 = 0
+    let chunks: u32 = 1600
+    if mode <= 1 {
+        loop {
+            if plen + 80 > 65536 { break }
+            for j in 0..78 max 78 { vt_in[plen + j] = u8(33 + ((plen + j) & 63)) }
+            vt_in[plen + 78] = 13; vt_in[plen + 79] = 10; plen = plen + 80
+        }
+        chunks = 1600 // ~100 MB
+    } else if mode == 2 {
+        loop {
+            if plen + P_SGR.len > 65536 { break }
+            for j in 0..P_SGR.len max 64 { vt_in[plen + j] = P_SGR[j] }
+            plen = plen + P_SGR.len
+        }
+        chunks = 800 // ~50 MB TrueColor SGR
+    } else {
+        loop {
+            if plen + P_CJK.len > 65536 { break }
+            for j in 0..P_CJK.len max 64 { vt_in[plen + j] = P_CJK[j] }
+            plen = plen + P_CJK.len
+        }
+        chunks = 800 // ~50 MB CJK + ZWJ Family Emoji + Flags + Czech!
+    }
+    let total_bytes: u64 = u64(plen) * u64(chunks)
+
+    let pid: i64 = sys_fork()
+    if pid == 0 {
+        let pts: i64 = sys_open_file(pts_path, 2, 0)
+        let _c: i64 = sys_close(ptm)
+        if pts >= 0 {
+            if mode >= 1 {
+                let _tg: i64 = sys_ioctl(pts, 0x5401, ptr_of(st_a))
+                let _wo: u32 = wa32(4, ra32(4) & 0xFFFFFFFE) // clear OPOST
+                let _ts: i64 = sys_ioctl(pts, 0x5402, ptr_of(st_a))
+            }
+            let k: u32 = 0
+            loop {
+                if k >= chunks { break }
+                let off: u32 = 0
+                loop { if off >= plen { break }; let nw: i64 = sys_write_buf(pts, vt_in, off, plen - off); if nw <= 0 { break }; off = off + u32(nw) }
+                k = k + 1
+            }
+            let _c2: i64 = sys_close(pts)
+        }
+        let _ex: i64 = sys_exit(0)
+        return 0
+    }
+
+    let t0: i64 = sys_clock_gettime_ms()
+    let got: u64 = 0
+    loop {
+        if got >= total_bytes { break }
+        let nr: i64 = sys_read_buf(ptm, vt_in, 0, 65536)
+        if nr <= 0 { break }
+        let _f: u32 = vt_feed(u32(nr))
+        got = got + u64(nr)
+    }
+    let _mat: u32 = vt_materialize_visible()
+    let t1: i64 = sys_clock_gettime_ms()
+    let _c3: i64 = sys_close(ptm); let _wp: i64 = sys_waitpid(pid)
+
+    let ms: u64 = if t1 > t0 { u64(t1 - t0) } else { 1 }
+    let mb: u64 = got / 1048576
+    let mbs: u64 = (mb * 1000) / ms
+    if mode == 0 { let _w: i64 = sys_write_buf(1, M_PTY_1, 0, M_PTY_1.len) }
+    else if mode == 1 { let _w: i64 = sys_write_buf(1, M_PTY_2, 0, M_PTY_2.len) }
+    else if mode == 2 { let _w: i64 = sys_write_buf(1, M_PTY_3, 0, M_PTY_3.len) }
+    else { let _w: i64 = sys_write_buf(1, M_PTY_4, 0, M_PTY_4.len) }
+    let _p0: u32 = print_u64(ms); let _w1: i64 = sys_write_buf(1, M_FPS_S, 0, M_FPS_S.len)
+    let _p1: u32 = print_u64(mbs); let _w2: i64 = sys_write_buf(1, M_MBS, 0, M_MBS.len)
+    0
+
+fn bench_pty_all() cap(io) -> i64 =
+    let _h: i64 = sys_write_buf(1, M_PTY_H, 0, M_PTY_H.len)
+    let _0: i64 = bench_pty_one(0)
+    let _1: i64 = bench_pty_one(1)
+    let _2: i64 = bench_pty_one(2)
+    bench_pty_one(3)
+
+fn bench_gpu(startup_only: u32) cap(io) -> i64 =
+    let t_start: i64 = sys_clock_gettime_ms()
+    if load_libs() != 0 { return 1 }
+    let _vi: u32 = vt_init(120, 40)
+    for j in 0..M_DEMO.len max 256 { vt_in[j] = M_DEMO[j] }
+    let _f0: u32 = vt_feed(M_DEMO.len)
+    // Fill remaining 39 rows with real TrueColor + Bold + Czech + Box-Drawing + Wide CJK!
+    let p: u32 = 0
+    loop {
+        if p + P_CJK.len > 4200 { break }
+        for j in 0..P_CJK.len max 64 { vt_in[p + j] = P_CJK[j] }
+        p = p + P_CJK.len
+    }
+    let _f1: u32 = vt_feed(p)
+
+    if vk_init_all(120, 40, 1, if startup_only == 0 { 1 } else { 0 }) != 0 { return 1 }
+    let _fr0: u32 = vk_render_frame()
+    let _dwi0: u64 = call1(fp2[8], vk[4])
+    let t_first: i64 = sys_clock_gettime_ms()
+    let start_ms: u64 = if t_first > t_start { u64(t_first - t_start) } else { 1 }
+    let _ws: i64 = if os_win_s[0] == 2 { sys_write_buf(1, M_START_W, 0, M_START_W.len) } else { sys_write_buf(1, M_START_X, 0, M_START_X.len) }
+    let _ps: u32 = print_u64(start_ms); let _wm: i64 = sys_write_buf(1, M_MS, 0, M_MS.len)
+    if startup_only == 1 { let _ex: i64 = sys_exit(0); return 0 }
+
+    let t0: i64 = sys_clock_gettime_ms()
+    let f: u32 = 0
+    loop {
+        if f >= 2000 { break }
+        vt_s[2] = f % 120; vt_s[3] = (f / 120) % 40
+        let _fr: u32 = vk_render_frame()
+        f = f + 1
+    }
+    let _dwi: u64 = call1(fp2[8], vk[4])
+    let t1: i64 = sys_clock_gettime_ms()
+    let ms: u64 = if t1 > t0 { u64(t1 - t0) } else { 1 }
+    let fps: u64 = (2000 * 1000) / ms
+    let us_per: u64 = (ms * 1000) / 2000
+    let _w0: i64 = sys_write_buf(1, M_FRAMES, 0, M_FRAMES.len)
+    let _p0: u32 = print_u64(ms); let _w1: i64 = sys_write_buf(1, M_FPS_S, 0, M_FPS_S.len)
+    let _p1: u32 = print_u64(fps); let _w2: i64 = sys_write_buf(1, M_FPS_E, 0, M_FPS_E.len)
+    let _p2: u32 = print_u64(us_per); let _w3: i64 = sys_write_buf(1, M_US_E, 0, M_US_E.len)
+    let _ex2: i64 = sys_exit(0)
+    0
+
+// ---------------------------------------------------------------------------
+// 11. Interactive Daily-Driver Mode (Decoupled Thread + Resize + Scroll + Clipboard)
+// ---------------------------------------------------------------------------
+fn kitty_push_u32(pos: u32, v: u32) cap(io) -> u32 =
+    let n: u32 = v; let d: u32 = 0
+    if n == 0 { num_b[0] = 48; d = 1 }
+    else {
+        loop { if n == 0 or d >= 10 { break }; num_b[d] = u8(48 + (n % 10)); n = n / 10; d = d + 1 }
+        let a: u32 = 0; let b: u32 = d - 1
+        loop { if a >= b { break }; let t: u8 = num_b[a]; num_b[a] = num_b[b]; num_b[b] = t; a = a + 1; b = b - 1 }
+    }
+    let j: u32 = 0
+    loop { if j >= d or pos + j >= 30 { break }; key_buf[pos + j] = num_b[j]; j = j + 1 }
+    pos + j
+
+fn send_pty_key(ptm: i64, ks: u32, state_m: u32, kn: u32) cap(io) -> u32 =
+    // Kitty Keyboard Protocol disambiguation (CSI codepoint ; modifiers u) when active!
+    let kdepth: u32 = vt_s[34]
+    let kflags: u32 = if kdepth > 0 { vt_kitty_stk[(kdepth - 1) & 7] } else { 0 }
+    if (kflags & 1) != 0 and (state_m & 12) != 0 and ks >= 32 and ks <= 126 {
+        let modv: u32 = 1 + (if (state_m & 1) != 0 { 1 } else { 0 }) + (if (state_m & 8) != 0 { 2 } else { 0 }) + (if (state_m & 4) != 0 { 4 } else { 0 })
+        key_buf[0] = 27; key_buf[1] = 91
+        let p: u32 = kitty_push_u32(2, ks)
+        key_buf[p] = 59; p = p + 1
+        p = kitty_push_u32(p, modv)
+        key_buf[p] = 117; p = p + 1 // 'u'
+        let _wk: i64 = sys_write_buf(ptm, key_buf, 0, p)
+        return 0
+    }
+    let app_c: u32 = vt_s[29]
+    let pfx: u8 = if app_c == 1 { 79 } else { 91 } // 'O' vs '['
+    let modv: u32 = 1 + (if (state_m & 1) != 0 { 1 } else { 0 }) + (if (state_m & 8) != 0 { 2 } else { 0 }) + (if (state_m & 4) != 0 { 4 } else { 0 })
+    if ks >= 0xFF51 and ks <= 0xFF54 {
+        let dir: u8 = if ks == 0xFF52 { 65 } else if ks == 0xFF54 { 66 } else if ks == 0xFF53 { 67 } else { 68 }
+        if modv > 1 {
+            // xterm modified arrow: ESC [ 1 ; <mod> <A/B/C/D> (Ctrl+Left/Right word jump!)
+            key_buf[0] = 27; key_buf[1] = 91; key_buf[2] = 49; key_buf[3] = 59; key_buf[4] = u8(48 + modv); key_buf[5] = dir
+            _ = sys_write_buf(ptm, key_buf, 0, 6)
+        } else {
+            key_buf[0] = 27; key_buf[1] = pfx; key_buf[2] = dir; _ = sys_write_buf(ptm, key_buf, 0, 3)
+        }
+    } else if ks == 0xFF50 { key_buf[0] = 27; key_buf[1] = 91; key_buf[2] = 72; _ = sys_write_buf(ptm, key_buf, 0, 3) } // Home
+    else if ks == 0xFF57 { key_buf[0] = 27; key_buf[1] = 91; key_buf[2] = 70; _ = sys_write_buf(ptm, key_buf, 0, 3) } // End
+    else if ks == 0xFFFF { key_buf[0] = 27; key_buf[1] = 91; key_buf[2] = 51; key_buf[3] = 126; _ = sys_write_buf(ptm, key_buf, 0, 4) } // Delete
+    else if ks == 0xFF55 { key_buf[0] = 27; key_buf[1] = 91; key_buf[2] = 53; key_buf[3] = 126; _ = sys_write_buf(ptm, key_buf, 0, 4) } // PgUp
+    else if ks == 0xFF56 { key_buf[0] = 27; key_buf[1] = 91; key_buf[2] = 54; key_buf[3] = 126; _ = sys_write_buf(ptm, key_buf, 0, 4) } // PgDn
+    else if ks == 0xFE20 { key_buf[0] = 27; key_buf[1] = 91; key_buf[2] = 90; _ = sys_write_buf(ptm, key_buf, 0, 3) } // Shift+Tab -> CSI Z
+    else if ks >= 0xFFBE and ks <= 0xFFC1 { key_buf[0] = 27; key_buf[1] = 79; key_buf[2] = u8(80 + (ks - 0xFFBE)); _ = sys_write_buf(ptm, key_buf, 0, 3) } // F1..F4
+    else if ks >= 0xFFC2 and ks <= 0xFFC9 {
+        let fc: u32 = if ks == 0xFFC2 { 15 } else if ks == 0xFFC3 { 17 } else if ks == 0xFFC4 { 18 } else if ks == 0xFFC5 { 19 } else if ks == 0xFFC6 { 20 } else if ks == 0xFFC7 { 21 } else if ks == 0xFFC8 { 23 } else { 24 }
+        key_buf[0] = 27; key_buf[1] = 91; key_buf[2] = u8(48 + (fc / 10)); key_buf[3] = u8(48 + (fc % 10)); key_buf[4] = 126
+        _ = sys_write_buf(ptm, key_buf, 0, 5)
+    } else if ks == 0xFF08 {
+        if (state_m & 8) != 0 { key_buf[0] = 27; key_buf[1] = 127; _ = sys_write_buf(ptm, key_buf, 0, 2) } // Alt+BackSpace
+        else { key_buf[0] = 127; _ = sys_write_buf(ptm, key_buf, 0, 1) }
+    } else if kn > 0 {
+        if (state_m & 8) != 0 and kn == 1 {
+            // Alt+key -> ESC prefix (bash/zsh/vim Meta key!)
+            key_buf[1] = key_buf[0]; key_buf[0] = 27; _ = sys_write_buf(ptm, key_buf, 0, 2)
+        } else {
+            _ = sys_write_buf(ptm, key_buf, 0, kn)
+        }
+    }
+    0
+
+fn apply_font_zoom(ptm: i64, zidx: u32) cap(io) -> u32 =
+    let zi: u32 = if zidx > 6 { 6 } else { zidx }
+    vk[65] = u64(zi)
+    let cw: u32 = if zi == 0 { 8 } else if zi == 1 { 9 } else if zi == 2 { 10 } else if zi == 3 { 12 } else if zi == 4 { 14 } else if zi == 5 { 16 } else { 18 }
+    let ch: u32 = cw * 2
+    vk[40] = u64(cw); vk[41] = u64(ch)
+    let nc: u32 = u32(vk[36]) / cw
+    let nr: u32 = u32(vk[37]) / ch
+    if nc >= 4 and nr >= 2 {
+        _ = vt_lock()
+        _ = vt_resize(nc, nr)
+        _ = pty_set_winsize(ptm, vt_s[0], vt_s[1])
+        _ = vt_unlock()
+        _ = call1(fp2[8], vk[4])
+        _ = vk_record_static_cbufs()
+        vk[57] = 0xFFFFFFFF
+    }
+    1
+
+fn handle_x11_event(ptm: i64) cap(io) -> u32 =
+    let dirty: u32 = 0
+    let ev_type: u32 = rx32(0) & 127
+    if ev_type == 2 {
+        // KeyPress
+        let _z: u32 = zero_a(16)
+        let kn: u64 = call5(fp[16], ptr_of(xev), ptr_of(key_buf), 16, ptr_of(st_a), 0)
+        let ks: u32 = ra32(0)
+        let sm: u32 = rx32(80) // XKeyEvent.state (Shift=1, Ctrl=4, Alt=8)
+        if (sm & 5) == 5 and (ks == 67 or ks == 99) {
+            // Ctrl+Shift+C -> Copy Selection to X11 CLIPBOARD!
+            let _lk: u32 = vt_lock(); let _cp: u32 = copy_selection_to_clipboard(); let _ul: u32 = vt_unlock()
+        } else if (sm & 5) == 5 and (ks == 86 or ks == 118) {
+            // Ctrl+Shift+V -> Request X11 CLIPBOARD Paste!
+            _ = ffi_invoke(fp2[12], vk[0], vk[51], vk[52], vk[53], vk[1], 0)
+        } else if (sm & 4) != 0 and (ks == 61 or ks == 43 or ks == 0xFFAB) {
+            // Ctrl+= / Ctrl++ -> Live Runtime Font Zoom In + Reflow!
+            let zi: u32 = u32(vk[65])
+            if zi < 6 { dirty = apply_font_zoom(ptm, zi + 1) }
+        } else if (sm & 4) != 0 and (ks == 45 or ks == 0xFFAD) {
+            // Ctrl+- -> Live Runtime Font Zoom Out + Reflow!
+            let zi: u32 = u32(vk[65])
+            if zi > 0 { dirty = apply_font_zoom(ptm, zi - 1) }
+        } else if (sm & 4) != 0 and (ks == 48 or ks == 0xFFB0) {
+            // Ctrl+0 -> Reset Font Zoom (100%) + Reflow!
+            dirty = apply_font_zoom(ptm, 2)
+        } else if (sm & 1) != 0 and (ks == 0xFF55 or ks == 0xFF56) {
+            // Shift+PageUp / Shift+PageDown -> Half-page scrollback navigation!
+            _ = vt_lock()
+            let half: u32 = if vt_s[1] > 2 { vt_s[1] >> 1 } else { 1 }
+            if ks == 0xFF55 {
+                let nvo: u32 = vt_s[26] + half
+                vt_s[26] = if nvo <= vt_s[25] { nvo } else { vt_s[25] }
+            } else {
+                vt_s[26] = if vt_s[26] >= half { vt_s[26] - half } else { 0 }
+            }
+            _ = vt_unlock()
+            dirty = 1
+        } else {
+            let _lk: u32 = vt_lock(); vt_s[26] = 0; sel[0] = 0; let _ul: u32 = vt_unlock()
+            let _sk: u32 = send_pty_key(ptm, ks, sm, u32(kn))
+            dirty = 1
+        }
+    } else if ev_type == 4 {
+        // ButtonPress: 1=Select start, 2=Middle-click Paste, 4=Scroll Up, 5=Scroll Down
+        let btn: u32 = rx32(84)
+        let bx: u32 = rx32(64); let by: u32 = rx32(68)
+        let cw: u32 = if vk[40] > 0 { u32(vk[40]) } else { 10 }
+        let ch: u32 = if vk[41] > 0 { u32(vk[41]) } else { 20 }
+        let _lk: u32 = vt_lock()
+        if btn == 4 {
+            let nvo: u32 = vt_s[26] + 3
+            vt_s[26] = if nvo <= vt_s[25] { nvo } else { vt_s[25] }
+            dirty = 1
+        } else if btn == 5 {
+            vt_s[26] = if vt_s[26] >= 3 { vt_s[26] - 3 } else { 0 }
+            dirty = 1
+        } else if btn == 1 {
+            let cc: u32 = bx / cw; let cr: u32 = by / ch
+            sel[0] = 1; sel[1] = 1; sel[2] = cr; sel[3] = cc; sel[4] = cr; sel[5] = cc; dirty = 1
+        } else if btn == 2 {
+            _ = ffi_invoke(fp2[12], vk[0], vk[51], vk[52], vk[53], vk[1], 0)
+        }
+        let _ul: u32 = vt_unlock()
+    } else if ev_type == 6 and sel[1] == 1 {
+        let cw: u32 = if vk[40] > 0 { u32(vk[40]) } else { 10 }
+        let ch: u32 = if vk[41] > 0 { u32(vk[41]) } else { 20 }
+        sel[4] = rx32(68) / ch; sel[5] = rx32(64) / cw; dirty = 1
+    } else if ev_type == 5 and sel[1] == 1 {
+        sel[1] = 0
+        let _lk: u32 = vt_lock(); let _cp: u32 = copy_selection_to_clipboard(); let _ul: u32 = vt_unlock()
+        dirty = 1
+    } else if ev_type == 22 {
+        // ConfigureNotify -> Live Resize + Soft-Wrap Reflow + TIOCSWINSZ + Swapchain Recreate!
+        let nw: u32 = rx32(56); let nh: u32 = rx32(60)
+        if nw >= 40 and nh >= 40 and (u64(nw) != vk[36] or u64(nh) != vk[37]) {
+            let cw: u32 = if vk[40] > 0 { u32(vk[40]) } else { 10 }
+            let ch: u32 = if vk[41] > 0 { u32(vk[41]) } else { 20 }
+            let nc: u32 = nw / cw; let nr: u32 = nh / ch
+            let _lk: u32 = vt_lock()
+            let _rz: u32 = vt_resize(nc, nr)
+            let _ws: i64 = pty_set_winsize(ptm, vt_s[0], vt_s[1])
+            let _ul: u32 = vt_unlock()
+            let _rs: u32 = vk_recreate_swapchain(nw, nh)
+            vk[57] = 0xFFFFFFFF
+            dirty = 1
+        }
+    } else if ev_type == 30 {
+        // SelectionRequest -> serve our clipboard UTF-8 bytes to another X11 app!
+        let req: u64 = rx64(40); let sel_a: u64 = rx64(48); let tgt: u64 = rx64(56); let prop: u64 = rx64(64); let tm: u64 = rx64(72)
+        if clip_len[0] > 0 and prop != 0 {
+            _ = ffi_invoke(fp2[13], vk[0], req, prop, tgt, 8, 0, ptr_of(clip_buf), u64(clip_len[0]))
+        }
+        let _z: u32 = zero_a(96)
+        let _e0: u32 = wa32(0, 31); let _e1: u32 = wa64(32, req); let _e2: u32 = wa64(40, sel_a)
+        let _e3: u32 = wa64(48, tgt); let _e4: u32 = wa64(56, prop); let _e5: u32 = wa64(64, tm)
+        let _se: u64 = call5(fp2[15], vk[0], req, 0, 0, ptr_of(st_a))
+        let _fl: u64 = call1(fp[13], vk[0])
+    } else if ev_type == 31 {
+        // SelectionNotify -> Paste received UTF-8 text (with ?2004 Bracketed Paste!)
+        let prop: u64 = rx64(56)
+        if prop != 0 {
+            let _z: u32 = zero_a(64)
+            fa[0] = vk[0]; fa[1] = vk[1]; fa[2] = prop; fa[3] = 0; fa[4] = 4096; fa[5] = 1
+            fa[6] = 0; fa[7] = ptr_of(st_a); fa[8] = ptr_of(st_a) + 8; fa[9] = ptr_of(st_a) + 16
+            fa[10] = ptr_of(st_a) + 24; fa[11] = ptr_of(st_a) + 32
+            if call_fa(fp2[14]) == 0 {
+                let nitems: u64 = ra64(16)
+                let prop_ptr: u64 = ra64(32)
+                if prop_ptr != 0 {
+                    if nitems > 0 {
+                        let pn: u32 = if nitems > 16380 { 16380 } else { u32(nitems) }
+                        let _mc: u64 = call3(fp[0], ptr_of(clip_buf), prop_ptr, u64(pn))
+                        let bp: u32 = vt_s[32]
+                        if bp == 1 { let _b0: i64 = sys_write_buf(ptm, S_BP_START, 0, S_BP_START.len) }
+                        let _wp: i64 = sys_write_buf(ptm, clip_buf, 0, pn)
+                        if bp == 1 { let _b1: i64 = sys_write_buf(ptm, S_BP_END, 0, S_BP_END.len) }
+                    }
+                    let _xf: u64 = call1(fp2[16], prop_ptr)
+                }
+            }
+        }
+    } else if ev_type == 12 { dirty = 1 }
+    else if ev_type == 17 { th_state[1] = 0; let _ex: i64 = sys_exit(0) }
+    dirty
+
+fn run_headless(has_cmd: u32) cap(io) -> i64 =
+    _ = init_child_env()
+    _ = vt_init(80, 25)
+    let ptm: i64 = pty_open_master(80, 25)
+    if ptm < 0 { return 1 }
+    let pid: i64 = sys_fork()
+    if pid == 0 {
+        _ = sys_setsid()
+        let pts: i64 = sys_open_file(pts_path, 2, 0)
+        if pts >= 0 {
+            _ = sys_ioctl(pts, 0x540E, 0)
+            _ = sys_dup2(pts, 0); _ = sys_dup2(pts, 1); _ = sys_dup2(pts, 2)
+            _ = sys_close(ptm)
+            if pts > 2 { _ = sys_close(pts) }
+            if has_cmd == 1 {
+                sh_argv[0] = ptr_of(S_SH); sh_argv[1] = ptr_of(S_SH_C); sh_argv[2] = ptr_of(cmd_b); sh_argv[3] = 0
+                _ = sys_execve_env(ptr_of(S_SH), ptr_of(sh_argv), ptr_of(env_ptrs))
+            }
+        }
+        _ = sys_exit(1)
+        return 1
+    }
+    let last_rz: u32 = 0
+    loop {
+        let nr: i64 = sys_read_buf(ptm, vt_in, 0, 65536)
+        if nr <= 0 { break }
+        let _f: u32 = vt_feed(u32(nr))
+        if vt_s[41] != last_rz {
+            last_rz = vt_s[41]
+            let _ws: i64 = pty_set_winsize(ptm, vt_s[0], vt_s[1])
+        }
+        let rlen: u32 = vt_reply_len[0]
+        if rlen > 0 {
+            let _wr: i64 = sys_write_buf(ptm, vt_reply, 0, rlen)
+            vt_reply_len[0] = 0
+        }
+    }
+    let _c3: i64 = sys_close(ptm)
+    let _wp: i64 = sys_waitpid(pid)
+    let _ex: i64 = sys_exit(0)
+    0
+
+fn handle_wayland_events(ptm: i64) cap(io) -> u32 =
+    let dirty: u32 = 0
+    _ = os_win_poll_wayland()
+    loop {
+        if os_win_has_event() == 0 { break }
+        let (ty, a, b, slot) = os_win_pop_event()
+        if ty == 1 {
+            th_state[2] = 1
+        } else if ty == 2 {
+            if a >= 40 and b >= 40 and (u64(a) != vk[36] or u64(b) != vk[37]) {
+                let cw: u32 = if vk[40] > 0 { u32(vk[40]) } else { 10 }
+                let ch: u32 = if vk[41] > 0 { u32(vk[41]) } else { 20 }
+                let nc: u32 = a / cw; let nr: u32 = b / ch
+                _ = vt_lock()
+                _ = vt_resize(nc, nr)
+                _ = pty_set_winsize(ptm, vt_s[0], vt_s[1])
+                _ = vt_unlock()
+                _ = vk_recreate_swapchain(a, b)
+                vk[57] = 0xFFFFFFFF
+                dirty = 1
+            }
+        } else if ty == 3 {
+            let ks: u32 = a
+            let sm: u32 = b
+            let ulen: u32 = os_ev_len[slot]
+            let src_p: u64 = ptr_of(os_ev_str) + u64(slot) * 16
+            let j: u32 = 0
+            loop { if j >= ulen or j >= 16 { break }; key_buf[j] = ptr_read_u8(src_p + u64(j)); j = j + 1 }
+            if (sm & 4) != 0 and (ks == 61 or ks == 43 or ks == 0xFFAB) {
+                let zi: u32 = u32(vk[65]); if zi < 6 { dirty = apply_font_zoom(ptm, zi + 1) }
+            } else if (sm & 4) != 0 and (ks == 45 or ks == 0xFFAD) {
+                let zi: u32 = u32(vk[65]); if zi > 0 { dirty = apply_font_zoom(ptm, zi - 1) }
+            } else if (sm & 4) != 0 and (ks == 48 or ks == 0xFFB0) {
+                dirty = apply_font_zoom(ptm, 2)
+            } else if (sm & 1) != 0 and (ks == 0xFF55 or ks == 0xFF56) {
+                _ = vt_lock()
+                let half: u32 = if vt_s[1] > 2 { vt_s[1] >> 1 } else { 1 }
+                if ks == 0xFF55 {
+                    let nvo: u32 = vt_s[26] + half
+                    vt_s[26] = if nvo <= vt_s[25] { nvo } else { vt_s[25] }
+                } else {
+                    vt_s[26] = if vt_s[26] >= half { vt_s[26] - half } else { 0 }
+                }
+                _ = vt_unlock()
+                dirty = 1
+            } else {
+                _ = vt_lock(); vt_s[26] = 0; sel[0] = 0; _ = vt_unlock()
+                _ = send_pty_key(ptm, ks, sm, ulen)
+                dirty = 1
+            }
+        }
+    }
+    dirty
+
+fn run_interactive(has_cmd: u32) with CpuPortable, GpuPortable, OsWindow cap(io) -> i64 =
+    if load_libs() != 0 { return 1 }
+    let _vi: u32 = vt_init(120, 40)
+    let ptm: i64 = pty_open_master(120, 40)
+    if ptm < 0 { return 1 }
+
+    // Allocate atomic spinlock + 64 KB stack for decoupled PTY reader thread!
+    let lptr: i64 = sys_mmap_anon_rw(4096)
+    let sptr: i64 = sys_mmap_anon_rw(65536)
+    if lptr <= 0 or sptr <= 0 { return 1 }
+    th_lock_m[0] = u64(lptr); th_lock_m[1] = 4096
+    th_stk_m[0] = u64(sptr); th_stk_m[1] = 65536
+    let _zlk: u32 = mmap_store_u64(th_lock_m, 0, 0)
+
+    let pid: i64 = sys_fork()
+    if pid == 0 {
+        let _ss: i64 = sys_setsid()
+        let pts: i64 = sys_open_file(pts_path, 2, 0)
+        if pts >= 0 {
+            let _ct: i64 = sys_ioctl(pts, 0x540E, 0)
+            let _d0: i64 = sys_dup2(pts, 0); let _d1: i64 = sys_dup2(pts, 1); let _d2: i64 = sys_dup2(pts, 2)
+            let _c0: i64 = sys_close(ptm)
+            if pts > 2 { let _c1: i64 = sys_close(pts) }
+            if has_cmd == 1 {
+                sh_argv[0] = ptr_of(S_SH); sh_argv[1] = ptr_of(S_SH_C); sh_argv[2] = ptr_of(cmd_b); sh_argv[3] = 0
+                _ = sys_execve_env(ptr_of(S_SH), ptr_of(sh_argv), ptr_of(env_ptrs))
+            } else {
+                sh_argv[0] = ptr_of(S_BASH); sh_argv[1] = ptr_of(S_BASH_A1); sh_argv[2] = 0
+                _ = sys_execve_env(ptr_of(S_BASH), ptr_of(sh_argv), ptr_of(env_ptrs))
+            }
+        }
+        let _e: i64 = sys_exit(1)
+        return 1
+    }
+
+    if vk_init_all(120, 40, 0, 0) != 0 { return 1 }
+    // If Wayland compositor (e.g. Sway) configured a tiled window size, immediately sync VT & PTY dimensions!
+    if os_win_s[0] == 2 {
+        let cw0: u32 = if vk[40] > 0 { u32(vk[40]) } else { 10 }
+        let ch0: u32 = if vk[41] > 0 { u32(vk[41]) } else { 20 }
+        let nc0: u32 = u32(vk[36]) / cw0
+        let nr0: u32 = u32(vk[37]) / ch0
+        if nc0 >= 4 and nr0 >= 2 and (nc0 != vt_s[0] or nr0 != vt_s[1]) {
+            _ = vt_resize(nc0, nr0)
+            _ = pty_set_winsize(ptm, vt_s[0], vt_s[1])
+            _ = vk_record_static_cbufs()
+        }
+    }
+    th_state[0] = u64(ptm); th_state[1] = 1; th_state[2] = 0
+    let _tid: i64 = sys_clone_thread(th_stk_m, pty_io_worker, u64(ptm))
+
+    let last_gen: u32 = 0
+    let dirty: u32 = 1
+    let idle_cnt: u32 = 0
+    let last_pres_ms: i64 = 0
+    loop {
+        if th_state[2] == 1 { break } // Shell exited cleanly!
+
+        // 1. Drain Window Events (Wayland xdg-shell+xkbcommon OR X11!)
+        let had_ev: u32 = 0
+        if os_win_s[0] == 2 {
+            if handle_wayland_events(ptm) == 1 { dirty = 1; had_ev = 1; idle_cnt = 0 }
+        } else {
+            loop {
+                if ffi_invoke(fp[14], vk[0]) == 0 { break }
+                _ = ffi_invoke(fp[15], vk[0], ptr_of(xev))
+                if handle_x11_event(ptm) == 1 { dirty = 1; had_ev = 1; idle_cnt = 0 }
+            }
+        }
+
+        // 2. Check OSC 0/2 Dynamic Title Update + Synchronized Output (?2026) + Dirty Gen!
+        let now_ms: i64 = sys_clock_gettime_ms()
+        let flood_paced: u32 = if had_ev == 0 and idle_cnt == 0 and now_ms < last_pres_ms + 8 { 1 } else { 0 }
+        if flood_paced == 1 {
+            // Mid-flood: yield cleanly so pty_io_worker runs 100% uncontended at kernel PTY ceiling!
+            _ = ffi_invoke(fp[1], 2000)
+            continue
+        }
+        _ = vt_lock()
+        let cur_gen: u32 = vt_s[17]
+        let in_sync: u32 = vt_s[33]
+        let tgen: u32 = vt_title_s[1]
+        if u64(tgen) != vk[55] and vt_title_s[0] > 0 {
+            vk[55] = u64(tgen)
+            if os_win_s[0] == 2 {
+                if os_wl_obj[6] != 0 { _ = ffi_invoke(os_wl_fp[7], os_wl_obj[6], 2, 0, 1, 0, title_sanitize()) }
+            } else {
+                _ = ffi_invoke(fp[10], vk[0], vk[1], title_sanitize())
+            }
+        }
+        if (dirty == 1 or cur_gen != last_gen) and in_sync == 0 {
+            last_gen = cur_gen
+            dirty = 0
+            idle_cnt = 0
+            last_pres_ms = now_ms
+            // Hold lock ONLY for ~2 us AVX2 grid snapshot, NEVER across Vulkan present/VSync!
+            _ = vk_upload_grid()
+            _ = vt_unlock()
+            _ = vk_present_frame()
+        } else {
+            _ = vt_unlock()
+            // Adaptive ultra-low-latency sleep: 100 us while active -> 2 ms when truly idle!
+            let sl_us: u64 = if idle_cnt < 25 { 100 } else if idle_cnt < 100 { 500 } else { 2000 }
+            if idle_cnt < 200 { idle_cnt = idle_cnt + 1 }
+            _ = ffi_invoke(fp[1], sl_us)
+        }
+    }
+    let _ex: i64 = sys_exit(0)
+    0
+
+fn main() with CpuPortable, GpuPortable, OsWindow cap(io) -> i64 =
+    let arg_i: u32 = 1
+    let alen: i64 = sys_argv_copy(arg_i, arg_b, 64)
+    // Optional `--wayland` flag to explicitly prefer Wayland even when DISPLAY is set
+    if alen == 9 and arg_b[0] == 45 and arg_b[1] == 45 and arg_b[2] == 119 {
+        vk[74] = 1
+        arg_i = 2
+        alen = sys_argv_copy(arg_i, arg_b, 64)
+    }
+    if alen >= 11 and arg_b[0] == 45 and arg_b[1] == 45 and arg_b[8] == 103 { return bench_gpu(0) }
+    if alen >= 11 and arg_b[0] == 45 and arg_b[1] == 45 and arg_b[8] == 112 { return bench_pty_all() }
+    if alen >= 15 and arg_b[0] == 45 and arg_b[1] == 45 and arg_b[8] == 115 { return bench_gpu(1) }
+    if alen == 2 and arg_b[0] == 45 and arg_b[1] == 101 {
+        let clen: i64 = sys_argv_copy(arg_i + 1, cmd_b, 1020)
+        if clen > 0 { cmd_b[u32(clen)] = 0; return run_interactive(1) }
+    }
+    if alen >= 10 and arg_b[0] == 45 and arg_b[1] == 45 and arg_b[2] == 104 {
+        let clen: i64 = sys_argv_copy(arg_i + 1, cmd_b, 1020)
+        if clen > 0 { cmd_b[u32(clen)] = 0; return run_headless(1) }
+    }
+    run_interactive(0)

@@ -1,0 +1,277 @@
+// ===========================================================================
+// Stage 25 Comprehensive Verification Suite:
+//   1. Multi-file Includes (`include "..."` + include-once dedup)
+//   2. Comptime Specialization (`fn f[const P: T, ...]` + `comptime if`)
+//   3. Unified Single-Source GPU Modifiers (`with GPU(spirv)` & `with GPU(ptx, sm_90a)`)
+//      with LIVE Vulkan GPU execution on Intel UHD 770 + PTX 8.4 emission!
+// (`tests/test_stage25_modules_comptime_gpu.vlv`)
+// ===========================================================================
+// Usage:
+//   ./test_stage25_bin         -> runs full module + comptime + PTX + LIVE Vulkan GPU suite
+//   ./test_stage25_bin 1       -> dumps embedded PTX 8.4 blob to stdout (for strict validation)
+//   ./test_stage25_bin 2       -> dumps embedded SPIR-V 1.3 binary to stdout
+
+include "std/linux.vlv"
+include "std/simd.vlv"
+include "platform/hw_gpu.vlv"
+include "gpu/vk_compute.vlv"
+
+include "test_stage25_mod_a.vlv"
+include "test_stage25_mod_b.vlv"
+include "test_stage25_mod_a.vlv"
+
+// Main file's own `helper` and `state buf` alongside `buf_a`/`buf_b` and `helper_a`/`helper_b`
+const MODE_ADD:   u64 = 0
+const MODE_MUL:   u64 = 1
+const MODE_XOR:   u64 = 2
+const SCALE_VAL:  u64 = 8
+
+state buf:      [u64; 4]
+state simd_a:   [f32; 16] align(32)
+state simd_b:   [f32; 16] align(32)
+state simd_c:   [f32; 16] align(32)
+state gpu_a:    [f32; 256]
+state gpu_b:    [f32; 256]
+state gpu_out:  [f32; 256]
+state gpu_pc:   [u32; 16]
+state spv_copy: [u32; 2048]
+
+// ---------------------------------------------------------------------------
+// 1. Main file's own `helper`
+// ---------------------------------------------------------------------------
+fn helper(v: u64 in 0..=10000) -> u64
+    ensures result == v + 1
+=
+    v + 1
+
+// ---------------------------------------------------------------------------
+// 2. Comptime Specialization (`fn name[const ...]` + `comptime if`)
+// ---------------------------------------------------------------------------
+fn scale_shift[const MODE: u64, const SCALE: u64](x: u64 in 0..=10000) -> u64 =
+    comptime if MODE == 0 { x + SCALE }
+    else if MODE == 1 { x * SCALE }
+    else { x ^ SCALE }
+
+// Pure formally-proved function exercising all 3 monomorphizations + const names!
+fn pure_comptime_check(v: u64 in 0..=1000) -> u64
+    ensures result == (v + 10) + (v * 8) + (v ^ 3) + (v * 4)
+=
+    scale_shift[MODE_ADD, 10](v)
+    + scale_shift[MODE_MUL, SCALE_VAL](v)
+    + scale_shift[MODE_XOR, 3](v)
+    + scale_mod[4](v)
+
+// Comptime specialization inside a `cap(io)` AVX2 SIMD function (dead branch = 0 insns!)
+fn simd_dot_mode[const USE_FMA: u64](pa: u64, pb: u64, pc: u64) cap(io) -> f32 =
+    let va: Vec[f32, 8] = 0
+    let vb: Vec[f32, 8] = 0
+    _ = simd_load(va, pa)
+    _ = simd_load(vb, pb)
+    comptime if USE_FMA == 1 {
+        let vc: Vec[f32, 8] = 0
+        _ = simd_load(vc, pc)
+        _ = simd_fma_f32(vc, va, vb)
+        let r: f32 = simd_hsum_f32(vc)
+        _ = simd_end()
+        r
+    } else {
+        _ = simd_mul_f32(va, va, vb)
+        let r: f32 = simd_hsum_f32(va)
+        _ = simd_end()
+        r
+    }
+
+// ---------------------------------------------------------------------------
+// 3. Unified Single-Source GPU Kernels (`with GPU(spirv)` & `with GPU(ptx, sm_90a)`)
+//    Zero manual SPIR-V opcode builders! Zero manual PTX string assembly!
+// ---------------------------------------------------------------------------
+fn vec_add_spv(out_p: u64, a_p: u64, b_p: u64, n: u32) with GPU(spirv) -> u32 =
+    let idx: u32 = gpu_global_id()
+    if idx < n {
+        let va: f32 = gpu_load_f32(a_p, u64(idx))
+        let vb: f32 = gpu_load_f32(b_p, u64(idx))
+        let vc: f32 = va + vb
+        _ = gpu_store_f32(out_p, u64(idx), vc)
+    }
+    0
+
+fn saxpy_ptx(y_p: u64, x_p: u64, alpha: f32, n: u32) with GPU(ptx, sm_90a) -> u32 =
+    let idx: u32 = gpu_global_id()
+    if idx < n {
+        let xv: f32 = gpu_load_f32(x_p, u64(idx))
+        let yv: f32 = gpu_load_f32(y_p, u64(idx))
+        let res: f32 = gpu_fma_f32(alpha, xv, yv)
+        _ = gpu_store_f32(y_p, u64(idx), res)
+    }
+    0
+
+// Helper: substring check in embedded PTX blob
+fn blob_contains(hay: u64, hlen: u64, needle: u64) cap(io) -> u32 =
+    let nlen: u64 = 0
+    loop {
+        if ptr_read_u8(needle + nlen) == 0 or nlen >= 128 { break }
+        nlen = nlen + 1
+    }
+    if nlen == 0 or nlen > hlen { return 0 }
+    let i: u64 = 0
+    loop {
+        if i + nlen > hlen { break }
+        let ok: u32 = 1
+        let j: u64 = 0
+        loop {
+            if j >= nlen { break }
+            if ptr_read_u8(hay + i + j) != ptr_read_u8(needle + j) { ok = 0; break }
+            j = j + 1
+        }
+        if ok == 1 { return 1 }
+        i = i + 1
+    }
+    0
+
+fn puts_c(s: u64) cap(io) -> u32 =
+    let n: u64 = 0
+    loop {
+        if ptr_read_u8(s + n) == 0 or n >= 512 { break }
+        n = n + 1
+    }
+    _ = sys_write_buf(1, s, 0, n)
+    0
+
+fn main(mode: u64) cap(io) -> i64 =
+    let spv_p: u64 = @gpu_blob(vec_add_spv)
+    let spv_n: u64 = @gpu_blob_len(vec_add_spv)
+    let ptx_p: u64 = @gpu_blob(saxpy_ptx)
+    let ptx_n: u64 = @gpu_blob_len(saxpy_ptx)
+
+    // Dump modes for external validators
+    if mode == 1 {
+        _ = sys_write_buf(1, ptx_p, 0, u32(ptx_n))
+        return 0
+    }
+    if mode == 2 {
+        _ = sys_write_buf(1, spv_p, 0, u32(spv_n))
+        return 0
+    }
+
+    // Also verify function-call accessor forms match `@gpu_blob*` identically
+    if gpu_blob_ptr(vec_add_spv) != spv_p { return 101 }
+    if gpu_blob_len(vec_add_spv) != spv_n { return 102 }
+    if gpu_blob_ptr(saxpy_ptx) != ptx_p { return 103 }
+    if gpu_blob_len(saxpy_ptx) != ptx_n { return 104 }
+
+    // --- 1. Verify Multi-file Includes + Include-Once Dedup ---
+    if MAX_N != 16 { return 1 }
+    if MAX_N_B != 32 { return 2 }
+    if pub_fn(5) != 28 { return 3 }            // (5 + 7) + 16 = 28
+    if pub_fn(5) != 28 { return 4 }            // duplicate include deduplicated!
+    if pub_fn_b(5) != 532 { return 5 }         // (5 * 100) + 32 = 532
+    if helper(5) != 6 { return 6 }
+    buf[1] = 111
+    if store_a(1, 50) != 58 { return 7 }
+    if store_b(1, 50) != 200 { return 8 }
+    if buf[1] != 111 { return 9 }              // main file's own `buf` untouched!
+    pub_buf[2] = 777
+    if pub_buf[2] != 777 { return 10 }         // shared single instance via include-once dedup!
+    let vp: VecPair = make_pair(13, 29)
+    if vp.x + vp.y != 42 { return 11 }
+    if eval_op(OpKind.Add, 10, 25) != 35 { return 12 }
+    if eval_op(OpKind.Mul, 6, 7) != 42 { return 13 }
+
+    // --- 2. Verify Comptime Specialization (Pure + SIMD `cap(io)`) ---
+    if pure_comptime_check(7) != (7 + 10) + (7 * 8) + (7 ^ 3) + (7 * 4) { return 20 }
+    if scale_shift[0, 10](15) != 25 { return 21 }
+    if scale_shift[1, 8](15) != 120 { return 22 }
+    if scale_shift[2, 3](15) != 12 { return 23 }
+    let si: u64 = 0
+    loop {
+        if si >= 8 { break }
+        simd_a[si] = 2.0
+        simd_b[si] = 3.0
+        simd_c[si] = 1.0
+        si = si + 1
+    }
+    let s_mul: f32 = simd_dot_mode[0](ptr_of(simd_a), ptr_of(simd_b), ptr_of(simd_c))
+    let s_fma: f32 = simd_dot_mode[1](ptr_of(simd_a), ptr_of(simd_b), ptr_of(simd_c))
+    if s_mul != 48.0 { return 24 }              // 8 * (2.0 * 3.0) = 48.0
+    if s_fma != 56.0 { return 25 }              // 8 * (2.0 * 3.0 + 1.0) = 56.0
+
+    // --- 3. Verify Embedded PTX 8.4 (`sm_90a`) Blob ---
+    if ptx_n < 120 { return 30 }
+    if blob_contains(ptx_p, ptx_n, ".version 8.4") == 0 { return 31 }
+    if blob_contains(ptx_p, ptx_n, ".target sm_90a") == 0 { return 32 }
+    if blob_contains(ptx_p, ptx_n, ".visible .entry saxpy_ptx") == 0 { return 33 }
+    if blob_contains(ptx_p, ptx_n, "fma.rn.f32") == 0 { return 34 }
+
+    // --- 4. Verify Embedded SPIR-V 1.3 Blob & Execute LIVE on Vulkan GPU! ---
+    if spv_n < 64 or (spv_n & 3) != 0 { return 40 }
+    // Copy to 4-byte aligned u32 buffer for vkCreateShaderModule
+    let nw: u64 = spv_n >> 2
+    if nw > 2048 { return 41 }
+    let wi: u64 = 0
+    loop {
+        if wi >= nw { break }
+        let b0: u32 = u32(ptr_read_u8(spv_p + wi * 4 + 0))
+        let b1: u32 = u32(ptr_read_u8(spv_p + wi * 4 + 1))
+        let b2: u32 = u32(ptr_read_u8(spv_p + wi * 4 + 2))
+        let b3: u32 = u32(ptr_read_u8(spv_p + wi * 4 + 3))
+        spv_copy[wi] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        wi = wi + 1
+    }
+    if spv_copy[0] != 0x07230203 { return 42 }  // Khronos SPIR-V magic
+    if spv_copy[1] != 0x00010300 { return 43 }  // SPIR-V 1.3
+
+    // LIVE Vulkan GPU Compute Execution on Intel UHD 770!
+    let vk_rc: u32 = vkc_init()
+    if vk_rc != 0 { return i64(50 + vk_rc) }
+
+    let pipe: u64 = vkc_create_pipeline(ptr_of(spv_copy), spv_n)
+    if pipe == 0 { _ = vkc_destroy(); return 70 }
+
+    let b_out: u32 = vkc_buf_alloc(1024, 0)
+    let b_a:   u32 = vkc_buf_alloc(1024, 0)
+    let b_b:   u32 = vkc_buf_alloc(1024, 0)
+    if b_out == VKC_BUF_NONE or b_a == VKC_BUF_NONE or b_b == VKC_BUF_NONE {
+        _ = vkc_destroy_pipeline(pipe); _ = vkc_destroy(); return 71
+    }
+
+    let i: u32 = 0
+    loop {
+        if i >= 256 { break }
+        gpu_a[i] = f32(i64(i)) * 1.5 + 0.25
+        gpu_b[i] = f32(i64(256 - i)) * 0.5 + 1.0
+        gpu_out[i] = 0.0
+        i = i + 1
+    }
+    if vkc_buf_upload(b_a, ptr_of(gpu_a), 1024) != 0 { _ = vkc_destroy(); return 72 }
+    if vkc_buf_upload(b_b, ptr_of(gpu_b), 1024) != 0 { _ = vkc_destroy(); return 73 }
+    if vkc_buf_upload(b_out, ptr_of(gpu_out), 1024) != 0 { _ = vkc_destroy(); return 74 }
+
+    let dset: u64 = vkc_alloc_dset()
+    if dset == 0 { _ = vkc_destroy(); return 75 }
+    if vkc_bind_dset6(dset, b_out, b_a, b_b, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE) != 0 {
+        _ = vkc_destroy(); return 76
+    }
+    gpu_pc[0] = 256 // n = 256
+    if vkc_cmd_begin() != 0 { _ = vkc_destroy(); return 77 }
+    _ = vkc_cmd_dispatch(pipe, dset, ptr_of(gpu_pc), 4, 4, 1, 1) // 4 workgroups x 64 threads = 256
+    if vkc_cmd_end_and_wait() != 0 { _ = vkc_destroy(); return 78 }
+    if vkc_buf_download(b_out, ptr_of(gpu_out), 1024) != 0 { _ = vkc_destroy(); return 79 }
+
+    let j: u32 = 0
+    loop {
+        if j >= 256 { break }
+        let expected: f32 = gpu_a[j] + gpu_b[j]
+        if gpu_out[j] != expected {
+            _ = vkc_destroy_pipeline(pipe)
+            _ = vkc_destroy()
+            return 80
+        }
+        j = j + 1
+    }
+
+    _ = puts_c("STAGE25_PASS: modules=OK comptime=OK ptx_sm90a=OK vulkan_live_gpu=")
+    _ = puts_c(ptr_of(vkc_dev_name))
+    _ = puts_c(" (256/256 f32 exact match!)\n")
+    _ = vkc_destroy_pipeline(pipe)
+    _ = vkc_destroy()
+    0

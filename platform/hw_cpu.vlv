@@ -1,0 +1,108 @@
+// ===========================================================================
+// Velvet Platform Modifier: CpuPortable (`platform/hw_cpu.vlv`)
+// ---------------------------------------------------------------------------
+// Hardware CPU capability detection + zero-SIGILL portable SIMD/SWAR dispatch.
+// Reusable across any Pure-Velvet application (`with CpuPortable`).
+//
+// - Runtime CPUID (leaf 1 OSXSAVE+AVX -> XGETBV YMM -> leaf 7 AVX2+BMI1) via
+//   compiler intrinsic `cpu_has_avx2()`.
+// - Cached in BSS (`hw_cpu_caps[1]`) so hot-path checks cost 1 predictable
+//   L1 load (~0.3 ns, zero regression on AVX2 CPUs).
+// - Portable `hw_fill_u64` and `hw_ascii_blast` fall back cleanly to 64-bit
+//   unrolled scalar/SWAR on SSE4.2/AVX1 CPUs (e.g., 2012 Ivy Bridge).
+// ===========================================================================
+
+include "std/simd.vlv"
+
+state hw_cpu_caps: [u32; 4]
+
+// Pure Wall-1 decision helper: AVX2 dispatch is ONLY permitted when probed & supported.
+fn hw_cpu_allow_avx2(probed: u32 in 0..1, has_avx2: u32 in 0..1) -> u32
+    ensures result <= 1
+    ensures probed == 1 or result == 0
+    ensures has_avx2 == 1 or result == 0
+=
+    if probed == 1 and has_avx2 == 1 { 1 } else { 0 }
+
+modifier CpuPortable {
+    law avx2_without_cpuid(probed: u32 in 0..1, has_avx2: u32 in 0..1):
+        not ((probed == 0 or has_avx2 == 0) and hw_cpu_allow_avx2(probed, has_avx2) == 1)
+}
+
+fn hw_cpu_init() cap(io) -> u32 =
+    if hw_cpu_caps[0] == 0 {
+        hw_cpu_caps[1] = u32(cpu_has_simd() & 1)
+        hw_cpu_caps[0] = 1
+    }
+    hw_cpu_caps[1]
+
+fn hw_has_avx2() with Inline -> u32 =
+    hw_cpu_caps[1]
+
+// Portable 64-bit fill: AVX2 256-bit stores when available, 4x-unrolled u64 stores otherwise.
+fn hw_fill_u64(dst: u64, val: u64, cnt: u64) cap(io) -> u64 =
+    if hw_cpu_caps[1] == 1 {
+        return simd_fill_u64(dst, val, cnt)
+    }
+    let p: u64 = dst
+    let i: u64 = 0
+    let lim4: u64 = cnt & 0xFFFFFFFFFFFFFFFC
+    loop {
+        if i >= lim4 { break }
+        _ = ptr_write_u64(p, val)
+        _ = ptr_write_u64(p + 8, val)
+        _ = ptr_write_u64(p + 16, val)
+        _ = ptr_write_u64(p + 24, val)
+        p = p + 32
+        i = i + 4
+    }
+    loop {
+        if i >= cnt { break }
+        _ = ptr_write_u64(p, val)
+        p = p + 8
+        i = i + 1
+    }
+    cnt
+
+// Portable 64-bit SWAR printable-ASCII cell expander (zero-AVX2 fallback):
+// Scans bytes [src .. src+n) while 0x20 <= b <= 0x7E, writing `u64(b) | attr`
+// into `dst[i*8]`, and returns the number of printable bytes written.
+fn hw_ascii_blast(src: u64, dst: u64, n: u64, attr: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    let sp: u64 = src
+    let dp: u64 = dst
+    // Fast 8-byte SWAR loop: check all 8 bytes in [0x20..0x7E] in parallel!
+    // For each byte b: (b - 0x20) has high bit 0 iff b in 0x20..0x9F,
+    // and (b + 0x01) has high bit 0 iff b in 0x00..0x7E (since 0x7F+1=0x80).
+    // Combined: ((w & 0x8080808080808080) | ((w - 0x2020202020202020) & 0x8080808080808080) | ((w + 0x0101010101010101) & 0x8080808080808080)) == 0
+    // iff ALL 8 bytes satisfy 0x20 <= b <= 0x7E!
+    let lim8: u64 = n & 0xFFFFFFFFFFFFFFF8
+    loop {
+        if i >= lim8 { break }
+        let w: u64 = ptr_read_u64(sp)
+        let hi: u64 = w & 0x8080808080808080
+        let lo: u64 = (w - 0x2020202020202020) & 0x8080808080808080
+        let up: u64 = (w + 0x0101010101010101) & 0x8080808080808080
+        if (hi | lo | up) != 0 { break }
+        _ = ptr_write_u64(dp, (w & 255) | attr)
+        _ = ptr_write_u64(dp + 8, ((w >> 8) & 255) | attr)
+        _ = ptr_write_u64(dp + 16, ((w >> 16) & 255) | attr)
+        _ = ptr_write_u64(dp + 24, ((w >> 24) & 255) | attr)
+        _ = ptr_write_u64(dp + 32, ((w >> 32) & 255) | attr)
+        _ = ptr_write_u64(dp + 40, ((w >> 40) & 255) | attr)
+        _ = ptr_write_u64(dp + 48, ((w >> 48) & 255) | attr)
+        _ = ptr_write_u64(dp + 56, (w >> 56) | attr)
+        sp = sp + 8
+        dp = dp + 64
+        i = i + 8
+    }
+    loop {
+        if i >= n { break }
+        let b: u64 = u64(ptr_read_u8(sp))
+        if b < 32 or b > 126 { break }
+        _ = ptr_write_u64(dp, b | attr)
+        sp = sp + 1
+        dp = dp + 8
+        i = i + 1
+    }
+    i

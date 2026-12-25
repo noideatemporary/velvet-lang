@@ -1,0 +1,613 @@
+// ===========================================================================
+// Velvet v3 Standalone Native TechEmpower Pipelined HTTP/1.1 Load Generator
+// (`velvet_bench_v3.vlv`)
+// ===========================================================================
+// Zero Python, zero C, zero Zig, zero libc, zero dynamic linker.
+//
+// Drives 6,800,000 real HTTP/1.1 requests over Linux TCP loopback against
+// `./velvet_httpd_v3 <port>` with ZERO Python in client OR server:
+//   1. Non-pipelined depth=1,  4 workers, /plaintext (  200,000 reqs)
+//   2. Non-pipelined depth=1,  4 workers, /json      (  200,000 reqs)
+//   3. Pipelined     depth=16, 8 workers x 8 conns (64 conns), /plaintext (3,200,000 reqs)
+//   4. Pipelined     depth=16, 8 workers x 8 conns (64 conns), /json      (3,200,000 reqs)
+//
+// Every single response in every batch is validated at exact byte alignment
+// using a formally proved scalar status-line check + byte framing.
+// Wall 2 DENIES `cap(net, io)` by default; builds only with `--allow-cap net,io`.
+
+// ---------------------------------------------------------------------------
+// 0. Read-Only `.rodata` Constants & Client State Buffers
+// ---------------------------------------------------------------------------
+
+include "httpd_sys.vlv"
+
+const REQ_PLAINTEXT:   [u8] = "GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+const REQ_JSON:        [u8] = "GET /json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+const EXPECTED_200_32: [u8; 32] = "HTTP/1.1 200 OK\r\nContent-Type:  "
+
+const J_OK_T:      [u8] = "{\"ok\":true,\"d1_workers\":4,\"d1_pt_reqs\":"
+const J_OK_F:      [u8] = "{\"ok\":false,\"d1_workers\":4,\"d1_pt_reqs\":"
+const J_D1_PT_MS:  [u8] = ",\"d1_pt_ms\":"
+const J_D1_JS_R:   [u8] = ",\"d1_json_reqs\":"
+const J_D1_JS_MS:  [u8] = ",\"d1_json_ms\":"
+const J_D16_PT_R:  [u8] = ",\"d16_workers\":8,\"d16_conns\":64,\"d16_pt_reqs\":"
+const J_D16_PT_MS: [u8] = ",\"d16_pt_ms\":"
+const J_D16_JS_R:  [u8] = ",\"d16_json_reqs\":"
+const J_D16_JS_MS: [u8] = ",\"d16_json_ms\":"
+const J_VAL:       [u8] = ",\"validated\":"
+const J_END:       [u8] = "}\n"
+const ERR_CHILD:   [u8] = "velvet_bench_v3: child worker failed\n"
+
+// 16-request pipelined request batch buffers (filled via AVX2 vmovdqu copy_from)
+state pipe_pt_buf:   [u8; 704]   // 16 * 44
+state pipe_json_buf: [u8; 624]   // 16 * 39
+
+state rx_buf:        [u8; 4096]
+state out_buf:       [u8; 1024]
+state child_pids:    [i64; 8]
+state sock_fds:      [i64; 8]
+
+// ---------------------------------------------------------------------------
+// 1. Pure Proved Batch Builder, AVX2 Validators & JSON Telemetry Formatter
+// ---------------------------------------------------------------------------
+
+fn build_pipe_batches() -> u32
+    ensures result == 1328
+=
+    for i in 0..16 max 16 {
+        let off_pt: u32 = i * 44
+        pipe_pt_buf.copy_from(off_pt, REQ_PLAINTEXT, 0, 44)
+        let off_js: u32 = i * 39
+        pipe_json_buf.copy_from(off_js, REQ_JSON, 0, 39)
+    }
+    1328
+
+// 1 if rx_buf starts with "HTTP/1.1 200 OK" (first 15 bytes of EXPECTED_200_32).
+fn status_200_ok() -> u32
+    ensures result <= 1
+=
+    for i in 0..15 max 15
+        with (m: u32 = 1)
+        invariant m <= 1
+    {
+        if rx_buf[i] != EXPECTED_200_32[i] {
+            m = 0
+        }
+    }
+    m
+
+// Validate a single HTTP/1.1 200 OK /plaintext (118 B) or /json (138 B) response.
+fn validate_single_200(nread: u32 in 0..=4096, is_json: u32 in 0..=1) -> u32
+    ensures result <= 1
+=
+    let ok: u32 = 0
+    let want_len: u32 = if is_json == 1 { 138 } else { 118 }
+    if nread == want_len {
+        if status_200_ok() == 1 {
+            if is_json == 1 {
+                if rx_buf[111] == 123 and rx_buf[137] == 125 {
+                    ok = 1
+                }
+            } else {
+                if rx_buf[105] == 72 and rx_buf[117] == 33 {
+                    ok = 1
+                }
+            }
+        }
+    }
+    ok
+
+// Validate all 16 pipelined /plaintext responses (16 * 118 = 1,888 bytes) in rx_buf.
+fn validate_pt_batch16(nread: u32 in 0..=4096) -> u32
+    ensures result <= 1
+=
+    let ok: u32 = 0
+    if nread == 1888 {
+        if status_200_ok() == 1 {
+            for k in 0..16 max 16
+                with (all_good: u32 = 1)
+                invariant all_good <= 1
+            {
+                let off: u32.wrap = k * 118
+                let diff: u8 =
+                    (rx_buf[off] ^ 72) | (rx_buf[off + 9] ^ 50)
+                    | (rx_buf[off + 10] ^ 48) | (rx_buf[off + 11] ^ 48)
+                    | (rx_buf[off + 13] ^ 79) | (rx_buf[off + 14] ^ 75)
+                    | (rx_buf[off + 117] ^ 33)
+                if diff != 0 {
+                    all_good = 0
+                }
+            }
+            ok = all_good
+        }
+    }
+    ok
+
+// Validate all 16 pipelined /json responses (16 * 138 = 2,208 bytes) in rx_buf.
+fn validate_json_batch16(nread: u32 in 0..=4096) -> u32
+    ensures result <= 1
+=
+    let ok: u32 = 0
+    if nread == 2208 {
+        if status_200_ok() == 1 {
+            for k in 0..16 max 16
+                with (all_good: u32 = 1)
+                invariant all_good <= 1
+            {
+                let off: u32.wrap = k * 138
+                let diff: u8 =
+                    (rx_buf[off] ^ 72) | (rx_buf[off + 9] ^ 50)
+                    | (rx_buf[off + 10] ^ 48) | (rx_buf[off + 11] ^ 48)
+                    | (rx_buf[off + 13] ^ 79) | (rx_buf[off + 14] ^ 75)
+                    | (rx_buf[off + 137] ^ 125)
+                if diff != 0 {
+                    all_good = 0
+                }
+            }
+            ok = all_good
+        }
+    }
+    ok
+
+fn u64_dec_len(v: u64) -> u32
+    ensures result >= 1 and result <= 20
+=
+    if v >= 10000000000000000000 { 20 }
+    else if v >= 1000000000000000000 { 19 }
+    else if v >= 100000000000000000 { 18 }
+    else if v >= 10000000000000000 { 17 }
+    else if v >= 1000000000000000 { 16 }
+    else if v >= 100000000000000 { 15 }
+    else if v >= 10000000000000 { 14 }
+    else if v >= 1000000000000 { 13 }
+    else if v >= 100000000000 { 12 }
+    else if v >= 10000000000 { 11 }
+    else if v >= 1000000000 { 10 }
+    else if v >= 100000000 { 9 }
+    else if v >= 10000000 { 8 }
+    else if v >= 1000000 { 7 }
+    else if v >= 100000 { 6 }
+    else if v >= 10000 { 5 }
+    else if v >= 1000 { 4 }
+    else if v >= 100 { 3 }
+    else if v >= 10 { 2 }
+    else { 1 }
+
+fn fmt_u64_out(pos: u32 in 0..=900, val: u64) -> u32
+    ensures result >= pos + 1 and result <= pos + 20
+=
+    let dlen: u32 = u64_dec_len(val)
+    for k in 0..20 max 20
+        with (cur: u64 = val)
+    {
+        if k < dlen {
+            let q: u64 = cur / 10
+            let rem: u64 = cur % 10
+            let dig: u64.wrap = rem + 48
+            let dst_idx: u32 = pos + ((dlen - 1) - k)
+            out_buf[dst_idx] = u8(dig)
+            cur = q
+        }
+    }
+    pos + dlen
+
+fn out_w_ok(ok_flag: u32 in 0..=1) -> u32
+    ensures result >= 39 and result <= 40
+=
+    if ok_flag == 1 {
+        out_buf.copy_from(0, J_OK_T, 0, 39)
+    } else {
+        out_buf.copy_from(0, J_OK_F, 0, 40)
+    }
+    if ok_flag == 1 { 39 } else { 40 }
+
+fn out_w_d1_pt_ms(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 12
+=
+    out_buf.copy_from(pos, J_D1_PT_MS, 0, 12)
+    pos + 12
+
+fn out_w_d1_js_r(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 16
+=
+    out_buf.copy_from(pos, J_D1_JS_R, 0, 16)
+    pos + 16
+
+fn out_w_d1_js_ms(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 14
+=
+    out_buf.copy_from(pos, J_D1_JS_MS, 0, 14)
+    pos + 14
+
+fn out_w_d16_pt_r(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 46
+=
+    out_buf.copy_from(pos, J_D16_PT_R, 0, 46)
+    pos + 46
+
+fn out_w_d16_pt_ms(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 13
+=
+    out_buf.copy_from(pos, J_D16_PT_MS, 0, 13)
+    pos + 13
+
+fn out_w_d16_js_r(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 17
+=
+    out_buf.copy_from(pos, J_D16_JS_R, 0, 17)
+    pos + 17
+
+fn out_w_d16_js_ms(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 15
+=
+    out_buf.copy_from(pos, J_D16_JS_MS, 0, 15)
+    pos + 15
+
+fn out_w_val(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 13
+=
+    out_buf.copy_from(pos, J_VAL, 0, 13)
+    pos + 13
+
+fn out_w_end(pos: u32 in 0..=980) -> u32
+    ensures result == pos + 2
+=
+    out_buf.copy_from(pos, J_END, 0, 2)
+    pos + 2
+
+// ---------------------------------------------------------------------------
+// 2. Wall 1 & Wall 2 Formal Proofs Over All Hostile Inputs
+// ---------------------------------------------------------------------------
+
+law single_val_oob(n: u32 in 0..=4096, is_json: u32 in 0..=1):
+    not (validate_single_200(n, is_json) > 1)
+
+law pt_batch_oob(n: u32 in 0..=4096):
+    not (validate_pt_batch16(n) > 1)
+
+law json_batch_oob(n: u32 in 0..=4096):
+    not (validate_json_batch16(n) > 1)
+
+law fmt_u64_overflow(pos: u32 in 0..=900, val: u64):
+    not (fmt_u64_out(pos, val) > 920)
+
+// ---------------------------------------------------------------------------
+// 3. Capability-Gated Native TCP Helpers & 4-Benchmark Load Driver
+// ---------------------------------------------------------------------------
+
+fn open_tcp_client(target_port: u32) cap(net, io) -> i64 =
+    let out_fd: i64 = -1
+    let fd: i64 = sys_socket(2, 1, 0)
+    if fd >= 0 {
+        let _nd = sys_setsockopt_nodelay(fd)
+        // 0x7F000001 = 127.0.0.1
+        let rc: i64 = sys_connect_ipv4(fd, 0x7F000001, u16(target_port))
+        if rc < 0 {
+            let _cl = sys_close(fd)
+        } else {
+            out_fd = fd
+        }
+    }
+    out_fd
+
+fn read_exact_bytes(fd: i64, expected: u32) cap(net, io) -> u32 =
+    let got: u32 = 0
+    loop {
+        if got >= expected {
+            break
+        }
+        let rem: u32 = expected - got
+        let nr: i64 = sys_read_buf(fd, rx_buf, got, rem)
+        if nr == -4 {
+            continue
+        }
+        if nr <= 0 {
+            break
+        }
+        let nr_u32: u32 = if nr > i64(rem) { rem } else { u32(nr) }
+        got = got + nr_u32
+    }
+    got
+
+fn write_exact_pt_pipe(fd: i64) cap(net, io) -> u32 =
+    let sent: u32 = 0
+    loop {
+        if sent >= 704 {
+            break
+        }
+        let rem: u32 = 704 - sent
+        let nw: i64 = sys_write_buf(fd, pipe_pt_buf, sent, rem)
+        if nw == -4 {
+            continue
+        }
+        if nw <= 0 {
+            break
+        }
+        let nw_u32: u32 = if nw > i64(rem) { rem } else { u32(nw) }
+        sent = sent + nw_u32
+    }
+    sent
+
+fn write_exact_json_pipe(fd: i64) cap(net, io) -> u32 =
+    let sent: u32 = 0
+    loop {
+        if sent >= 624 {
+            break
+        }
+        let rem: u32 = 624 - sent
+        let nw: i64 = sys_write_buf(fd, pipe_json_buf, sent, rem)
+        if nw == -4 {
+            continue
+        }
+        if nw <= 0 {
+            break
+        }
+        let nw_u32: u32 = if nw > i64(rem) { rem } else { u32(nw) }
+        sent = sent + nw_u32
+    }
+    sent
+
+// Worker slice for depth=1 non-pipelined benchmark (50,000 reqs on 1 connection)
+fn run_depth1_worker(target_port: u32, n_reqs: u32, is_json: u32) cap(net, io) -> u32 =
+    let ok_cnt: u32 = 0
+    let fd: i64 = open_tcp_client(target_port)
+    if fd >= 0 {
+        let want_bytes: u32 = if is_json == 1 { 138 } else { 118 }
+        let i: u32 = 0
+        loop {
+            if i >= n_reqs {
+                break
+            }
+            let nw: i64 =
+                if is_json == 1 { sys_write_buf(fd, REQ_JSON, 0, 39) }
+                else { sys_write_buf(fd, REQ_PLAINTEXT, 0, 44) }
+            let want_w: i64 = if is_json == 1 { 39 } else { 44 }
+            if nw != want_w {
+                break
+            }
+            let got: u32 = read_exact_bytes(fd, want_bytes)
+            if got != want_bytes {
+                break
+            }
+            let v: u32 = validate_single_200(got, is_json)
+            if v == 1 {
+                ok_cnt = ok_cnt + 1
+            } else {
+                break
+            }
+            i = i + 1
+        }
+        let _cl = sys_close(fd)
+    }
+    ok_cnt
+
+// Worker slice for TechEmpower depth=16 pipelined benchmark:
+// Opens 8 concurrent keep-alive sockets and runs `n_rounds` rounds of
+// (write 16-req batch to all 8 sockets -> read & validate 16-resp batch from all 8 sockets).
+// 8 workers x 8 conns x 3,125 rounds x 16 reqs = 3,200,000 exact HTTP/1.1 requests!
+fn run_depth16_worker(target_port: u32, n_rounds: u32, is_json: u32) cap(net, io) -> u32 =
+    let ok_batches: u32 = 0
+    let opened: u32 = 0
+    let ci: u32 = 0
+    loop {
+        if ci >= 8 {
+            break
+        }
+        let fd: i64 = open_tcp_client(target_port)
+        sock_fds[ci] = fd
+        if fd >= 0 {
+            opened = opened + 1
+        }
+        ci = ci + 1
+    }
+
+    if opened == 8 {
+        let want_bytes: u32 = if is_json == 1 { 2208 } else { 1888 }
+        let r: u32 = 0
+        let failed: u32 = 0
+        loop {
+            if r >= n_rounds or failed == 1 {
+                break
+            }
+            // Write 16-request pipelined batch to all 8 connections in flight
+            let wi: u32 = 0
+            loop {
+                if wi >= 8 {
+                    break
+                }
+                let fd: i64 = sock_fds[wi]
+                let nw: u32 =
+                    if is_json == 1 { write_exact_json_pipe(fd) }
+                    else { write_exact_pt_pipe(fd) }
+                let want_w: u32 = if is_json == 1 { 624 } else { 704 }
+                if nw != want_w {
+                    failed = 1
+                    break
+                }
+                wi = wi + 1
+            }
+            if failed == 1 {
+                break
+            }
+            // Read exact 16-response batch from all 8 connections & validate all 16 responses
+            let ri: u32 = 0
+            loop {
+                if ri >= 8 {
+                    break
+                }
+                let fd: i64 = sock_fds[ri]
+                let got: u32 = read_exact_bytes(fd, want_bytes)
+                if got != want_bytes {
+                    failed = 1
+                    break
+                }
+                let v: u32 =
+                    if is_json == 1 { validate_json_batch16(got) }
+                    else { validate_pt_batch16(got) }
+                if v == 1 {
+                    ok_batches = ok_batches + 1
+                } else {
+                    failed = 1
+                    break
+                }
+                ri = ri + 1
+            }
+            r = r + 1
+        }
+    }
+
+    let qi: u32 = 0
+    loop {
+        if qi >= 8 {
+            break
+        }
+        let fd: i64 = sock_fds[qi]
+        if fd >= 0 {
+            let _cl = sys_close(fd)
+            sock_fds[qi] = -1
+        }
+        qi = qi + 1
+    }
+    ok_batches
+
+// Run a multi-worker forked phase (n_workers in 4..8) and return elapsed ms (>= 1)
+// or 0 if any worker/reap failed.
+fn run_phase_d1(target_port: u32, n_workers: u32, reqs_per_w: u32, is_json: u32) cap(net, io) -> u64 =
+    let t0: i64 = sys_clock_gettime_ms()
+    let is_child: u32 = 0
+    let fi: u32 = 0
+    let n_children: u32 = n_workers - 1
+    loop {
+        if fi >= n_children {
+            break
+        }
+        let pid: i64 = sys_fork()
+        if pid == 0 {
+            is_child = 1
+            break
+        }
+        child_pids[fi] = pid
+        fi = fi + 1
+    }
+
+    let w_ok: u32 = run_depth1_worker(target_port, reqs_per_w, is_json)
+    if is_child == 1 {
+        if w_ok == reqs_per_w {
+            let _e0 = sys_exit(0)
+        } else {
+            let _ew = sys_write_buf(2, ERR_CHILD, 0, 37)
+            let _e1 = sys_exit(1)
+        }
+    }
+
+    let all_reaped: u32 = 1
+    let ri: u32 = 0
+    loop {
+        if ri >= n_children {
+            break
+        }
+        let cpid: i64 = child_pids[ri]
+        let rpid: i64 = if cpid > 0 { sys_waitpid(cpid) } else { -1 }
+        if cpid <= 0 or rpid != cpid {
+            all_reaped = 0
+        }
+        ri = ri + 1
+    }
+    let t1: i64 = sys_clock_gettime_ms()
+    let ms: u64 = if t1 > t0 { u64(t1 - t0) } else { 1 }
+    if w_ok == reqs_per_w and all_reaped == 1 { ms } else { 0 }
+
+fn run_phase_d16(target_port: u32, n_workers: u32, rounds_per_w: u32, is_json: u32) cap(net, io) -> u64 =
+    let want_batches: u32 = rounds_per_w * 8
+    let t0: i64 = sys_clock_gettime_ms()
+    let is_child: u32 = 0
+    let fi: u32 = 0
+    let n_children: u32 = n_workers - 1
+    loop {
+        if fi >= n_children {
+            break
+        }
+        let pid: i64 = sys_fork()
+        if pid == 0 {
+            is_child = 1
+            break
+        }
+        child_pids[fi] = pid
+        fi = fi + 1
+    }
+
+    let w_ok: u32 = run_depth16_worker(target_port, rounds_per_w, is_json)
+    if is_child == 1 {
+        if w_ok == want_batches {
+            let _e0 = sys_exit(0)
+        } else {
+            let _ew = sys_write_buf(2, ERR_CHILD, 0, 37)
+            let _e1 = sys_exit(1)
+        }
+    }
+
+    let all_reaped: u32 = 1
+    let ri: u32 = 0
+    loop {
+        if ri >= n_children {
+            break
+        }
+        let cpid: i64 = child_pids[ri]
+        let rpid: i64 = if cpid > 0 { sys_waitpid(cpid) } else { -1 }
+        if cpid <= 0 or rpid != cpid {
+            all_reaped = 0
+        }
+        ri = ri + 1
+    }
+    let t1: i64 = sys_clock_gettime_ms()
+    let ms: u64 = if t1 > t0 { u64(t1 - t0) } else { 1 }
+    if w_ok == want_batches and all_reaped == 1 { ms } else { 0 }
+
+fn main(port: u32) cap(net, io) -> i64 =
+    let target_port: u32 = if port == 0 { 8930 } else { port }
+    let _built: u32 = build_pipe_batches()
+
+    // Brief warmup (100 plaintext + 100 json)
+    let _w1: u32 = run_depth1_worker(target_port, 100, 0)
+    let _w2: u32 = run_depth1_worker(target_port, 100, 1)
+
+    // 1. Non-pipelined depth=1, 4 workers, /plaintext (4 x 50,000 = 200,000 reqs)
+    let d1_pt_ms: u64 = run_phase_d1(target_port, 4, 50000, 0)
+
+    // 2. Non-pipelined depth=1, 4 workers, /json (4 x 50,000 = 200,000 reqs)
+    let d1_js_ms: u64 = run_phase_d1(target_port, 4, 50000, 1)
+
+    // 3. TechEmpower Pipelined depth=16, 8 workers x 8 conns (64 conns), /plaintext
+    //    8 x 8 x 3,125 x 16 = 3,200,000 real HTTP/1.1 requests!
+    let d16_pt_ms: u64 = run_phase_d16(target_port, 8, 3125, 0)
+
+    // 4. TechEmpower Pipelined depth=16, 8 workers x 8 conns (64 conns), /json
+    //    8 x 8 x 3,125 x 16 = 3,200,000 real HTTP/1.1 requests!
+    let d16_js_ms: u64 = run_phase_d16(target_port, 8, 3125, 1)
+
+    let all_ok: u32 =
+        if d1_pt_ms > 0 and d1_js_ms > 0 and d16_pt_ms > 0 and d16_js_ms > 0 { 1 } else { 0 }
+    let validated: u64 = if all_ok == 1 { 6800000 } else { 0 }
+
+    let pos: u32 = out_w_ok(all_ok)
+    pos = fmt_u64_out(pos, 200000)
+    pos = out_w_d1_pt_ms(pos)
+    pos = fmt_u64_out(pos, d1_pt_ms)
+    pos = out_w_d1_js_r(pos)
+    pos = fmt_u64_out(pos, 200000)
+    pos = out_w_d1_js_ms(pos)
+    pos = fmt_u64_out(pos, d1_js_ms)
+    pos = out_w_d16_pt_r(pos)
+    pos = fmt_u64_out(pos, 3200000)
+    pos = out_w_d16_pt_ms(pos)
+    pos = fmt_u64_out(pos, d16_pt_ms)
+    pos = out_w_d16_js_r(pos)
+    pos = fmt_u64_out(pos, 3200000)
+    pos = out_w_d16_js_ms(pos)
+    pos = fmt_u64_out(pos, d16_js_ms)
+    pos = out_w_val(pos)
+    pos = fmt_u64_out(pos, validated)
+    pos = out_w_end(pos)
+    let _out = sys_write_buf(1, out_buf, 0, pos)
+
+    if all_ok == 1 { 0 } else { 1 }

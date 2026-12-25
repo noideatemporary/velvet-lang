@@ -1,0 +1,268 @@
+// ===========================================================================
+// VelvetDB Phase 1: Stable 128-bit RowId Slot Table + 64-Bit SWAR Bitmap Engine
+// ===========================================================================
+// Capacity: 4,096 slots = 64 x 64-bit SWAR bitmap words across 16 categories.
+// RowMeta packs cleanly into 32 bits -> single [u32; 4096] backing root (4 B/row).
+//
+// Stage 17 port notes:
+//   * `type RowMeta = { 7 bit-fields }` -> explicit packed u32 word (structs
+//     hold at most 4 scalar fields and sub-word u4/u6/u9/u7 fields are not
+//     admitted). Layout (LSB first), identical to the WAL `packed_meta` word:
+//       bit 0 alive | bit 1 deleted | 2..5 tenant | 6..9 category
+//       10..15 flags | 16..24 zoom | 25..31 pan_x
+//     Pack/unpack is pure and Wall-1 proved (field round-trip laws below).
+//   * `u128` row ids -> parallel hi/lo u64 limb arrays.
+//   * State writes need `cap(io)`, and cap(io) bodies get no compiler bounds
+//     checks, so every mutating entry point validates its arguments and
+//     returns SLOT_REJECT (0xFFFFFFFF) instead of writing out of range.
+
+state row_id_hi:   [u64; 4096]
+state row_id_lo:   [u64; 4096]
+state rows:        [u32; 4096]
+state values:      [u64; 4096]
+state alive_bits:  [u64; 64]
+state cat_bits:    [u64; 1024]
+state meta_counts: [u32; 2]
+
+// ---------------------------------------------------------------------------
+// Pure Wall-1 Core: RowMeta packing & bitmap addressing
+// ---------------------------------------------------------------------------
+// @pure-core-begin
+
+fn meta_pack(alive: u32 in 0..=1, deleted: u32 in 0..=1, tenant: u32 in 0..=15, cat: u32 in 0..=15,
+             flags: u32 in 0..=63, zoom: u32 in 0..=511, pan_x: u32 in 0..=127) with Inline -> u32 =
+    alive | (deleted << 1) | (tenant << 2) | (cat << 6) | (flags << 10) | (zoom << 16) | (pan_x << 25)
+
+fn meta_alive(m: u32) with Inline -> u32
+    ensures result <= 1
+=
+    m & 1
+
+fn meta_deleted(m: u32) with Inline -> u32
+    ensures result <= 1
+=
+    (m >> 1) & 1
+
+fn meta_tenant(m: u32) with Inline -> u32
+    ensures result <= 15
+=
+    (m >> 2) & 15
+
+fn meta_category(m: u32) with Inline -> u32
+    ensures result <= 15
+=
+    (m >> 6) & 15
+
+fn meta_flags(m: u32) with Inline -> u32
+    ensures result <= 63
+=
+    (m >> 10) & 63
+
+fn meta_zoom(m: u32) with Inline -> u32
+    ensures result <= 511
+=
+    (m >> 16) & 511
+
+fn meta_pan_x(m: u32) with Inline -> u32
+    ensures result <= 127
+=
+    (m >> 25) & 127
+
+// Bitmap word holding `slot`, and the per-category bitmap word index.
+fn slot_word(slot: u32 in 0..=4095) -> u32
+    ensures result <= 63
+=
+    slot >> 6
+
+fn cat_word(cat: u32 in 0..=15, word: u32 in 0..=63) -> u32
+    ensures result <= 1023
+=
+    (cat << 6) | word
+
+// 1 iff every upsert argument is inside its RowMeta field domain.
+fn upsert_args_ok(slot: u32, tenant: u32, cat: u32, flags: u32, zoom: u32, pan_x: u32) -> u32
+    ensures result <= 1
+=
+    if slot <= 4095 and tenant <= 15 and cat <= 15 and flags <= 63
+       and zoom >= 50 and zoom <= 300 and pan_x <= 100 { 1 } else { 0 }
+
+// Field round-trip laws. The in-tree Wall-1 prover abstains (`unknown`) on
+// extracting a field from an OR/shift of two or more disjoint fields, so
+// these are kept behind a `//z3 ` prefix and discharged by Z3 on the
+// compiler's own QF_BV export (all `unsat` = PROVED as of 2026-12-20). Re-check:
+//   f=db_core/slot_table.vlv; { sed -n '/^\/\/ @pure-core-begin$/,/^\/\/ @pure-core-end$/p' $f; \
+//     sed -n 's,^//z3 ,,p' $f; } | build/velvetc --export-smt2 - | z3 -in
+// Every check must print `unsat`.
+//z3 law meta_roundtrip_tenant(a: u32 in 0..1, d: u32 in 0..1, t: u32 in 0..15, c: u32 in 0..15, f: u32 in 0..63, z: u32 in 0..511, p: u32 in 0..127):
+//z3     meta_tenant(meta_pack(a, d, t, c, f, z, p)) == t
+//z3
+//z3 law meta_roundtrip_category(a: u32 in 0..1, d: u32 in 0..1, t: u32 in 0..15, c: u32 in 0..15, f: u32 in 0..63, z: u32 in 0..511, p: u32 in 0..127):
+//z3     meta_category(meta_pack(a, d, t, c, f, z, p)) == c
+//z3
+//z3 law meta_roundtrip_flags(a: u32 in 0..1, d: u32 in 0..1, t: u32 in 0..15, c: u32 in 0..15, f: u32 in 0..63, z: u32 in 0..511, p: u32 in 0..127):
+//z3     meta_flags(meta_pack(a, d, t, c, f, z, p)) == f
+//z3
+//z3 law meta_roundtrip_zoom(a: u32 in 0..1, d: u32 in 0..1, t: u32 in 0..15, c: u32 in 0..15, f: u32 in 0..63, z: u32 in 0..511, p: u32 in 0..127):
+//z3     meta_zoom(meta_pack(a, d, t, c, f, z, p)) == z
+//z3
+//z3 law meta_roundtrip_pan_x(a: u32 in 0..1, d: u32 in 0..1, t: u32 in 0..15, c: u32 in 0..15, f: u32 in 0..63, z: u32 in 0..511, p: u32 in 0..127):
+//z3     meta_pan_x(meta_pack(a, d, t, c, f, z, p)) == p
+//z3
+//z3 law meta_roundtrip_flags_bits(a: u32 in 0..1, d: u32 in 0..1, t: u32 in 0..15, c: u32 in 0..15, f: u32 in 0..63, z: u32 in 0..511, p: u32 in 0..127):
+//z3     meta_alive(meta_pack(a, d, t, c, f, z, p)) == a and meta_deleted(meta_pack(a, d, t, c, f, z, p)) == d
+
+law upsert_rejects_bad_zoom(z: u32):
+    not ((z < 50 or z > 300) and upsert_args_ok(0, 0, 0, 0, z, 0) == 1)
+
+law upsert_rejects_slot_oob(s: u32):
+    not (s > 4095 and upsert_args_ok(s, 0, 0, 0, 100, 0) == 1)
+
+law upsert_rejects_bad_pan(p: u32):
+    not (p > 100 and upsert_args_ok(0, 0, 0, 0, 100, p) == 1)
+
+law upsert_rejects_bad_fields(t: u32, c: u32, f: u32):
+    not ((t > 15 or c > 15 or f > 63) and upsert_args_ok(0, t, c, f, 100, 0) == 1)
+
+law upsert_accepts_valid(s: u32 in 0..=4095, t: u32 in 0..=15, c: u32 in 0..=15, f: u32 in 0..=63, z: u32 in 50..=300, p: u32 in 0..=100):
+    upsert_args_ok(s, t, c, f, z, p) == 1
+
+// @pure-core-end
+
+// ---------------------------------------------------------------------------
+// cap(io) State Shell
+// ---------------------------------------------------------------------------
+
+fn slot_init() cap(io) -> u32 =
+    for i in 0..4096 {
+        row_id_hi[i] = 0
+        row_id_lo[i] = 0
+        rows[i] = 0
+        values[i] = 0
+    }
+    for i in 0..64 { alive_bits[i] = 0 }
+    for i in 0..1024 { cat_bits[i] = 0 }
+    meta_counts[0] = 0
+    meta_counts[1] = 0
+    0
+
+// Inserts / overwrites `slot`; returns the live-row count, or 0xFFFFFFFF
+// (SLOT_REJECT) without touching state if any argument is out of domain.
+fn slot_upsert(slot: u32, rid_hi: u64, rid_lo: u64, tenant: u32, cat: u32,
+               flags: u32, zoom: u32, pan_x: u32, val: u64) cap(io) -> u32 =
+    if upsert_args_ok(slot, tenant, cat, flags, zoom, pan_x) == 0 { return 0xFFFFFFFF }
+    let word_idx: u32 = slot_word(slot)
+    let bit_mask: u64 = u64(1) << u64(slot & 63)
+    let clear_mask: u64 = bit_mask ^ 0xFFFFFFFFFFFFFFFF
+    let cur_alive: u64 = alive_bits[word_idx]
+    let was_alive: u32 = if (cur_alive & bit_mask) != 0 { 1 } else { 0 }
+    if was_alive == 1 {
+        let old_cw: u32 = cat_word(meta_category(rows[slot]), word_idx)
+        cat_bits[old_cw] = cat_bits[old_cw] & clear_mask
+    }
+    row_id_hi[slot] = rid_hi
+    row_id_lo[slot] = rid_lo
+    rows[slot] = meta_pack(1, 0, tenant, cat, flags, zoom, pan_x)
+    values[slot] = val
+    alive_bits[word_idx] = cur_alive | bit_mask
+    let new_cw: u32 = cat_word(cat, word_idx)
+    cat_bits[new_cw] = cat_bits[new_cw] | bit_mask
+    let cnt: u32 = meta_counts[0]
+    if was_alive == 0 and cnt < 4096 { meta_counts[0] = cnt + 1 }
+    let ver: u32.wrap = meta_counts[1] + 1
+    meta_counts[1] = ver
+    meta_counts[0]
+
+fn slot_delete(slot: u32) cap(io) -> u32 =
+    if slot > 4095 { return 0xFFFFFFFF }
+    let word_idx: u32 = slot_word(slot)
+    let bit_mask: u64 = u64(1) << u64(slot & 63)
+    let clear_mask: u64 = bit_mask ^ 0xFFFFFFFFFFFFFFFF
+    let cur_alive: u64 = alive_bits[word_idx]
+    if (cur_alive & bit_mask) != 0 {
+        let m: u32 = rows[slot]
+        let cw: u32 = cat_word(meta_category(m), word_idx)
+        alive_bits[word_idx] = cur_alive & clear_mask
+        cat_bits[cw] = cat_bits[cw] & clear_mask
+        rows[slot] = meta_pack(0, 1, meta_tenant(m), meta_category(m), 0, 100, 50)
+        let cnt: u32 = meta_counts[0]
+        if cnt > 0 { meta_counts[0] = cnt - 1 }
+        let ver: u32.wrap = meta_counts[1] + 1
+        meta_counts[1] = ver
+    }
+    meta_counts[0]
+
+fn slot_get_val(slot: u32 in 0..=4095) -> u64 =
+    values[slot]
+
+fn slot_get_rowid_hi(slot: u32 in 0..=4095) -> u64 =
+    row_id_hi[slot]
+
+fn slot_get_rowid_lo(slot: u32 in 0..=4095) -> u64 =
+    row_id_lo[slot]
+
+fn slot_get_zoom(slot: u32 in 0..=4095) -> u32 =
+    meta_zoom(rows[slot])
+
+fn slot_get_category(slot: u32 in 0..=4095) -> u32 =
+    meta_category(rows[slot])
+
+fn slot_get_tenant(slot: u32 in 0..=4095) -> u32 =
+    meta_tenant(rows[slot])
+
+fn slot_is_alive(slot: u32 in 0..=4095) -> u32 =
+    meta_alive(rows[slot])
+
+fn slot_is_deleted(slot: u32 in 0..=4095) -> u32 =
+    meta_deleted(rows[slot])
+
+fn slot_live_count() -> u32 =
+    meta_counts[0]
+
+fn slot_version() -> u32 =
+    meta_counts[1]
+
+// SWAR popcount over 64 bitmap words: each word adds <= 64, so <= 4096.
+fn swar_count_alive() cap(io) -> u64 =
+    let acc: u64 = 0
+    for w in 0..64 {
+        acc = acc + popcnt_u64(alive_bits[w])
+    }
+    acc
+
+fn swar_count_category(cat: u32) cap(io) -> u64 =
+    let base: u32 = (cat & 15) << 6
+    let acc: u64 = 0
+    for w in 0..64 {
+        acc = acc + popcnt_u64(alive_bits[w] & cat_bits[base + w])
+    }
+    acc
+
+fn swar_sum_category(cat: u32) cap(io) -> u64 =
+    let base: u32 = (cat & 15) << 6
+    let acc: u64.wrap = 0
+    for w in 0..64 {
+        let mask: u64 = alive_bits[w] & cat_bits[base + w]
+        if mask != 0 {
+            let slot_base: u32 = w << 6
+            for b in 0..64 {
+                if (mask & (u64(1) << u64(b))) != 0 {
+                    acc = acc + values[slot_base + b]
+                }
+            }
+        }
+    }
+    acc
+
+// First free slot (0..4095), or 4096 when the table is full.
+fn slot_find_free() cap(io) -> u32 =
+    let found: u32 = 4096
+    for w in 0..64 {
+        if found == 4096 {
+            let word: u64 = alive_bits[w]
+            if word != 0xFFFFFFFFFFFFFFFF {
+                let inv: u64 = word ^ 0xFFFFFFFFFFFFFFFF
+                found = (w << 6) + u32(ctz_u64(inv))
+            }
+        }
+    }
+    found

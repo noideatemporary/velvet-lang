@@ -1,0 +1,803 @@
+// ===========================================================================
+// Velvet Phase 1 Prover: Verified Abstract Domain (Intervals + Known-Bits + DBM)
+// (`velvet/prover/prover_domain.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Core interval join/meet/subtraction transfers wear Stage 8D Law-Carrying
+// Proof Modifiers (`SoundIntervalJoinLo/Hi`, `SoundIntervalMeetLo/Hi`,
+// `SoundSubSatLoU64/HiU64`, `IdempotentU64`, `CommutativeOrdU64`), so Wall 1
+// mathematically proves them on every build with zero unit tests.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Verified Pure Interval Transfer Operators (Stage 8D Guarded!)
+// ---------------------------------------------------------------------------
+
+fn dom_iv_join_lo(a: u64, b: u64)
+    with IdempotentU64, CommutativeOrdU64, SoundIntervalJoinLo
+    -> u64
+=
+    if a <= b { a } else { b }
+
+fn dom_iv_join_hi(a: u64, b: u64)
+    with IdempotentU64, CommutativeOrdU64, SoundIntervalJoinHi
+    -> u64
+=
+    if a >= b { a } else { b }
+
+fn dom_iv_meet_lo(a: u64, b: u64)
+    with IdempotentU64, CommutativeOrdU64, SoundIntervalMeetLo
+    -> u64
+=
+    if a >= b { a } else { b }
+
+fn dom_iv_meet_hi(a: u64, b: u64)
+    with IdempotentU64, CommutativeOrdU64, SoundIntervalMeetHi
+    -> u64
+=
+    if a <= b { a } else { b }
+
+fn dom_iv_sub_sat_lo(alo: u64, bhi: u64)
+    with SoundSubSatLoU64
+    -> u64
+=
+    if alo >= bhi { alo - bhi } else { 0 }
+
+fn dom_iv_sub_sat_hi(ahi: u64, blo: u64)
+    with SoundSubSatHiU64
+    -> u64
+=
+    if ahi >= blo { ahi - blo } else { 0 }
+
+fn dom_add_will_ovf(a: u64, b: u64, tmax: u64) with TotalBool -> u64 =
+    if a > tmax or b > tmax { 1 }
+    else if a > tmax - b { 1 }
+    else { 0 }
+
+fn dom_add_sat(a: u64, b: u64, tmax: u64) -> u64
+    ensures result <= tmax
+=
+    if a >= tmax { tmax }
+    else if b >= tmax { tmax }
+    else if a > tmax - b { tmax }
+    else { a + b }
+
+fn dom_i64_add_safe(a: i64, b: i64) -> (i64, u64) =
+    // Returns (a + b, 1) if no signed overflow and |res| <= 10^15, else (0, 0)
+    let lim: i64 = 1000000000000000
+    if a > lim or a < -lim or b > lim or b < -lim {
+        return (0, 0)
+    }
+    let s: i64 = a + b
+    if s > lim or s < -lim {
+        return (0, 0)
+    }
+    return (s, 1)
+
+// ---------------------------------------------------------------------------
+// 1B. Phase 2C: Congruence Domain (`x == r (mod m)`) Pure Helpers
+//     Representation:
+//       m == 0        : exact singleton constant `x == r`
+//       m == 1, r == 0: Top (unconstrained)
+//       m >= 2, r < m : `x % m == r`
+// ---------------------------------------------------------------------------
+
+fn dom_cong_norm_r(m: u64, r: u64) with SoundCongNorm -> u64 =
+    if m == 0 { r }
+    else if m == 1 { 0 }
+    else { r % m }
+
+fn dom_gcd_u64(a_in: u64, b_in: u64) cap(io) -> u64 =
+    let a: u64 = a_in
+    let b: u64 = b_in
+    let steps: u64 = 0
+    loop {
+        if b == 0 or steps >= 128 { break }
+        let t: u64 = a % b
+        a = b
+        b = t
+        steps = steps + 1
+    }
+    a
+
+fn dom_cong_add(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64) =
+    if am == 1 or bm == 1 { return (1, 0) }
+    let g: u64 = dom_gcd_u64(am, bm)
+    if g == 0 {
+        // Both exact constants
+        if dom_add_will_ovf(ar, br, 18446744073709551615) == 1 { return (1, 0) }
+        return (0, ar + br)
+    }
+    if g == 1 { return (1, 0) }
+    let ra: u64 = ar % g
+    let rb: u64 = br % g
+    let nr: u64 = if ra >= g - rb { ra - (g - rb) } else { ra + rb }
+    return (g, nr)
+
+fn dom_cong_sub(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64) =
+    if am == 1 or bm == 1 { return (1, 0) }
+    let g: u64 = dom_gcd_u64(am, bm)
+    if g == 0 {
+        if ar >= br { return (0, ar - br) }
+        return (1, 0)
+    }
+    if g == 1 { return (1, 0) }
+    let ra: u64 = ar % g
+    let rb: u64 = br % g
+    let nr: u64 = if ra >= rb { ra - rb } else { g - (rb - ra) }
+    return (g, nr)
+
+fn dom_cong_mul(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64) =
+    if am == 0 and ar == 0 { return (0, 0) }
+    if bm == 0 and br == 0 { return (0, 0) }
+    if am == 0 and bm == 0 {
+        if ar > 0 and br > 18446744073709551615 / ar { return (1, 0) }
+        return (0, ar * br)
+    }
+    if am == 0 {
+        if ar > 1000000000 or bm > 1000000000 { return (1, 0) }
+        let m: u64 = ar * bm
+        if m <= 1 { return (1, 0) }
+        let nr: u64 = if br <= 1000000000 { (ar * br) % m } else { ((ar % m) * (br % m)) % m }
+        return (m, nr)
+    }
+    if bm == 0 {
+        if br > 1000000000 or am > 1000000000 { return (1, 0) }
+        let m: u64 = am * br
+        if m <= 1 { return (1, 0) }
+        let nr: u64 = if ar <= 1000000000 { (ar * br) % m } else { ((ar % m) * (br % m)) % m }
+        return (m, nr)
+    }
+    if am == 1 or bm == 1 { return (1, 0) }
+    if am > 1000000000 or bm > 1000000000 { return (1, 0) }
+    let g1: u64 = dom_gcd_u64(am * bm, am * (br % bm))
+    let g2: u64 = dom_gcd_u64(g1, bm * (ar % am))
+    if g2 <= 1 { return (1, 0) }
+    let ra: u64 = ar % g2
+    let rb: u64 = br % g2
+    if ra > 1000000000 or rb > 1000000000 { return (1, 0) }
+    return (g2, (ra * rb) % g2)
+
+fn dom_cong_meet(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64, u64) =
+    // Returns (m, r, ok); ok == 0 means unsatisfiable (bottom)!
+    if am == 1 { return (bm, dom_cong_norm_r(bm, br), 1) }
+    if bm == 1 { return (am, dom_cong_norm_r(am, ar), 1) }
+    if am == 0 and bm == 0 {
+        if ar == br { return (0, ar, 1) }
+        return (1, 0, 0)
+    }
+    if am == 0 {
+        if (ar % bm) == (br % bm) { return (0, ar, 1) }
+        return (1, 0, 0)
+    }
+    if bm == 0 {
+        if (br % am) == (ar % am) { return (0, br, 1) }
+        return (1, 0, 0)
+    }
+    let ra: u64 = ar % am
+    let rb: u64 = br % bm
+    let g: u64 = dom_gcd_u64(am, bm)
+    if (ra % g) != (rb % g) { return (1, 0, 0) }
+    if am % bm == 0 { return (am, ra, 1) }
+    if bm % am == 0 { return (bm, rb, 1) }
+    // Chinese Remainder Theorem (bounded for small moduli <= 1024)
+    let step_cnt: u64 = bm / g
+    if am <= 1024 and bm <= 1024 and step_cnt <= 1024 {
+        let lcm: u64 = (am / g) * bm
+        let k: u64 = 0
+        let cand: u64 = ra
+        loop {
+            if k >= step_cnt { break }
+            if (cand % bm) == rb { return (lcm, cand % lcm, 1) }
+            cand = cand + am
+            k = k + 1
+        }
+        return (1, 0, 0)
+    }
+    // Sound fallback: keep larger modulus
+    if am >= bm { return (am, ra, 1) }
+    return (bm, rb, 1)
+
+fn dom_cong_join(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64) =
+    if am == 1 or bm == 1 { return (1, 0) }
+    if am == 0 and bm == 0 and ar == br { return (0, ar) }
+    let ra: u64 = dom_cong_norm_r(am, ar)
+    let rb: u64 = dom_cong_norm_r(bm, br)
+    let diff: u64 = if ra >= rb { ra - rb } else { rb - ra }
+    let g0: u64 = dom_gcd_u64(am, bm)
+    let g: u64 = dom_gcd_u64(g0, diff)
+    if g <= 1 { return (1, 0) }
+    return (g, ra % g)
+
+// ---------------------------------------------------------------------------
+// 2. Stacked Path Environment Arena (64 frames x 32 vars + 32x32 DBM)
+//    Zero bytes on disk (lives in .bss, ~580 KB total)!
+// ---------------------------------------------------------------------------
+
+state env_lo:  [u64; 2048]
+state env_hi:  [u64; 2048]
+state env_zm:  [u64; 2048]
+state env_om:  [u64; 2048]
+state env_cm:  [u64; 2048]
+state env_cr:  [u64; 2048]
+state env_bot: [u8; 64]
+
+// Per-frame decided atomic condition cache (max 32 per frame; copied on split!)
+state env_dec_cnt: [u64; 64]
+state env_dec_nd:  [u64; 2048]
+state env_dec_val: [u8; 2048]
+
+// Difference-Bound Matrix: dbm_has[f*1024 + i*32 + j] == 1 => v_i - v_j <= dbm_c[...]
+state dbm_has: [u8; 65536]
+state dbm_c:   [i64; 65536]
+
+// Stage 19: Per-frame DBM dirty/relational flags + generation counter + cached per-variable type metadata
+state env_dirty:    [u8; 64]
+state env_has_rel:  [u8; 64]
+state env_rel_mask: [u64; 64]
+state rel_vars:     [u64; 32]
+state env_gen:      [u64; 2]
+state var_ty_c:    [u64; 32]
+state var_sig_c:   [u8; 32]
+state var_flt_c:   [u8; 32]
+state var_tmax_c:  [u64; 32]
+state var_tmsk_c:  [u64; 32]
+state var_smin_c:  [i64; 32]
+state var_smax_c:  [i64; 32]
+
+// Scratch affine linear form buffers (for E1 - E2 DBM pairing + Farkas step)
+state lin_a: [i64; 33]
+state lin_b: [i64; 33]
+state lin_d: [i64; 33]
+state lin_h: [i64; 33]
+
+fn env_cache_vars(nv: u64) cap(io) -> u64 =
+    let nv_ok: u64 = if nv <= 32 { nv } else { 32 }
+    let i: u64 = 0
+    loop {
+        if i >= nv_ok { break }
+        let ty: u64 = VarSlot.get(var_arena, i, ty)
+        var_ty_c[i] = ty
+        let flt: u64 = ty_is_float(ty)
+        let sig: u64 = ty_is_signed(ty)
+        var_flt_c[i] = u8(flt)
+        var_sig_c[i] = u8(sig)
+        if flt == 0 {
+            var_tmax_c[i] = ty_max_u64(ty)
+            var_tmsk_c[i] = ty_mask_u64(ty)
+            var_smin_c[i] = ty_min_i64(ty)
+            var_smax_c[i] = ty_max_i64(ty)
+        } else {
+            var_tmax_c[i] = 0
+            var_tmsk_c[i] = 0
+            var_smin_c[i] = 0
+            var_smax_c[i] = 0
+        }
+        i = i + 1
+    }
+    1
+
+fn env_init_frame(f: u64, nv: u64) cap(io) -> u64 =
+    let f_ok: u64 = if f < 64 { f } else { 0 }
+    let nv_ok: u64 = if nv <= 32 { nv } else { 32 }
+    if f_ok == 0 { let _cv: u64 = env_cache_vars(nv_ok) }
+    env_bot[f_ok] = 0
+    env_dirty[f_ok] = 1
+    env_has_rel[f_ok] = 0
+    env_rel_mask[f_ok] = 0
+    env_gen[0] = env_gen[0] + 1
+    env_dec_cnt[f_ok] = 0
+    let _hi: u64 = hw_init_frame(f_ok)
+    let base: u64 = f_ok * 32
+    let i: u64 = 0
+    loop {
+        if i >= nv_ok { break }
+        env_cm[base + i] = 1
+        env_cr[base + i] = 0
+        if var_flt_c[i] == 1 {
+            env_lo[base + i] = flt_neg_inf(var_ty_c[i])
+            env_hi[base + i] = flt_pos_inf(var_ty_c[i])
+            env_zm[base + i] = 0
+            env_om[base + i] = 1
+        } else if var_sig_c[i] == 1 {
+            env_lo[base + i] = u64(var_smin_c[i])
+            env_hi[base + i] = u64(var_smax_c[i])
+            env_zm[base + i] = 0
+            env_om[base + i] = 0
+        } else {
+            env_lo[base + i] = 0
+            env_hi[base + i] = var_tmax_c[i]
+            env_zm[base + i] = var_tmsk_c[i] ^ 18446744073709551615
+            env_om[base + i] = 0
+        }
+        i = i + 1
+    }
+    let dbase: u64 = f_ok * 1024
+    let r: u64 = 0
+    loop {
+        if r >= nv_ok { break }
+        let c: u64 = 0
+        loop {
+            if c >= nv_ok { break }
+            let idx: u64 = dbase + r * 32 + c
+            if r == c {
+                dbm_has[idx] = 1
+                dbm_c[idx] = 0
+            } else {
+                dbm_has[idx] = 0
+                dbm_c[idx] = 0
+            }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    1
+
+fn env_copy_frame(dst: u64, src_f: u64, nv: u64) cap(io) -> u64 =
+    let d_ok: u64 = if dst < 64 { dst } else { 0 }
+    let s_ok: u64 = if src_f < 64 { src_f } else { 0 }
+    let nv_ok: u64 = if nv <= 32 { nv } else { 32 }
+    env_bot[d_ok] = env_bot[s_ok]
+    env_dirty[d_ok] = env_dirty[s_ok]
+    env_has_rel[d_ok] = env_has_rel[s_ok]
+    env_rel_mask[d_ok] = env_rel_mask[s_ok]
+    env_gen[0] = env_gen[0] + 1
+    let _hc: u64 = hw_copy_frame(d_ok, s_ok)
+    let dcnt: u64 = env_dec_cnt[s_ok]
+    env_dec_cnt[d_ok] = dcnt
+    let dc_i: u64 = 0
+    loop {
+        if dc_i >= dcnt or dc_i >= 32 { break }
+        env_dec_nd[d_ok * 32 + dc_i] = env_dec_nd[s_ok * 32 + dc_i]
+        env_dec_val[d_ok * 32 + dc_i] = env_dec_val[s_ok * 32 + dc_i]
+        dc_i = dc_i + 1
+    }
+    let db: u64 = d_ok * 32
+    let sb: u64 = s_ok * 32
+    let i: u64 = 0
+    loop {
+        if i >= nv_ok { break }
+        env_lo[db + i] = env_lo[sb + i]
+        env_hi[db + i] = env_hi[sb + i]
+        env_zm[db + i] = env_zm[sb + i]
+        env_om[db + i] = env_om[sb + i]
+        env_cm[db + i] = env_cm[sb + i]
+        env_cr[db + i] = env_cr[sb + i]
+        i = i + 1
+    }
+    let ddb: u64 = d_ok * 1024
+    let sdb: u64 = s_ok * 1024
+    let r: u64 = 0
+    loop {
+        if r >= nv_ok { break }
+        let c: u64 = 0
+        loop {
+            if c >= nv_ok { break }
+            let off: u64 = r * 32 + c
+            dbm_has[ddb + off] = dbm_has[sdb + off]
+            dbm_c[ddb + off] = dbm_c[sdb + off]
+            c = c + 1
+        }
+        r = r + 1
+    }
+    1
+
+// Tighten variable v to [lo, hi] (handles both unsigned u64 and signed i32/i64!); sets env_bot[f] = 1 if empty.
+fn env_tighten_iv(f: u64, v: u64, lo: u64, hi: u64) cap(io) -> u64 =
+    if f < 64 and v < 32 and env_bot[f] == 0 {
+        if var_flt_c[v] == 1 { return 1 }
+        let idx: u64 = f * 32 + v
+        let old_lo: u64 = env_lo[idx]
+        let old_hi: u64 = env_hi[idx]
+        if var_sig_c[v] == 1 {
+            let cur_lo: i64 = i64(old_lo)
+            let cur_hi: i64 = i64(old_hi)
+            let in_lo: i64 = i64(lo)
+            let in_hi: i64 = i64(hi)
+            let snlo: i64 = if cur_lo >= in_lo { cur_lo } else { in_lo }
+            let snhi: i64 = if cur_hi <= in_hi { cur_hi } else { in_hi }
+            if snlo > snhi {
+                env_bot[f] = 1
+                env_dirty[f] = 1
+                env_gen[0] = env_gen[0] + 1
+            } else if snlo != cur_lo or snhi != cur_hi {
+                env_lo[idx] = u64(snlo)
+                env_hi[idx] = u64(snhi)
+                env_dirty[f] = 1
+                env_gen[0] = env_gen[0] + 1
+            }
+        } else {
+            let nlo: u64 = if old_lo >= lo { old_lo } else { lo }
+            let nhi: u64 = if old_hi <= hi { old_hi } else { hi }
+            if nlo > nhi {
+                env_bot[f] = 1
+                env_dirty[f] = 1
+                env_gen[0] = env_gen[0] + 1
+            } else if nlo == old_lo and nhi == old_hi and env_cm[idx] == 1 and nlo != nhi {
+                return 1
+            } else {
+                env_lo[idx] = nlo
+                env_hi[idx] = nhi
+                if nlo == nhi {
+                    let om: u64 = env_om[idx] | nlo
+                    let zm: u64 = env_zm[idx] | (nlo ^ 18446744073709551615)
+                    if (om & zm) != 0 {
+                        env_bot[f] = 1
+                    } else {
+                        env_om[idx] = om
+                        env_zm[idx] = zm
+                    }
+                    let cm0: u64 = env_cm[idx]
+                    if cm0 >= 2 and (nlo % cm0) != env_cr[idx] {
+                        env_bot[f] = 1
+                    } else if cm0 == 0 and nlo != env_cr[idx] {
+                        env_bot[f] = 1
+                    } else {
+                        env_cm[idx] = 0
+                        env_cr[idx] = nlo
+                    }
+                } else {
+                    // Congruence-to-interval tightening on unsigned [nlo, nhi]!
+                    let cm1: u64 = env_cm[idx]
+                    if cm1 >= 2 {
+                        let cr1: u64 = env_cr[idx]
+                        let rlo: u64 = nlo % cm1
+                        let dlo: u64 = if cr1 >= rlo { cr1 - rlo } else { cm1 - (rlo - cr1) }
+                        let rhi: u64 = nhi % cm1
+                        let dhi: u64 = if rhi >= cr1 { rhi - cr1 } else { cm1 - (cr1 - rhi) }
+                        if dlo > nhi - nlo or dhi > nhi - nlo {
+                            env_bot[f] = 1
+                        } else {
+                            let tlo: u64 = nlo + dlo
+                            let thi: u64 = nhi - dhi
+                            if tlo > thi {
+                                env_bot[f] = 1
+                            } else {
+                                env_lo[idx] = tlo
+                                env_hi[idx] = thi
+                            }
+                        }
+                    }
+                }
+                if env_lo[idx] != old_lo or env_hi[idx] != old_hi or env_bot[f] != 0 {
+                    env_dirty[f] = 1
+                    env_gen[0] = env_gen[0] + 1
+                }
+            }
+        }
+    }
+    1
+
+// Tighten congruence of unsigned variable v to `x == r (mod m)`; propagates to interval & known-bits!
+fn env_tighten_cong(f: u64, v: u64, m: u64, r: u64) cap(io) -> u64 =
+    if f < 64 and v < 32 and env_bot[f] == 0 {
+        if var_sig_c[v] == 0 and var_flt_c[v] == 0 {
+            let idx: u64 = f * 32 + v
+            let (nm, nr, ok) = dom_cong_meet(env_cm[idx], env_cr[idx], m, r)
+            if ok == 0 {
+                env_bot[f] = 1
+                env_dirty[f] = 1
+                env_gen[0] = env_gen[0] + 1
+            } else {
+                if nm != env_cm[idx] or nr != env_cr[idx] {
+                    env_cm[idx] = nm
+                    env_cr[idx] = nr
+                    env_gen[0] = env_gen[0] + 1
+                }
+                if nm == 0 {
+                    let _ti: u64 = env_tighten_iv(f, v, nr, nr)
+                } else if nm >= 2 {
+                    // Propagate low power-of-2 factor to known-bits (e.g. x % 4 == 2 => low 2 bits known!)
+                    let zw: u64.wrap = 0
+                    let p2: u64 = nm & (zw - nm)
+                    if p2 >= 2 {
+                        let mask: u64 = p2 - 1
+                        let k_om: u64 = nr & mask
+                        let k_zm: u64 = (nr ^ 18446744073709551615) & mask
+                        let _tk: u64 = env_tighten_kb(f, v, k_zm, k_om)
+                    }
+                    let _ti2: u64 = env_tighten_iv(f, v, env_lo[idx], env_hi[idx])
+                }
+            }
+        }
+    }
+    1
+
+// Tighten float (f32 or f64) variable v to [lo_bits, hi_bits] with may_nan flag (0 = proved NaN-free!)
+fn env_tighten_f64(f: u64, v: u64, lo_b: u64, hi_b: u64, allow_nan: u64) cap(io) -> u64 =
+    if f < 64 and v < 32 and env_bot[f] == 0 {
+        let vty: u64 = var_ty_c[v]
+        let idx: u64 = f * 32 + v
+        let cur_lo: u64 = env_lo[idx]
+        let cur_hi: u64 = env_hi[idx]
+        let cur_om: u64 = env_om[idx]
+        let lo_m: u64 = if vty == TyKind.F32 { lo_b & 4294967295 } else { lo_b }
+        let hi_m: u64 = if vty == TyKind.F32 { hi_b & 4294967295 } else { hi_b }
+        let nlo: u64 = if flt_gt(vty, lo_m, cur_lo) == 1 { lo_m } else { cur_lo }
+        let nhi: u64 = if flt_lt(vty, hi_m, cur_hi) == 1 { hi_m } else { cur_hi }
+        if allow_nan == 0 { env_om[idx] = 0 }
+        if flt_gt(vty, nlo, nhi) == 1 {
+            if env_om[idx] == 0 { env_bot[f] = 1; env_dirty[f] = 1; env_gen[0] = env_gen[0] + 1 }
+        } else {
+            env_lo[idx] = nlo
+            env_hi[idx] = nhi
+            if nlo != cur_lo or nhi != cur_hi or env_om[idx] != cur_om {
+                env_dirty[f] = 1
+                env_gen[0] = env_gen[0] + 1
+            }
+        }
+    }
+    1
+
+// Tighten known-bits of variable v; sets env_bot[f] = 1 if inconsistent.
+fn env_tighten_kb(f: u64, v: u64, zm: u64, om: u64) cap(io) -> u64 =
+    if f < 64 and v < 32 and env_bot[f] == 0 {
+        if var_sig_c[v] == 1 or var_flt_c[v] == 1 { return 0 }
+        let idx: u64 = f * 32 + v
+        let old_zm: u64 = env_zm[idx]
+        let old_om: u64 = env_om[idx]
+        let nzm: u64 = old_zm | zm
+        let nom: u64 = old_om | om
+        if (nzm & nom) != 0 {
+            env_bot[f] = 1
+            env_dirty[f] = 1
+            env_gen[0] = env_gen[0] + 1
+        } else if nzm != old_zm or nom != old_om {
+            env_zm[idx] = nzm
+            env_om[idx] = nom
+            env_gen[0] = env_gen[0] + 1
+            let kb_lo: u64 = nom
+            let kb_hi: u64 = nzm ^ 18446744073709551615
+            let _t: u64 = env_tighten_iv(f, v, kb_lo, kb_hi)
+        }
+    }
+    1
+
+// Add DBM constraint v_i - v_j <= c
+fn env_add_dbm(f: u64, vi: u64, vj: u64, c: i64) cap(io) -> u64 =
+    if f < 64 and vi < 32 and vj < 32 and env_bot[f] == 0 {
+        if vi == vj {
+            if c < 0 { env_bot[f] = 1; env_dirty[f] = 1; env_gen[0] = env_gen[0] + 1 }
+        } else {
+            let idx: u64 = f * 1024 + vi * 32 + vj
+            if dbm_has[idx] == 0 or c < dbm_c[idx] {
+                dbm_has[idx] = 1
+                dbm_c[idx] = c
+                env_dirty[f] = 1
+                env_has_rel[f] = 1
+                env_rel_mask[f] = env_rel_mask[f] | (u64(1) << vi) | (u64(1) << vj)
+                env_gen[0] = env_gen[0] + 1
+            }
+        }
+    }
+    1
+
+// Floyd-Warshall DBM transitive closure + Interval <-> DBM bidirectional reduction!
+// Stage 19: Sparse relational closure over `env_rel_mask[f]` — interval-only variables
+// cannot tighten any relational path `(hi(i)-lo(k)) + (hi(k)-lo(j)) >= hi(i)-lo(j)`, so
+// running Steps 1-3 strictly on `rel_vars[0..n_rel]` is mathematically identical and O(n_rel^3)!
+fn env_close(f: u64, nv: u64) cap(io) -> u64 =
+    if f < 64 and env_bot[f] == 0 and env_dirty[f] != 0 {
+        let nv_ok: u64 = if nv <= 32 { nv } else { 32 }
+        let dbase: u64 = f * 1024
+        let vbase: u64 = f * 32
+        let lim: i64 = 1000000000000000
+        let nlim: i64 = -1000000000000000
+
+        // 0. Check every variable's interval for bottom in O(nv)
+        let ci: u64 = 0
+        loop {
+            if ci >= nv_ok { break }
+            let lo_i: u64 = env_lo[vbase + ci]
+            let hi_i: u64 = env_hi[vbase + ci]
+            if var_flt_c[ci] == 1 {
+                if env_om[vbase + ci] == 0 and flt_gt(var_ty_c[ci], lo_i, hi_i) == 1 { env_bot[f] = 1; break }
+            } else if (var_sig_c[ci] == 0 and lo_i > hi_i) or (var_sig_c[ci] == 1 and i64(lo_i) > i64(hi_i)) {
+                env_bot[f] = 1; break
+            }
+            ci = ci + 1
+        }
+
+        if env_bot[f] == 0 and env_has_rel[f] != 0 {
+            let rmask: u64 = env_rel_mask[f]
+            let n_rel: u64 = 0
+            let rv_i: u64 = 0
+            loop {
+                if rv_i >= nv_ok { break }
+                if ((rmask >> rv_i) & 1) != 0 {
+                    rel_vars[n_rel] = rv_i
+                    n_rel = n_rel + 1
+                }
+                rv_i = rv_i + 1
+            }
+
+            // 1. Seed DBM from tight intervals among relationally-active variables
+            let si_p: u64 = 0
+            loop {
+                if si_p >= n_rel { break }
+                let si: u64 = rel_vars[si_p]
+                let flt_i: u8 = var_flt_c[si]
+                if flt_i == 0 {
+                    let sig_i: u8 = var_sig_c[si]
+                    let hi_i: u64 = env_hi[vbase + si]
+                    let hi_ok: u64 =
+                        if sig_i == 0 { (if hi_i <= 1000000000000000 { 1 } else { 0 }) }
+                        else { (if i64(hi_i) <= lim and i64(hi_i) >= nlim { 1 } else { 0 }) }
+                    if hi_ok == 1 {
+                        let row_i: u64 = dbase + si * 32
+                        let sj_p: u64 = 0
+                        loop {
+                            if sj_p >= n_rel { break }
+                            let sj: u64 = rel_vars[sj_p]
+                            if si != sj and var_flt_c[sj] == 0 and sig_i == var_sig_c[sj] {
+                                let lo_j: u64 = env_lo[vbase + sj]
+                                let lo_ok: u64 =
+                                    if sig_i == 0 { (if lo_j <= 1000000000000000 { 1 } else { 0 }) }
+                                    else { (if i64(lo_j) <= lim and i64(lo_j) >= nlim { 1 } else { 0 }) }
+                                if lo_ok == 1 {
+                                    let diff: i64 = i64(hi_i) - i64(lo_j)
+                                    let idx: u64 = row_i + sj
+                                    if dbm_has[idx] == 0 or diff < dbm_c[idx] {
+                                        dbm_has[idx] = 1
+                                        dbm_c[idx] = diff
+                                    }
+                                }
+                            }
+                            sj_p = sj_p + 1
+                        }
+                    }
+                }
+                si_p = si_p + 1
+            }
+
+            // 2. Floyd-Warshall transitive closure strictly over `rel_vars[0..n_rel)`
+            let kp: u64 = 0
+            loop {
+                if kp >= n_rel or env_bot[f] != 0 { break }
+                let k: u64 = rel_vars[kp]
+                let krow: u64 = dbase + k * 32
+                let ip: u64 = 0
+                loop {
+                    if ip >= n_rel or env_bot[f] != 0 { break }
+                    let i: u64 = rel_vars[ip]
+                    if i != k {
+                        let irow: u64 = dbase + i * 32
+                        let ik: u64 = irow + k
+                        if dbm_has[ik] == 1 {
+                            let cik: i64 = dbm_c[ik]
+                            if cik <= lim and cik >= nlim {
+                                let jp: u64 = 0
+                                loop {
+                                    if jp >= n_rel { break }
+                                    let j: u64 = rel_vars[jp]
+                                    if j != k {
+                                        let kj: u64 = krow + j
+                                        if dbm_has[kj] == 1 {
+                                            let ckj: i64 = dbm_c[kj]
+                                            if ckj <= lim and ckj >= nlim {
+                                                let sum_c: i64 = cik + ckj
+                                                if sum_c <= lim and sum_c >= nlim {
+                                                    if i == j {
+                                                        if sum_c < 0 {
+                                                            env_bot[f] = 1
+                                                            break
+                                                        }
+                                                    } else {
+                                                        let ij: u64 = irow + j
+                                                        if dbm_has[ij] == 0 or sum_c < dbm_c[ij] {
+                                                            dbm_has[ij] = 1
+                                                            dbm_c[ij] = sum_c
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    jp = jp + 1
+                                }
+                            }
+                        }
+                    }
+                    ip = ip + 1
+                }
+                kp = kp + 1
+            }
+
+            // 3. Propagate DBM bounds back into Intervals over `rel_vars[0..n_rel)`
+            if env_bot[f] == 0 {
+                let pass: u64 = 0
+                loop {
+                    if pass >= 2 or env_bot[f] != 0 { break }
+                    let p_chg: u64 = 0
+                    let rip: u64 = 0
+                    loop {
+                        if rip >= n_rel or env_bot[f] != 0 { break }
+                        let ri: u64 = rel_vars[rip]
+                        let flt_i: u8 = var_flt_c[ri]
+                        if flt_i == 0 {
+                            let sig_i: u8 = var_sig_c[ri]
+                            let tmax_i: u64 = var_tmax_c[ri]
+                            let irow: u64 = dbase + ri * 32
+                            let rjp: u64 = 0
+                            loop {
+                                if rjp >= n_rel or env_bot[f] != 0 { break }
+                                let rj: u64 = rel_vars[rjp]
+                                if ri != rj and var_flt_c[rj] == 0 and sig_i == var_sig_c[rj] {
+                                    let ij: u64 = irow + rj
+                                    if dbm_has[ij] == 1 {
+                                        let c: i64 = dbm_c[ij]
+                                        let lo_i: u64 = env_lo[vbase + ri]
+                                        let hi_i: u64 = env_hi[vbase + ri]
+                                        let lo_j: u64 = env_lo[vbase + rj]
+                                        let hi_j: u64 = env_hi[vbase + rj]
+                                        if sig_i == 0 {
+                                            if c >= 0 {
+                                                let cu: u64 = u64(c)
+                                                let nhi_i: u64 =
+                                                    if hi_j >= tmax_i or cu >= tmax_i or hi_j > tmax_i - cu { tmax_i }
+                                                    else { hi_j + cu }
+                                                if nhi_i < hi_i {
+                                                    let _t1: u64 = env_tighten_iv(f, ri, 0, nhi_i)
+                                                    p_chg = 1
+                                                }
+                                                let nlo_j: u64 = if lo_i >= cu { lo_i - cu } else { 0 }
+                                                if nlo_j > lo_j {
+                                                    let _t2: u64 = env_tighten_iv(f, rj, nlo_j, 18446744073709551615)
+                                                    p_chg = 1
+                                                }
+                                            } else {
+                                                let mag: u64 = u64(-c)
+                                                if hi_j < mag {
+                                                    env_bot[f] = 1
+                                                } else {
+                                                    let nhi_m: u64 = hi_j - mag
+                                                    if nhi_m < hi_i {
+                                                        let _t3: u64 = env_tighten_iv(f, ri, 0, nhi_m)
+                                                        p_chg = 1
+                                                    }
+                                                }
+                                                let tmax_j: u64 = var_tmax_c[rj]
+                                                if lo_i > tmax_j or mag > tmax_j or lo_i > tmax_j - mag {
+                                                    env_bot[f] = 1
+                                                } else {
+                                                    let nlo_m: u64 = lo_i + mag
+                                                    if nlo_m > lo_j {
+                                                        let _t4: u64 = env_tighten_iv(f, rj, nlo_m, 18446744073709551615)
+                                                        p_chg = 1
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            let shj: i64 = i64(hi_j)
+                                            if shj <= lim and shj >= nlim and c <= lim and c >= nlim {
+                                                let shi: i64 = shj + c
+                                                if shi <= lim and shi >= nlim and shi < i64(hi_i) {
+                                                    let _t1: u64 = env_tighten_iv(f, ri, u64(var_smin_c[ri]), u64(shi))
+                                                    p_chg = 1
+                                                }
+                                            }
+                                            let sli: i64 = i64(lo_i)
+                                            let nc: i64 = -c
+                                            if sli <= lim and sli >= nlim and nc <= lim and nc >= nlim {
+                                                let slo: i64 = sli + nc
+                                                if slo <= lim and slo >= nlim and slo > i64(lo_j) {
+                                                    let _t2: u64 = env_tighten_iv(f, rj, u64(slo), u64(var_smax_c[rj]))
+                                                    p_chg = 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                rjp = rjp + 1
+                            }
+                        }
+                        rip = rip + 1
+                    }
+                    if p_chg == 0 { break }
+                    pass = pass + 1
+                }
+            }
+        }
+        env_dirty[f] = 0
+        if env_bot[f] != 0 { env_gen[0] = env_gen[0] + 1 }
+    }
+    1

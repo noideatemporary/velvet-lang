@@ -1,0 +1,173 @@
+// ===========================================================================
+// Velvet Stage 23: Real Velvet GPU Compute Kernels for `vlv_ptx_backend.vlv`
+// (`tests/test_stage23_ptx_backend.vlv`)
+// ===========================================================================
+// Compiles through:
+//   build/vlv_frontend 1 < tests/test_stage23_ptx_backend.vlv \
+//     | build/vlv_ptx_backend --arch sm_80
+// (and `--arch sm_90a`, `--arch sm_89`, `--arch sm_75`, `--kernel <name>`).
+//
+// Kernels verified:
+//   1. `vec_add`            — Global thread ID, bounds check, f32 load/add/store
+//   2. `saxpy_fma`          — `.param .f32` alpha, `fma.rn.f32`, global f32 mem
+//   3. `dot_reduce`         — Loop, warp `shfl.sync.bfly.b32`, `.shared` smem,
+//                             `bar.sync 0`, `atom.global.add.f32`
+//   4. `q8_gemv_row`        — Quantized INT8 GEMV row using `dp4a.s32.s32`,
+//                             `cvt.rn.f32.s32`, warp shuffle + shared reduction
+//   5. `fp_math_mem_kernel` — Full scalar/fp/mem coverage: `div.rn.f32`,
+//                             `sqrt.rn.f32`, `max.f32`, `ex2.approx.f32`,
+//                             `cvt.rzi.s32.f32`, `f64`, `u8`/`u16`/`u64` global mem
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// GPU Intrinsic Declarations (recognized by `vlv_ptx_backend` via VIR4 SYMS
+// and lowered directly into native PTX 8.0 / 8.4 instructions!)
+// ---------------------------------------------------------------------------
+
+fn gpu_tid_x() cap(io) -> u32 = 0
+fn gpu_ctaid_x() cap(io) -> u32 = 0
+fn gpu_ntid_x() cap(io) -> u32 = 1
+fn gpu_global_id() cap(io) -> u32 = 0
+fn gpu_lane_id() cap(io) -> u32 = 0
+fn gpu_warp_id() cap(io) -> u32 = 0
+fn gpu_bar_sync() cap(io) -> u32 = 0
+fn gpu_shfl_bfly_f32(val: f32, delta: u32) cap(io) -> f32 = val
+fn gpu_fma_f32(a: f32, b: f32, c: f32) cap(io) -> f32 = a * b + c
+fn gpu_max_f32(a: f32, b: f32) cap(io) -> f32 = if a > b { a } else { b }
+fn gpu_ex2_f32(x: f32) cap(io) -> f32 = x
+fn gpu_i32_to_f32(x: i32) cap(io) -> f32 = f32(i64(x))
+fn gpu_f32_to_i32(x: f32) cap(io) -> i32 = i32(i64(x))
+fn gpu_dp4a_s32(a: u32, b: u32, c: i32) cap(io) -> i32 = c
+fn gpu_load_f32(base: u64, idx: u64) cap(io) -> f32 = 0.0
+fn gpu_store_f32(base: u64, idx: u64, val: f32) cap(io) -> u32 = 0
+fn gpu_smem_load_f32(idx: u32) cap(io) -> f32 = 0.0
+fn gpu_smem_store_f32(idx: u32, val: f32) cap(io) -> u32 = 0
+fn gpu_atomic_add_f32(addr: u64, val: f32) cap(io) -> f32 = val
+
+// Device helper function (lowered to PTX `.func` and called via `call.uni`!)
+fn warp_reduce_sum_f32(v_in: f32) cap(io) -> f32 =
+    let v: f32 = v_in
+    v = v + gpu_shfl_bfly_f32(v, 16)
+    v = v + gpu_shfl_bfly_f32(v, 8)
+    v = v + gpu_shfl_bfly_f32(v, 4)
+    v = v + gpu_shfl_bfly_f32(v, 2)
+    v = v + gpu_shfl_bfly_f32(v, 1)
+    v
+
+// ---------------------------------------------------------------------------
+// Kernel 1: `vec_add(out, a, b, n)` -> out[i] = a[i] + b[i]
+// ---------------------------------------------------------------------------
+fn vec_add(out_p: u64, a_p: u64, b_p: u64, n: u32) cap(io) -> u32 =
+    let idx: u32 = gpu_global_id()
+    if idx < n {
+        let va: f32 = gpu_load_f32(a_p, u64(idx))
+        let vb: f32 = gpu_load_f32(b_p, u64(idx))
+        let vc: f32 = va + vb
+        _ = gpu_store_f32(out_p, u64(idx), vc)
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Kernel 2: `saxpy_fma(y, x, alpha, n)` -> y[i] = fma(alpha, x[i], y[i])
+// ---------------------------------------------------------------------------
+fn saxpy_fma(y_p: u64, x_p: u64, alpha: f32, n: u32) cap(io) -> u32 =
+    let idx: u32 = gpu_global_id()
+    if idx < n {
+        let xv: f32 = gpu_load_f32(x_p, u64(idx))
+        let yv: f32 = gpu_load_f32(y_p, u64(idx))
+        let res: f32 = gpu_fma_f32(alpha, xv, yv)
+        _ = gpu_store_f32(y_p, u64(idx), res)
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Kernel 3: `dot_reduce(out, a, b, n)` — Warp shuffle + Shared mem + Barrier
+// ---------------------------------------------------------------------------
+fn dot_reduce(out_p: u64, a_p: u64, b_p: u64, n: u32) cap(io) -> u32 =
+    let tid: u32 = gpu_tid_x()
+    let stride: u32 = gpu_ntid_x()
+    let acc: f32 = 0.0
+    let i: u32 = tid
+    loop {
+        if i >= n { break }
+        let av: f32 = gpu_load_f32(a_p, u64(i))
+        let bv: f32 = gpu_load_f32(b_p, u64(i))
+        acc = gpu_fma_f32(av, bv, acc)
+        i = i + stride
+    }
+    acc = warp_reduce_sum_f32(acc)
+    let lane: u32 = gpu_lane_id()
+    let warp: u32 = gpu_warp_id()
+    if lane == 0 {
+        _ = gpu_smem_store_f32(warp, acc)
+    }
+    _ = gpu_bar_sync()
+    if tid == 0 {
+        let total: f32 = gpu_smem_load_f32(0) + gpu_smem_load_f32(1)
+        _ = gpu_atomic_add_f32(out_p, total)
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Kernel 4: `q8_gemv_row(out, w_q8, x_q8, scales, cols_q4)`
+//   1 CTA per output row; computes INT8 dot product via hardware `dp4a.s32.s32`
+//   + scale multiply + warp shuffle + shared memory block reduction.
+// ---------------------------------------------------------------------------
+fn q8_gemv_row(out_p: u64, w_q8: u64, x_q8: u64, scales_p: u64, cols_q4: u32) cap(io) -> u32 =
+    let row: u32 = gpu_ctaid_x()
+    let tid: u32 = gpu_tid_x()
+    let ntid: u32 = gpu_ntid_x()
+    let row_base: u64 = u64(row) * u64(cols_q4)
+    let fsum: f32 = 0.0
+    let k: u32 = tid
+    loop {
+        if k >= cols_q4 { break }
+        let w_word: u32 = u32(ptr_read_u32(w_q8 + ((row_base + u64(k)) << 2)))
+        let x_word: u32 = u32(ptr_read_u32(x_q8 + (u64(k) << 2)))
+        let idot: i32 = gpu_dp4a_s32(w_word, x_word, 0)
+        let fdot: f32 = gpu_i32_to_f32(idot)
+        let sc: f32 = gpu_load_f32(scales_p, u64(row))
+        fsum = gpu_fma_f32(fdot, sc, fsum)
+        k = k + ntid
+    }
+    fsum = warp_reduce_sum_f32(fsum)
+    let lane: u32 = gpu_lane_id()
+    let warp: u32 = gpu_warp_id()
+    if lane == 0 {
+        _ = gpu_smem_store_f32(warp, fsum)
+    }
+    _ = gpu_bar_sync()
+    if tid == 0 {
+        let s0: f32 = gpu_smem_load_f32(0)
+        let s1: f32 = gpu_smem_load_f32(1)
+        _ = gpu_store_f32(out_p, u64(row), s0 + s1)
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Kernel 5: `fp_math_mem_kernel` — Exercises div.rn.f32, sqrt.rn.f32, max.f32,
+//   ex2.approx.f32, cvt.rzi.s32.f32, f64 add/mul, u8/u16/u64 global mem, ALU
+// ---------------------------------------------------------------------------
+fn fp_math_mem_kernel(out_f: u64, in_f: u64, bytes_p: u64, hwords_p: u64, qwords_p: u64, n: u32) cap(io) -> u32 =
+    let idx: u32 = gpu_global_id()
+    if idx < n {
+        let x: f32 = gpu_load_f32(in_f, u64(idx))
+        let pos: f32 = gpu_max_f32(x, 0.0)
+        let ex: f32 = gpu_ex2_f32(pos)
+        let sq: f32 = f32_sqrt(pos + 1.0)
+        let ratio: f32 = ex / sq
+        let qi: i32 = gpu_f32_to_i32(ratio)
+        let b0: u64 = u64(ptr_read_u8(bytes_p + u64(idx)))
+        let h0: u64 = u64(ptr_read_u16(hwords_p + (u64(idx) << 1)))
+        let q0: u64 = ptr_read_u64(qwords_p + (u64(idx) << 3))
+        let mix: u64 = ((b0 ^ h0) | (q0 & 255)) + u64(qi)
+        let d0: f64 = f64_from_i64(i64(mix))
+        let d1: f64 = d0 * 0.5 + 1.0
+        _ = ptr_write_u8(bytes_p + u64(idx), mix & 255)
+        _ = ptr_write_u16(hwords_p + (u64(idx) << 1), mix & 65535)
+        _ = ptr_write_u64(qwords_p + (u64(idx) << 3), u64(f64_to_i64(d1)))
+        _ = gpu_store_f32(out_f, u64(idx), ratio)
+    }
+    0
+
+fn main() cap(io) -> i64 = 0

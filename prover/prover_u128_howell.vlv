@@ -1,0 +1,780 @@
+// ===========================================================================
+// Velvet Shared Math Core: Law-Verified u128, Exact Howell Linear Equality
+// Lattice & IEEE-754 f32 Directed-Rounding Intervals
+// (`velvet/prover/prover_u128_howell.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Replaces hundreds of Zig unit tests with compile-time Wall-1 `law`/`forbid`/
+// `witness` proofs (including Stage 8H multi-return `result.0`/`result.1`!).
+// Shared automatically by BOTH `prove-cli` (velvetc) and `velvet-verify`!
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Law-Verified Pure-Velvet 128-Bit Unsigned Arithmetic
+// ---------------------------------------------------------------------------
+
+fn u128_add_safe(alo: u64 in 0..=1000000000, ahi: u64 in 0..=1000000000, blo: u64 in 0..=1000000000, bhi: u64 in 0..=1000000000) -> (u64, u64)
+    ensures result.0 == alo + blo
+    ensures result.1 == ahi + bhi
+=
+    let s: u64 = alo + blo
+    let hi: u64 = ahi + bhi
+    return (s, hi)
+
+fn u128_add_wrap(alo: u64, ahi: u64, blo: u64, bhi: u64) cap(io) -> (u64, u64) =
+    let s: u64 = alo + blo
+    let c: u64 = if s < alo { 1 } else { 0 }
+    return (s, ahi + bhi + c)
+
+fn u128_sub_wrap(alo: u64, ahi: u64, blo: u64, bhi: u64) cap(io) -> (u64, u64) =
+    let d: u64 = alo - blo
+    let b: u64 = if alo < blo { 1 } else { 0 }
+    return (d, ahi - bhi - b)
+
+fn u128_le(alo: u64, ahi: u64, blo: u64, bhi: u64) with TotalBool -> u64 =
+    if ahi < bhi { 1 }
+    else if ahi > bhi { 0 }
+    else if alo <= blo { 1 }
+    else { 0 }
+
+law u128_le_refl_always_true(lo: u64, hi: u64):
+    not (u128_le(lo, hi, lo, hi) == 0)
+
+law u128_le_hi_strict(alo: u64, blo: u64, hi: u64 in 0..=1000000):
+    not (u128_le(alo, hi, blo, hi + 1) == 0)
+
+fn u128_mul64(a: u64, b: u64) cap(io) -> (u64, u64) =
+    let lo: u64 = a * b
+    let hi: u64 = mul_hi_u64(a, b)
+    return (lo, hi)
+
+// ---------------------------------------------------------------------------
+// 2. Wall-1 Verified IEEE-754 `f32` Directed-Rounding Intervals (Stage 8H SSE!)
+// ---------------------------------------------------------------------------
+// 32-bit IEEE-754 bit patterns stored in low 32 bits of u64:
+//   sign = bit 31 (0x80000000 = 2147483648)
+//   exp  = bits 23..30 (0x7F800000 = 2139095040)
+//   +Inf = 2139095040, -Inf = 4286578688, qNaN = 2143289344
+
+fn f32_is_nan_bits(b: u64) with TotalBool -> u64 =
+    if (b & 2147483647) > 2139095040 { 1 } else { 0 }
+
+fn f32_is_finite_bits(b: u64) with TotalBool -> u64 =
+    if (b & 2139095040) < 2139095040 { 1 } else { 0 }
+
+modifier SoundF32NextUp() {
+    law preserves_pinf(b: u64)
+        requires b == 2139095040
+        : proceed(b) == 2139095040
+    law pos_monotonic(b: u64)
+        requires b < 2139095040
+        : proceed(b) == b + 1
+    witness hits_pos_step(b: u64):
+        b < 2139095040 and proceed(b) == b + 1
+}
+
+fn f32_next_up(b: u64) with SoundF32NextUp -> u64 =
+    if b < 2139095040 { b + 1 }
+    else if b == 2139095040 { 2139095040 }
+    else if b == 2147483648 { 1 }
+    else if b > 2147483648 and b <= 4286578688 { b - 1 }
+    else { b }
+
+modifier SoundF32NextDown() {
+    law preserves_ninf(b: u64)
+        requires b == 4286578688
+        : proceed(b) == 4286578688
+    law pos_step_down(b: u64)
+        requires b >= 1 and b <= 2139095040
+        : proceed(b) == b - 1
+    witness hits_neg_zero(b: u64):
+        b == 0 and proceed(b) == 2147483649
+}
+
+fn f32_next_down(b: u64) with SoundF32NextDown -> u64 =
+    if b == 0 { 2147483649 }
+    else if b <= 2139095040 { b - 1 }
+    else if b >= 2147483648 and b < 4286578688 { b + 1 }
+    else { b }
+
+// ---------------------------------------------------------------------------
+// 3. Exact Howell Multi-Variable Linear Equality Lattice (per solver frame)
+// ---------------------------------------------------------------------------
+// Each frame `f` (`0..63`) stores up to 8 normalized linear equalities:
+//   sum_{v=0..31} hw_c[f, r, v] * x_v == hw_rhs[f, r]
+// with leading pivot variable `hw_piv[f, r]` (`hw_c[f, r, piv] > 0`).
+// Enables exact multi-step linear chain proofs (`a == b + c`, `c == 2*d`,
+// `ptr == base + i * 8`) without needing ad-hoc 2-var DBM pairing!
+
+state hw_cnt: [u64; 64]
+state hw_piv: [u64; 512]     // 64 * 8
+state hw_rhs: [i64; 512]     // 64 * 8
+state hw_c:   [i64; 16384]   // 64 * 8 * 32
+state hw_tmp: [i64; 32]
+state hw_red: [i64; 33]
+
+fn hw_i64_mul_exact(a: i64, b: i64) cap(io) -> (i64, u64) =
+    let hi: i64 = imul_hi_i64(a, b)
+    let lo: i64 = a * b
+    if (lo < 0 and hi == -1) or (lo >= 0 and hi == 0) {
+        return (lo, 1)
+    }
+    return (0, 0)
+
+fn hw_init_frame(f: u64) cap(io) -> u64 =
+    if f < 64 { hw_cnt[f] = 0 }
+    1
+
+fn hw_copy_frame(dst: u64, src: u64) cap(io) -> u64 =
+    if dst >= 64 or src >= 64 { return 0 }
+    let n: u64 = hw_cnt[src]
+    hw_cnt[dst] = n
+    let r: u64 = 0
+    loop {
+        if r >= n or r >= 8 { break }
+        hw_piv[dst * 8 + r] = hw_piv[src * 8 + r]
+        hw_rhs[dst * 8 + r] = hw_rhs[src * 8 + r]
+        let sb: u64 = (src * 8 + r) * 32
+        let db: u64 = (dst * 8 + r) * 32
+        let v: u64 = 0
+        loop {
+            if v >= 32 { break }
+            hw_c[db + v] = hw_c[sb + v]
+            v = v + 1
+        }
+        r = r + 1
+    }
+    1
+
+// Reduce `hw_tmp[0..31]` with RHS `rhs_in` against existing Howell rows in frame `f`
+// Returns updated `rhs` (and sets `hw_tmp` in place; if all coefs become 0 and rhs != 0, marks `env_bot[f] = 1`!)
+// Uses overflow-checked 64-bit arithmetic; on any overflow, drops the row cleanly (returns 0).
+fn hw_add_equality(f: u64, nv: u64, rhs_in: i64) cap(io) -> u64 =
+    if f >= 64 or env_bot[f] == 1 { return 0 }
+    let nv_ok: u64 = if nv <= 32 { nv } else { 32 }
+    let rhs: i64 = rhs_in
+
+    // 1. Reduce `hw_tmp` against existing pivot rows
+    let n: u64 = hw_cnt[f]
+    let r: u64 = 0
+    loop {
+        if r >= n or r >= 8 { break }
+        let p: u64 = hw_piv[f * 8 + r]
+        if p < nv_ok and hw_tmp[p] != 0 {
+            let rb: u64 = (f * 8 + r) * 32
+            let cp: i64 = hw_c[rb + p]
+            let ct: i64 = hw_tmp[p]
+            // Exact integer elimination when cp == 1 or ct % cp == 0 (keeps coefficients small & exact!)
+            if cp == 1 or (cp > 0 and (ct % cp) == 0) {
+                let q: i64 = if cp == 1 { ct } else { (ct / cp) }
+                if q >= -1024 and q <= 1024 {
+                    let v: u64 = 0
+                    loop {
+                        if v >= nv_ok { break }
+                        let (prod: i64, ok_m: u64) = hw_i64_mul_exact(q, hw_c[rb + v])
+                        if ok_m == 0 { return 0 }
+                        let (diff: i64, ok_s: u64) = i64_sub_exact(hw_tmp[v], prod)
+                        if ok_s == 0 { return 0 }
+                        hw_tmp[v] = diff
+                        v = v + 1
+                    }
+                    let (prod_r: i64, ok_mr: u64) = hw_i64_mul_exact(q, hw_rhs[f * 8 + r])
+                    if ok_mr == 0 { return 0 }
+                    let (new_rhs: i64, ok_sr: u64) = i64_sub_exact(rhs, prod_r)
+                    if ok_sr == 0 { return 0 }
+                    rhs = new_rhs
+                }
+            }
+        }
+        r = r + 1
+    }
+
+    // 2. Find first non-zero leading pivot variable
+    let piv: u64 = 99
+    let v2: u64 = 0
+    loop {
+        if v2 >= nv_ok { break }
+        if hw_tmp[v2] != 0 { piv = v2; break }
+        v2 = v2 + 1
+    }
+
+    if piv >= nv_ok {
+        // 0 == rhs -> contradiction if rhs != 0!
+        if rhs != 0 { env_bot[f] = 1 }
+        return 1
+    }
+
+    // Normalize sign so leading pivot coefficient > 0 (rejecting INT64_MIN negation!)
+    if hw_tmp[piv] < 0 {
+        let v3: u64 = 0
+        loop {
+            if v3 >= nv_ok { break }
+            let (neg_c: i64, ok_nc: u64) = i64_sub_exact(0, hw_tmp[v3])
+            if ok_nc == 0 { return 0 }
+            hw_tmp[v3] = neg_c
+            v3 = v3 + 1
+        }
+        let (neg_r: i64, ok_nr: u64) = i64_sub_exact(0, rhs)
+        if ok_nr == 0 { return 0 }
+        rhs = neg_r
+    }
+
+    // Store new Howell row if space remains
+    if n < 8 {
+        let db: u64 = (f * 8 + n) * 32
+        let v4: u64 = 0
+        loop {
+            if v4 >= 32 { break }
+            hw_c[db + v4] = if v4 < nv_ok { hw_tmp[v4] } else { 0 }
+            v4 = v4 + 1
+        }
+        hw_piv[f * 8 + n] = piv
+        hw_rhs[f * 8 + n] = rhs
+        hw_cnt[f] = n + 1
+    }
+    1
+
+// Reduce solver's `lin_d[0..nv-1]` + `lin_d[32]` (testing `sum lin_d[v]*x_v + lin_d[32] <= 0`)
+// modulo all Howell equalities in frame `f`!
+// Aborts individual row reduction cleanly without corrupting `lin_d` on any i64 overflow.
+fn hw_reduce_lin_goal(f: u64, nv: u64) cap(io) -> u64 =
+    if f >= 64 { return 0 }
+    let n: u64 = hw_cnt[f]
+    if n == 0 { return 0 }
+    let nv_ok: u64 = if nv <= 32 { nv } else { 32 }
+    let pass: u64 = 0
+    loop {
+        if pass >= 2 { break }
+        let r: u64 = 0
+        loop {
+            if r >= n or r >= 8 { break }
+            let p: u64 = hw_piv[f * 8 + r]
+            if p < nv_ok and lin_d[p] != 0 {
+                let rb: u64 = (f * 8 + r) * 32
+                let cp: i64 = hw_c[rb + p]
+                let ct: i64 = lin_d[p]
+                if cp == 1 or (cp > 0 and (ct % cp) == 0) {
+                    let q: i64 = if cp == 1 { ct } else { (ct / cp) }
+                    if q >= -1024 and q <= 1024 {
+                        let ok_row: u64 = 1
+                        let v: u64 = 0
+                        loop {
+                            if v >= nv_ok or ok_row == 0 { break }
+                            let (prod: i64, ok_m: u64) = hw_i64_mul_exact(q, hw_c[rb + v])
+                            if ok_m == 0 { ok_row = 0 }
+                            else {
+                                let (diff: i64, ok_s: u64) = i64_sub_exact(lin_d[v], prod)
+                                if ok_s == 0 { ok_row = 0 }
+                                else { hw_red[v] = diff }
+                            }
+                            v = v + 1
+                        }
+                        if ok_row == 1 {
+                            let (prod_r: i64, ok_mr: u64) = hw_i64_mul_exact(q, hw_rhs[f * 8 + r])
+                            if ok_mr == 0 { ok_row = 0 }
+                            else {
+                                // Since sum hw_c*x == hw_rhs, subtracting q*(sum hw_c*x - hw_rhs) adds +q*hw_rhs to lin_d[32]!
+                                let (new_c0: i64, ok_a: u64) = i64_add_exact(lin_d[32], prod_r)
+                                if ok_a == 0 { ok_row = 0 }
+                                else { hw_red[32] = new_c0 }
+                            }
+                        }
+                        if ok_row == 1 {
+                            let v2: u64 = 0
+                            loop {
+                                if v2 >= nv_ok { break }
+                                lin_d[v2] = hw_red[v2]
+                                v2 = v2 + 1
+                            }
+                            lin_d[32] = hw_red[32]
+                        }
+                    }
+                }
+            }
+            r = r + 1
+        }
+        pass = pass + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 4. Wave 34A: Complete Storjohann Howell Normal Form over Z / 2^w Z
+//    + Hensel Odd Inverse + Circular Annihilator Queue + Congruence Lift
+// ---------------------------------------------------------------------------
+// Unified Z / 2^64 Z embedding:
+//   Any linear equation at width w in [1..64] (or low k-bit alignment mask)
+//   is embedded via scaling by 2^(64 - w):
+//     sum_j c_j * x_j + b == 0 (mod 2^w)  <==>  sum_j (c_j << (64-w)) * x_j + (b << (64-w)) == 0 (mod 2^64)
+//   Every derived contradiction `0 == bad_b != 0 (mod 2^w)` is independently
+//   replayed against `hr_orig_c` / `hr_orig_b` using generator weights `hr_bad_wt`
+//   before `hr_cfg[3]` (UNSAT) is accepted.
+
+const HR_MAX_V: u64 = 32
+const HR_MAX_Q: u64 = 256
+const HR_Q_MSK: u64 = 255
+const HR_MAX_G: u64 = 64
+
+state hr_has:          [u8; 32]
+state hr_pq:           [u8; 32]      // 2-adic valuation q in 0..w-1 of leading coeff
+state hr_piv:          [u64; 1024]   // 32 * 32
+state hr_pb:           [u64; 32]
+state hr_pwt:          [u64; 2048]   // 32 pivots * 64 generator weights
+
+state hr_q_c:          [u64; 8192]   // 256 * 32 circular queue
+state hr_q_b:          [u64; 256]
+state hr_q_wt:         [u64; 16384]  // 256 * 64
+state hr_qh:           [u64; 1]
+state hr_qt:           [u64; 1]
+state hr_qcnt:         [u64; 1]
+
+state hr_orig_c:       [u64; 2048]   // 64 * 32
+state hr_orig_b:       [u64; 64]
+state hr_ng:           [u64; 1]
+state hr_cfg:          [u64; 4]      // [0]=nv, [1]=w, [2]=mask, [3]=unsat
+state hr_bad_b:        [u64; 1]
+state hr_bad_wt:       [u64; 64]
+state hr_active_frame: [u64; 1]
+state hr_active_gen:   [u64; 1]
+state hr_active_ok:    [u64; 1]
+
+state hr_in_c:         [u64; 32]
+state hr_in_b:         [u64; 1]
+state hr_rc:           [u64; 32]
+state hr_rw:           [u64; 64]
+state hr_tmpc:         [u64; 32]
+state hr_tmpw:         [u64; 64]
+state hr_vbits_k:      [u8; 32]
+state hr_vbits_v:      [u64; 32]
+
+// Exact 5-step Newton/Hensel multiplicative inverse for odd u64 mod 2^64.
+fn hr_odd_inv64(a_in: u64) -> u64 =
+    if (a_in & 1) == 0 { return 0 }
+    let a: u64.wrap = a_in
+    let x: u64.wrap = a
+    let two: u64.wrap = 2
+    x = x * (two - a * x)
+    x = x * (two - a * x)
+    x = x * (two - a * x)
+    x = x * (two - a * x)
+    x = x * (two - a * x)
+    if a * x != 1 { return 0 }
+    x
+
+fn hr_reset(nv: u64, w_in: u64) cap(io) -> u64 =
+    let nv_ok: u64 = if nv <= HR_MAX_V { nv } else { HR_MAX_V }
+    let w_ok: u64 = if w_in == 0 or w_in > 64 { 64 } else { w_in }
+    let mask: u64 = if w_ok >= 64 { 18446744073709551615 } else { (u64(1) << w_ok) - 1 }
+    let i: u64 = 0
+    loop {
+        if i >= nv_ok { break }
+        hr_has[i] = 0
+        hr_pq[i] = 0
+        i = i + 1
+    }
+    hr_qh[0] = 0
+    hr_qt[0] = 0
+    hr_qcnt[0] = 0
+    hr_ng[0] = 0
+    hr_cfg[0] = nv_ok
+    hr_cfg[1] = w_ok
+    hr_cfg[2] = mask
+    hr_cfg[3] = 0
+    hr_bad_b[0] = 0
+    1
+
+fn hr_q_push_tmp(ab_in: u64) cap(io) -> u64 =
+    if hr_qcnt[0] >= HR_MAX_Q { return 0 }
+    let nv: u64 = hr_cfg[0]
+    let ng: u64 = hr_ng[0]
+    let mask: u64 = hr_cfg[2]
+    let any_nz: u64 = if (ab_in & mask) != 0 { 1 } else { 0 }
+    let j: u64 = 0
+    loop {
+        if j >= nv { break }
+        if (hr_tmpc[j] & mask) != 0 { any_nz = 1 }
+        j = j + 1
+    }
+    if any_nz == 0 { return 0 }
+    let sl: u64 = hr_qt[0]
+    hr_qt[0] = (sl + 1) & HR_Q_MSK
+    hr_qcnt[0] = hr_qcnt[0] + 1
+    let cb: u64 = sl * 32
+    j = 0
+    loop {
+        if j >= nv { break }
+        hr_q_c[cb + j] = hr_tmpc[j] & mask
+        j = j + 1
+    }
+    hr_q_b[sl] = ab_in & mask
+    let wb: u64 = sl * 64
+    let g: u64 = 0
+    loop {
+        if g >= ng { break }
+        hr_q_wt[wb + g] = hr_tmpw[g] & mask
+        g = g + 1
+    }
+    1
+
+// Zero-trust replay of generator-weight certificate:
+// verifies sum_g wt[g] * orig_c[g, j] == 0 (mod 2^w) for all j < nv
+// and sum_g wt[g] * orig_b[g] == bad_b != 0 (mod 2^w).
+fn hr_verify_unsat_cand(cand_b: u64) cap(io) -> u64 =
+    let nv: u64 = hr_cfg[0]
+    let ng: u64 = hr_ng[0]
+    let mask: u64 = hr_cfg[2]
+    let b_m: u64 = cand_b & mask
+    if b_m == 0 or ng == 0 or ng > HR_MAX_G { return 0 }
+    let j: u64 = 0
+    loop {
+        if j >= nv { break }
+        let acc: u64.wrap = 0
+        let g: u64 = 0
+        loop {
+            if g >= ng { break }
+            let wg: u64.wrap = hr_rw[g] & mask
+            let cg: u64.wrap = hr_orig_c[g * 32 + j] & mask
+            acc = acc + wg * cg
+            g = g + 1
+        }
+        if (acc & mask) != 0 { return 0 }
+        j = j + 1
+    }
+    let acc_b: u64.wrap = 0
+    let g2: u64 = 0
+    loop {
+        if g2 >= ng { break }
+        let wg2: u64.wrap = hr_rw[g2] & mask
+        let bg2: u64.wrap = hr_orig_b[g2] & mask
+        acc_b = acc_b + wg2 * bg2
+        g2 = g2 + 1
+    }
+    if (acc_b & mask) != b_m { return 0 }
+    1
+
+fn hr_process_queue() cap(io) -> u64 =
+    let nv: u64 = hr_cfg[0]
+    let w: u64 = hr_cfg[1]
+    let mask: u64 = hr_cfg[2]
+    let ng: u64 = hr_ng[0]
+    let qsteps: u64 = 0
+    loop {
+        if hr_qcnt[0] == 0 or hr_cfg[3] != 0 or qsteps >= 512 { break }
+        qsteps = qsteps + 1
+        let qi: u64 = hr_qh[0]
+        hr_qh[0] = (qi + 1) & HR_Q_MSK
+        hr_qcnt[0] = hr_qcnt[0] - 1
+        let qcb: u64 = qi * 32
+        let j0: u64 = 0
+        loop {
+            if j0 >= nv { break }
+            hr_rc[j0] = hr_q_c[qcb + j0] & mask
+            j0 = j0 + 1
+        }
+        let rb: u64 = hr_q_b[qi] & mask
+        let qwb: u64 = qi * 64
+        let g0: u64 = 0
+        loop {
+            if g0 >= ng { break }
+            hr_rw[g0] = hr_q_wt[qwb + g0] & mask
+            g0 = g0 + 1
+        }
+
+        let guard: u64 = 0
+        loop {
+            if guard >= 96 or hr_cfg[3] != 0 { break }
+            guard = guard + 1
+            let lead: u64 = 999
+            let ci: u64 = nv
+            loop {
+                if ci == 0 { break }
+                ci = ci - 1
+                if (hr_rc[ci] & mask) != 0 { lead = ci; break }
+            }
+            if lead == 999 {
+                if (rb & mask) != 0 {
+                    if hr_verify_unsat_cand(rb) == 1 {
+                        hr_cfg[3] = 1
+                        hr_bad_b[0] = rb & mask
+                        let gc: u64 = 0
+                        loop {
+                            if gc >= ng { break }
+                            hr_bad_wt[gc] = hr_rw[gc] & mask
+                            gc = gc + 1
+                        }
+                    }
+                }
+                break
+            }
+            let lc: u64 = hr_rc[lead] & mask
+            let q: u64 = ctz_u64(lc)
+            if q >= w { break }
+            if hr_has[lead] == 1 and q >= u64(hr_pq[lead]) {
+                let pq_l: u64 = u64(hr_pq[lead])
+                let fac: u64.wrap = lc >> pq_l
+                let pb_base: u64 = lead * 32
+                let k: u64 = 0
+                loop {
+                    if k > lead { break }
+                    let cur_k: u64.wrap = hr_rc[k]
+                    let piv_k: u64.wrap = hr_piv[pb_base + k]
+                    hr_rc[k] = (cur_k - fac * piv_k) & mask
+                    k = k + 1
+                }
+                let cur_b: u64.wrap = rb
+                let piv_b: u64.wrap = hr_pb[lead]
+                rb = (cur_b - fac * piv_b) & mask
+                let pw_base: u64 = lead * 64
+                let gw: u64 = 0
+                loop {
+                    if gw >= ng { break }
+                    let cur_w: u64.wrap = hr_rw[gw]
+                    let piv_w: u64.wrap = hr_pwt[pw_base + gw]
+                    hr_rw[gw] = (cur_w - fac * piv_w) & mask
+                    gw = gw + 1
+                }
+            } else if hr_has[lead] == 1 {
+                // Pivot takeover: incoming row has strictly smaller 2-adic valuation q < hr_pq[lead]
+                let old_pq: u64 = u64(hr_pq[lead])
+                let pb_base: u64 = lead * 32
+                let pw_base: u64 = lead * 64
+                let k: u64 = 0
+                loop {
+                    if k >= nv { break }
+                    hr_tmpc[k] = hr_piv[pb_base + k] & mask
+                    k = k + 1
+                }
+                let old_b: u64 = hr_pb[lead] & mask
+                let gw: u64 = 0
+                loop {
+                    if gw >= ng { break }
+                    hr_tmpw[gw] = hr_pwt[pw_base + gw] & mask
+                    gw = gw + 1
+                }
+
+                let sgn_b: u64 = if w > 0 { u64(1) << (w - 1) } else { 0 }
+                let odd_u: u64 = if q > 0 and (lc & sgn_b) != 0 { ((lc >> q) | (mask << (w - q))) & mask } else { lc >> q }
+                let inv_u: u64.wrap = hr_odd_inv64(odd_u)
+                if inv_u == 0 { break }
+                k = 0
+                loop {
+                    if k >= nv { break }
+                    let rk: u64.wrap = if k <= lead { hr_rc[k] } else { 0 }
+                    hr_piv[pb_base + k] = (rk * inv_u) & mask
+                    k = k + 1
+                }
+                let rbw: u64.wrap = rb
+                hr_pb[lead] = (rbw * inv_u) & mask
+                gw = 0
+                loop {
+                    if gw >= ng { break }
+                    let rww: u64.wrap = hr_rw[gw]
+                    hr_pwt[pw_base + gw] = (rww * inv_u) & mask
+                    gw = gw + 1
+                }
+                hr_pq[lead] = u8(q)
+
+                // Pre-reduce displaced old pivot at column `lead` using dfac = 2^(old_pq - q)
+                let dfac: u64.wrap = u64(1) << (old_pq - q)
+                k = 0
+                loop {
+                    if k >= nv { break }
+                    let oc: u64.wrap = hr_tmpc[k]
+                    let nc: u64.wrap = hr_piv[pb_base + k]
+                    hr_tmpc[k] = (oc - dfac * nc) & mask
+                    k = k + 1
+                }
+                let obw: u64.wrap = old_b
+                let nbw: u64.wrap = hr_pb[lead]
+                let red_ob: u64 = (obw - dfac * nbw) & mask
+                gw = 0
+                loop {
+                    if gw >= ng { break }
+                    let ow: u64.wrap = hr_tmpw[gw]
+                    let nw: u64.wrap = hr_pwt[pw_base + gw]
+                    hr_tmpw[gw] = (ow - dfac * nw) & mask
+                    gw = gw + 1
+                }
+                let _pq1: u64 = hr_q_push_tmp(red_ob)
+
+                // Storjohann annihilator 2^(w - q) * new_piv
+                if q > 0 and q < w {
+                    let sh: u64 = w - q
+                    k = 0
+                    loop {
+                        if k >= nv { break }
+                        hr_tmpc[k] = (hr_piv[pb_base + k] << sh) & mask
+                        k = k + 1
+                    }
+                    let ann_b: u64 = (hr_pb[lead] << sh) & mask
+                    gw = 0
+                    loop {
+                        if gw >= ng { break }
+                        hr_tmpw[gw] = (hr_pwt[pw_base + gw] << sh) & mask
+                        gw = gw + 1
+                    }
+                    let _pq2: u64 = hr_q_push_tmp(ann_b)
+                }
+                break
+            } else {
+                // Fresh pivot install at `lead`
+                let sgn_b2: u64 = if w > 0 { u64(1) << (w - 1) } else { 0 }
+                let odd_u2: u64 = if q > 0 and (lc & sgn_b2) != 0 { ((lc >> q) | (mask << (w - q))) & mask } else { lc >> q }
+                let inv_u: u64.wrap = hr_odd_inv64(odd_u2)
+                if inv_u == 0 { break }
+                let pb_base: u64 = lead * 32
+                let pw_base: u64 = lead * 64
+                let k: u64 = 0
+                loop {
+                    if k >= nv { break }
+                    let rk: u64.wrap = if k <= lead { hr_rc[k] } else { 0 }
+                    hr_piv[pb_base + k] = (rk * inv_u) & mask
+                    k = k + 1
+                }
+                let rbw: u64.wrap = rb
+                hr_pb[lead] = (rbw * inv_u) & mask
+                let gw: u64 = 0
+                loop {
+                    if gw >= ng { break }
+                    let rww: u64.wrap = hr_rw[gw]
+                    hr_pwt[pw_base + gw] = (rww * inv_u) & mask
+                    gw = gw + 1
+                }
+                hr_pq[lead] = u8(q)
+                hr_has[lead] = 1
+
+                if q > 0 and q < w {
+                    let sh: u64 = w - q
+                    k = 0
+                    loop {
+                        if k >= nv { break }
+                        hr_tmpc[k] = (hr_piv[pb_base + k] << sh) & mask
+                        k = k + 1
+                    }
+                    let ann_b: u64 = (hr_pb[lead] << sh) & mask
+                    gw = 0
+                    loop {
+                        if gw >= ng { break }
+                        hr_tmpw[gw] = (hr_pwt[pw_base + gw] << sh) & mask
+                        gw = gw + 1
+                    }
+                    let _pq3: u64 = hr_q_push_tmp(ann_b)
+                }
+                break
+            }
+        }
+    }
+    hr_cfg[3]
+
+// Add generator `sum_{j < nv} hr_in_c[j] * x_j + b_in == 0 (mod 2^w)` and normalize.
+fn hr_add_in_row(b_in: u64) cap(io) -> u64 =
+    if hr_cfg[3] != 0 { return 1 }
+    let nv: u64 = hr_cfg[0]
+    let mask: u64 = hr_cfg[2]
+    let gid: u64 = hr_ng[0]
+    if gid >= HR_MAX_G or hr_qcnt[0] >= HR_MAX_Q { return 0 }
+    let any_nz: u64 = if (b_in & mask) != 0 { 1 } else { 0 }
+    let j: u64 = 0
+    loop {
+        if j >= nv { break }
+        if (hr_in_c[j] & mask) != 0 { any_nz = 1 }
+        j = j + 1
+    }
+    if any_nz == 0 { return 0 }
+    let ob: u64 = gid * 32
+    j = 0
+    loop {
+        if j >= nv { break }
+        hr_orig_c[ob + j] = hr_in_c[j] & mask
+        j = j + 1
+    }
+    hr_orig_b[gid] = b_in & mask
+    // Zero column `gid` on existing pivots before bumping `hr_ng`
+    let c: u64 = 0
+    loop {
+        if c >= nv { break }
+        if hr_has[c] == 1 { hr_pwt[c * 64 + gid] = 0 }
+        c = c + 1
+    }
+    hr_ng[0] = gid + 1
+    j = 0
+    loop {
+        if j >= nv { break }
+        hr_tmpc[j] = hr_in_c[j] & mask
+        j = j + 1
+    }
+    let g: u64 = 0
+    loop {
+        if g <= gid {
+            hr_tmpw[g] = if g == gid { 1 } else { 0 }
+            g = g + 1
+        } else {
+            break
+        }
+    }
+    let _qp: u64 = hr_q_push_tmp(b_in & mask)
+    hr_process_queue()
+
+// Canonical reduction of `(hr_rc[0..nv), rb_in)` against `hr_piv` from `nv-1` down to `0`.
+// Returns `(all_zero_coeffs, rem_b, q_min_remaining)`:
+//   - all_zero == 1 and rem_b == 0                 ==> entailed `== 0 (mod 2^w)` (TRUE)
+//   - all_zero == 1 and rem_b != 0                 ==> entailed `!= 0 (mod 2^w)` (FALSE)
+//   - all_zero == 0 and rem_b != 0 and ctz(rem_b) < q_min ==> entailed `!= 0 (mod 2^w)` (FALSE)
+fn hr_reduce_row(rb_in: u64) cap(io) -> (u64, u64, u64) =
+    let nv: u64 = hr_cfg[0]
+    let w: u64 = hr_cfg[1]
+    let mask: u64 = hr_cfg[2]
+    let rb: u64 = rb_in & mask
+    let all_z: u64 = 1
+    let q_min: u64 = w
+    let ci: u64 = nv
+    loop {
+        if ci == 0 { break }
+        ci = ci - 1
+        let lc: u64 = hr_rc[ci] & mask
+        if lc != 0 {
+            let q: u64 = ctz_u64(lc)
+            if hr_has[ci] == 1 and q >= u64(hr_pq[ci]) {
+                let pq_c: u64 = u64(hr_pq[ci])
+                let fac: u64.wrap = lc >> pq_c
+                let pb_base: u64 = ci * 32
+                let k: u64 = 0
+                loop {
+                    if k > ci { break }
+                    let cur_k: u64.wrap = hr_rc[k]
+                    let piv_k: u64.wrap = hr_piv[pb_base + k]
+                    hr_rc[k] = (cur_k - fac * piv_k) & mask
+                    k = k + 1
+                }
+                let cur_b: u64.wrap = rb
+                let piv_b: u64.wrap = hr_pb[ci]
+                rb = (cur_b - fac * piv_b) & mask
+            } else if hr_has[ci] == 1 and q < u64(hr_pq[ci]) {
+                all_z = 0
+                if q < q_min { q_min = q }
+            } else {
+                all_z = 0
+                if q < q_min { q_min = q }
+            }
+        }
+    }
+    (all_z, rb & mask, q_min)
+
+// Exact overflow-free Z / 2^w Z -> Z congruence lift for ALL w in [1..64]:
+//   Returns `(status, m)`:
+//     status == 0 : span >= 2^w (multiple solutions in [l_lo, u_hi]; cannot lift)
+//     status == 1 : unique integer m in [l_lo, u_hi] with m == k_w (mod 2^w)!
+//     status == 2 : ZERO integers in [l_lo, u_hi] match k_w (mod 2^w) -> UNSAT!
+fn hr_cong_lift_i64(l_lo: i64, u_hi: i64, k_w: u64, w: u64) -> (u64, i64) =
+    if l_lo > u_hi or w == 0 or w > 64 { return (0, 0) }
+    let lu: u64.wrap = u64(l_lo)
+    let uu: u64.wrap = u64(u_hi)
+    let span: u64 = uu - lu
+    if w < 64 {
+        let mod_w: u64 = u64(1) << w
+        if span >= mod_w { return (0, 0) }
+    }
+    let wmask: u64 = if w >= 64 { 18446744073709551615 } else { (u64(1) << w) - 1 }
+    let kw: u64.wrap = k_w & wmask
+    let add: u64 = (kw - lu) & wmask
+    if add > span { return (2, 0) }
+    let mu: u64.wrap = lu + add
+    (1, i64(mu))

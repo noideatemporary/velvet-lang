@@ -1,0 +1,1390 @@
+// ===========================================================================
+// Velvet Phase 1 Prover: Streaming NDJSON Math-IR Parser & Verdict Emitter
+// (`velvet/prover/prover_json.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+
+// Output JSON fragments (Stage 8E: exact lengths via `.len`, zero manual counting!)
+const OUT_PROVED_0:   [u8] = "{\"status\":\"proved\",\"paths\":"
+const OUT_DISPROVED:  [u8] = "{\"status\":\"disproved\",\"witness\":{\"values\":{"
+const OUT_WIT_FOUND:  [u8] = "{\"status\":\"witness_found\",\"witness\":{\"values\":{"
+const OUT_UNKNOWN_0:  [u8] = "{\"status\":\"unknown\",\"abstention\":{\"code\":\"unproved\",\"msg\":\""
+const OUT_UNKNOWN_1:  [u8] = "\"}"
+const OUT_UNK_R1:     [u8] = "parse_failed"
+const OUT_UNK_R2:     [u8] = "split_budget_exhausted"
+const OUT_UNK_R3:     [u8] = "abstract_domain_inconclusive"
+const OUT_ERROR_JSON:          [u8] = "{\"status\":\"error\",\"msg\":\"malformed_json\"}\n"
+const OUT_ERROR_TOO_MANY_VARS: [u8] = "{\"status\":\"error\",\"msg\":\"too_many_vars\"}\n"
+const OUT_CLOSE_WIT:  [u8] = "}}"
+const OUT_PF_HDR:     [u8] = ",\"proved_facts\":{\"dead_branches\":["
+const OUT_PF_ID:      [u8] = "{\"id\":"
+const OUT_PF_TRUE:    [u8] = ",\"always\":true}"
+const OUT_PF_FALSE:   [u8] = ",\"always\":false}"
+const OUT_PF_END:     [u8] = "]}"
+const OUT_NAME_HDR:   [u8] = ",\"name\":\""
+
+// Iterative JSON expression parser stack (max depth 1024)
+state jp_node:    [u64; 1024]
+state jp_field:   [u8; 1024]
+state jp_alias:   [u64; 1024]
+state jp_cf_flag: [u8; 1024] // bit0=saw "v", bit1=saw "bits", bit2=saw explicit "ty", bits4..5=child a implicit ConstFloat (1="v", 2="bits")
+
+// Overflow `let` DAG-alias table (vars beyond the 32 solver slots, up to 128 total vars!)
+// Keeping var_arena/env/DBM/ce_var/wit_val strictly <= 32 avoids OOB in fixed-32 solver modules
+// while preserving exact DAG sharing and emitting fault-check guards for any potentially-faulting let.
+state jlet_cnt:  [u64; 2]
+state jlet_off:  [u64; 128]
+state jlet_len:  [u64; 128]
+state jlet_ty:   [u64; 128]
+state jlet_expr: [u64; 128]
+state jlet_guard_nd: [u64; 2]
+state jmf_stk:       [u64; 128]
+state jmf_vis:       [u64; 1024]
+
+fn jlet_lookup(off: u64, ln: u64) cap(io) -> u64 =
+    let i: u64 = jlet_cnt[0]
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if in_str_eq(off, ln, jlet_off[i], jlet_len[i]) == 1 {
+            return i
+        }
+    }
+    999
+
+fn jlet_val_ty(nd: u64) cap(io) -> u64 =
+    if nd == 0 { return TyKind.U64 }
+    let opk: u64 = ExprNode.get(expr_arena, nd, op)
+    if opk == OpKind.ConstBool or opk == OpKind.BNot or opk == OpKind.BAnd or opk == OpKind.BOr or opk == OpKind.Implies
+       or opk == OpKind.Finite or opk == OpKind.IsNan or (opk >= OpKind.Eq and opk <= OpKind.Ge) { TyKind.Bool }
+    else { ExprNode.get(expr_arena, nd, ty) }
+
+fn jlet_expr_may_fault(root: u64) cap(io) -> u64 =
+    if root == 0 { return 0 }
+    if root >= 65536 { return 1 }
+    let w_lim: u64 = ((qm[0] >> 6) + 1)
+    let w_cap: u64 = if w_lim <= 1024 { w_lim } else { 1024 }
+    let wi: u64 = 0
+    loop {
+        if wi >= w_cap { break }
+        jmf_vis[wi] = 0
+        wi = wi + 1
+    }
+    jmf_vis[root >> 6] = u64(1) << (root & 63)
+    jmf_stk[0] = root
+    let sp: u64 = 1
+    let steps: u64 = 0
+    loop {
+        if sp == 0 { break }
+        if steps >= 65536 { return 1 }
+        steps = steps + 1
+        sp = sp - 1
+        let cur: u64 = jmf_stk[sp]
+        if cur != 0 {
+            let opk: u64 = ExprNode.get(expr_arena, cur, op)
+            let md: u64 = ExprNode.get(expr_arena, cur, mode)
+            if opk == OpKind.Div or opk == OpKind.Rem or opk == OpKind.Shl or opk == OpKind.Shr {
+                return 1
+            }
+            if (opk == OpKind.Add or opk == OpKind.Sub or opk == OpKind.Mul or opk == OpKind.Neg
+                or opk == OpKind.FAdd or opk == OpKind.FSub or opk == OpKind.FMul or opk == OpKind.FDiv
+                or opk == OpKind.FSqrt) and md == ArithMode.Checked {
+                return 1
+            }
+            if opk == OpKind.If {
+                let ca: u64 = ExprNode.get(expr_arena, cur, a)
+                let cb: u64 = ExprNode.get(expr_arena, cur, b)
+                let cc: u64 = ExprNode.get(expr_arena, cur, c)
+                if ca != 0 {
+                    if ca >= 65536 { return 1 }
+                    let m: u64 = u64(1) << (ca & 63)
+                    if (jmf_vis[ca >> 6] & m) == 0 {
+                        if sp >= 128 { return 1 }
+                        jmf_vis[ca >> 6] = jmf_vis[ca >> 6] | m
+                        jmf_stk[sp] = ca; sp = sp + 1
+                    }
+                }
+                if cb != 0 {
+                    if cb >= 65536 { return 1 }
+                    let m: u64 = u64(1) << (cb & 63)
+                    if (jmf_vis[cb >> 6] & m) == 0 {
+                        if sp >= 128 { return 1 }
+                        jmf_vis[cb >> 6] = jmf_vis[cb >> 6] | m
+                        jmf_stk[sp] = cb; sp = sp + 1
+                    }
+                }
+                if cc != 0 {
+                    if cc >= 65536 { return 1 }
+                    let m: u64 = u64(1) << (cc & 63)
+                    if (jmf_vis[cc >> 6] & m) == 0 {
+                        if sp >= 128 { return 1 }
+                        jmf_vis[cc >> 6] = jmf_vis[cc >> 6] | m
+                        jmf_stk[sp] = cc; sp = sp + 1
+                    }
+                }
+            } else if opk == OpKind.BNot or opk == OpKind.Not or opk == OpKind.FAbs or opk == OpKind.FNeg
+                      or opk == OpKind.Finite or opk == OpKind.IsNan or opk == OpKind.Neg or opk == OpKind.FSqrt {
+                let ca: u64 = ExprNode.get(expr_arena, cur, a)
+                if ca != 0 {
+                    if ca >= 65536 { return 1 }
+                    let m: u64 = u64(1) << (ca & 63)
+                    if (jmf_vis[ca >> 6] & m) == 0 {
+                        if sp >= 128 { return 1 }
+                        jmf_vis[ca >> 6] = jmf_vis[ca >> 6] | m
+                        jmf_stk[sp] = ca; sp = sp + 1
+                    }
+                }
+            } else if opk != OpKind.ConstInt and opk != OpKind.ConstBool and opk != OpKind.ConstFloat and opk != OpKind.Var {
+                let ca: u64 = ExprNode.get(expr_arena, cur, a)
+                let cb: u64 = ExprNode.get(expr_arena, cur, b)
+                if ca != 0 {
+                    if ca >= 65536 { return 1 }
+                    let m: u64 = u64(1) << (ca & 63)
+                    if (jmf_vis[ca >> 6] & m) == 0 {
+                        if sp >= 128 { return 1 }
+                        jmf_vis[ca >> 6] = jmf_vis[ca >> 6] | m
+                        jmf_stk[sp] = ca; sp = sp + 1
+                    }
+                }
+                if cb != 0 {
+                    if cb >= 65536 { return 1 }
+                    let m: u64 = u64(1) << (cb & 63)
+                    if (jmf_vis[cb >> 6] & m) == 0 {
+                        if sp >= 128 { return 1 }
+                        jmf_vis[cb >> 6] = jmf_vis[cb >> 6] | m
+                        jmf_stk[sp] = cb; sp = sp + 1
+                    }
+                }
+            }
+        }
+    }
+    0
+
+fn jlet_emit_fault_guard(lex: u64) cap(io) -> u64 =
+    let lvt: u64 = jlet_val_ty(lex)
+    let eq_raw: u64 = expr_alloc(OpKind.Eq, lvt, ArithMode.Wrap, lex, lex, 0, 0, 0)
+    if eq_raw == 0 { return 0 }
+    let eq_n: u64 = expr_intern(eq_raw)
+    if eq_n != eq_raw and eq_raw == qm[0] { qm[0] = eq_raw - 1 }
+    let tr_raw: u64 = expr_alloc(OpKind.ConstBool, TyKind.Bool, ArithMode.Wrap, 0, 0, 0, 1, 0)
+    if tr_raw == 0 { return 0 }
+    let tr_n: u64 = expr_intern(tr_raw)
+    if tr_n != tr_raw and tr_raw == qm[0] { qm[0] = tr_raw - 1 }
+    let gd_raw: u64 = expr_alloc(OpKind.BOr, TyKind.Bool, ArithMode.Wrap, eq_n, tr_n, 0, 0, 0)
+    if gd_raw == 0 { return 0 }
+    let gd_n: u64 = expr_intern(gd_raw)
+    if gd_n != gd_raw and gd_raw == qm[0] { qm[0] = gd_raw - 1 }
+    if jlet_guard_nd[0] == 0 {
+        jlet_guard_nd[0] = gd_n
+    } else {
+        let comb_raw: u64 = expr_alloc(OpKind.BAnd, TyKind.Bool, ArithMode.Wrap, jlet_guard_nd[0], gd_n, 0, 0, 0)
+        if comb_raw == 0 { return 0 }
+        let comb_n: u64 = expr_intern(comb_raw)
+        if comb_n != comb_raw and comb_raw == qm[0] { qm[0] = comb_raw - 1 }
+        jlet_guard_nd[0] = comb_n
+    }
+    1
+
+// Stage 19: Bottom-up AST hash-consing (congruence-preserving DAG deduplication!)
+// Any structurally identical ExprNode (same op, ty, mode, a, b, c, val, branch_id) reuses the
+// existing node ID, collapsing duplicate guard trees across asserts into O(1) ID equality & memo hits!
+fn expr_intern(cur: u64) cap(io) -> u64 =
+    let opk: u64 = ExprNode.get(expr_arena, cur, op)
+    let ty: u64  = ExprNode.get(expr_arena, cur, ty)
+    let md: u64  = ExprNode.get(expr_arena, cur, mode)
+    let a: u64   = ExprNode.get(expr_arena, cur, a)
+    let b: u64   = ExprNode.get(expr_arena, cur, b)
+    let c: u64   = ExprNode.get(expr_arena, cur, c)
+    let val: u64 = ExprNode.get(expr_arena, cur, val)
+    let bid: u64 = ExprNode.get(expr_arena, cur, branch_id)
+    // Compute bottom-up `has_if` flag (1 iff this node or any descendant is OpKind.If)
+    let hif: u8 = 0
+    if opk == OpKind.If {
+        hif = 1
+    } else if opk != OpKind.ConstInt and opk != OpKind.ConstBool and opk != OpKind.ConstFloat and opk != OpKind.Var {
+        let ha_f: u8 = if a != 0 and a < 65536 { expr_has_if[a] } else { 0 }
+        let hb_f: u8 = if b != 0 and b < 65536 { expr_has_if[b] } else { 0 }
+        let hc_f: u8 = if c != 0 and c < 65536 { expr_has_if[c] } else { 0 }
+        hif = ha_f | hb_f | hc_f
+    }
+    if cur < 65536 { expr_has_if[cur] = hif }
+    if opk == OpKind.ConstFloat and flt_is_nan_bits(ty, val) == 1 { return cur }
+    let h: u64.wrap = (opk * 0x9E3779B97F4A7C15) ^ (ty * 0xBF58476D1CE4E5B9) ^ (md * 0x94D049BB133111EB)
+    h = ((h ^ a) * 0x9E3779B97F4A7C15) ^ ((b * 0xBF58476D1CE4E5B9) ^ (c * 0x94D049BB133111EB))
+    h = (h ^ val) * 0x9E3779B97F4A7C15 ^ (bid * 0xBF58476D1CE4E5B9)
+    h = h ^ (h >> 29)
+    let g: u32 = hc_cur[0]
+    let p: u64 = 0
+    loop {
+        if p >= 16 { break }
+        let slot: u64 = (h + p) & 8191
+        if hc_gen[slot] != g {
+            hc_gen[slot] = g
+            hc_id[slot] = u32(cur)
+            if opk == OpKind.If and bid != 0 {
+                let nc: u64 = qm[21]
+                if nc < 64 { pf_if_nd[nc] = cur }
+                qm[21] = nc + 1
+            }
+            return cur
+        }
+        let cid: u64 = u64(hc_id[slot])
+        if ExprNode.get(expr_arena, cid, op) == opk
+           and ExprNode.get(expr_arena, cid, ty) == ty
+           and ExprNode.get(expr_arena, cid, mode) == md
+           and ExprNode.get(expr_arena, cid, a) == a
+           and ExprNode.get(expr_arena, cid, b) == b
+           and ExprNode.get(expr_arena, cid, c) == c
+           and ExprNode.get(expr_arena, cid, val) == val
+           and ExprNode.get(expr_arena, cid, branch_id) == bid
+        {
+            return cid
+        }
+        p = p + 1
+    }
+    if opk == OpKind.If and bid != 0 {
+        let nc2: u64 = qm[21]
+        if nc2 < 64 { pf_if_nd[nc2] = cur }
+        qm[21] = nc2 + 1
+    }
+    cur
+
+// ---------------------------------------------------------------------------
+// 1. Low-Level Input Byte Reader & Output Buffer Writer (RW mmap)
+// ---------------------------------------------------------------------------
+
+fn in_byte(pos: u64) cap(io) -> u64 =
+    if pos < qm[13] { mmap_load_u8(in_arena, pos) } else { 0 }
+
+fn in_skip_ws() cap(io) -> u64 =
+    let p: u64 = qm[12]
+    let lim: u64 = qm[13]
+    loop {
+        if p >= lim { break }
+        let b: u64 = mmap_load_u8(in_arena, p)
+        if b == 32 or b == 9 or b == 13 or b == 10 {
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    qm[12] = p
+    p
+
+fn in_match_lit(off: u64, ln: u64, c0: u64, c1: u64, c2: u64, c3: u64) cap(io) -> u64 =
+    let ok: u64 = 1
+    if ln >= 1 and in_byte(off) != c0 { ok = 0 }
+    if ln >= 2 and in_byte(off + 1) != c1 { ok = 0 }
+    if ln >= 3 and in_byte(off + 2) != c2 { ok = 0 }
+    if ln >= 4 and in_byte(off + 3) != c3 { ok = 0 }
+    ok
+
+fn in_str_eq(off1: u64, len1: u64, off2: u64, len2: u64) cap(io) -> u64 =
+    if len1 != len2 { return 0 }
+    let eq: u64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= len1 or eq == 0 { break }
+        if mmap_load_u8(in_arena, off1 + i) != mmap_load_u8(in_arena, off2 + i) {
+            eq = 0
+        }
+        i = i + 1
+    }
+    eq
+
+fn in_is_delim(b: u64) -> u64 =
+    if b == 32 or b == 9 or b == 13 or b == 10 or b == 44 or b == 125 or b == 93 { 1 } else { 0 }
+
+// Parse JSON string starting at `"`, returns (str_off, str_len)
+fn in_parse_str() cap(io) -> (u64, u64) =
+    let _ws: u64 = in_skip_ws()
+    let p: u64 = qm[12]
+    let lim: u64 = qm[13]
+    if p >= lim or mmap_load_u8(in_arena, p) != 34 {
+        qm[11] = 1
+        return (0, 0)
+    }
+    p = p + 1
+    let s_off: u64 = p
+    loop {
+        if p >= lim { qm[11] = 1; break }
+        let b: u64 = mmap_load_u8(in_arena, p)
+        if b < 32 {
+            qm[11] = 1
+            return (s_off, 0)
+        } else if b == 92 {
+            if p + 1 >= lim { qm[11] = 1; return (s_off, 0) }
+            if mmap_load_u8(in_arena, p + 1) < 32 { qm[11] = 1; return (s_off, 0) }
+            p = p + 2
+        } else if b == 34 {
+            let s_len: u64 = p - s_off
+            qm[12] = p + 1
+            return (s_off, s_len)
+        } else {
+            p = p + 1
+        }
+    }
+    qm[12] = p
+    return (s_off, 0)
+
+// Parse strict non-negative decimal u64 (no sign, no overflow, must end at JSON delimiter/EOF)
+fn in_parse_nonneg_u64() cap(io) -> u64 =
+    let _ws: u64 = in_skip_ws()
+    let p: u64 = qm[12]
+    let lim: u64 = qm[13]
+    let ndigs: u64 = 0
+    let acc: u64 = 0
+    loop {
+        if p >= lim { break }
+        let b: u64 = mmap_load_u8(in_arena, p)
+        if b >= 48 and b <= 57 {
+            let d: u64 = b - 48
+            if acc > 1844674407370955161 or (acc == 1844674407370955161 and d > 5) {
+                qm[11] = 1
+                return 0
+            }
+            acc = acc * 10 + d
+            ndigs = ndigs + 1
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    if ndigs == 0 or (p < lim and in_is_delim(mmap_load_u8(in_arena, p)) == 0) {
+        qm[11] = 1
+        return 0
+    }
+    qm[12] = p
+    acc
+
+// Parse unsigned / signed integer or boolean (`true`/`false`) into u64
+fn in_parse_u64() cap(io) -> u64 =
+    let _ws: u64 = in_skip_ws()
+    let p: u64 = qm[12]
+    let lim: u64 = qm[13]
+    if p < lim {
+        let b0: u64 = mmap_load_u8(in_arena, p)
+        if b0 == 116 {
+            // exact `true` followed by delimiter or EOF
+            if p + 4 <= lim and in_match_lit(p, 4, 116, 114, 117, 101) == 1
+               and (p + 4 == lim or in_is_delim(mmap_load_u8(in_arena, p + 4)) == 1) {
+                qm[12] = p + 4
+                return 1
+            }
+            qm[11] = 1
+            return 0
+        } else if b0 == 102 {
+            // exact `false` followed by delimiter or EOF
+            if p + 5 <= lim and in_match_lit(p, 4, 102, 97, 108, 115) == 1 and in_byte(p + 4) == 101
+               and (p + 5 == lim or in_is_delim(mmap_load_u8(in_arena, p + 5)) == 1) {
+                qm[12] = p + 5
+                return 0
+            }
+            qm[11] = 1
+            return 0
+        }
+    }
+    let neg: u64 = 0
+    if p < lim and mmap_load_u8(in_arena, p) == 45 {
+        neg = 1
+        p = p + 1
+    }
+    let ndigs: u64 = 0
+    let acc: u64.wrap = 0
+    loop {
+        if p >= lim { break }
+        let b: u64 = mmap_load_u8(in_arena, p)
+        if b >= 48 and b <= 57 {
+            let d: u64.wrap = b - 48
+            acc = (acc * 10) + d
+            ndigs = ndigs + 1
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    if ndigs == 0 or (p < lim and in_is_delim(mmap_load_u8(in_arena, p)) == 0) {
+        qm[11] = 1
+        return 0
+    }
+    qm[12] = p
+    if neg == 1 {
+        let z: u64.wrap = 0
+        let nv: u64.wrap = z - acc
+        nv
+    } else {
+        acc
+    }
+
+// Skip any arbitrary JSON value (for unknown/ignored fields)
+fn in_skip_val() cap(io) -> u64 =
+    let _ws: u64 = in_skip_ws()
+    let p: u64 = qm[12]
+    let lim: u64 = qm[13]
+    if p >= lim { return 0 }
+    let b0: u64 = mmap_load_u8(in_arena, p)
+    if b0 == 34 {
+        let (_so, _sl) = in_parse_str()
+        return 1
+    }
+    if b0 == 123 or b0 == 91 {
+        let depth: u64 = 0
+        let in_s: u64 = 0
+        loop {
+            if p >= lim { break }
+            let b: u64 = mmap_load_u8(in_arena, p)
+            p = p + 1
+            if in_s == 1 {
+                if b == 92 { p = p + 1 }
+                else if b == 34 { in_s = 0 }
+            } else {
+                if b == 34 { in_s = 1 }
+                else if b == 123 or b == 91 { depth = depth + 1 }
+                else if b == 125 or b == 93 {
+                    if depth <= 1 { break }
+                    depth = depth - 1
+                }
+            }
+        }
+        qm[12] = p
+        return 1
+    }
+    loop {
+        if p >= lim { break }
+        let b: u64 = mmap_load_u8(in_arena, p)
+        if b == 44 or b == 125 or b == 93 or b == 32 or b == 9 or b == 10 or b == 13 {
+            break
+        }
+        p = p + 1
+    }
+    qm[12] = p
+    1
+
+// ---------------------------------------------------------------------------
+// 2. Enum Classifiers (OpKind, TyKind, ArithMode) & Variable Table Lookup
+// ---------------------------------------------------------------------------
+
+fn classify_ty(off: u64, ln: u64) cap(io) -> u64 =
+    if ln == 4 and in_match_lit(off, 4, 98, 111, 111, 108) == 1 {
+        return TyKind.Bool
+    }
+    if ln == 3 and in_match_lit(off, 3, 102, 54, 52, 0) == 1 {
+        return TyKind.F64
+    }
+    if ln == 3 and in_match_lit(off, 3, 102, 51, 50, 0) == 1 {
+        return TyKind.F32
+    }
+    let b0: u64 = in_byte(off)
+    if (b0 == 117 or b0 == 105) and ln >= 2 and ln <= 3 {
+        let d0: u64 = in_byte(off + 1)
+        if d0 >= 49 and d0 <= 57 {
+            let w: u64 = d0 - 48
+            let ok_w: u64 = 1
+            if ln == 3 {
+                let d1: u64 = in_byte(off + 2)
+                if d1 >= 48 and d1 <= 57 {
+                    w = w * 10 + (d1 - 48)
+                } else {
+                    ok_w = 0
+                }
+            }
+            if ok_w == 1 and w >= 1 and w <= 64 {
+                if b0 == 117 {
+                    if w == 8 { return TyKind.U8 }
+                    if w == 16 { return TyKind.U16 }
+                    if w == 32 { return TyKind.U32 }
+                    if w == 64 { return TyKind.U64 }
+                    return 16 + w
+                } else {
+                    if w == 32 { return TyKind.I32 }
+                    if w == 64 { return TyKind.I64 }
+                    return 128 + w
+                }
+            }
+        }
+    }
+    999
+
+fn classify_mode(off: u64, ln: u64) cap(io) -> u64 =
+    if ln == 7 and in_match_lit(off, 4, 99, 104, 101, 99) == 1
+       and in_byte(off + 4) == 107 and in_byte(off + 5) == 101 and in_byte(off + 6) == 100 { ArithMode.Checked }
+    else if ln == 3 and in_match_lit(off, 3, 115, 97, 116, 0) == 1 { ArithMode.Sat }
+    else if ln == 4 and in_match_lit(off, 4, 119, 114, 97, 112) == 1 { ArithMode.Wrap }
+    else { 999 }
+
+fn classify_op(off: u64, ln: u64) cap(io) -> u64 =
+    if ln == 2 {
+        if in_match_lit(off, 2, 105, 102, 0, 0) == 1 { OpKind.If }
+        else if in_match_lit(off, 2, 101, 113, 0, 0) == 1 { OpKind.Eq }
+        else if in_match_lit(off, 2, 110, 101, 0, 0) == 1 { OpKind.Ne }
+        else if in_match_lit(off, 2, 108, 116, 0, 0) == 1 { OpKind.Lt }
+        else if in_match_lit(off, 2, 108, 101, 0, 0) == 1 { OpKind.Le }
+        else if in_match_lit(off, 2, 103, 116, 0, 0) == 1 { OpKind.Gt }
+        else if in_match_lit(off, 2, 103, 101, 0, 0) == 1 { OpKind.Ge }
+        else if in_match_lit(off, 2, 111, 114, 0, 0) == 1 { OpKind.BitOr }
+        else { OpKind.None }
+    } else if ln == 3 {
+        if in_match_lit(off, 3, 118, 97, 114, 0) == 1 { OpKind.Var }
+        else if in_match_lit(off, 3, 97, 100, 100, 0) == 1 { OpKind.Add }
+        else if in_match_lit(off, 3, 115, 117, 98, 0) == 1 { OpKind.Sub }
+        else if in_match_lit(off, 3, 109, 117, 108, 0) == 1 { OpKind.Mul }
+        else if in_match_lit(off, 3, 100, 105, 118, 0) == 1 { OpKind.Div }
+        else if in_match_lit(off, 3, 114, 101, 109, 0) == 1 { OpKind.Rem }
+        else if in_match_lit(off, 3, 97, 110, 100, 0) == 1 { OpKind.BitAnd }
+        else if in_match_lit(off, 3, 120, 111, 114, 0) == 1 { OpKind.BitXor }
+        else if in_match_lit(off, 3, 115, 104, 108, 0) == 1 { OpKind.Shl }
+        else if in_match_lit(off, 3, 115, 104, 114, 0) == 1 { OpKind.Shr }
+        else if in_match_lit(off, 3, 98, 111, 114, 0) == 1 { OpKind.BOr }
+        else if in_match_lit(off, 3, 110, 101, 103, 0) == 1 { OpKind.Neg }
+        else if in_match_lit(off, 3, 110, 111, 116, 0) == 1 { OpKind.Not }
+        else if in_match_lit(off, 3, 109, 105, 110, 0) == 1 { OpKind.Min }
+        else if in_match_lit(off, 3, 109, 97, 120, 0) == 1 { OpKind.Max }
+        else { OpKind.None }
+    } else if ln == 4 {
+        if in_match_lit(off, 4, 98, 97, 110, 100) == 1 { OpKind.BAnd }
+        else if in_match_lit(off, 4, 98, 110, 111, 116) == 1 { OpKind.BNot }
+        else if in_match_lit(off, 4, 102, 97, 100, 100) == 1 { OpKind.FAdd }
+        else if in_match_lit(off, 4, 102, 115, 117, 98) == 1 { OpKind.FSub }
+        else if in_match_lit(off, 4, 102, 109, 117, 108) == 1 { OpKind.FMul }
+        else if in_match_lit(off, 4, 102, 100, 105, 118) == 1 { OpKind.FDiv }
+        else if in_match_lit(off, 4, 102, 97, 98, 115) == 1 { OpKind.FAbs }
+        else if in_match_lit(off, 4, 102, 110, 101, 103) == 1 { OpKind.FNeg }
+        else { OpKind.None }
+    } else if ln == 5 and in_match_lit(off, 4, 102, 115, 113, 114) == 1 and in_byte(off + 4) == 116 {
+        OpKind.FSqrt
+    } else if ln == 6 {
+        if in_match_lit(off, 4, 102, 105, 110, 105) == 1 and in_byte(off + 4) == 116 and in_byte(off + 5) == 101 { OpKind.Finite }
+        else if in_match_lit(off, 4, 105, 115, 95, 110) == 1 and in_byte(off + 4) == 97 and in_byte(off + 5) == 110 { OpKind.IsNan }
+        else { OpKind.None }
+    } else if ln == 7 and in_match_lit(off, 4, 105, 109, 112, 108) == 1
+              and in_byte(off + 4) == 105 and in_byte(off + 5) == 101 and in_byte(off + 6) == 115 {
+        OpKind.Implies
+    } else if ln == 9 and in_match_lit(off, 4, 99, 111, 110, 115) == 1
+              and in_byte(off + 4) == 116 and in_byte(off + 5) == 95
+              and in_byte(off + 6) == 105 and in_byte(off + 7) == 110 and in_byte(off + 8) == 116 {
+        OpKind.ConstInt
+    } else if ln == 10 and in_match_lit(off, 4, 99, 111, 110, 115) == 1
+              and in_byte(off + 4) == 116 and in_byte(off + 5) == 95
+              and in_byte(off + 6) == 98 and in_byte(off + 7) == 111 and in_byte(off + 8) == 111 and in_byte(off + 9) == 108 {
+        OpKind.ConstBool
+    } else if ln == 11 and in_match_lit(off, 4, 99, 111, 110, 115) == 1
+              and in_byte(off + 4) == 116 and in_byte(off + 5) == 95
+              and in_byte(off + 6) == 102 and in_byte(off + 7) == 108 and in_byte(off + 8) == 111
+              and in_byte(off + 9) == 97 and in_byte(off + 10) == 116 {
+        OpKind.ConstFloat
+    } else {
+        OpKind.None
+    }
+
+fn var_lookup(off: u64, ln: u64) cap(io) -> u64 =
+    let i: u64 = qm[1]
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        let vo: u64 = VarSlot.get(var_arena, i, name_off)
+        let vl: u64 = VarSlot.get(var_arena, i, name_len)
+        if in_str_eq(off, ln, vo, vl) == 1 {
+            return i
+        }
+    }
+    999
+
+fn var_declare(off: u64, ln: u64, ty: u64, is_p: u64, lexpr: u64) cap(io) -> u64 =
+    if is_p == 1 and var_lookup(off, ln) < 32 {
+        qm[11] = 1
+        return 0
+    }
+    let idx: u64 = qm[1]
+    if idx < 32 {
+        qm[1] = idx + 1
+        VarSlot.set(var_arena, idx, name_off, off)
+        VarSlot.set(var_arena, idx, name_len, ln)
+        VarSlot.set(var_arena, idx, ty, ty)
+        VarSlot.set(var_arena, idx, is_param, is_p)
+        VarSlot.set(var_arena, idx, let_expr, lexpr)
+        idx
+    } else {
+        qm[11] = 2
+        0
+    }
+
+// ---------------------------------------------------------------------------
+// 3. Iterative JSON Expression Object Parser (Zero Recursion!)
+// ---------------------------------------------------------------------------
+
+fn json_parse_expr() cap(io) -> u64 =
+    let _ws0: u64 = in_skip_ws()
+    if in_byte(qm[12]) != 123 {
+        qm[11] = 1
+        return 0
+    }
+    qm[12] = qm[12] + 1
+    let root: u64 = expr_alloc(OpKind.None, TyKind.U64, ArithMode.Wrap, 0, 0, 0, 0, 0)
+    if root == 0 { return 0 }
+    jp_node[0] = root
+    jp_field[0] = 0
+    jp_alias[0] = 0
+    jp_cf_flag[0] = 0
+    let sp: u64 = 1
+    let steps: u64 = 0
+    loop {
+        // Stage 17 (T4-C2): 1048576 steps (~16 per node incl. commas/if fields) fits the 65534-node expression arena, so composed
+        // certified functions are no longer rejected as `malformed_json`.
+        if sp == 0 or qm[11] != 0 or steps >= 1048576 { break }
+        steps = steps + 1
+        let cur: u64 = jp_node[sp - 1]
+        let _ws1: u64 = in_skip_ws()
+        let ch: u64 = in_byte(qm[12])
+        if ch == 125 {
+            // End of current expression object: hash-cons bottom-up into canonical DAG node!
+            qm[12] = qm[12] + 1
+            let al: u64 = jp_alias[sp - 1]
+            let cf_end: u8 = jp_cf_flag[sp - 1]
+            jp_alias[sp - 1] = 0
+            jp_cf_flag[sp - 1] = 0
+            let cur_op_end: u64 = ExprNode.get(expr_arena, cur, op)
+            if cur_op_end == OpKind.IsNan or cur_op_end == OpKind.Finite {
+                if (cf_end & 4) == 0 {
+                    ExprNode.set(expr_arena, cur, ty, TyKind.F64)
+                } else if ExprNode.get(expr_arena, cur, ty) == TyKind.F32 {
+                    let ccf: u8 = u8((u64(cf_end) >> 4) & 3)
+                    if ccf != 0 {
+                        let ca_f: u64 = ExprNode.get(expr_arena, cur, a)
+                        if ca_f != 0 and ExprNode.get(expr_arena, ca_f, op) == OpKind.ConstFloat {
+                            let cv_f: u64 = ExprNode.get(expr_arena, ca_f, val)
+                            let nv_f: u64 = if ccf == 1 { f64_bits_to_f32_bits(cv_f) } else { cv_f & 4294967295 }
+                            let na_raw: u64 = expr_alloc(OpKind.ConstFloat, TyKind.F32, ArithMode.Wrap, 0, 0, 0, nv_f, 0)
+                            if na_raw != 0 {
+                                let na_c: u64 = expr_intern(na_raw)
+                                if na_c != na_raw and na_raw == qm[0] { qm[0] = na_raw - 1 }
+                                ExprNode.set(expr_arena, cur, a, na_c)
+                            }
+                        }
+                    }
+                }
+            } else if cur_op_end == OpKind.BAnd or cur_op_end == OpKind.BOr or cur_op_end == OpKind.BNot {
+                if (cf_end & 4) == 0 {
+                    ExprNode.set(expr_arena, cur, ty, TyKind.Bool)
+                }
+            }
+            let canon: u64 = if al != 0 { al } else { expr_intern(cur) }
+            if canon != cur {
+                if sp > 1 {
+                    let par: u64 = jp_node[sp - 2]
+                    let fld: u8 = jp_field[sp - 1]
+                    if fld == 0 { ExprNode.set(expr_arena, par, a, canon) }
+                    else if fld == 1 { ExprNode.set(expr_arena, par, b, canon) }
+                    else { ExprNode.set(expr_arena, par, c, canon) }
+                } else {
+                    root = canon
+                }
+                if cur == qm[0] { qm[0] = cur - 1 }
+            }
+            if sp > 1 and jp_field[sp - 1] == 0 {
+                let p_cf: u8 = jp_cf_flag[sp - 2] & 15
+                if al == 0 and cur_op_end == OpKind.ConstFloat and (cf_end & 4) == 0 {
+                    jp_cf_flag[sp - 2] = p_cf | u8(u64(cf_end & 3) << 4)
+                } else {
+                    jp_cf_flag[sp - 2] = p_cf
+                }
+            }
+            sp = sp - 1
+            let _ws2: u64 = in_skip_ws()
+            if sp > 0 and in_byte(qm[12]) == 44 {
+                qm[12] = qm[12] + 1
+            }
+        } else if ch == 44 {
+            qm[12] = qm[12] + 1
+        } else if ch == 34 {
+            let (ko, kl) = in_parse_str()
+            let _ws3: u64 = in_skip_ws()
+            if in_byte(qm[12]) == 58 { qm[12] = qm[12] + 1 }
+            let _ws4: u64 = in_skip_ws()
+            if kl == 2 and in_match_lit(ko, 2, 111, 112, 0, 0) == 1 {
+                let (vo, vl) = in_parse_str()
+                let opk: u64 = classify_op(vo, vl)
+                ExprNode.set(expr_arena, cur, op, opk)
+                if opk == OpKind.Shl or opk == OpKind.Shr {
+                    ExprNode.set(expr_arena, cur, mode, ArithMode.Checked)
+                }
+                if opk == OpKind.None { qm[11] = 1 }
+            } else if kl == 2 and in_match_lit(ko, 2, 116, 121, 0, 0) == 1 {
+                let (vo, vl) = in_parse_str()
+                let pty_e: u64 = classify_ty(vo, vl)
+                if pty_e == 999 { qm[11] = 1 }
+                else {
+                    ExprNode.set(expr_arena, cur, ty, pty_e)
+                    if ExprNode.get(expr_arena, cur, op) == OpKind.ConstFloat and pty_e == TyKind.F32 {
+                        let cf: u8 = jp_cf_flag[sp - 1]
+                        if (cf & 3) == 1 {
+                            ExprNode.set(expr_arena, cur, val, f64_bits_to_f32_bits(ExprNode.get(expr_arena, cur, val)))
+                        } else if (cf & 3) == 2 {
+                            ExprNode.set(expr_arena, cur, val, ExprNode.get(expr_arena, cur, val) & 4294967295)
+                        }
+                    }
+                    jp_cf_flag[sp - 1] = jp_cf_flag[sp - 1] | 4
+                }
+            } else if kl == 4 and in_match_lit(ko, 4, 109, 111, 100, 101) == 1 {
+                let (vo, vl) = in_parse_str()
+                let md_v: u64 = classify_mode(vo, vl)
+                if md_v == 999 {
+                    qm[11] = 1
+                } else {
+                    let cur_op: u64 = ExprNode.get(expr_arena, cur, op)
+                    if cur_op != OpKind.Shl and cur_op != OpKind.Shr {
+                        ExprNode.set(expr_arena, cur, mode, md_v)
+                    }
+                }
+            } else if kl == 7 and in_match_lit(ko, 4, 99, 104, 101, 99) == 1
+                      and in_byte(ko + 4) == 107 and in_byte(ko + 5) == 101 and in_byte(ko + 6) == 100 {
+                let cv: u64 = in_parse_u64()
+                if cv == 1 { ExprNode.set(expr_arena, cur, mode, ArithMode.Checked) }
+            } else if kl == 9 and in_match_lit(ko, 4, 98, 114, 97, 110) == 1
+                      and in_byte(ko + 4) == 99 and in_byte(ko + 5) == 104 and in_byte(ko + 6) == 95
+                      and in_byte(ko + 7) == 105 and in_byte(ko + 8) == 100 {
+                ExprNode.set(expr_arena, cur, branch_id, in_parse_u64())
+            } else if kl == 1 and in_byte(ko) == 118 {
+                if ExprNode.get(expr_arena, cur, op) == OpKind.ConstFloat {
+                    let fb_v: u64 = in_parse_f64()
+                    let cf_v: u8 = jp_cf_flag[sp - 1]
+                    if (cf_v & 4) != 0 and ExprNode.get(expr_arena, cur, ty) == TyKind.F32 {
+                        ExprNode.set(expr_arena, cur, val, f64_bits_to_f32_bits(fb_v))
+                    } else {
+                        ExprNode.set(expr_arena, cur, val, fb_v)
+                        if (cf_v & 4) == 0 { ExprNode.set(expr_arena, cur, ty, TyKind.F64) }
+                    }
+                    jp_cf_flag[sp - 1] = (cf_v & 4) | 1
+                } else {
+                    ExprNode.set(expr_arena, cur, val, in_parse_u64())
+                }
+            } else if kl == 4 and in_match_lit(ko, 4, 98, 105, 116, 115) == 1 {
+                let bv_c: u64 = in_parse_u64()
+                let cf_b: u8 = jp_cf_flag[sp - 1]
+                if (cf_b & 4) != 0 and ExprNode.get(expr_arena, cur, ty) == TyKind.F32 {
+                    ExprNode.set(expr_arena, cur, val, bv_c & 4294967295)
+                } else {
+                    ExprNode.set(expr_arena, cur, val, bv_c)
+                    if (cf_b & 4) == 0 { ExprNode.set(expr_arena, cur, ty, TyKind.F64) }
+                }
+                jp_cf_flag[sp - 1] = (cf_b & 4) | 2
+            } else if kl == 4 and in_match_lit(ko, 4, 110, 97, 109, 101) == 1 {
+                let (vo, vl) = in_parse_str()
+                let ji: u64 = jlet_lookup(vo, vl)
+                if ji < 128 {
+                    jp_alias[sp - 1] = jlet_expr[ji]
+                } else {
+                    let vid: u64 = var_lookup(vo, vl)
+                    if vid >= 32 { qm[11] = 2 }
+                    else {
+                        ExprNode.set(expr_arena, cur, a, vid)
+                        ExprNode.set(expr_arena, cur, ty, VarSlot.get(var_arena, vid, ty))
+                    }
+                }
+            } else if kl == 1 and (in_byte(ko) == 97 or in_byte(ko) == 98 or in_byte(ko) == 99 or in_byte(ko) == 116 or in_byte(ko) == 101) {
+                // Child subexpression: a/c -> field a; b/t -> field b; e -> field c
+                let kb: u64 = in_byte(ko)
+                if in_byte(qm[12]) != 123 or sp >= 1023 {
+                    qm[11] = 1
+                } else {
+                    qm[12] = qm[12] + 1
+                    let child: u64 = expr_alloc(OpKind.None, TyKind.U64, ArithMode.Wrap, 0, 0, 0, 0, 0)
+                    if kb == 97 or kb == 99 {
+                        ExprNode.set(expr_arena, cur, a, child)
+                        jp_field[sp] = 0
+                    } else if kb == 98 or kb == 116 {
+                        ExprNode.set(expr_arena, cur, b, child)
+                        jp_field[sp] = 1
+                    } else {
+                        ExprNode.set(expr_arena, cur, c, child)
+                        jp_field[sp] = 2
+                    }
+                    jp_node[sp] = child
+                    jp_alias[sp] = 0
+                    jp_cf_flag[sp] = 0
+                    sp = sp + 1
+                }
+            } else if kl == 6 and in_match_lit(ko, 4, 118, 105, 114, 95) == 1
+                      and in_byte(ko + 4) == 105 and in_byte(ko + 5) == 100 {
+                let _vid_e: u64 = in_parse_nonneg_u64()
+            } else {
+                qm[11] = 1
+                break
+            }
+        } else {
+            qm[11] = 1
+            break
+        }
+    }
+    // Stage 17: an unfinished parse (step budget hit with open objects) is malformed, never a partial tree
+    if sp != 0 { qm[11] = 1 }
+    root
+
+// ---------------------------------------------------------------------------
+// 4. Top-Level Query Line Parser
+// ---------------------------------------------------------------------------
+
+fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
+    let _rs: u64 = prover_reset_query()
+    jlet_cnt[0] = 0
+    jlet_cnt[1] = 0
+    jlet_guard_nd[0] = 0
+    qm[12] = line_start
+    qm[13] = line_end
+    let _ws0: u64 = in_skip_ws()
+    if in_byte(qm[12]) != 123 { qm[11] = 1; return 0 }
+    qm[12] = qm[12] + 1
+    let seen_keys: u64 = 0
+    let closed_obj: u64 = 0
+    let steps: u64 = 0
+    loop {
+        if qm[11] != 0 or steps >= 1024 { break }
+        steps = steps + 1
+        let _ws1: u64 = in_skip_ws()
+        let ch: u64 = in_byte(qm[12])
+        if ch == 125 {
+            qm[12] = qm[12] + 1
+            closed_obj = 1
+            break
+        }
+        if ch == 0 {
+            qm[11] = 1
+            break
+        }
+        if ch == 44 { qm[12] = qm[12] + 1 }
+        else if ch == 34 {
+            let (ko, kl) = in_parse_str()
+            let _ws2: u64 = in_skip_ws()
+            if in_byte(qm[12]) != 58 { qm[11] = 1; break }
+            qm[12] = qm[12] + 1
+            let _ws3: u64 = in_skip_ws()
+            if kl == 4 and in_match_lit(ko, 4, 110, 97, 109, 101) == 1 {
+                if (seen_keys & 16) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 16
+                let (no, nl) = in_parse_str()
+                qm[7] = no; qm[8] = nl
+            } else if kl == 6 and in_match_lit(ko, 4, 112, 97, 114, 97) == 1
+                      and in_byte(ko + 4) == 109 and in_byte(ko + 5) == 115 {
+                // "params": [ {"name":"..","ty":".."}, ... ]
+                if (seen_keys & 1) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 1
+                if in_byte(qm[12]) != 91 { qm[11] = 1; break }
+                qm[12] = qm[12] + 1
+                let pi: u64 = 0
+                let p_commas: u64 = 0
+                let p_closed: u64 = 0
+                loop {
+                    if qm[11] != 0 { break }
+                    let _wp: u64 = in_skip_ws()
+                    let pc: u64 = in_byte(qm[12])
+                    if pc == 93 { qm[12] = qm[12] + 1; p_closed = 1; break }
+                    if pc == 44 {
+                        if p_commas >= 64 { qm[11] = 1; break }
+                        p_commas = p_commas + 1
+                        qm[12] = qm[12] + 1
+                    } else if pc == 123 {
+                        if pi >= 64 { qm[11] = 1; break }
+                        pi = pi + 1
+                        qm[12] = qm[12] + 1
+                        let pno: u64 = 0; let pnl: u64 = 0; let pty: u64 = TyKind.U64
+                        let pk: u64 = 0
+                        loop {
+                            if qm[11] != 0 or pk >= 16 { break }
+                            pk = pk + 1
+                            let _w2: u64 = in_skip_ws()
+                            let c2: u64 = in_byte(qm[12])
+                            if c2 == 125 { qm[12] = qm[12] + 1; break }
+                            if c2 == 44 { qm[12] = qm[12] + 1 }
+                            else if c2 == 34 {
+                                let (fko, fkl) = in_parse_str()
+                                let _w3: u64 = in_skip_ws()
+                                if in_byte(qm[12]) == 58 { qm[12] = qm[12] + 1 }
+                                if fkl == 4 and in_match_lit(fko, 4, 110, 97, 109, 101) == 1 {
+                                    let (vo, vl) = in_parse_str()
+                                    pno = vo; pnl = vl
+                                } else if fkl == 2 and in_match_lit(fko, 2, 116, 121, 0, 0) == 1 {
+                                    let (vo, vl) = in_parse_str()
+                                    pty = classify_ty(vo, vl)
+                                    if pty == 999 { qm[11] = 1 }
+                                } else {
+                                    let _sk: u64 = in_skip_val()
+                                }
+                            } else { qm[11] = 1; break }
+                        }
+                        let _vd: u64 = var_declare(pno, pnl, pty, 1, 0)
+                        qm[2] = qm[2] + 1
+                    } else { qm[11] = 1; break }
+                }
+                if qm[11] == 0 and p_closed == 0 { qm[11] = 1 }
+            } else if kl == 4 and in_match_lit(ko, 4, 108, 101, 116, 115) == 1 {
+                // "lets": [ {"name":"..","ty":"..","expr":{...}}, ... ]
+                if (seen_keys & 2) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 2
+                if in_byte(qm[12]) != 91 { qm[11] = 1; break }
+                qm[12] = qm[12] + 1
+                let li: u64 = 0
+                let l_commas: u64 = 0
+                let l_closed: u64 = 0
+                loop {
+                    if qm[11] != 0 { break }
+                    let _wl: u64 = in_skip_ws()
+                    let lc: u64 = in_byte(qm[12])
+                    if lc == 93 { qm[12] = qm[12] + 1; l_closed = 1; break }
+                    if lc == 44 {
+                        if l_commas >= 128 { qm[11] = 2; break }
+                        l_commas = l_commas + 1
+                        qm[12] = qm[12] + 1
+                    } else if lc == 123 {
+                        if li >= 128 { qm[11] = 2; break }
+                        li = li + 1
+                        qm[12] = qm[12] + 1
+                        let lno: u64 = 0; let lnl: u64 = 0; let lty: u64 = TyKind.U64; let lex: u64 = 0
+                        let lk: u64 = 0
+                        loop {
+                            if qm[11] != 0 or lk >= 16 { break }
+                            lk = lk + 1
+                            let _w2: u64 = in_skip_ws()
+                            let c2: u64 = in_byte(qm[12])
+                            if c2 == 125 { qm[12] = qm[12] + 1; break }
+                            if c2 == 44 { qm[12] = qm[12] + 1 }
+                            else if c2 == 34 {
+                                let (fko, fkl) = in_parse_str()
+                                let _w3: u64 = in_skip_ws()
+                                if in_byte(qm[12]) == 58 { qm[12] = qm[12] + 1 }
+                                if fkl == 4 and in_match_lit(fko, 4, 110, 97, 109, 101) == 1 {
+                                    let (vo, vl) = in_parse_str()
+                                    lno = vo; lnl = vl
+                                } else if fkl == 2 and in_match_lit(fko, 2, 116, 121, 0, 0) == 1 {
+                                    let (vo, vl) = in_parse_str()
+                                    lty = classify_ty(vo, vl)
+                                    if lty == 999 { qm[11] = 1 }
+                                } else if fkl == 4 and in_match_lit(fko, 4, 101, 120, 112, 114) == 1 {
+                                    lex = json_parse_expr()
+                                } else {
+                                    let _sk: u64 = in_skip_val()
+                                }
+                            } else { qm[11] = 1; break }
+                        }
+                        if qm[11] == 0 {
+                            let is_tv_alias: u64 =
+                                if lnl >= 6 and in_match_lit(lno, 4, 95, 95, 116, 118) == 1 and in_byte(lno + 4) == 95
+                                   and lex != 0 and jlet_val_ty(lex) == lty and jlet_expr_may_fault(lex) == 0 { 1 }
+                                else { 0 }
+                            if is_tv_alias == 0 and jlet_cnt[1] == 0 and qm[1] < 32 and jlet_lookup(lno, lnl) >= 128 {
+                                let vid: u64 = var_declare(lno, lnl, lty, 0, lex)
+                                let nl_i: u64 = qm[4]
+                                if nl_i < 64 { q_lets[nl_i] = vid; qm[4] = nl_i + 1 }
+                                else if qm[11] == 0 { qm[11] = 2 }
+                            } else {
+                                if is_tv_alias == 0 { jlet_cnt[1] = 1 }
+                                let jc: u64 = jlet_cnt[0]
+                                if jc >= 128 or (qm[1] + jc) >= 128 {
+                                    qm[11] = 2
+                                } else {
+                                    let lex_eff: u64 = lex
+                                    let lvt: u64 = jlet_val_ty(lex)
+                                    if lex != 0 and lvt != lty {
+                                        if ty_is_float(lty) == 0 and ty_is_signed(lty) == 0 and ty_is_float(lvt) == 0 {
+                                            let mk_raw: u64 = expr_alloc(OpKind.ConstInt, lty, ArithMode.Wrap, 0, 0, 0, ty_mask_u64(lty), 0)
+                                            if mk_raw != 0 {
+                                                let mk_n: u64 = expr_intern(mk_raw)
+                                                if mk_n != mk_raw and mk_raw == qm[0] { qm[0] = mk_raw - 1 }
+                                                let band_raw: u64 = expr_alloc(OpKind.BitAnd, lty, ArithMode.Wrap, lex, mk_n, 0, 0, 0)
+                                                if band_raw != 0 {
+                                                    let band_n: u64 = expr_intern(band_raw)
+                                                    if band_n != band_raw and band_raw == qm[0] { qm[0] = band_raw - 1 }
+                                                    lex_eff = band_n
+                                                } else { qm[11] = 2 }
+                                            } else { qm[11] = 2 }
+                                        } else {
+                                            qm[11] = 2
+                                        }
+                                    }
+                                    if qm[11] == 0 {
+                                        jlet_off[jc] = lno
+                                        jlet_len[jc] = lnl
+                                        jlet_ty[jc] = lty
+                                        jlet_expr[jc] = lex_eff
+                                        jlet_cnt[0] = jc + 1
+                                        if jlet_expr_may_fault(lex) == 1 {
+                                            let _fg: u64 = jlet_emit_fault_guard(lex)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else { qm[11] = 1; break }
+                }
+                if qm[11] == 0 and l_closed == 0 { qm[11] = 1 }
+            } else if (kl == 7 and in_match_lit(ko, 4, 97, 115, 115, 117) == 1
+                       and in_byte(ko + 4) == 109 and in_byte(ko + 5) == 101 and in_byte(ko + 6) == 115)
+                   or (kl == 7 and in_match_lit(ko, 4, 97, 115, 115, 101) == 1
+                       and in_byte(ko + 4) == 114 and in_byte(ko + 5) == 116 and in_byte(ko + 6) == 115)
+                   or (kl == 7 and in_match_lit(ko, 4, 102, 111, 114, 98) == 1
+                       and in_byte(ko + 4) == 105 and in_byte(ko + 5) == 100 and in_byte(ko + 6) == 115) {
+                let list_kind: u64 =
+                    if in_byte(ko) == 102 { 2 }
+                    else if in_byte(ko + 3) == 117 { 0 }
+                    else { 1 }
+                if list_kind == 0 {
+                    if (seen_keys & 32) != 0 { qm[11] = 1; break }
+                    seen_keys = seen_keys | 32
+                } else if list_kind == 1 {
+                    if (seen_keys & 4) != 0 { qm[11] = 1; break }
+                    seen_keys = seen_keys | 4
+                } else {
+                    if (seen_keys & 8) != 0 { qm[11] = 1; break }
+                    seen_keys = seen_keys | 8
+                }
+                if in_byte(qm[12]) != 91 { qm[11] = 1; break }
+                qm[12] = qm[12] + 1
+                let ei: u64 = 0
+                let e_commas: u64 = 0
+                let e_closed: u64 = 0
+                loop {
+                    if qm[11] != 0 { break }
+                    let _we: u64 = in_skip_ws()
+                    let ec: u64 = in_byte(qm[12])
+                    if ec == 93 { qm[12] = qm[12] + 1; e_closed = 1; break }
+                    if ec == 44 {
+                        if e_commas >= 64 { qm[11] = 1; break }
+                        e_commas = e_commas + 1
+                        qm[12] = qm[12] + 1
+                    } else if ec == 123 {
+                        if ei >= 64 { qm[11] = 1; break }
+                        ei = ei + 1
+                        let ex: u64 = json_parse_expr()
+                        if list_kind == 0 {
+                            let na: u64 = qm[3]
+                            if na < 64 { q_assumes[na] = ex; qm[3] = na + 1 }
+                            else { qm[11] = 1 }
+                        } else if list_kind == 1 {
+                            let ns: u64 = qm[5]
+                            if ns < 64 { q_asserts[ns] = ex; qm[5] = ns + 1 }
+                            else { qm[11] = 1 }
+                        } else {
+                            let nf: u64 = qm[6]
+                            if nf < 64 { q_forbids[nf] = ex; qm[6] = nf + 1 }
+                            else { qm[11] = 1 }
+                        }
+                    } else { qm[11] = 1; break }
+                }
+                if e_closed == 0 { qm[11] = 1 }
+            } else if kl == 6 and in_match_lit(ko, 4, 118, 105, 114, 95) == 1
+                      and in_byte(ko + 4) == 105 and in_byte(ko + 5) == 100 {
+                if (seen_keys & 64) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 64
+                let _vid_t: u64 = in_parse_nonneg_u64()
+            } else if kl == 11 and in_match_lit(ko, 4, 110, 95, 102, 110) == 1
+                      and in_byte(ko + 4) == 95 and in_byte(ko + 5) == 112 and in_byte(ko + 6) == 97
+                      and in_byte(ko + 7) == 114 and in_byte(ko + 8) == 97 and in_byte(ko + 9) == 109
+                      and in_byte(ko + 10) == 115 {
+                if (seen_keys & 128) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 128
+                let _nfp_t: u64 = in_parse_nonneg_u64()
+            } else {
+                qm[11] = 1
+                break
+            }
+        } else {
+            qm[11] = 1
+            break
+        }
+    }
+    let _ws_tail: u64 = in_skip_ws()
+    if qm[11] == 0 and (closed_obj == 0 or qm[12] < qm[13] or (seen_keys & 1) == 0 or (seen_keys & 14) == 0) {
+        qm[11] = 1
+    }
+    if qm[11] == 0 and jlet_guard_nd[0] != 0 {
+        let ns_g: u64 = qm[5]
+        if ns_g < 64 {
+            q_asserts[ns_g] = jlet_guard_nd[0]
+            qm[5] = ns_g + 1
+        } else {
+            let comb_a: u64 = expr_alloc(OpKind.BAnd, TyKind.Bool, ArithMode.Wrap, jlet_guard_nd[0], q_asserts[63], 0, 0, 0)
+            if comb_a == 0 { qm[11] = 2 }
+            else {
+                let comb_an: u64 = expr_intern(comb_a)
+                if comb_an != comb_a and comb_a == qm[0] { qm[0] = comb_a - 1 }
+                q_asserts[63] = comb_an
+            }
+        }
+    }
+    if qm[11] == 0 { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 5. JSON Verdict Output Writer (into out_arena)
+// ---------------------------------------------------------------------------
+
+fn out_push_u8(b: u64) cap(io) -> u64 =
+    let p: u64 = qm[10]
+    let lim: u64 = out_arena[1]
+    if p + 8 < lim {
+        mmap_store_u8(out_arena, p, b)
+        qm[10] = p + 1
+    } else {
+        qm[18] = 1
+    }
+    qm[10]
+
+fn out_push_in_slice(off: u64, ln: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= ln { break }
+        let _w: u64 = out_push_u8(mmap_load_u8(in_arena, off + i))
+        i = i + 1
+    }
+    qm[10]
+
+fn out_push_dec(v: u64) cap(io) -> u64 =
+    if v == 0 {
+        let _z: u64 = out_push_u8(48)
+        return qm[10]
+    }
+    let digs: [u8; 24]
+    let n: u64 = 0
+    let cur: u64 = v
+    loop {
+        if cur == 0 or n >= 24 { break }
+        digs[n] = u8((cur % 10) + 48)
+        cur = cur / 10
+        n = n + 1
+    }
+    loop {
+        if n == 0 { break }
+        n = n - 1
+        let _w: u64 = out_push_u8(u64(digs[n]))
+    }
+    qm[10]
+
+fn out_push_dec_signed(v: u64, is_sig: u64) cap(io) -> u64 =
+    if is_sig == 1 and i64(v) < 0 {
+        let _m: u64 = out_push_u8(45)
+        let z: u64.wrap = 0
+        let mag: u64.wrap = z - v
+        return out_push_dec(mag)
+    }
+    out_push_dec(v)
+
+fn out_emit_name_field() cap(io) -> u64 =
+    if qm[8] > 0 and qm[8] <= 256 {
+        let nh: u64 = 0
+        loop {
+            if nh >= OUT_NAME_HDR.len { break }
+            let _w: u64 = out_push_u8(u64(OUT_NAME_HDR[nh]))
+            nh = nh + 1
+        }
+        let ni: u64 = 0
+        loop {
+            if ni >= qm[8] { break }
+            let ch: u64 = u64(in_byte(qm[7] + ni))
+            if ch == 34 or ch == 92 or ch < 32 {
+                let _u: u64 = out_push_u8(95)
+            } else {
+                let _u: u64 = out_push_u8(ch)
+            }
+            ni = ni + 1
+        }
+        let _nq: u64 = out_push_u8(34)
+    }
+    qm[10]
+
+fn out_query_is_witness() cap(io) -> u64 =
+    if qm[8] >= 8 and in_match_lit(qm[7], 4, 119, 105, 116, 110) == 1
+       and in_match_lit(qm[7] + 4, 4, 101, 115, 115, 95) == 1 { 1 }
+    else { 0 }
+
+fn out_emit_proved(paths: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= OUT_PROVED_0.len { break }
+        let _w: u64 = out_push_u8(u64(OUT_PROVED_0[i]))
+        i = i + 1
+    }
+    let _d: u64 = out_push_dec(paths)
+    // Emit proved_facts.dead_branches when any non-zero branch_id was proved dead across all feasible leaves!
+    let nbf: u64 = if qm[16] <= 32 { qm[16] } else { 32 }
+    let has_dead: u64 = 0
+    let dk: u64 = 0
+    loop {
+        if dk >= nbf { break }
+        if pf_reach[dk] == 1 or pf_reach[dk] == 2 { has_dead = 1 }
+        dk = dk + 1
+    }
+    if has_dead == 1 {
+        let h: u64 = 0
+        loop {
+            if h >= OUT_PF_HDR.len { break }
+            let _w: u64 = out_push_u8(u64(OUT_PF_HDR[h]))
+            h = h + 1
+        }
+        let first_d: u64 = 1
+        let k2: u64 = 0
+        loop {
+            if k2 >= nbf { break }
+            let r: u8 = pf_reach[k2]
+            if r == 1 or r == 2 {
+                if first_d == 0 { let _cm: u64 = out_push_u8(44) }
+                first_d = 0
+                let p0: u64 = 0
+                loop {
+                    if p0 >= OUT_PF_ID.len { break }
+                    let _w: u64 = out_push_u8(u64(OUT_PF_ID[p0]))
+                    p0 = p0 + 1
+                }
+                let _di: u64 = out_push_dec(pf_bid[k2])
+                if r == 1 {
+                    let p1: u64 = 0
+                    loop {
+                        if p1 >= OUT_PF_TRUE.len { break }
+                        let _w: u64 = out_push_u8(u64(OUT_PF_TRUE[p1]))
+                        p1 = p1 + 1
+                    }
+                } else {
+                    let p2: u64 = 0
+                    loop {
+                        if p2 >= OUT_PF_FALSE.len { break }
+                        let _w: u64 = out_push_u8(u64(OUT_PF_FALSE[p2]))
+                        p2 = p2 + 1
+                    }
+                }
+            }
+            k2 = k2 + 1
+        }
+        let e0: u64 = 0
+        loop {
+            if e0 >= OUT_PF_END.len { break }
+            let _w: u64 = out_push_u8(u64(OUT_PF_END[e0]))
+            e0 = e0 + 1
+        }
+    }
+    let _nf: u64 = out_emit_name_field()
+    let _c0: u64 = out_push_u8(125)
+    let _c1: u64 = out_push_u8(10)
+    qm[10]
+
+fn out_emit_disproved() cap(io) -> u64 =
+    let is_wit: u64 = out_query_is_witness()
+    let i: u64 = 0
+    if is_wit == 1 {
+        loop {
+            if i >= OUT_WIT_FOUND.len { break }
+            let _w: u64 = out_push_u8(u64(OUT_WIT_FOUND[i]))
+            i = i + 1
+        }
+    } else {
+        loop {
+            if i >= OUT_DISPROVED.len { break }
+            let _w: u64 = out_push_u8(u64(OUT_DISPROVED[i]))
+            i = i + 1
+        }
+    }
+    let nv: u64 = qm[1]
+    let first: u64 = 1
+    let vi: u64 = 0
+    loop {
+        if vi >= nv { break }
+        if VarSlot.get(var_arena, vi, is_param) == 1 {
+            if first == 0 { let _cm: u64 = out_push_u8(44) }
+            first = 0
+            let _q0: u64 = out_push_u8(34)
+            let _nm: u64 = out_push_in_slice(VarSlot.get(var_arena, vi, name_off), VarSlot.get(var_arena, vi, name_len))
+            let _q1: u64 = out_push_u8(34)
+            let _cl: u64 = out_push_u8(58)
+            let vty: u64 = VarSlot.get(var_arena, vi, ty)
+            if ty_is_float(vty) == 1 {
+                let fb_raw: u64 = if vty == TyKind.F32 { wit_val[vi] & 4294967295 } else { wit_val[vi] }
+                let fb: u64 = if vty == TyKind.F32 { f32_bits_to_f64_bits(fb_raw) } else { fb_raw }
+                if f64_is_nan_bits(fb) == 1 {
+                    let _q2: u64 = out_push_u8(34); let _n1: u64 = out_push_u8(78); let _n2: u64 = out_push_u8(97); let _n3: u64 = out_push_u8(78); let _q3: u64 = out_push_u8(34)
+                } else if fb == 9218868437227405312 {
+                    let _q2: u64 = out_push_u8(34); let _i1: u64 = out_push_u8(73); let _i2: u64 = out_push_u8(110); let _i3: u64 = out_push_u8(102); let _q3: u64 = out_push_u8(34)
+                } else if fb == 18442240474082181120 {
+                    let _q2: u64 = out_push_u8(34); let _m0: u64 = out_push_u8(45); let _i1: u64 = out_push_u8(73); let _i2: u64 = out_push_u8(110); let _i3: u64 = out_push_u8(102); let _q3: u64 = out_push_u8(34)
+                } else {
+                    let is_neg: u64 = if (fb & 9223372036854775808) != 0 and f64_is_zero_bits(fb) == 0 { 1 } else { 0 }
+                    let afb: u64 = f64_abs_bits(fb)
+                    if is_neg == 1 { let _mn: u64 = out_push_u8(45) }
+                    let scaled: u64 = u64(f64(afb) * f64_from_i64(1000000))
+                    if f64_lt(scaled, f64_from_i64(1000000000000000)) == 1 {
+                        let iv: u64 = f64_to_i64(scaled)
+                        let whole: u64 = iv / 1000000
+                        let frac: u64 = iv % 1000000
+                        let _dw: u64 = out_push_dec(whole)
+                        if frac > 0 {
+                            let _dt: u64 = out_push_u8(46)
+                            let d: u64 = 100000
+                            loop {
+                                if d == 0 { break }
+                                let _dg: u64 = out_push_u8(48 + ((frac / d) % 10))
+                                d = d / 10
+                            }
+                        }
+                    } else {
+                        let _dw2: u64 = out_push_dec(fb_raw)
+                    }
+                }
+            } else if ty_is_signed(vty) == 1 {
+                let _dv: u64 = out_push_dec_signed(u64(ty_sign_ext(wit_val[vi], vty)), 1)
+            } else {
+                let _dv: u64 = out_push_dec(wit_val[vi] & ty_mask_u64(vty))
+            }
+        }
+        vi = vi + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= OUT_CLOSE_WIT.len { break }
+        let _w2: u64 = out_push_u8(u64(OUT_CLOSE_WIT[j]))
+        j = j + 1
+    }
+    let _nf: u64 = out_emit_name_field()
+    let _c0: u64 = out_push_u8(125)
+    let _c1: u64 = out_push_u8(10)
+    qm[10]
+
+fn out_emit_unknown(code_num: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= OUT_UNKNOWN_0.len { break }
+        let _w: u64 = out_push_u8(u64(OUT_UNKNOWN_0[i]))
+        i = i + 1
+    }
+    if code_num == 1 {
+        let r1: u64 = 0
+        loop { if r1 >= OUT_UNK_R1.len { break }; let _w1: u64 = out_push_u8(u64(OUT_UNK_R1[r1])); r1 = r1 + 1 }
+    } else if code_num == 2 {
+        let r2: u64 = 0
+        loop { if r2 >= OUT_UNK_R2.len { break }; let _w2r: u64 = out_push_u8(u64(OUT_UNK_R2[r2])); r2 = r2 + 1 }
+    } else if code_num == 3 {
+        let r3: u64 = 0
+        loop { if r3 >= OUT_UNK_R3.len { break }; let _w3: u64 = out_push_u8(u64(OUT_UNK_R3[r3])); r3 = r3 + 1 }
+    } else {
+        let _d: u64 = out_push_dec(code_num)
+    }
+    let j: u64 = 0
+    loop {
+        if j >= OUT_UNKNOWN_1.len { break }
+        let _w2: u64 = out_push_u8(u64(OUT_UNKNOWN_1[j]))
+        j = j + 1
+    }
+    let _nf: u64 = out_emit_name_field()
+    let _c0: u64 = out_push_u8(125)
+    let _c1: u64 = out_push_u8(10)
+    qm[10]
+
+fn out_emit_error() cap(io) -> u64 =
+    if qm[11] == 2 {
+        let k: u64 = 0
+        loop {
+            if k >= OUT_ERROR_TOO_MANY_VARS.len { break }
+            let _w: u64 = out_push_u8(u64(OUT_ERROR_TOO_MANY_VARS[k]))
+            k = k + 1
+        }
+        return qm[10]
+    }
+    let i: u64 = 0
+    loop {
+        if i >= OUT_ERROR_JSON.len { break }
+        let _w: u64 = out_push_u8(u64(OUT_ERROR_JSON[i]))
+        i = i + 1
+    }
+    qm[10]

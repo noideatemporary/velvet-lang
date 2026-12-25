@@ -1,0 +1,228 @@
+// ===========================================================================
+// Native Zero-Python Velvet Lexer, Iterative Parser, Wall 2 Capability Gate,
+// `prove-cli math -` JSON Emitter & Stage 4 `VIR3`/`VIR4` Binary IR Compiler
+// CLI Entrypoint (`velvetc/vlv_frontend.vlv`)
+// ===========================================================================
+
+include "std/linux.vlv"
+include "velvetc/vlv_frontend_core.vlv"
+
+fn fe_init_arenas() cap(io) -> u32 =
+    let p0: i64 = sys_mmap_anon_rw(16777216)
+    let p1: i64 = sys_mmap_anon_rw(20971520)
+    let p2: i64 = sys_mmap_anon_rw(16777216)
+    let p3: i64 = sys_mmap_anon_rw(16777216)
+    let p4: i64 = sys_mmap_anon_rw(16777216)
+    if p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0 or p4 < 0 {
+        let _e: i64 = sys_exit(4)
+    }
+    fe_arena[0] = u64(p0)
+    fe_arena[1] = u64(p1)
+    fe_arena[2] = u64(p2)
+    fe_arena[3] = u64(p3)
+    fe_arena[4] = u64(p4)
+    0
+
+// Dynamic growable symbol interning arena hooks (native Linux: mmap + O(1) mremap doubling).
+fn fe_sym_init() cap(io) -> u32 =
+    if sym_meta[0] != 0 {
+        sym_meta[4] = 100
+        return 1
+    }
+    let sym_cap: u64 = 16384
+    let ht_cap: u64 = 32768
+    let rp: i64 = sys_mmap_anon_rw(sym_cap * 48)
+    let hp: i64 = sys_mmap_anon_rw(ht_cap * 4)
+    if rp < 0 or hp < 0 { return 0 }
+    sym_meta[0] = u64(rp)
+    sym_meta[1] = u64(hp)
+    sym_meta[2] = sym_cap
+    sym_meta[3] = ht_cap
+    sym_meta[4] = 100
+    sym_meta[5] = ht_cap - 1
+    1
+
+fn fe_sym_grow_rec() cap(io) -> u32 =
+    let old_cap: u64 = sym_meta[2]
+    if old_cap == 0 or old_cap >= 16777216 { return 0 }
+    let new_cap: u64 = old_cap * 2
+    let np: i64 = sys_mremap(sym_meta[0], old_cap * 48, new_cap * 48)
+    if np < 0 { return 0 }
+    let nu: u64 = u64(np)
+    if nu == 0 or nu >= 0xFFFFFFFFFFFFF000 { return 0 }
+    sym_meta[0] = nu
+    sym_meta[2] = new_cap
+    1
+
+fn fe_sym_grow_ht() cap(io) -> u32 =
+    let old_cap: u64 = sym_meta[3]
+    if old_cap == 0 or old_cap >= 33554432 { return 0 }
+    let new_cap: u64 = old_cap * 2
+    let np: i64 = sys_mmap_anon_rw(new_cap * 4)
+    if np < 0 { return 0 }
+    let nu: u64 = u64(np)
+    if nu == 0 or nu >= 0xFFFFFFFFFFFFF000 { return 0 }
+    let _rh: u32 = sym_ht_rehash(nu, new_cap)
+    let _mu: i64 = sys_munmap(sym_meta[1], old_cap * 4)
+    sym_meta[1] = nu
+    sym_meta[3] = new_cap
+    sym_meta[5] = new_cap - 1
+    1
+
+// Lazy comptime token shadow arena (44.25 MiB demand-paged mmap allocated only when comptime is used).
+fn fe_ct_init() cap(io) -> u32 =
+    if ct_meta[0] != 0 { return 1 }
+    let p: i64 = sys_mmap_anon_rw(46399488)
+    if p < 0 { return 0 }
+    let b: u64 = u64(p)
+    if b == 0 or b >= 0xFFFFFFFFFFFFF000 { return 0 }
+    ct_meta[4] = b
+    ct_meta[5] = b + 16777216
+    ct_meta[1] = b + 17039360
+    ct_meta[2] = b + 25427968
+    ct_meta[3] = b + 33816576
+    ct_meta[0] = b + 42205184
+    ct_meta[6] = b + 44302336
+    1
+
+fn avx2_skip_line_comment(start_p: u32, sl_ok: u32) cap(io) -> u32 =
+    let p: u32 = start_p
+    let base: u64 = fe_arena[0]
+    let v_nl: Vec[u8, 32] = 0
+    let v_in: Vec[u8, 32] = 0
+    let v_eq: Vec[u8, 32] = 0
+    _ = simd_splat_u8(v_nl, 10)
+    loop {
+        if p + 32 > sl_ok { break }
+        _ = simd_load(v_in, base + u64(p))
+        _ = simd_cmpeq_u8(v_eq, v_in, v_nl)
+        let m: u64 = simd_movemask(v_eq)
+        if m != 0 {
+            _ = simd_end()
+            return p + u32(ctz_u64(m)) + 1
+        }
+        p = p + 32
+    }
+    _ = simd_end()
+    loop {
+        if p >= sl_ok { break }
+        let ch: u8 = src_b(p)
+        p = p + 1
+        if ch == 10 { break }
+    }
+    p
+
+fn avx2_skip_spaces(start_p: u32, sl_ok: u32) cap(io) -> u32 =
+    let p: u32 = start_p
+    let base: u64 = fe_arena[0]
+    let v_sp: Vec[u8, 32] = 0
+    let v_in: Vec[u8, 32] = 0
+    let v_eq: Vec[u8, 32] = 0
+    _ = simd_splat_u8(v_sp, 32)
+    loop {
+        if p + 32 > sl_ok { break }
+        _ = simd_load(v_in, base + u64(p))
+        _ = simd_cmpeq_u8(v_eq, v_in, v_sp)
+        let m: u64 = simd_movemask(v_eq) ^ 0xFFFFFFFF
+        if m != 0 {
+            _ = simd_end()
+            return p + u32(ctz_u64(m))
+        }
+        p = p + 32
+    }
+    _ = simd_end()
+    p
+
+fn cli_write_all(fd: i64, base: u64, off0: u32, tot: u32) cap(io) -> u32 =
+    let woff: u32 = 0
+    loop {
+        if woff >= tot { break }
+        let wrem: u32 = tot - woff
+        let nw: i64 = sys_write_buf(fd, base, off0 + woff, wrem)
+        if nw <= 0 { break }
+        let nw_u32: u32 = if nw > i64(wrem) { wrem } else { u32(nw) }
+        woff = woff + nw_u32
+    }
+    woff
+
+fn fe_parse_flag(arg_i: i64) cap(io) -> u32 =
+    let al: i64 = sys_argv_copy(arg_i, arg2_buf, 31)
+    if al == 14 and arg2_buf[0] == 45 and arg2_buf[1] == 45 and arg2_buf[2] == 98 and arg2_buf[3] == 111
+        and arg2_buf[4] == 117 and arg2_buf[5] == 110 and arg2_buf[6] == 100 and arg2_buf[7] == 115
+        and arg2_buf[8] == 45 and arg2_buf[9] == 99 and arg2_buf[10] == 104 and arg2_buf[11] == 101
+        and arg2_buf[12] == 99 and arg2_buf[13] == 107
+    {
+        return 1
+    }
+    if al == 13 and arg2_buf[0] == 45 and arg2_buf[1] == 45 and arg2_buf[2] == 119 and arg2_buf[3] == 97
+        and arg2_buf[4] == 114 and arg2_buf[5] == 110 and arg2_buf[6] == 45 and arg2_buf[7] == 117
+        and arg2_buf[8] == 110 and arg2_buf[9] == 117 and arg2_buf[10] == 115 and arg2_buf[11] == 101
+        and arg2_buf[12] == 100
+    {
+        return 2
+    }
+    0
+
+fn main(mode: u32) cap(io) -> i64 =
+    let _ia: u32 = fe_init_arenas()
+    let bc: u32 = fe_parse_flag(2) | fe_parse_flag(3)
+    let rlen: u32 = 0
+    loop {
+        if rlen >= 16777216 { break }
+        let rem: u32 = 16777216 - rlen
+        let nread: i64 = sys_read_buf(0, fe_arena[0], rlen, rem)
+        if nread <= 0 { break }
+        let n_u32: u32 = if nread > i64(rem) { rem } else { u32(nread) }
+        rlen = rlen + n_u32
+    }
+    let ovf: u32 = 0
+    if rlen >= 16777216 {
+        let extra_b: [u8; 1]
+        if sys_read_buf(0, extra_b, 0, 1) > 0 { ovf = 1 }
+    }
+
+    let rc: i64 = run_frontend_core(rlen, mode, bc, ovf)
+    if warn_meta[0] > 0 {
+        let _ww: u32 = cli_write_all(2, ptr_of(warn_buf), 0, warn_meta[0])
+    }
+    let kind: u32 = fe_res[1]
+    if rc != 0 or kind == 0 {
+        if fe_res[2] > 0 { let _e: u32 = cli_write_all(2, fe_arena[1], 0, fe_res[2]) }
+        return rc
+    }
+    if kind == 1 {
+        let _w: u32 = cli_write_all(1, fe_arena[1], 0, fe_res[2])
+    } else if kind == 2 {
+        let vpfx: u32 = vir_split[0]
+        let vilen: u32 = vir_split[1]
+        let vslen: u32 = vir_split[2]
+        let _w1: u32 = cli_write_all(1, fe_arena[1], 0, vpfx)
+        let _w2: u32 = cli_write_all(1, fe_arena[3], 0, vilen)
+        let _w3: u32 = cli_write_all(1, fe_arena[1], vpfx, vslen)
+    } else if kind == 3 {
+        let mlen_ok: u32 = fe_res[2]
+        let vlen: u32 = fe_res[3]
+        let vmv_hdr: [u8; 12]
+        vmv_hdr[0] = 0x56; vmv_hdr[1] = 0x4D; vmv_hdr[2] = 0x56; vmv_hdr[3] = 0x31
+        vmv_hdr[4] = u8(mlen_ok & 255); vmv_hdr[5] = u8((mlen_ok >> 8) & 255)
+        vmv_hdr[6] = u8((mlen_ok >> 16) & 255); vmv_hdr[7] = u8((mlen_ok >> 24) & 255)
+        vmv_hdr[8] = u8(vlen & 255); vmv_hdr[9] = u8((vlen >> 8) & 255)
+        vmv_hdr[10] = u8((vlen >> 16) & 255); vmv_hdr[11] = u8((vlen >> 24) & 255)
+        let _wh: u32 = cli_write_all(1, ptr_of(vmv_hdr), 0, 12)
+        let _wm: u32 = cli_write_all(1, fe_arena[2], 0, mlen_ok)
+        let vpfx: u32 = vir_split[0]
+        let vilen: u32 = vir_split[1]
+        let vslen: u32 = vir_split[2]
+        let _w1: u32 = cli_write_all(1, fe_arena[1], 0, vpfx)
+        let _w2: u32 = cli_write_all(1, fe_arena[3], 0, vilen)
+        let _w3: u32 = cli_write_all(1, fe_arena[1], vpfx, vslen)
+    } else if kind == 4 {
+        let _wm: u32 = cli_write_all(1, fe_arena[2], 0, fe_res[2])
+        let vpfx: u32 = vir_split[0]
+        let vilen: u32 = vir_split[1]
+        let vslen: u32 = vir_split[2]
+        let _w1: u32 = cli_write_all(1, fe_arena[1], 0, vpfx)
+        let _w2: u32 = cli_write_all(1, fe_arena[3], 0, vilen)
+        let _w3: u32 = cli_write_all(1, fe_arena[1], vpfx, vslen)
+    }
+    0

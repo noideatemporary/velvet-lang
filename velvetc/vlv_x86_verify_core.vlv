@@ -1,0 +1,1470 @@
+// ===========================================================================
+// Velvet Stage 10G: Pure-Velvet x86-64 Binary & Translation Validator
+// (`velvetc/vlv_x86_verify.vlv`)
+// ---------------------------------------------------------------------------
+// Reads a compiled ELF64 x86-64 binary from stdin and independently verifies
+// raw machine-code & ELF invariants (zero trust in vlv_x86_backend!):
+//   1) ELF64 header, EM_X86_64, valid e_entry inside PT_LOAD .text
+//   2) Strict W^X: zero RWX (PF_W|PF_X) program headers
+//   3) Function prologue & SysV 16-byte stack-frame alignment check
+//   4) Every `fn_cb_ptr` C-ABI trampoline preserves r12 and targets a prologue
+//   5) Wall-2 binary proof (mode 1 = strict pure): ZERO user `syscall` (0F 05)
+//      instructions outside the single `_start` exit_group(231) stub!
+//   6) AVX2 portability check: if VEX AVX2 ops appear, CPUID+XGETBV exists
+//   7) Stage 17 (T7-B2): an exact linear x86-64 decode of every `.symtab` function proves that a raw
+//      `0F 05` / `0F 34` / `CD 80` byte pair lying entirely inside ONE decoded instruction's operand bytes
+//      (e.g. `48 8D 05 0F 05 00 00` = `lea rax,[rip+0x50f]`) is unreachable data -- but ONLY when every
+//      function decodes with no unknown byte, no function falls through into undecoded bytes, every direct
+//      jmp/jcc/call lands on a decoded boundary, and there is no indirect jmp/call. Otherwise every raw
+//      byte pair is counted exactly as before (fail closed).
+//
+// Usage: vlv_x86_verify [mode] [binary.elf]   (reads stdin if no path or "-")
+//   mode 0 = standard (cap(io) allowed)
+//   mode 1 = strict pure Wall-2 (forbids user `syscall` bytes in .text!)
+// ===========================================================================
+
+// Shared core (included by both native CLI `vlv_x86_verify.vlv` and browser `browser_x86_verify.vlv`)
+
+// Pure Wall-1 W^X security law: no ELF segment may be both Writable (2) and Executable (1).
+fn elf_seg_wx_ok(p_flags: u32 in 0..=7) -> u32
+    ensures result <= 1
+=
+    if (p_flags & 3) == 3 { 0 } else { 1 }
+
+law rwx_segment_allowed(p_flags: u32 in 0..=7):
+    not ((p_flags & 3) == 3 and elf_seg_wx_ok(p_flags) == 1)
+
+// Pure Wall-1 SysV 16-byte stack alignment law for function prologues:
+// Entry rsp%16==8, push rbp makes 0; n_saved pushes + sub_amt must be 0 mod 16!
+fn frame_align16_ok(n_saved: u32 in 0..=4, sub_amt: u32 in 0..=65535) -> u32
+    ensures result <= 1
+=
+    if (((n_saved * 8) + sub_amt) & 15) == 0 { 1 } else { 0 }
+
+law misaligned_stack_frame(n_saved: u32 in 0..=4, sub_amt: u32 in 0..=65535):
+    not ((((n_saved * 8) + sub_amt) & 15) != 0 and frame_align16_ok(n_saved, sub_amt) == 1)
+
+// Includer must declare `state elf: [u8; 4194304]` and `include "velvetc/vlv_x86_len.vlv"` before this file.
+state inst_bm:  [u8; 524288]  // decoded instruction-start bitmap
+state opnd_bm:  [u8; 524288]  // decoded operand-byte (modrm/sib/disp/imm) bitmap
+state fn_s:     [u32; 16384]
+state fn_e:     [u32; 16384]
+state dx_meta:  [u32; 4]      // [0]=exemption sound, [1]=n_exempt, [2]=n_symtab_fns, [3]=symtab_status (0=none,1=ok,2=corrupt)
+state rw_meta:  [u64; 4]      // [0]=has_rw, [1]=rw_lo, [2]=rw_hi, [3]=text_end_va
+state rx_info:  [u64; 2]      // [0]=text_vaddr, [1]=text_foff
+// Stage 17c (S16-02) per-function CFG stack-frame verifier state (BSS, zero ELF bloat)
+state cfg_dep:    [u32; 65536] // 0xFFFFFFFF=not inst, 0xFFFFFFFE=unvisited inst, else rsp depth
+state cfg_fbp:    [u32; 65536] // frame pointer depth or 0xFFFFFFFF
+state cfg_msk:    [u32; 65536] // bits 0..5=CSR intact mask, bits 8..31=8x3-bit stack-slot CSR tags
+state cfg_wl_pc:  [u32; 8192]
+state cfg_wl_dep: [u32; 8192]
+state cfg_wl_fbp: [u32; 8192]
+state cfg_wl_msk: [u32; 8192]
+state outb: [u8; 2048]
+state o_n:  [u32; 2]
+state arg0: [u8; 16]
+state arg1: [u8; 4096]
+
+fn ob_byte(b: u8) -> u32 =
+    let p: u32 = o_n[0]
+    if p < 2040 { outb[p] = b; o_n[0] = p + 1 }
+    0
+
+fn ob_str(s: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        if i >= 256 { break }
+        let b: u8 = ptr_read_u8(s + i)
+        if b == 0 { break }
+        _ = ob_byte(b)
+        i = i + 1
+    }
+    0
+
+fn ob_u64(v: u64) cap(io) -> u32 =
+    let d: [u8; 24]
+    let n: u64 = v
+    let k: u32 = 0
+    if n == 0 { _ = ob_byte(48); return 0 }
+    loop {
+        if n == 0 or k >= 20 { break }
+        d[k] = u8(48 + (n % 10))
+        n = n / 10
+        k = k + 1
+    }
+    loop {
+        if k == 0 { break }
+        k = k - 1
+        _ = ob_byte(d[k])
+    }
+    0
+
+fn rd16(off: u32) -> u32 =
+    let o: u32 = if off <= 4194302 { off } else { 0 }
+    u32(elf[o]) | (u32(elf[o + 1]) << 8)
+
+fn rd32(off: u32) -> u32 =
+    let o: u32 = if off <= 4194300 { off } else { 0 }
+    u32(elf[o]) | (u32(elf[o + 1]) << 8) | (u32(elf[o + 2]) << 16) | (u32(elf[o + 3]) << 24)
+
+fn rd64(off: u32) -> u64 =
+    let o: u32 = if off <= 4194296 { off } else { 0 }
+    u64(rd32(o)) | (u64(rd32(o + 4)) << 32)
+
+// Shared exact x86-64 length decoder (`velvetc/vlv_x86_len.vlv`) is included by the wrapper.
+
+fn bm_mark(which: u32, addr: u32) -> u32 =
+    if addr < 4194304 {
+        let bi: u32 = addr >> 3
+        let bit: u8 = u8(1) << u8(addr & 7)
+        if which == 0 { inst_bm[bi] = inst_bm[bi] | bit } else { opnd_bm[bi] = opnd_bm[bi] | bit }
+    }
+    0
+
+fn bm_has(which: u32, addr: u32) -> u32 =
+    if addr < 4194304 {
+        let bit: u8 = u8(1) << u8(addr & 7)
+        let v: u8 = if which == 0 { inst_bm[addr >> 3] } else { opnd_bm[addr >> 3] }
+        if (v & bit) != 0 { 1 } else { 0 }
+    } else { 0 }
+
+fn sx8(b: u8) -> u32 =
+    if b >= 128 { 0xFFFFFF00 | u32(b) } else { u32(b) }
+
+// Pass A over region [rs, re): mark instruction starts & operand bytes. Any undecodable byte, or a
+// fall-through off `re` that does not land on the next region (`contig`) after a non-terminator, disables
+// the exemption (dx_meta[0] = 0).
+fn dx_decode_region(rs: u32, re: u32, contig: u32, allow_ud2: u32) cap(io) -> u32 =
+    let pc: u32 = rs
+    let last_term: u32 = 0
+    loop {
+        if pc >= re { break }
+        let ilen: u32 = x86_step_len(pc, re, allow_ud2)
+        if ilen == 0 { dx_meta[0] = 0; return 0 }
+        _ = bm_mark(0, pc)
+        let q: u32 = pc
+        if elf[q] >= 0x40 and elf[q] <= 0x4F { q = q + 1 }
+        let op: u8 = elf[q]
+        if ilen == 4 and elf[pc] == 0xF3 and elf[pc + 1] == 0x0F and elf[pc + 2] == 0x1E and elf[pc + 3] == 0xFA {
+            q = pc + ilen
+        } else if ilen == 2 and elf[pc] == 0x66 and elf[pc + 1] == 0x90 {
+            q = pc + ilen
+        } else if op == 0xC5 { q = q + 3 }
+        else if op == 0xC4 { q = q + 4 }
+        else if (op == 0x66 or op == 0xF2 or op == 0xF3) and q == pc {
+            q = q + 1
+            if q < pc + ilen and elf[q] >= 0x40 and elf[q] <= 0x4F { q = q + 1 }
+            if q + 2 <= pc + ilen and elf[q] == 0x0F { q = q + 2 } else { q = q + 1 }
+        } else if op == 0x0F { q = q + 2 }
+        else { q = q + 1 }
+        loop { if q >= pc + ilen { break }; _ = bm_mark(1, q); q = q + 1 }
+        if not ((ilen == 1 and elf[pc] == 0x90) or (ilen == 2 and elf[pc] == 0x66 and elf[pc + 1] == 0x90)) {
+            last_term = if op == 0xC3 or op == 0xE9 or op == 0xEB or (allow_ud2 == 1 and ilen == 2 and elf[pc] == 0x0F and elf[pc + 1] == 0x0B) { 1 } else { 0 }
+        }
+        pc = pc + ilen
+    }
+    if contig == 0 and last_term == 0 { dx_meta[0] = 0 }
+    0
+
+// Pass B over region [rs, re): every direct jmp/jcc/call must target a decoded boundary inside
+// [lo, hi) and must not target a NOP after a region-final terminator of a non-contiguous region
+// (conservatively: any target must be a decoded start); indirect jmp/call (`FF /2../5`) disable the exemption.
+fn dx_check_region(rs: u32, re: u32, lo: u32, hi: u32, allow_ud2: u32) cap(io) -> u32 =
+    let pc: u32 = rs
+    loop {
+        if pc >= re or dx_meta[0] == 0 { break }
+        let ilen: u32 = x86_step_len(pc, re, allow_ud2)
+        if ilen == 0 { dx_meta[0] = 0; return 0 }
+        let op_pc: u32 = pc
+        if elf[op_pc] >= 0x40 and elf[op_pc] <= 0x4F { op_pc = op_pc + 1 }
+        let b: u8 = elf[op_pc]
+        let has_t: u32 = 0
+        let tgt: u32 = 0
+        if b == 0xEB or (b >= 0x70 and b <= 0x7F) {
+            tgt = ((op_pc + 2) + sx8(elf[op_pc + 1])) & 0xFFFFFFFF
+            has_t = 1
+        } else if b == 0xE9 or b == 0xE8 {
+            tgt = ((op_pc + 5) + rd32(op_pc + 1)) & 0xFFFFFFFF
+            has_t = 1
+        } else if b == 0x0F and elf[op_pc + 1] >= 0x80 and elf[op_pc + 1] <= 0x8F {
+            tgt = ((op_pc + 6) + rd32(op_pc + 2)) & 0xFFFFFFFF
+            has_t = 1
+        } else if b == 0xFF {
+            let fsub: u32 = u32((elf[op_pc + 1] >> 3) & 7)
+            if fsub >= 2 and fsub <= 5 { dx_meta[0] = 0 }
+        }
+        if has_t == 1 {
+            if tgt < lo or tgt >= hi or bm_has(0, tgt) == 0 { dx_meta[0] = 0 }
+            // A branch into the NOP tail of a terminated, non-contiguous region could fall through its end.
+            else if elf[tgt] == 0x90 { dx_meta[0] = 0 }
+        }
+        pc = pc + ilen
+    }
+    0
+
+// Builds the exact-decode proof. Returns 1 iff the operand-byte exemption is sound for this binary.
+fn dx_build(entry_foff: u32, code_end: u32, text_foff: u32, text_flen: u32, text_vaddr: u64, e_entry: u64, elen: u32, strict_pure: u32) cap(io) -> u32 =
+    dx_meta[0] = 0; dx_meta[1] = 0; dx_meta[2] = 0; dx_meta[3] = 0
+    let bm_bytes: u32 = (elen + 7) >> 3
+    if bm_bytes > 524288 { bm_bytes = 524288 }
+    if bm_bytes > 0 {
+        inst_bm.fill(0, bm_bytes, 0)
+        opnd_bm.fill(0, bm_bytes, 0)
+    }
+    let e_shoff: u64 = rd64(40)
+    let e_shentsz: u32 = rd16(58)
+    let e_shnum: u32 = rd16(60)
+    if e_shnum == 0 or e_shnum > 64 or e_shentsz != 64 or e_shoff > u64(elen) or u64(e_shnum) * 64 > u64(elen) - e_shoff { return 0 }
+    let sym_off: u32 = 0
+    let sym_sz: u32 = 0
+    let sh: u32 = 0
+    loop {
+        if sh >= e_shnum { break }
+        let so: u32 = u32(e_shoff) + sh * 64
+        let sh_off: u64 = rd64(so + 24)
+        let sh_sz: u64 = rd64(so + 32)
+        if rd32(so + 4) == 2 and rd64(so + 56) == 24 and sh_off <= u64(elen) and sh_sz <= u64(elen) - sh_off {
+            sym_off = u32(sh_off); sym_sz = u32(sh_sz)
+        }
+        sh = sh + 1
+    }
+    if sym_sz < 24 { return 0 }
+    let nf: u32 = 0
+    let soff: u32 = sym_off
+    let send: u32 = sym_off + sym_sz
+    loop {
+        if soff + 24 > send or nf >= 16384 { break }
+        let st_val: u64 = rd64(soff + 8)
+        let st_size: u64 = rd64(soff + 16)
+        if (elf[soff + 4] & 15) == 2 and st_val != e_entry and st_size > 0
+            and st_val >= text_vaddr and (st_val - text_vaddr) < u64(text_flen)
+            and st_size <= u64(text_flen) - (st_val - text_vaddr)
+        {
+            let fs: u32 = text_foff + u32(st_val - text_vaddr)
+            let fe: u32 = fs + u32(st_size)
+            if fs < entry_foff or fe > code_end or fs >= fe { dx_meta[3] = 2; return 0 }
+            if nf > 0 and fs < fn_e[nf - 1] { dx_meta[3] = 2; return 0 }
+            fn_s[nf] = fs; fn_e[nf] = fe
+            nf = nf + 1
+        }
+        soff = soff + 24
+    }
+    if nf == 0 or fn_s[0] < entry_foff { return 0 }
+    dx_meta[2] = nf
+    dx_meta[3] = 1
+    dx_meta[0] = 1
+    let allow_ud2: u32 = if strict_pure == 0 { 1 } else { 0 }
+    // `_start` region [entry, first fn) is contiguous with the first function by construction.
+    if entry_foff < fn_s[0] { _ = dx_decode_region(entry_foff, fn_s[0], 1, allow_ud2) }
+    let i: u32 = 0
+    loop {
+        if i >= nf or dx_meta[0] == 0 { break }
+        let ctg: u32 = if i + 1 < nf and fn_s[i + 1] == fn_e[i] { 1 } else { 0 }
+        _ = dx_decode_region(fn_s[i], fn_e[i], ctg, allow_ud2)
+        i = i + 1
+    }
+    if entry_foff < fn_s[0] and dx_meta[0] == 1 { _ = dx_check_region(entry_foff, fn_s[0], entry_foff, code_end, allow_ud2) }
+    i = 0
+    loop {
+        if i >= nf or dx_meta[0] == 0 { break }
+        _ = dx_check_region(fn_s[i], fn_e[i], entry_foff, code_end, allow_ud2)
+        i = i + 1
+    }
+    dx_meta[0]
+
+// 1 iff the raw pair at `p` lies entirely inside the operand bytes of one exactly-decoded instruction.
+fn dx_in_operand(p: u32, ok: u32) -> u32 =
+    if ok == 1 and bm_has(1, p) == 1 and bm_has(1, p + 1) == 1 { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// Stage 17c (S16-02): Wall-3 Stack-Frame, Prologue/Epilogue & CFG Balance Verifier
+// ---------------------------------------------------------------------------
+fn sx8_64(b: u8) -> u64 =
+    if b >= 128 { 0xFFFFFFFFFFFFFF00 | u64(b) } else { u64(b) }
+
+fn sx32_64(v: u32) -> u64 =
+    if v >= 0x80000000 { 0xFFFFFFFF00000000 | u64(v) } else { u64(v) }
+
+fn fv_csr_idx(r: u32) -> u32 =
+    if r == 3 { 0 }
+    else if r == 5 { 1 }
+    else if r == 13 { 2 }
+    else if r == 14 { 3 }
+    else if r == 15 { 4 }
+    else if r == 12 { 5 }
+    else { 99 }
+
+fn fv_get_slot(msk: u32, k: u32) -> u32 =
+    if k < 8 { (msk >> (8 + k * 3)) & 7 } else { 0 }
+
+fn fv_set_slot(msk: u32, k: u32, tag: u32) -> u32 =
+    if k < 8 {
+        let sh: u32 = 8 + k * 3
+        let cl: u32 = 0xFFFFFFFF ^ (u32(7) << sh)
+        (msk & cl) | ((tag & 7) << sh)
+    } else { msk }
+
+fn fv_clr_below(msk: u32, dep: u32) cap(io) -> u32 =
+    let m: u32 = msk
+    let k: u32 = 0
+    loop {
+        if k >= 8 { break }
+        if (k + 1) * 8 > dep { m = fv_set_slot(m, k, 0) }
+        k = k + 1
+    }
+    m
+
+fn fv_clr_csr(msk: u32, r: u32) -> u32 =
+    let ci: u32 = fv_csr_idx(r)
+    if ci < 6 { msk & (0xFFFFFFFF ^ (u32(1) << ci)) } else { msk }
+
+fn fv_join_msk(a: u32, b: u32) cap(io) -> u32 =
+    let res: u32 = (a & 0x3F) & (b & 0x3F)
+    let k: u32 = 0
+    loop {
+        if k >= 8 { break }
+        let ta: u32 = fv_get_slot(a, k)
+        let tb: u32 = fv_get_slot(b, k)
+        if ta == tb and ta != 0 { res = fv_set_slot(res, k, ta) }
+        k = k + 1
+    }
+    res
+
+// Exact matching tail epilogue check for Velvet's 0..4 saved callee-saved register classes.
+fn fv_tail_epilogue_ok(q: u32, fe: u32, n_real: u32) cap(io) -> u32 =
+    let te: u32 = fe
+    loop {
+        if te >= q + 2 and elf[te - 2] == 0x66 and elf[te - 1] == 0x90 {
+            te = te - 2
+        } else if te > q and elf[te - 1] == 0x90 {
+            te = te - 1
+        } else {
+            break
+        }
+    }
+    if n_real == 0 {
+        if te < q + 2 { return 0 }
+        return if elf[te - 2] == 0xC9 and elf[te - 1] == 0xC3 { 1 } else { 0 }
+    }
+    if n_real == 1 {
+        if te < q + 7 { return 0 }
+        return if elf[te - 7] == 0x48 and elf[te - 6] == 0x8D and elf[te - 5] == 0x65 and elf[te - 4] == 0xF8
+            and elf[te - 3] == 0x5B and elf[te - 2] == 0x5D and elf[te - 1] == 0xC3
+        { 1 } else { 0 }
+    }
+    if n_real == 2 {
+        if te < q + 9 { return 0 }
+        return if elf[te - 9] == 0x48 and elf[te - 8] == 0x8D and elf[te - 7] == 0x65 and elf[te - 6] == 0xF0
+            and elf[te - 5] == 0x41 and elf[te - 4] == 0x5D
+            and elf[te - 3] == 0x5B and elf[te - 2] == 0x5D and elf[te - 1] == 0xC3
+        { 1 } else { 0 }
+    }
+    if n_real == 3 {
+        if te < q + 11 { return 0 }
+        return if elf[te - 11] == 0x48 and elf[te - 10] == 0x8D and elf[te - 9] == 0x65 and elf[te - 8] == 0xE8
+            and elf[te - 7] == 0x41 and elf[te - 6] == 0x5E
+            and elf[te - 5] == 0x41 and elf[te - 4] == 0x5D
+            and elf[te - 3] == 0x5B and elf[te - 2] == 0x5D and elf[te - 1] == 0xC3
+        { 1 } else { 0 }
+    }
+    if n_real == 4 {
+        if te < q + 13 { return 0 }
+        return if elf[te - 13] == 0x48 and elf[te - 12] == 0x8D and elf[te - 11] == 0x65 and elf[te - 10] == 0xE0
+            and elf[te - 9] == 0x41 and elf[te - 8] == 0x5F
+            and elf[te - 7] == 0x41 and elf[te - 6] == 0x5E
+            and elf[te - 5] == 0x41 and elf[te - 4] == 0x5D
+            and elf[te - 3] == 0x5B and elf[te - 2] == 0x5D and elf[te - 1] == 0xC3
+        { 1 } else { 0 }
+    }
+    0
+
+// Full per-function monotone-lattice CFG stack-frame verifier over `[fs, fe)`.
+// Returns 0 = OK (or skipped when function contains non-core SSE/FFI opcodes outside x86_step_len),
+//         2 = stack_misaligned (`call` with rsp % 16 != 0),
+//         4 = stack_frame_mismatch (unbalanced ret, un-restored CSR, bad push/pop/leave/lea/add/sub rsp, OOB stack store).
+fn fv_check_fn_cfg(fs: u32, fe: u32, strict_pure: u32) cap(io) -> u32 =
+    let fsize: u32 = fe - fs
+    if fsize == 0 or fsize > 65536 { return 0 }
+    let z: u32 = 0
+    loop { if z >= fsize { break }; cfg_dep[z] = 0xFFFFFFFF; z = z + 1 }
+    let allow_ud2: u32 = if strict_pure == 0 { 1 } else { 0 }
+    // Linear decode pass: verify every instruction decodes cleanly and has no indirect branch; mark starts.
+    let pc: u32 = fs
+    loop {
+        if pc >= fe { break }
+        if strict_pure == 1 and pc + 2 <= fe and elf[pc] == 0x0F and elf[pc + 1] == 0x0B { return 4 }
+        let il: u32 = x86_step_len(pc, fe, allow_ud2)
+        if il == 0 { return if strict_pure == 1 { 4 } else { 0 } }
+        cfg_dep[pc - fs] = 0xFFFFFFFE
+        let opc: u32 = pc
+        if elf[opc] >= 0x40 and elf[opc] <= 0x4F { opc = opc + 1 }
+        if elf[opc] == 0xFF {
+            let fsub: u32 = u32((elf[opc + 1] >> 3) & 7)
+            if fsub >= 2 and fsub <= 5 { return 0 }
+        }
+        pc = pc + il
+    }
+
+    let req_cm: u32 = if strict_pure == 1 { 0x3F } else { 0x1F }
+    let wsp: u32 = 1
+    cfg_wl_pc[0] = fs
+    cfg_wl_dep[0] = 0
+    cfg_wl_fbp[0] = 0xFFFFFFFF
+    cfg_wl_msk[0] = req_cm
+
+    loop {
+        if wsp == 0 { break }
+        wsp = wsp - 1
+        let cpc: u32 = cfg_wl_pc[wsp]
+        let dep: u32 = cfg_wl_dep[wsp]
+        let fbp: u32 = cfg_wl_fbp[wsp]
+        let msk: u32 = cfg_wl_msk[wsp]
+        if cpc < fs or cpc >= fe { return 4 }
+        let off: u32 = cpc - fs
+        let prev_d: u32 = cfg_dep[off]
+        if prev_d == 0xFFFFFFFF { return 4 }
+        if prev_d != 0xFFFFFFFE {
+            if prev_d != dep or cfg_fbp[off] != fbp { return 4 }
+            let jmsk: u32 = fv_join_msk(cfg_msk[off], msk)
+            if jmsk == cfg_msk[off] { continue }
+            msk = jmsk
+        }
+        cfg_dep[off] = dep
+        cfg_fbp[off] = fbp
+        cfg_msk[off] = msk
+
+        let il: u32 = x86_step_len(cpc, fe, allow_ud2)
+        if il == 0 { return 4 }
+        let nxt_pc: u32 = cpc + il
+        let p: u32 = cpc
+        let has_rex: u32 = 0
+        let rex_w: u32 = 0; let rex_r: u32 = 0; let rex_b: u32 = 0
+        if elf[p] >= 0x40 and elf[p] <= 0x4F {
+            has_rex = 1
+            let rb: u8 = elf[p]
+            rex_w = u32((rb >> 3) & 1)
+            rex_r = u32((rb >> 2) & 1) << 3
+            rex_b = u32(rb & 1) << 3
+            p = p + 1
+        }
+        let b: u8 = elf[p]
+
+        if b == 0xC3 {
+            if has_rex != 0 or dep != 0 or (msk & req_cm) != req_cm { return 4 }
+            continue
+        }
+        if b == 0x0F and elf[p + 1] == 0x0B {
+            if strict_pure != 0 or has_rex != 0 { return 4 }
+            continue
+        }
+        if b == 0xC9 {
+            if has_rex != 0 or fbp == 0xFFFFFFFF or fbp < 8 or (fbp & 7) != 0 { return 4 }
+            dep = fbp
+            let k: u32 = (dep >> 3) - 1
+            let tag: u32 = fv_get_slot(msk, k)
+            msk = fv_clr_csr(msk, 5)
+            if tag == 2 { msk = msk | 2 }
+            fbp = 0xFFFFFFFF
+            dep = dep - 8
+            msk = fv_clr_below(msk, dep)
+        } else if b >= 0x50 and b <= 0x57 {
+            let pr: u32 = u32(b - 0x50) | rex_b
+            if pr == 4 or dep + 8 > 0x100000 { return 4 }
+            dep = dep + 8
+            let k: u32 = (dep >> 3) - 1
+            if k < 8 {
+                let ci: u32 = fv_csr_idx(pr)
+                let tg: u32 = if ci < 6 and ((msk >> ci) & 1) == 1 { ci + 1 } else { 0 }
+                msk = fv_set_slot(msk, k, tg)
+            }
+        } else if b >= 0x58 and b <= 0x5F {
+            let pr: u32 = u32(b - 0x58) | rex_b
+            if pr == 4 or dep < 8 or (dep & 7) != 0 { return 4 }
+            if pr != 5 and fbp != 0xFFFFFFFF and dep <= fbp { return 4 }
+            let k: u32 = (dep >> 3) - 1
+            let tag: u32 = fv_get_slot(msk, k)
+            msk = fv_clr_csr(msk, pr)
+            if pr == 5 { fbp = 0xFFFFFFFF }
+            let ci: u32 = fv_csr_idx(pr)
+            if ci < 6 and tag == ci + 1 { msk = msk | (u32(1) << ci) }
+            dep = dep - 8
+            msk = fv_clr_below(msk, dep)
+        } else if b == 0xE8 {
+            if (dep & 15) != 8 { return 2 }
+            msk = fv_clr_below(msk, dep)
+        } else if b == 0xE9 or b == 0xEB {
+            let tgt: u32 =
+                if b == 0xE9 { ((p + 5) + rd32(p + 1)) & 0xFFFFFFFF }
+                else { ((p + 2) + sx8(elf[p + 1])) & 0xFFFFFFFF }
+            if tgt < fs or tgt >= fe or cfg_dep[tgt - fs] == 0xFFFFFFFF { return 4 }
+            if wsp >= 8191 { return 4 }
+            cfg_wl_pc[wsp] = tgt; cfg_wl_dep[wsp] = dep; cfg_wl_fbp[wsp] = fbp; cfg_wl_msk[wsp] = msk
+            wsp = wsp + 1
+            continue
+        } else if (b >= 0x70 and b <= 0x7F) or (b == 0x0F and elf[p + 1] >= 0x80 and elf[p + 1] <= 0x8F) {
+            let tgt: u32 =
+                if b == 0x0F { ((p + 6) + rd32(p + 2)) & 0xFFFFFFFF }
+                else { ((p + 2) + sx8(elf[p + 1])) & 0xFFFFFFFF }
+            if tgt < fs or tgt >= fe or cfg_dep[tgt - fs] == 0xFFFFFFFF { return 4 }
+            if nxt_pc >= fe or wsp >= 8190 { return 4 }
+            cfg_wl_pc[wsp] = tgt; cfg_wl_dep[wsp] = dep; cfg_wl_fbp[wsp] = fbp; cfg_wl_msk[wsp] = msk
+            wsp = wsp + 1
+            cfg_wl_pc[wsp] = nxt_pc; cfg_wl_dep[wsp] = dep; cfg_wl_fbp[wsp] = fbp; cfg_wl_msk[wsp] = msk
+            wsp = wsp + 1
+            continue
+        } else if b == 0x89 or b == 0x8B {
+            let mrm: u8 = elf[p + 1]
+            let md: u32 = u32((mrm >> 6) & 3)
+            let reg: u32 = u32((mrm >> 3) & 7) | rex_r
+            let rm_raw: u32 = u32(mrm & 7)
+            let rm: u32 = rm_raw | rex_b
+            let dst: u32 = if b == 0x8B { reg } else if md == 3 { rm } else { 99 }
+            let src: u32 = if b == 0x8B { rm } else { reg }
+            if md == 3 and rex_w == 1 and dst == 5 and src == 4 {
+                msk = fv_clr_csr(msk, 5)
+                fbp = dep
+            } else if dst == 4 {
+                if md != 3 or rex_w == 0 or src != 5 or fbp == 0xFFFFFFFF { return 4 }
+                dep = fbp
+                msk = fv_clr_below(msk, dep)
+            } else {
+                if dst < 16 {
+                    msk = fv_clr_csr(msk, dst)
+                    if dst == 5 { fbp = 0xFFFFFFFF }
+                }
+                if b == 0x89 and (md == 1 or md == 2) and rm == 5 {
+                    if fbp == 0xFFFFFFFF { return 4 }
+                    let dsp: u64 = if md == 1 { sx8_64(elf[p + 2]) } else { sx32_64(rd32(p + 2)) }
+                    let sdep: u64.wrap = u64(fbp) - dsp
+                    if sdep < 8 or sdep > u64(dep) or (sdep & 7) != 0 { return 4 }
+                    let sk: u32 = u32(sdep >> 3) - 1
+                    if sk < 8 { msk = fv_set_slot(msk, sk, 0) }
+                } else if b == 0x89 and md != 3 and rm_raw == 4 and rex_b == 0 and (elf[p + 2] & 7) == 4 {
+                    // Store to [rsp + disp]
+                    let dsp: u64 =
+                        if md == 0 { 0 }
+                        else if md == 1 { sx8_64(elf[p + 3]) }
+                        else { sx32_64(rd32(p + 3)) }
+                    let sdep: u64.wrap = u64(dep) - dsp
+                    if sdep < 8 or sdep > u64(dep) or (sdep & 7) != 0 { return 4 }
+                    let sk: u32 = u32(sdep >> 3) - 1
+                    if sk < 8 { msk = fv_set_slot(msk, sk, 0) }
+                }
+            }
+        } else if b == 0x88 or b == 0x8A {
+            let mrm: u8 = elf[p + 1]
+            let md: u32 = u32((mrm >> 6) & 3)
+            let reg_raw: u32 = u32((mrm >> 3) & 7)
+            let rm_raw: u32 = u32(mrm & 7)
+            let rm: u32 = rm_raw | rex_b
+            if b == 0x8A {
+                if has_rex == 0 and reg_raw >= 4 {
+                    msk = fv_clr_csr(msk, reg_raw - 4)
+                } else {
+                    let dst: u32 = reg_raw | rex_r
+                    if dst == 4 { return 4 }
+                    msk = fv_clr_csr(msk, dst)
+                    if dst == 5 { fbp = 0xFFFFFFFF }
+                }
+            } else if md == 3 {
+                if has_rex == 0 and rm_raw >= 4 {
+                    msk = fv_clr_csr(msk, rm_raw - 4)
+                } else {
+                    if rm == 4 { return 4 }
+                    msk = fv_clr_csr(msk, rm)
+                    if rm == 5 { fbp = 0xFFFFFFFF }
+                }
+            } else if (md == 1 or md == 2) and rm == 5 {
+                if fbp == 0xFFFFFFFF { return 4 }
+                let dsp: u64 = if md == 1 { sx8_64(elf[p + 2]) } else { sx32_64(rd32(p + 2)) }
+                let sdep: u64.wrap = u64(fbp) - dsp
+                if sdep < 8 or sdep > u64(dep) { return 4 }
+                let sk: u32 = u32((sdep - 1) >> 3)
+                if sk < 8 { msk = fv_set_slot(msk, sk, 0) }
+            } else if md != 3 and rm_raw == 4 and rex_b == 0 and (elf[p + 2] & 7) == 4 {
+                let dsp: u64 =
+                    if md == 0 { 0 }
+                    else if md == 1 { sx8_64(elf[p + 3]) }
+                    else { sx32_64(rd32(p + 3)) }
+                let sdep: u64.wrap = u64(dep) - dsp
+                if sdep < 8 or sdep > u64(dep) { return 4 }
+                let sk: u32 = u32((sdep - 1) >> 3)
+                if sk < 8 { msk = fv_set_slot(msk, sk, 0) }
+            }
+        } else if b == 0x8D {
+            let mrm: u8 = elf[p + 1]
+            let md: u32 = u32((mrm >> 6) & 3)
+            let dst: u32 = u32((mrm >> 3) & 7) | rex_r
+            let rm_raw: u32 = u32(mrm & 7)
+            let rm: u32 = rm_raw | rex_b
+            if dst == 4 {
+                if rex_w == 0 or rm != 5 or (md != 1 and md != 2) or fbp == 0xFFFFFFFF { return 4 }
+                let dsp: u64 = if md == 1 { sx8_64(elf[p + 2]) } else { sx32_64(rd32(p + 2)) }
+                let ndep: u64.wrap = u64(fbp) - dsp
+                if ndep < u64(fbp) or ndep > 0x100000 or (ndep & 7) != 0 { return 4 }
+                dep = u32(ndep)
+                msk = fv_clr_below(msk, dep)
+            } else if has_rex == 1 and elf[cpc] == 0x4C and dst == 12 and md == 0 and rm_raw == 5 and rex_b == 0 {
+                // Velvet's dedicated LEA_BSS (`4C 8D 25 disp32`): require exact REX=0x4C (W+R, no X/B)
+                // and target VA strictly outside `.text` inside a writable `.bss` PT_LOAD (8-aligned).
+                let dsp_lb: u64 = sx32_64(rd32(p + 2))
+                let tgt_lb: u64.wrap = (rx_info[0] + u64(cpc - u32(rx_info[1])) + 7) + dsp_lb
+                if rw_meta[0] == 0 or tgt_lb < rw_meta[3] or tgt_lb < rw_meta[1] or tgt_lb >= rw_meta[2] or (tgt_lb & 7) != 0 {
+                    return 4
+                }
+            } else {
+                msk = fv_clr_csr(msk, dst)
+                if dst == 5 { fbp = 0xFFFFFFFF }
+            }
+        } else if b == 0x83 or b == 0x81 {
+            let mrm: u8 = elf[p + 1]
+            let md: u32 = u32((mrm >> 6) & 3)
+            let sub_op: u32 = u32((mrm >> 3) & 7)
+            let dst: u32 = u32(mrm & 7) | rex_b
+            if md == 3 and dst == 4 and sub_op != 7 {
+                let imm: u64 = if b == 0x83 { sx8_64(elf[p + 2]) } else { sx32_64(rd32(p + 2)) }
+                if rex_w == 0 or (sub_op != 0 and sub_op != 5) or imm >= 0x100000 or (imm & 7) != 0 { return 4 }
+                let iv32: u32 = u32(imm)
+                if sub_op == 5 {
+                    if iv32 > 0x100000 - dep { return 4 }
+                    dep = dep + iv32
+                } else {
+                    if iv32 > dep or (fbp != 0xFFFFFFFF and dep - iv32 < fbp) { return 4 }
+                    dep = dep - iv32
+                    msk = fv_clr_below(msk, dep)
+                }
+            } else if md == 3 and sub_op != 7 {
+                msk = fv_clr_csr(msk, dst)
+                if dst == 5 { fbp = 0xFFFFFFFF }
+            }
+        } else if b == 0xC6 {
+            let mrm: u8 = elf[p + 1]
+            if ((mrm >> 3) & 7) != 0 { return 4 }
+            let md: u32 = u32((mrm >> 6) & 3)
+            let rm_raw: u32 = u32(mrm & 7)
+            let rm: u32 = rm_raw | rex_b
+            if md == 3 {
+                if has_rex == 0 and rm_raw >= 4 {
+                    msk = fv_clr_csr(msk, rm_raw - 4)
+                } else {
+                    if rm == 4 { return 4 }
+                    msk = fv_clr_csr(msk, rm)
+                    if rm == 5 { fbp = 0xFFFFFFFF }
+                }
+            } else if (md == 1 or md == 2) and rm == 5 {
+                if fbp == 0xFFFFFFFF { return 4 }
+                let dsp: u64 = if md == 1 { sx8_64(elf[p + 2]) } else { sx32_64(rd32(p + 2)) }
+                let sdep: u64.wrap = u64(fbp) - dsp
+                if sdep < 8 or sdep > u64(dep) { return 4 }
+                let sk: u32 = u32((sdep - 1) >> 3)
+                if sk < 8 { msk = fv_set_slot(msk, sk, 0) }
+            } else if md != 3 and rm_raw == 4 and rex_b == 0 and (elf[p + 2] & 7) == 4 {
+                let dsp: u64 =
+                    if md == 0 { 0 }
+                    else if md == 1 { sx8_64(elf[p + 3]) }
+                    else { sx32_64(rd32(p + 3)) }
+                let sdep: u64.wrap = u64(dep) - dsp
+                if sdep < 8 or sdep > u64(dep) { return 4 }
+                let sk: u32 = u32((sdep - 1) >> 3)
+                if sk < 8 { msk = fv_set_slot(msk, sk, 0) }
+            }
+        } else if b == 0xC7 {
+            let mrm: u8 = elf[p + 1]
+            if ((mrm >> 3) & 7) != 0 { return 4 }
+            let md: u32 = u32((mrm >> 6) & 3)
+            let rm_raw: u32 = u32(mrm & 7)
+            let rm: u32 = rm_raw | rex_b
+            if md == 3 {
+                if rm == 4 { return 4 }
+                msk = fv_clr_csr(msk, rm)
+                if rm == 5 { fbp = 0xFFFFFFFF }
+            } else if (md == 1 or md == 2) and rm == 5 {
+                if fbp == 0xFFFFFFFF { return 4 }
+                let dsp: u64 = if md == 1 { sx8_64(elf[p + 2]) } else { sx32_64(rd32(p + 2)) }
+                let sdep: u64.wrap = u64(fbp) - dsp
+                if sdep < 8 or sdep > u64(dep) or (sdep & 7) != 0 { return 4 }
+                let sk: u32 = u32(sdep >> 3) - 1
+                if sk < 8 { msk = fv_set_slot(msk, sk, 0) }
+            } else if md != 3 and rm_raw == 4 and rex_b == 0 and (elf[p + 2] & 7) == 4 {
+                let dsp: u64 =
+                    if md == 0 { 0 }
+                    else if md == 1 { sx8_64(elf[p + 3]) }
+                    else { sx32_64(rd32(p + 3)) }
+                let sdep: u64.wrap = u64(dep) - dsp
+                if sdep < 8 or sdep > u64(dep) or (sdep & 7) != 0 { return 4 }
+                let sk: u32 = u32(sdep >> 3) - 1
+                if sk < 8 { msk = fv_set_slot(msk, sk, 0) }
+            }
+        } else if b >= 0xB8 and b <= 0xBF {
+            let dst: u32 = u32(b - 0xB8) | rex_b
+            if dst == 4 { return 4 }
+            msk = fv_clr_csr(msk, dst)
+            if dst == 5 { fbp = 0xFFFFFFFF }
+        } else if b == 0x01 or b == 0x29 or b == 0x21 or b == 0x09 or b == 0x31 or b == 0xC1 or b == 0xD1 or b == 0xD3 {
+            let mrm: u8 = elf[p + 1]
+            let md: u32 = u32((mrm >> 6) & 3)
+            let rm: u32 = u32(mrm & 7) | rex_b
+            if md == 3 {
+                if rm == 4 { return 4 }
+                msk = fv_clr_csr(msk, rm)
+                if rm == 5 { fbp = 0xFFFFFFFF }
+            }
+        } else if b == 0x03 or b == 0x2B or b == 0x23 or b == 0x0B or b == 0x33 or b == 0x6B or b == 0x69 or b == 0x63 {
+            let mrm: u8 = elf[p + 1]
+            let reg: u32 = u32((mrm >> 3) & 7) | rex_r
+            if reg == 4 { return 4 }
+            msk = fv_clr_csr(msk, reg)
+            if reg == 5 { fbp = 0xFFFFFFFF }
+        } else if b == 0xF7 {
+            let mrm: u8 = elf[p + 1]
+            let md: u32 = u32((mrm >> 6) & 3)
+            let sub_op: u32 = u32((mrm >> 3) & 7)
+            let rm: u32 = u32(mrm & 7) | rex_b
+            if (sub_op == 2 or sub_op == 3) and md == 3 {
+                if rm == 4 { return 4 }
+                msk = fv_clr_csr(msk, rm)
+                if rm == 5 { fbp = 0xFFFFFFFF }
+            }
+        } else if b == 0x0F {
+            let b2: u8 = elf[p + 1]
+            if b2 == 0xAF or b2 == 0xB6 or b2 == 0xB7 or b2 == 0xBC or b2 == 0xBD or (b2 >= 0x40 and b2 <= 0x4F) {
+                let mrm: u8 = elf[p + 2]
+                let reg: u32 = u32((mrm >> 3) & 7) | rex_r
+                if reg == 4 { return 4 }
+                msk = fv_clr_csr(msk, reg)
+                if reg == 5 { fbp = 0xFFFFFFFF }
+            } else if b2 >= 0x90 and b2 <= 0x9F {
+                let mrm: u8 = elf[p + 2]
+                let md: u32 = u32((mrm >> 6) & 3)
+                let rm: u32 = u32(mrm & 7) | rex_b
+                if md == 3 {
+                    if rm == 4 { return 4 }
+                    msk = fv_clr_csr(msk, rm)
+                    if rm == 5 { fbp = 0xFFFFFFFF }
+                }
+            } else if b2 >= 0xC8 and b2 <= 0xCF {
+                let rm: u32 = u32(b2 - 0xC8) | rex_b
+                if rm == 4 { return 4 }
+                msk = fv_clr_csr(msk, rm)
+                if rm == 5 { fbp = 0xFFFFFFFF }
+            }
+        } else if b == 0xC5 or b == 0xC4 {
+            let vmap: u32 = if b == 0xC5 { 1 } else { u32(elf[p + 1] & 31) }
+            let vop: u8 = if b == 0xC5 { elf[p + 2] } else { elf[p + 3] }
+            let vpp: u32 = if b == 0xC5 { u32(elf[p + 1] & 3) } else { u32(elf[p + 2] & 3) }
+            if not (b == 0xC5 and vop == 0x77) {
+                let mrm: u8 = if b == 0xC5 { elf[p + 3] } else { elf[p + 4] }
+                let md: u32 = u32((mrm >> 6) & 3)
+                let vr: u32 = u32(((elf[p + 1] >> 7) ^ 1) << 3)
+                let vb: u32 = if b == 0xC5 { 0 } else { u32((((elf[p + 1] >> 5) & 1) ^ 1) << 3) }
+                if vmap == 1 and vop == 0xD7 {
+                    let dst: u32 = u32((mrm >> 3) & 7) | vr
+                    if dst == 4 { return 4 }
+                    msk = fv_clr_csr(msk, dst)
+                    if dst == 5 { fbp = 0xFFFFFFFF }
+                } else if vmap == 1 and vop == 0x7E and vpp == 1 and md == 3 {
+                    let dst: u32 = u32(mrm & 7) | vb
+                    if dst == 4 { return 4 }
+                    msk = fv_clr_csr(msk, dst)
+                    if dst == 5 { fbp = 0xFFFFFFFF }
+                } else if vmap == 1 and vop == 0x2C and (vpp == 2 or vpp == 3) {
+                    let dst: u32 = u32((mrm >> 3) & 7) | vr
+                    if dst == 4 { return 4 }
+                    msk = fv_clr_csr(msk, dst)
+                    if dst == 5 { fbp = 0xFFFFFFFF }
+                }
+            }
+        } else if b == 0xF3 and has_rex == 0 and cpc + 4 <= fe and elf[p + 1] == 0x0F and elf[p + 2] == 0x1E and elf[p + 3] == 0xFA {
+            // `endbr64`: pure CET no-op (no stack/register effect).
+        } else if b == 0x66 and has_rex == 0 and cpc + 2 <= fe and elf[p + 1] == 0x90 {
+            // `66 90`: 2-byte NOP padding (no stack/register effect).
+        } else if (b == 0x66 or b == 0xF2 or b == 0xF3) and has_rex == 0 {
+            let q: u32 = p + 1
+            let srex_r: u32 = 0; let srex_b: u32 = 0
+            if elf[q] >= 0x40 and elf[q] <= 0x4F {
+                srex_r = u32((elf[q] >> 2) & 1) << 3
+                srex_b = u32(elf[q] & 1) << 3
+                q = q + 1
+            }
+            if b == 0x66 and (elf[q] == 0x39 or elf[q] == 0x83) {
+                // `cmp r/m16, r16` / `cmp r/m16, imm8`: flags only, no stack/register effect.
+            } else if b == 0x66 and (elf[q] == 0x89 or elf[q] == 0x8B) {
+                let mrm: u8 = elf[q + 1]
+                let md: u32 = u32((mrm >> 6) & 3)
+                let reg: u32 = u32((mrm >> 3) & 7) | srex_r
+                let rm_raw: u32 = u32(mrm & 7)
+                let rm: u32 = rm_raw | srex_b
+                let dst: u32 = if elf[q] == 0x8B { reg } else if md == 3 { rm } else { 99 }
+                if dst == 4 { return 4 }
+                if dst < 16 {
+                    msk = fv_clr_csr(msk, dst)
+                    if dst == 5 { fbp = 0xFFFFFFFF }
+                }
+                if elf[q] == 0x89 and (md == 1 or md == 2) and rm == 5 {
+                    if fbp == 0xFFFFFFFF { return 4 }
+                    let dsp: u64 = if md == 1 { sx8_64(elf[q + 2]) } else { sx32_64(rd32(q + 2)) }
+                    let sdep: u64.wrap = u64(fbp) - dsp
+                    if sdep < 8 or sdep > u64(dep) { return 4 }
+                    let sk0: u32 = u32((sdep - 2) >> 3)
+                    let sk1: u32 = u32((sdep - 1) >> 3)
+                    if sk0 < 8 { msk = fv_set_slot(msk, sk0, 0) }
+                    if sk1 < 8 { msk = fv_set_slot(msk, sk1, 0) }
+                } else if elf[q] == 0x89 and md != 3 and rm_raw == 4 and srex_b == 0 and (elf[q + 2] & 7) == 4 {
+                    let dsp: u64 =
+                        if md == 0 { 0 }
+                        else if md == 1 { sx8_64(elf[q + 3]) }
+                        else { sx32_64(rd32(q + 3)) }
+                    let sdep: u64.wrap = u64(dep) - dsp
+                    if sdep < 8 or sdep > u64(dep) { return 4 }
+                    let sk0: u32 = u32((sdep - 2) >> 3)
+                    let sk1: u32 = u32((sdep - 1) >> 3)
+                    if sk0 < 8 { msk = fv_set_slot(msk, sk0, 0) }
+                    if sk1 < 8 { msk = fv_set_slot(msk, sk1, 0) }
+                }
+            } else {
+                let b2: u8 = elf[q + 1]
+                let mrm: u8 = elf[q + 2]
+                let md: u32 = u32((mrm >> 6) & 3)
+                if b == 0x66 and b2 == 0x7E and md == 3 {
+                    let dst: u32 = u32(mrm & 7) | srex_b
+                    if dst == 4 { return 4 }
+                    msk = fv_clr_csr(msk, dst)
+                    if dst == 5 { fbp = 0xFFFFFFFF }
+                } else if (b == 0xF2 or b == 0xF3) and b2 == 0x2C {
+                    let dst: u32 = u32((mrm >> 3) & 7) | srex_r
+                    if dst == 4 { return 4 }
+                    msk = fv_clr_csr(msk, dst)
+                    if dst == 5 { fbp = 0xFFFFFFFF }
+                }
+            }
+        } else if b == 0xFF {
+            let mrm: u8 = elf[p + 1]
+            let md: u32 = u32((mrm >> 6) & 3)
+            let sub_op: u32 = u32((mrm >> 3) & 7)
+            let rm: u32 = u32(mrm & 7) | rex_b
+            if (sub_op == 0 or sub_op == 1) and md == 3 {
+                if rm == 4 { return 4 }
+                msk = fv_clr_csr(msk, rm)
+                if rm == 5 { fbp = 0xFFFFFFFF }
+            }
+        }
+
+        if nxt_pc >= fe or wsp >= 8191 { return 4 }
+        cfg_wl_pc[wsp] = nxt_pc; cfg_wl_dep[wsp] = dep; cfg_wl_fbp[wsp] = fbp; cfg_wl_msk[wsp] = msk
+        wsp = wsp + 1
+    }
+    0
+
+// Strictly verify a frame-pointerless pure leaf `.symtab` function `[fs, fe)` (e.g. `gcc -O2` /
+// `rustc` / `zig` leaf functions): optional leading `endbr64`, ends in `ret` (after optional
+// `0x90`/`66 90` padding), every instruction decodes cleanly, zero calls/syscalls/push/pop/leave,
+// zero `rsp`/`rbp` modifications, register-only data ops (+ pure `lea`), and passes full CFG check.
+fn fv_check_pure_leaf_fn(fs: u32, fe: u32, strict_pure: u32) cap(io) -> u32 =
+    let fsize: u32 = fe - fs
+    if fsize == 0 or fsize > 65536 { return 0 }
+    let te: u32 = fe
+    loop {
+        if te >= fs + 2 and elf[te - 2] == 0x66 and elf[te - 1] == 0x90 {
+            te = te - 2
+        } else if te > fs and elf[te - 1] == 0x90 {
+            te = te - 1
+        } else {
+            break
+        }
+    }
+    if te <= fs or elf[te - 1] != 0xC3 { return 0 }
+    let allow_ud2: u32 = if strict_pure == 0 { 1 } else { 0 }
+    let pc: u32 = fs
+    loop {
+        if pc >= te { break }
+        let il: u32 = x86_step_len(pc, te, allow_ud2)
+        if il == 0 { return 0 }
+        let p: u32 = pc
+        let has_rex: u32 = 0
+        let rex_r: u32 = 0; let rex_x: u32 = 0; let rex_b: u32 = 0
+        if elf[p] >= 0x40 and elf[p] <= 0x4F {
+            has_rex = 1
+            let rb: u8 = elf[p]
+            rex_r = u32((rb >> 2) & 1) << 3
+            rex_x = u32((rb >> 1) & 1) << 3
+            rex_b = u32(rb & 1) << 3
+            p = p + 1
+            if p >= te { return 0 }
+        }
+        let b: u8 = elf[p]
+        if has_rex == 0 and b == 0xF3 and il == 4 and pc == fs
+            and elf[p + 1] == 0x0F and elf[p + 2] == 0x1E and elf[p + 3] == 0xFA
+        {
+            pc = pc + il
+            continue
+        }
+        if has_rex == 0 and b == 0x66 {
+            if il == 2 and elf[p + 1] == 0x90 {
+                pc = pc + il
+                continue
+            }
+            let q66: u32 = p + 1
+            if q66 < te and elf[q66] >= 0x40 and elf[q66] <= 0x4F {
+                if (elf[q66] & 8) != 0 { return 0 }
+                q66 = q66 + 1
+            }
+            if q66 + 1 < te and elf[q66] == 0x39 and ((elf[q66 + 1] >> 6) & 3) == 3 {
+                pc = pc + il
+                continue
+            }
+            if q66 + 2 < te and elf[q66] == 0x83 and ((elf[q66 + 1] >> 6) & 3) == 3 and ((elf[q66 + 1] >> 3) & 7) == 7 {
+                pc = pc + il
+                continue
+            }
+            return 0
+        }
+        if b == 0x90 and rex_b == 0 {
+            pc = pc + il
+            continue
+        }
+        if b == 0xC3 {
+            if has_rex != 0 { return 0 }
+            pc = pc + il
+            continue
+        }
+        if b == 0x99 {
+            pc = pc + il
+            continue
+        }
+        // Reject push/pop, leave, call, int, legacy/modern syscalls, and SSE/VEX prefixes.
+        if (b >= 0x50 and b <= 0x5F) or b == 0xC9 or b == 0xE8 or b == 0xCD
+            or b == 0xC4 or b == 0xC5 or b == 0x66 or b == 0xF2 or b == 0xF3
+        {
+            return 0
+        }
+        if b == 0xE9 or b == 0xEB or (b >= 0x70 and b <= 0x7F) {
+            pc = pc + il
+            continue
+        }
+        if b >= 0xB8 and b <= 0xBF {
+            let dst: u32 = u32(b - 0xB8) | rex_b
+            if dst == 4 or dst == 5 { return 0 }
+            pc = pc + il
+            continue
+        }
+        if b == 0x05 or b == 0x2D or b == 0x25 or b == 0x0D or b == 0x35 or b == 0x3D {
+            pc = pc + il
+            continue
+        }
+        if b == 0x89 or b == 0x8B {
+            let mrm: u8 = elf[p + 1]
+            let md: u32 = u32((mrm >> 6) & 3)
+            if md != 3 { return 0 }
+            let reg: u32 = u32((mrm >> 3) & 7) | rex_r
+            let rm: u32 = u32(mrm & 7) | rex_b
+            let dst: u32 = if b == 0x8B { reg } else { rm }
+            if dst == 4 or dst == 5 { return 0 }
+        } else if b == 0x8D {
+            let mrm: u8 = elf[p + 1]
+            let md: u32 = u32((mrm >> 6) & 3)
+            let rm_raw: u32 = u32(mrm & 7)
+            let dst: u32 = u32((mrm >> 3) & 7) | rex_r
+            if dst == 4 or dst == 5 or (md == 0 and rm_raw == 5) { return 0 }
+            if md != 3 and rm_raw == 4 {
+                let sib: u8 = elf[p + 2]
+                let idx_raw: u32 = u32((sib >> 3) & 7)
+                let base_raw: u32 = u32(sib & 7)
+                let base_r: u32 = base_raw | rex_b
+                if md == 0 and base_raw == 5 { return 0 }
+                if base_r == 4 or base_r == 5 { return 0 }
+                if not (idx_raw == 4 and rex_x == 0) {
+                    let idx_r: u32 = idx_raw | rex_x
+                    if idx_r == 4 or idx_r == 5 { return 0 }
+                }
+            } else if md != 3 {
+                let base_r: u32 = rm_raw | rex_b
+                if base_r == 4 or base_r == 5 { return 0 }
+            }
+        } else if b == 0x01 or b == 0x29 or b == 0x21 or b == 0x09 or b == 0x31
+            or b == 0xC1 or b == 0xD1 or b == 0xD3
+        {
+            let mrm: u8 = elf[p + 1]
+            if ((mrm >> 6) & 3) != 3 { return 0 }
+            let rm: u32 = u32(mrm & 7) | rex_b
+            if rm == 4 or rm == 5 { return 0 }
+        } else if b == 0x03 or b == 0x2B or b == 0x23 or b == 0x0B or b == 0x33
+            or b == 0x6B or b == 0x69 or b == 0x63
+        {
+            let mrm: u8 = elf[p + 1]
+            if ((mrm >> 6) & 3) != 3 { return 0 }
+            let reg: u32 = u32((mrm >> 3) & 7) | rex_r
+            if reg == 4 or reg == 5 { return 0 }
+        } else if b == 0x38 or b == 0x39 or b == 0x3B or b == 0x85 {
+            let mrm: u8 = elf[p + 1]
+            if ((mrm >> 6) & 3) != 3 { return 0 }
+            if b == 0x38 and has_rex == 0 and (u32((mrm >> 3) & 7) >= 4 or u32(mrm & 7) >= 4) { return 0 }
+        } else if b == 0x80 {
+            let mrm: u8 = elf[p + 1]
+            if ((mrm >> 6) & 3) != 3 or ((mrm >> 3) & 7) != 7 { return 0 }
+            if has_rex == 0 and u32(mrm & 7) >= 4 { return 0 }
+        } else if b == 0x83 or b == 0x81 {
+            let mrm: u8 = elf[p + 1]
+            if ((mrm >> 6) & 3) != 3 { return 0 }
+            let sub_op: u32 = u32((mrm >> 3) & 7)
+            let rm: u32 = u32(mrm & 7) | rex_b
+            if sub_op != 7 and (rm == 4 or rm == 5) { return 0 }
+        } else if b == 0xC7 {
+            let mrm: u8 = elf[p + 1]
+            if ((mrm >> 6) & 3) != 3 or ((mrm >> 3) & 7) != 0 { return 0 }
+            let rm: u32 = u32(mrm & 7) | rex_b
+            if rm == 4 or rm == 5 { return 0 }
+        } else if b == 0xF7 {
+            let mrm: u8 = elf[p + 1]
+            if ((mrm >> 6) & 3) != 3 { return 0 }
+            let sub_op: u32 = u32((mrm >> 3) & 7)
+            let rm: u32 = u32(mrm & 7) | rex_b
+            if (sub_op == 2 or sub_op == 3) and (rm == 4 or rm == 5) { return 0 }
+        } else if b == 0xFF {
+            let mrm: u8 = elf[p + 1]
+            let sub_op: u32 = u32((mrm >> 3) & 7)
+            if sub_op >= 2 and sub_op <= 5 { return 0 }
+            if ((mrm >> 6) & 3) != 3 { return 0 }
+            let rm: u32 = u32(mrm & 7) | rex_b
+            if rm == 4 or rm == 5 { return 0 }
+        } else if b == 0x0F {
+            let b2: u8 = elf[p + 1]
+            if b2 == 0x05 or b2 == 0x34 { return 0 }
+            if b2 == 0x0B { return 0 }
+            if b2 >= 0x80 and b2 <= 0x8F {
+                pc = pc + il
+                continue
+            }
+            if b2 == 0xAF or b2 == 0xB6 or b2 == 0xB7 or b2 == 0xBC or b2 == 0xBD or (b2 >= 0x40 and b2 <= 0x4F) {
+                let mrm: u8 = elf[p + 2]
+                if ((mrm >> 6) & 3) != 3 { return 0 }
+                let reg: u32 = u32((mrm >> 3) & 7) | rex_r
+                if reg == 4 or reg == 5 { return 0 }
+            } else if b2 >= 0x90 and b2 <= 0x9F {
+                let mrm: u8 = elf[p + 2]
+                if ((mrm >> 6) & 3) != 3 { return 0 }
+                let rm: u32 = u32(mrm & 7) | rex_b
+                if rm == 4 or rm == 5 { return 0 }
+            } else {
+                return 0
+            }
+        } else {
+            return 0
+        }
+        pc = pc + il
+    }
+    if fv_check_fn_cfg(fs, fe, strict_pure) == 0 { 1 } else { 0 }
+
+// Verify a single `.symtab` function `[fs, fe)`: prologue, 16-byte frame alignment, exact matching
+// tail epilogue, and (when cleanly decoded) full CFG stack-frame & CSR balance.
+// Returns 0 = valid Velvet framed fn, 5 = valid frame-pointerless pure leaf fn, 1..4 = error.
+fn verify_symtab_fn_frame(fs: u32, fe: u32, strict_pure: u32) cap(io) -> u32 =
+    if fs + 4 > fe or elf[fs] != 0x55 or elf[fs + 1] != 0x48 or elf[fs + 2] != 0x89 or elf[fs + 3] != 0xE5 {
+        return if fv_check_pure_leaf_fn(fs, fe, strict_pure) == 1 { 5 } else { 1 }
+    }
+    let q: u32 = fs + 4
+    let ns: u32 = 0
+    let n_real: u32 = 0
+    if q < fe and elf[q] == 0x53 {
+        n_real = 1; ns = 1; q = q + 1
+        if q < fe and elf[q] == 0x53 {
+            ns = 2; q = q + 1
+        } else if q + 2 <= fe and elf[q] == 0x41 and elf[q + 1] == 0x55 {
+            n_real = 2; ns = 2; q = q + 2
+            if q + 2 <= fe and elf[q] == 0x41 and elf[q + 1] == 0x56 {
+                n_real = 3; ns = 3; q = q + 2
+                if q < fe and elf[q] == 0x53 {
+                    ns = 4; q = q + 1
+                } else if q + 2 <= fe and elf[q] == 0x41 and elf[q + 1] == 0x57 {
+                    n_real = 4; ns = 4; q = q + 2
+                }
+            }
+        }
+    }
+    let has_sub: u32 = 0
+    if q + 7 <= fe and elf[q] == 0x48 and elf[q + 1] == 0x81 and elf[q + 2] == 0xEC {
+        has_sub = 1
+        let sub_a: u32 = rd32(q + 3)
+        if sub_a <= 65535 and ns <= 4 {
+            if frame_align16_ok(ns, sub_a) == 0 { return 2 }
+        } else {
+            if (((ns * 8) + sub_a) & 15) != 0 { return 2 }
+        }
+        q = q + 7
+    } else if q + 4 <= fe and elf[q] == 0x48 and elf[q + 1] == 0x83 and elf[q + 2] == 0xEC {
+        has_sub = 1
+        let sub8: u32 = u32(elf[q + 3])
+        if sub8 >= 128 { return 2 }
+        if ns <= 4 {
+            if frame_align16_ok(ns, sub8) == 0 { return 2 }
+        } else {
+            if (((ns * 8) + sub8) & 15) != 0 { return 2 }
+        }
+        q = q + 4
+    } else {
+        if ns <= 4 {
+            if frame_align16_ok(ns, 0) == 0 { return 2 }
+        } else {
+            if ((ns * 8) & 15) != 0 { return 2 }
+        }
+    }
+    let epi_ok: u32 = fv_tail_epilogue_ok(q, fe, n_real)
+    if epi_ok == 0 and ns == 0 and has_sub == 0 {
+        let te_z: u32 = fe
+        loop {
+            if te_z >= q + 2 and elf[te_z - 2] == 0x66 and elf[te_z - 1] == 0x90 {
+                te_z = te_z - 2
+            } else if te_z > q and elf[te_z - 1] == 0x90 {
+                te_z = te_z - 1
+            } else {
+                break
+            }
+        }
+        if te_z >= q + 2 and elf[te_z - 2] == 0x5D and elf[te_z - 1] == 0xC3 {
+            epi_ok = 1
+        }
+    }
+    if epi_ok == 0 { return 3 }
+    fv_check_fn_cfg(fs, fe, strict_pure)
+
+fn fail_v(msg: u64) cap(io) -> i64 =
+    o_n[0] = 0
+    _ = ob_str("REJECTED [x86_verify:")
+    _ = ob_str(msg)
+    _ = ob_str("]\n")
+    3
+
+fn verify_elf_core(elen: u32, strict_pure: u32) cap(io) -> i64 =
+    o_n[0] = 0
+    if elen < 120 { return fail_v("truncated_elf") }
+
+    // 1. Verify ELF64 magic, class=2 (64-bit), data=1 (LE), machine=62 (x86_64)
+    if elf[0] != 0x7F or elf[1] != 69 or elf[2] != 76 or elf[3] != 70 { return fail_v("bad_magic") }
+    if elf[4] != 2 or elf[5] != 1 { return fail_v("not_elf64_le") }
+    if rd16(18) != 62 { return fail_v("not_x86_64") }
+
+    let e_entry: u64 = rd64(24)
+    let e_phoff: u64 = rd64(32)
+    let e_phentsz: u32 = rd16(54)
+    let e_phnum: u32 = rd16(56)
+    if e_phentsz != 56 or e_phnum == 0 or e_phnum > 16 { return fail_v("bad_phdr") }
+    if e_phoff > u64(elen) or u64(e_phnum) * 56 > u64(elen) - e_phoff { return fail_v("phdr_oob") }
+
+    // Fail closed if ELF64 section header table is declared malformed, overlapping, or truncated.
+    let e_shoff_h: u64 = rd64(40)
+    let e_shentsz_h: u32 = rd16(58)
+    let e_shnum_h: u32 = rd16(60)
+    let e_shstrndx_h: u32 = rd16(62)
+    let phdr_end_hdr: u64 = e_phoff + u64(e_phnum) * 56
+    if e_shoff_h > 0 {
+        if e_shentsz_h != 64 { return fail_v("bad_shdr") }
+        if e_shoff_h < 64 or e_shoff_h < phdr_end_hdr or e_shoff_h > u64(elen) { return fail_v("shdr_oob") }
+        let eff_shnum: u64 = u64(e_shnum_h)
+        if eff_shnum == 0 {
+            if u64(elen) - e_shoff_h < 64 { return fail_v("shdr_oob") }
+            eff_shnum = rd64(u32(e_shoff_h) + 32)
+            if eff_shnum == 0 { return fail_v("bad_shdr") }
+        }
+        if eff_shnum > u64(elen) / 64 or eff_shnum * 64 > u64(elen) - e_shoff_h {
+            return fail_v("shdr_oob")
+        }
+        if u64(e_shstrndx_h) == 0xFFFF {
+            let xidx: u64 = u64(rd32(u32(e_shoff_h) + 40))
+            if xidx == 0 or xidx >= eff_shnum { return fail_v("bad_shdr") }
+        } else if u64(e_shstrndx_h) >= eff_shnum {
+            return fail_v("bad_shdr")
+        }
+    } else if e_shnum_h > 0 or e_shstrndx_h != 0 {
+        return fail_v("bad_shdr")
+    }
+
+    // 2. Verify strict W^X, single executable PT_LOAD, and non-exec PT_GNU_STACK
+    let text_foff: u32 = 0
+    let text_flen: u32 = 0
+    let text_vaddr: u64 = 0
+    let text_memsz: u64 = 0
+    rw_meta[0] = 0; rw_meta[1] = 0; rw_meta[2] = 0; rw_meta[3] = 0
+    let entry_ok: u32 = 0
+    let n_exec_load: u32 = 0
+    let has_gnu_stack: u32 = 0
+    let ph: u32 = 0
+    loop {
+        if ph >= e_phnum { break }
+        let po: u32 = u32(e_phoff) + ph * 56
+        let p_type: u32 = rd32(po)
+        let p_flags: u32 = rd32(po + 4)
+        let p_offset: u64 = rd64(po + 8)
+        let p_vaddr: u64 = rd64(po + 16)
+        let p_filesz: u64 = rd64(po + 32)
+        let p_memsz: u64 = rd64(po + 40)
+        if p_type == 1 {
+            if elf_seg_wx_ok(p_flags & 7) == 0 { return fail_v("rwx_segment_violation") }
+            if (p_flags & 1) != 0 {
+                n_exec_load = n_exec_load + 1
+                if n_exec_load > 1 { return fail_v("multi_exec_load") }
+                // Executable PT_LOAD segment (overflow-safe subtraction bounds)
+                if p_offset > u64(elen) or p_filesz > u64(elen) - p_offset { return fail_v("text_seg_oob") }
+                text_foff = u32(p_offset)
+                text_flen = u32(p_filesz)
+                text_vaddr = p_vaddr
+                text_memsz = if p_memsz >= p_filesz { p_memsz } else { p_filesz }
+                if e_entry >= p_vaddr and (e_entry - p_vaddr) < p_filesz { entry_ok = 1 }
+            } else if (p_flags & 2) != 0 and p_memsz > 0 and p_memsz <= 0xFFFFFFFFFFFFFFFF - p_vaddr {
+                // Record the .bss RW PT_LOAD (p_filesz == 0 preferred so trailing .dynamic never overwrites .bss).
+                if rw_meta[0] == 0 or (rw_meta[0] == 1 and p_filesz == 0) {
+                    rw_meta[0] = if p_filesz == 0 { 2 } else { 1 }
+                    rw_meta[1] = p_vaddr
+                    rw_meta[2] = p_vaddr + p_memsz
+                }
+            }
+        } else if p_type == 0x6474E551 {
+            has_gnu_stack = 1
+            if (p_flags & 1) != 0 { return fail_v("exec_stack_violation") }
+        }
+        ph = ph + 1
+    }
+    if has_gnu_stack == 0 { return fail_v("missing_gnu_stack") }
+    if n_exec_load != 1 or entry_ok == 0 or text_flen < 16 { return fail_v("entry_outside_text") }
+    rx_info[0] = text_vaddr
+    rx_info[1] = u64(text_foff)
+    rw_meta[3] = if text_memsz <= 0xFFFFFFFFFFFFFFFF - text_vaddr { text_vaddr + text_memsz } else { 0xFFFFFFFFFFFFFFFF }
+
+    // Scan entire executable PT_LOAD immediately after ELF64+PHDR headers (never skip [e_phoff+phsz..352)!)
+    let phdr_end: u64 = e_phoff + u64(e_phnum) * 56
+    let entry_foff: u32 = text_foff + u32(e_entry - text_vaddr)
+    let code_start: u32 =
+        if text_foff == 0 {
+            if phdr_end <= u64(entry_foff) { u32(phdr_end) } else { 64 }
+        } else {
+            text_foff
+        }
+    let code_end: u32 = text_foff + text_flen
+    if code_start >= code_end or entry_foff < code_start or entry_foff >= code_end { return fail_v("empty_code") }
+
+    // Require `and rsp, -16; call <main>` immediately before exit_group(231) in Velvet `_start`
+    // stubs (skip optional leading `nop`/`endbr64`, match `48/49 89 25`, scan 256-byte window).
+    let st_p: u32 = entry_foff
+    let st_skip_lim: u32 = if entry_foff + 64 < code_end { entry_foff + 64 } else { code_end }
+    loop {
+        if st_p >= st_skip_lim { break }
+        if elf[st_p] == 0x90 {
+            st_p = st_p + 1
+        } else if st_p + 4 <= code_end and elf[st_p] == 0xF3 and elf[st_p + 1] == 0x0F
+            and elf[st_p + 2] == 0x1E and elf[st_p + 3] == 0xFA
+        {
+            st_p = st_p + 4
+        } else {
+            break
+        }
+    }
+    if st_p + 10 <= code_end and (elf[st_p] == 0x48 or elf[st_p] == 0x49)
+        and elf[st_p + 1] == 0x89 and elf[st_p + 2] == 0x25
+    {
+        let sp_lim: u32 = if st_p + 256 < code_end { st_p + 256 } else { code_end }
+        let sp: u32 = st_p
+        loop {
+            if sp + 6 > sp_lim { break }
+            // Variant A: mov rdi, rax; mov eax, 231; syscall
+            if sp + 10 <= code_end
+                and elf[sp] == 0x48 and elf[sp + 1] == 0x89 and elf[sp + 2] == 0xC7
+                and elf[sp + 3] == 0xB8 and elf[sp + 4] == 0xE7
+                and elf[sp + 5] == 0x00 and elf[sp + 6] == 0x00 and elf[sp + 7] == 0x00
+                and elf[sp + 8] == 0x0F and elf[sp + 9] == 0x05
+            {
+                if sp < st_p + 9
+                    or elf[sp - 9] != 0x48 or elf[sp - 8] != 0x83 or elf[sp - 7] != 0xE4 or elf[sp - 6] != 0xF0
+                    or elf[sp - 5] != 0xE8
+                {
+                    return fail_v("start_stack_unaligned")
+                }
+                break
+            }
+            // Variant B: xor eax, eax; mov al, 231; syscall
+            if elf[sp] == 0x31 and elf[sp + 1] == 0xC0
+                and elf[sp + 2] == 0xB0 and elf[sp + 3] == 0xE7
+                and elf[sp + 4] == 0x0F and elf[sp + 5] == 0x05
+            {
+                let aligned_ok: u32 = 0
+                if sp >= st_p + 9
+                    and elf[sp - 9] == 0x48 and elf[sp - 8] == 0x83 and elf[sp - 7] == 0xE4 and elf[sp - 6] == 0xF0
+                    and elf[sp - 5] == 0xE8
+                { aligned_ok = 1 }
+                if sp >= st_p + 12
+                    and elf[sp - 12] == 0x48 and elf[sp - 11] == 0x83 and elf[sp - 10] == 0xE4 and elf[sp - 9] == 0xF0
+                    and elf[sp - 8] == 0xE8
+                { aligned_ok = 1 }
+                if aligned_ok == 0 {
+                    return fail_v("start_stack_unaligned")
+                }
+                break
+            }
+            sp = sp + 1
+        }
+    }
+
+    // 3. Scan emitted x86-64 machine code bytes:
+    //    - Count & validate function prologues + SysV 16B stack alignment
+    //    - Validate `fn_cb_ptr` C-ABI trampolines (target must be valid prologue!)
+    //    - Unconditionally forbid `CD 80` (`int 0x80`) & `0F 34` (`sysenter`)
+    //    - Count `0F 05` (`syscall`) bytes & allow at most 1 `_start` exit_group(231) stub in strict mode
+    //    - Detect CPUID (`0F A2`) + XGETBV (`0F 01 D0`) guards
+    let dx_ok: u32 = dx_build(entry_foff, code_end, text_foff, text_flen, text_vaddr, e_entry, elen, strict_pure)
+    if dx_meta[3] == 2 { return fail_v("overlapping_symtab") }
+    let n_leaf_funcs: u32 = 0
+    if dx_meta[3] == 1 {
+        let fi: u32 = 0
+        let nsf: u32 = dx_meta[2]
+        loop {
+            if fi >= nsf { break }
+            let fr: u32 = verify_symtab_fn_frame(fn_s[fi], fn_e[fi], strict_pure)
+            if fr == 1 { return fail_v("bad_fn_prologue") }
+            if fr == 2 { return fail_v("stack_misaligned") }
+            if fr == 3 { return fail_v("bad_fn_epilogue") }
+            if fr == 4 { return fail_v("stack_frame_mismatch") }
+            if fr == 5 { n_leaf_funcs = n_leaf_funcs + 1 }
+            fi = fi + 1
+        }
+    }
+    let n_funcs: u32 = 0
+    let n_align_ok: u32 = 0
+    let n_tramp: u32 = 0
+    let n_syscalls: u32 = 0
+    let n_exit_stubs: u32 = 0
+    let has_cpuid: u32 = 0
+    let has_xgetbv: u32 = 0
+    let p: u32 = code_start
+    loop {
+        if p + 2 > code_end { break }
+        let b0: u8 = elf[p]
+        let b1: u8 = elf[p + 1]
+        // In strict-pure mode, unconditionally reject legacy syscall opcodes anywhere in executable PT_LOAD!
+        let in_opnd: u32 = dx_in_operand(p, dx_ok)
+        if in_opnd == 0 and strict_pure == 1 and ((b0 == 0xCD and b1 == 0x80) or (b0 == 0x0F and b1 == 0x34)) {
+            return fail_v("forbidden_legacy_syscall")
+        }
+        // Stage 17: with an exact decode, prologue / trampoline patterns count ONLY at decoded instruction
+        // starts (never inside another instruction's operand bytes); without one, every offset counts.
+        let at_inst: u32 = if dx_ok == 1 { bm_has(0, p) } else { 1 }
+        // Detect Velvet function prologue: `55 48 89 E5` (push rbp; mov rbp, rsp)
+        if at_inst == 1 and p + 4 <= code_end and b0 == 0x55 and b1 == 0x48 and elf[p + 2] == 0x89 and elf[p + 3] == 0xE5 {
+            n_funcs = n_funcs + 1
+            let q: u32 = p + 4
+            let ns: u32 = 0
+            // Optional explicit 16-byte stack alignment (`and rsp, -16` in C-FFI stubs)
+            if q + 4 <= code_end and elf[q] == 0x48 and elf[q + 1] == 0x83 and elf[q + 2] == 0xE4 and elf[q + 3] == 0xF0 {
+                q = q + 4
+            } else {
+                // Optional callee-saved pushes: 53 (rbx), 41 55 (r13), 41 56 (r14), 41 57 (r15)
+                if q < code_end and elf[q] == 0x53 { ns = ns + 1; q = q + 1 }
+                if q < code_end and elf[q] == 0x53 { ns = ns + 1; q = q + 1 } // double push rbx align pad
+                if q + 2 <= code_end and elf[q] == 0x41 and elf[q + 1] == 0x55 { ns = ns + 1; q = q + 2 }
+                if q + 2 <= code_end and elf[q] == 0x41 and elf[q + 1] == 0x56 { ns = ns + 1; q = q + 2 }
+                if q < code_end and elf[q] == 0x53 { ns = ns + 1; q = q + 1 }
+                if q + 2 <= code_end and elf[q] == 0x41 and elf[q + 1] == 0x57 { ns = ns + 1; q = q + 2 }
+            }
+            if q + 7 <= code_end and elf[q] == 0x48 and elf[q + 1] == 0x81 and elf[q + 2] == 0xEC {
+                let sub_a: u32 = rd32(q + 3)
+                if sub_a <= 65535 and ns <= 4 {
+                    if frame_align16_ok(ns, sub_a) == 0 { return fail_v("stack_misaligned") }
+                } else {
+                    if (((ns * 8) + sub_a) & 15) != 0 { return fail_v("stack_misaligned") }
+                }
+                n_align_ok = n_align_ok + 1
+            } else if q + 4 <= code_end and elf[q] == 0x48 and elf[q + 1] == 0x83 and elf[q + 2] == 0xEC {
+                let sub8: u32 = u32(elf[q + 3])
+                if sub8 >= 128 { return fail_v("stack_misaligned") }
+                if ns <= 4 {
+                    if frame_align16_ok(ns, sub8) == 0 { return fail_v("stack_misaligned") }
+                } else {
+                    if (((ns * 8) + sub8) & 15) != 0 { return fail_v("stack_misaligned") }
+                }
+                n_align_ok = n_align_ok + 1
+            } else {
+                if ns <= 4 {
+                    if frame_align16_ok(ns, 0) == 0 { return fail_v("stack_misaligned") }
+                } else {
+                    if ((ns * 8) & 15) != 0 { return fail_v("stack_misaligned") }
+                }
+                n_align_ok = n_align_ok + 1
+            }
+        }
+        // Validate Stage 10F `fn_cb_ptr` C-ABI trampoline target!
+        // `41 54 4C 8B 54 24 10 E8 <rel32> 41 5C C3`
+        if at_inst == 1 and p + 15 <= code_end and b0 == 0x41 and b1 == 0x54
+            and elf[p + 2] == 0x4C and elf[p + 3] == 0x8B and elf[p + 4] == 0x54
+            and elf[p + 5] == 0x24 and elf[p + 6] == 0x10 and elf[p + 7] == 0xE8
+            and elf[p + 12] == 0x41 and elf[p + 13] == 0x5C and elf[p + 14] == 0xC3
+        {
+            let rel: u32.wrap = rd32(p + 8)
+            let tgt: u32 = ((p + 12) + rel) & 0xFFFFFFFF
+            if tgt < code_start or tgt + 4 > code_end { return fail_v("trampoline_target_oob") }
+            if elf[tgt] != 0x55 or elf[tgt + 1] != 0x48 or elf[tgt + 2] != 0x89 or elf[tgt + 3] != 0xE5 {
+                return fail_v("trampoline_target_not_fn")
+            }
+            n_tramp = n_tramp + 1
+        }
+        // Detect `0F 05` (`syscall`) — allow at most 1 `_start` exit_group(231) stub!
+        if in_opnd == 1 and ((b0 == 0x0F and (b1 == 0x05 or b1 == 0x34)) or (b0 == 0xCD and b1 == 0x80)) {
+            dx_meta[1] = dx_meta[1] + 1
+        }
+        if in_opnd == 0 and b0 == 0x0F and b1 == 0x05 {
+            // Check if preceded by `B8 E7 00 00 00` (mov eax, 231 = SYS_exit_group) in `_start`
+            let is_exit_stub: u32 = 0
+            if n_exit_stubs == 0 and p >= entry_foff + 5 and p <= entry_foff + 96
+                and elf[p - 5] == 0xB8 and elf[p - 4] == 0xE7
+                and elf[p - 3] == 0 and elf[p - 2] == 0 and elf[p - 1] == 0
+            {
+                is_exit_stub = 1
+                n_exit_stubs = 1
+            }
+            if is_exit_stub == 0 {
+                n_syscalls = n_syscalls + 1
+            }
+        }
+        if b0 == 0x0F and b1 == 0xA2 { has_cpuid = 1 }
+        if p + 3 <= code_end and b0 == 0x0F and b1 == 0x01 and elf[p + 2] == 0xD0 { has_xgetbv = 1 }
+        p = p + 1
+    }
+
+    // Stage 17: the executable PT_LOAD is mapped PAGE-granular: file bytes after `p_filesz` up to the end of
+    // its last page are executable. Without the exact-decode proof (`dx_ok`, which shows no instruction
+    // can fall through or branch past `code_end`), scan that tail too, incl. the pair straddling `code_end`.
+    if dx_ok == 0 {
+        let map_end64: u64 = (u64(code_end) + 4095) & 0xFFFFFFFFFFFFF000
+        let map_end: u32 = if map_end64 < u64(elen) { u32(map_end64) } else { elen }
+        let tp: u32 = if code_end > code_start { code_end - 1 } else { code_end }
+        loop {
+            if tp + 2 > map_end { break }
+            let tb0: u8 = elf[tp]
+            let tb1: u8 = elf[tp + 1]
+            if strict_pure == 1 and ((tb0 == 0xCD and tb1 == 0x80) or (tb0 == 0x0F and tb1 == 0x34)) {
+                return fail_v("forbidden_legacy_syscall")
+            }
+            if tb0 == 0x0F and tb1 == 0x05 { n_syscalls = n_syscalls + 1 }
+            tp = tp + 1
+        }
+    }
+
+    n_funcs = n_funcs + n_leaf_funcs
+    n_align_ok = n_align_ok + n_leaf_funcs
+    if n_funcs == 0 { return fail_v("no_valid_functions") }
+    if strict_pure == 1 and n_syscalls > 0 { return fail_v("wall2_syscall_in_pure_binary") }
+
+    o_n[0] = 0
+    _ = ob_str("VERIFIED [x86_64:ok] elf_bytes=")
+    _ = ob_u64(u64(elen))
+    _ = ob_str(" text_bytes=")
+    _ = ob_u64(u64(code_end - code_start))
+    _ = ob_str(" funcs=")
+    _ = ob_u64(u64(n_funcs))
+    _ = ob_str(" align16_frames=")
+    _ = ob_u64(u64(n_align_ok))
+    _ = ob_str(" c_trampolines=")
+    _ = ob_u64(u64(n_tramp))
+    _ = ob_str(" user_syscalls=")
+    _ = ob_u64(u64(n_syscalls))
+    _ = ob_str(" w_xor_x=OK")
+    if has_cpuid == 1 and has_xgetbv == 1 {
+        _ = ob_str(" cpuid_xgetbv=OK")
+    }
+    _ = ob_str("\n")
+    0

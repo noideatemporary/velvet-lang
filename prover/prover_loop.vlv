@@ -1,0 +1,1099 @@
+// ===========================================================================
+// Velvet Stage 26 Prover: Houdini + CEGAR Inductive Loop Invariant Engine,
+// Ranking-Function Termination Checker & 104-byte `VIND1\0\0\0` Receipt
+// (`velvet-lang/prover/prover_loop.vlv`)
+// ===========================================================================
+// Pure Velvet; reuses `vcrt_sha256_bytes` / `VCRT_SHA256_KAT_ABC` from
+// `prover_cert.vlv` (included earlier in `prover_main.vlv`).
+//
+// Soundness guarantees:
+//   - `PlpVerdict.Proved` (1) ONLY when all 3 VCs hold over `Z`:
+//       Base: Init => Inv
+//       Step: Inv /\ Guard /\ Trans => Inv'
+//       Post: Inv /\ !Guard => Post
+//   - Termination proved (`plp_term_ok() == 1`, receipt flag bit 2) ONLY
+//     when a linear ranking function `R(s)` satisfies:
+//       Inv /\ Guard => R(s) >= 0
+//       Inv /\ Guard /\ Trans => R(s) - R(s') >= 1
+//   - `PlpVerdict.Refuted` (2) ONLY when a concrete finite execution trace
+//     starting from valid `Init` violates `Post` or safety.
+//
+// Exact 104-byte `VIND1\0\0\0` receipt layout (matches `prover_cert.vlv` and
+// `velvet-prover-v2/loop_bridge.vlv` byte-for-byte):
+//   [0..8]   magic[8]   = "VIND1\0\0\0"
+//   [8..12]  version:   u32 = 1
+//   [12..16] verdict:   u32 (0=Unknown, 1=Proved, 2=Refuted)
+//   [16..48] fn_sha:    [u8; 32]
+//   [48..56] hdr_va:    u64
+//   [56..60] rounds:    u32
+//   [60..64] n_invs:    u32
+//   [64]     base_ok:   u8
+//   [65]     step_ok:   u8
+//   [66]     post_ok:   u8
+//   [67]     reserved:  u8 = 0
+//   [68..72] flags:     u32 (bit0=witness, bit1=unsup, bit2=terminates)
+//   [72..104] sha256:   [u8; 32] over bytes [0..72)
+// ===========================================================================
+
+const PLP_VIND1_BYTES:    u64 = 104
+const PLP_VIND1_VERSION:  u32 = 1
+const PLP_VIND1_MAGIC: [u8; 8] = [86, 73, 78, 68, 49, 0, 0, 0] // "VIND1\0\0\0"
+
+const PLP_FLAG_WITNESS:   u64 = 1
+const PLP_FLAG_UNSUP:     u64 = 2
+const PLP_FLAG_TERM:      u64 = 4
+
+// VIND1 reject codes
+const PLP_REC_OK:           u64 = 0
+const PLP_REC_BAD_LEN:      u64 = 1
+const PLP_REC_BAD_MAGIC:    u64 = 2
+const PLP_REC_BAD_VER:      u64 = 3
+const PLP_REC_BAD_RESERVED: u64 = 4
+const PLP_REC_BAD_DIGEST:   u64 = 5
+const PLP_REC_BAD_FN_SHA:   u64 = 6
+const PLP_REC_BAD_PROOF:    u64 = 7
+const PLP_REC_BAD_WIT:      u64 = 8
+const PLP_REC_BAD_VERDICT:  u64 = 9
+
+// Transition-system capacities (stored inside 256 KiB lazy mmap slab)
+const PLP_MAX_VARS:    u64 = 16
+const PLP_MAX_PARAMS:  u64 = 8
+const PLP_MAX_MAPS:    u64 = 4
+const PLP_MAX_CONSTR:  u64 = 48
+const PLP_MAX_CANDS:   u64 = 48
+const PLP_MAX_TRANS:   u64 = 8
+const PLP_MAX_UPDATES: u64 = 16
+const PLP_MAX_FACTS:   u64 = 96
+const PLP_ATOMS:       u64 = 28    // 0..15=vars, 16..23=params, 24..27=map_sums
+const PLP_SLAB_BYTES:  u64 = 262144
+
+// Linear form layout: coef[28]: i64, c: i64 => 29 * 8 = 232 bytes
+// Constraint/Candidate layout: op: u64 (0=Eq, 1=Ge, 2=Le, 3=Gt, 4=Lt, 5=Ne), lf[29] => 240 bytes
+const PLP_LF_WORDS:    u64 = 29
+const PLP_LF_BYTES:    u64 = 232
+const PLP_CN_BYTES:    u64 = 240
+
+// Slab offsets
+const PLP_O_INIT:      u64 = 0       // 48 * 240 = 11520
+const PLP_O_GUARD:     u64 = 12288   // 48 * 240 = 11520
+const PLP_O_POST:      u64 = 24576   // 48 * 240 = 11520
+const PLP_O_CAND:      u64 = 36864   // 48 * 240 = 11520
+const PLP_O_RANK:      u64 = 49152   // 16 * 232 = 3712
+const PLP_O_UPD:       u64 = 53248   // 8 * 16 * 240 = 30720 (kind+dst + lf[29]: kind=0 scalar, 1 map_add_sum, 2 havoc)
+const PLP_O_FACTS:     u64 = 86016   // 96 * 240 = 23040
+const PLP_O_SCR:       u64 = 110592  // 16 * 232 = 3712
+
+const PLP_OP_EQ: u64 = 0
+const PLP_OP_GE: u64 = 1
+const PLP_OP_LE: u64 = 2
+const PLP_OP_GT: u64 = 3
+const PLP_OP_LT: u64 = 4
+const PLP_OP_NE: u64 = 5
+
+enum PlpVerdict {
+    Unknown = 0,
+    Proved  = 1,
+    Refuted = 2,
+}
+
+// Loop solver state
+state plp_slab:       [u64; 1]
+state plp_cnt:        [u64; 16]
+// 0=n_vars, 1=n_params, 2=n_maps, 3=n_init, 4=n_guard, 5=n_post, 6=n_cand,
+// 7=n_trans, 8=n_rank, 9=verdict, 10=base_ok, 11=step_ok, 12=post_ok,
+// 13=rounds, 14=term_ok, 15=wit_found
+state plp_unsup:      [u64; 1]
+state plp_trans_nupd: [u64; 8]
+state plp_cand_act:   [u8; 48]
+state plp_cand_keep:  [u8; 48]
+state plp_wit_state:  [i64; 28]  // concrete witness atom values (vars/params/map_sums)
+state plp_wit_steps:  [u64; 1]
+state plp_best_rank:  [u64; 1]
+state plp_n_invs:     [u64; 1]
+
+// ===========================================================================
+// 2. Linear-Form Primitives over Atoms (vars 0..15, params 16..23, sums 24..27)
+// ===========================================================================
+fn plp_init() cap(io) -> u64 =
+    if plp_slab[0] != 0 { return 1 }
+    let p: i64 = sys_mmap_anon_rw(PLP_SLAB_BYTES)
+    if p < 0 { return 0 }
+    plp_slab[0] = u64(p); 1
+
+fn plp_reset(n_vars: u64, n_params: u64, n_maps: u64) cap(io) -> u64 =
+    if plp_init() == 0 { return 0 }
+    if n_vars > PLP_MAX_VARS or n_params > PLP_MAX_PARAMS or n_maps > PLP_MAX_MAPS { return 0 }
+    let i: u64 = 0
+    loop { if i >= 16 { break }; plp_cnt[i] = 0; i = i + 1 }
+    i = 0; loop { if i >= 8 { break }; plp_trans_nupd[i] = 0; i = i + 1 }
+    i = 0; loop { if i >= PLP_MAX_CANDS { break }; plp_cand_act[i] = 0; plp_cand_keep[i] = 0; i = i + 1 }
+    plp_unsup[0] = 0; plp_wit_steps[0] = 0; plp_best_rank[0] = 0; plp_n_invs[0] = 0
+    plp_cnt[0] = n_vars; plp_cnt[1] = n_params; plp_cnt[2] = n_maps
+    1
+
+fn plp_atom_var(v: u64) cap(io) -> u64 = v
+fn plp_atom_param(p: u64) cap(io) -> u64 = 16 + p
+fn plp_atom_mapsum(m: u64) cap(io) -> u64 = 24 + m
+
+fn plp_lf_ptr(base_off: u64, idx: u64) cap(io) -> u64 = plp_slab[0] + base_off + idx * PLP_LF_BYTES
+fn plp_cn_ptr(base_off: u64, idx: u64) cap(io) -> u64 = plp_slab[0] + base_off + idx * PLP_CN_BYTES
+
+fn plp_lf_zero(dst: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop { if i >= PLP_LF_WORDS { break }; _ = ptr_write_u64(dst + i * 8, 0); i = i + 1 }; 0
+
+fn plp_lf_copy(dst: u64, src: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop { if i >= PLP_LF_WORDS { break }; _ = ptr_write_u64(dst + i * 8, ptr_read_u64(src + i * 8)); i = i + 1 }; 0
+
+fn plp_lf_get(lf: u64, atom: u64) cap(io) -> i64 = i64(ptr_read_u64(lf + atom * 8))
+fn plp_lf_set(lf: u64, atom: u64, v: i64) cap(io) -> u64 = _ = ptr_write_u64(lf + atom * 8, u64(v)); 0
+fn plp_lf_c(lf: u64) cap(io) -> i64 = i64(ptr_read_u64(lf + PLP_ATOMS * 8))
+fn plp_lf_set_c(lf: u64, v: i64) cap(io) -> u64 = _ = ptr_write_u64(lf + PLP_ATOMS * 8, u64(v)); 0
+
+fn plp_lf_is_zero_coefs(lf: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= PLP_ATOMS { break }
+        if plp_lf_get(lf, i) != 0 { return 0 }
+        i = i + 1
+    }
+    1
+
+fn plp_i64_add_chk(a: i64, b: i64) cap(io) -> (u64, i64) =
+    if b > 0 and a > 9223372036854775807 - b { return (0, 0) }
+    if b < 0 and a < -9223372036854775807 - b { return (0, 0) }
+    (1, a + b)
+
+fn plp_i64_mul_chk(a: i64, b: i64) cap(io) -> (u64, i64) =
+    if a == 0 or b == 0 { return (1, 0) }
+    if a == 1 { return (1, b) }
+    if b == 1 { return (1, a) }
+    if a == -1 { return if b < -9223372036854775807 { (0, 0) } else { (1, 0 - b) } }
+    if b == -1 { return if a < -9223372036854775807 { (0, 0) } else { (1, 0 - a) } }
+    let ma: u64 = if a < 0 { 0 - u64(a) } else { u64(a) }
+    let mb: u64 = if b < 0 { 0 - u64(b) } else { u64(b) }
+    if ma > 9223372036854775807 / mb { return (0, 0) }
+    let p: u64.wrap = ma * mb
+    let neg: u64 = if (a < 0 and b >= 0) or (a >= 0 and b < 0) { 1 } else { 0 }
+    if neg == 1 { (1, 0 - i64(p)) } else { (1, i64(p)) }
+
+// dst = dst + scale * src
+fn plp_lf_add_scaled(dst: u64, src: u64, scale: i64) cap(io) -> u64 =
+    if scale == 0 { return 1 }
+    let i: u64 = 0
+    loop {
+        if i >= PLP_LF_WORDS { break }
+        let (okm: u64, p: i64) = plp_i64_mul_chk(plp_lf_get(src, i), scale)
+        if okm == 0 { return 0 }
+        let (oka: u64, s: i64) = plp_i64_add_chk(plp_lf_get(dst, i), p)
+        if oka == 0 { return 0 }
+        _ = plp_lf_set(dst, i, s)
+        i = i + 1
+    }
+    1
+
+fn plp_lf_eq(a: u64, b: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= PLP_LF_WORDS { break }
+        if ptr_read_u64(a + i * 8) != ptr_read_u64(b + i * 8) { return 0 }
+        i = i + 1
+    }
+    1
+
+// Store normalized constraint `op(lf, 0)` where op in {Eq=0, Ge=1}
+// (Converts Le/Gt/Lt into canonical Ge form `lf >= 0`.)
+fn plp_cn_write(dst: u64, op0: u64, src_lf: u64) cap(io) -> u64 =
+    let op: u64 = op0
+    let neg: u64 = 0
+    let shift: i64 = 0
+    if op0 == PLP_OP_EQ { op = PLP_OP_EQ }
+    else if op0 == PLP_OP_GE { op = PLP_OP_GE }
+    else if op0 == PLP_OP_LE { op = PLP_OP_GE; neg = 1 }
+    else if op0 == PLP_OP_GT { op = PLP_OP_GE; shift = -1 }
+    else if op0 == PLP_OP_LT { op = PLP_OP_GE; neg = 1; shift = -1 }
+    else { op = PLP_OP_NE }
+    _ = ptr_write_u64(dst, op)
+    let out: u64 = dst + 8
+    let i: u64 = 0
+    loop {
+        if i >= PLP_LF_WORDS { break }
+        let v: i64 = plp_lf_get(src_lf, i)
+        if neg == 1 {
+            if v < -9223372036854775807 { return 0 }
+            v = 0 - v
+        }
+        _ = plp_lf_set(out, i, v)
+        i = i + 1
+    }
+    if shift != 0 {
+        let (ok: u64, nc: i64) = plp_i64_add_chk(plp_lf_c(out), shift)
+        if ok == 0 { return 0 }
+        _ = plp_lf_set_c(out, nc)
+    }
+    1
+
+// Public constraint builders (`a1*atom1 + a2*atom2 + c OP 0`)
+fn plp_make_lf2(dst: u64, a1: u64, k1: i64, a2: u64, k2: i64, c: i64) cap(io) -> u64 =
+    _ = plp_lf_zero(dst)
+    if k1 != 0 {
+        let (ok1: u64, nv1: i64) = plp_i64_add_chk(plp_lf_get(dst, a1), k1)
+        if ok1 == 0 { return 0 }
+        _ = plp_lf_set(dst, a1, nv1)
+    }
+    if k2 != 0 {
+        let (ok2: u64, nv2: i64) = plp_i64_add_chk(plp_lf_get(dst, a2), k2)
+        if ok2 == 0 { return 0 }
+        _ = plp_lf_set(dst, a2, nv2)
+    }
+    _ = plp_lf_set_c(dst, c)
+    1
+
+fn plp_add_init_lf(op: u64, lf: u64) cap(io) -> u64 =
+    let n: u64 = plp_cnt[3]; if n >= PLP_MAX_CONSTR { return 0 }
+    if plp_cn_write(plp_cn_ptr(PLP_O_INIT, n), op, lf) == 0 { return 0 }
+    plp_cnt[3] = n + 1; 1
+
+fn plp_add_guard_lf(op: u64, lf: u64) cap(io) -> u64 =
+    let n: u64 = plp_cnt[4]; if n >= PLP_MAX_CONSTR { return 0 }
+    if plp_cn_write(plp_cn_ptr(PLP_O_GUARD, n), op, lf) == 0 { return 0 }
+    plp_cnt[4] = n + 1; 1
+
+fn plp_add_post_lf(op: u64, lf: u64) cap(io) -> u64 =
+    let n: u64 = plp_cnt[5]; if n >= PLP_MAX_CONSTR { return 0 }
+    if plp_cn_write(plp_cn_ptr(PLP_O_POST, n), op, lf) == 0 { return 0 }
+    plp_cnt[5] = n + 1; 1
+
+fn plp_add_cand_lf(op: u64, lf: u64) cap(io) -> u64 =
+    let n: u64 = plp_cnt[6]; if n >= PLP_MAX_CANDS { return 0 }
+    if plp_cn_write(plp_cn_ptr(PLP_O_CAND, n), op, lf) == 0 { return 0 }
+    plp_cnt[6] = n + 1; 1
+
+fn plp_add_ranking_lf(lf: u64) cap(io) -> u64 =
+    let n: u64 = plp_cnt[8]; if n >= 16 { return 0 }
+    _ = plp_lf_copy(plp_lf_ptr(PLP_O_RANK, n), lf)
+    plp_cnt[8] = n + 1; 1
+
+// Convenience builders: `atom OP rhs` / `atom1 - atom2 OP rhs`
+fn plp_add_init_cmp(atom1: u64, op: u64, atom2: u64, c: i64) cap(io) -> u64 =
+    let lf: u64 = plp_lf_ptr(PLP_O_SCR, 0)
+    if plp_make_lf2(lf, atom1, 1, atom2, -1, 0 - c) == 0 { return 0 }
+    plp_add_init_lf(op, lf)
+
+fn plp_add_init_const(atom: u64, op: u64, c: i64) cap(io) -> u64 =
+    let lf: u64 = plp_lf_ptr(PLP_O_SCR, 0)
+    if plp_make_lf2(lf, atom, 1, 0, 0, 0 - c) == 0 { return 0 }
+    plp_add_init_lf(op, lf)
+
+fn plp_add_guard_cmp(atom1: u64, op: u64, atom2: u64, c: i64) cap(io) -> u64 =
+    let lf: u64 = plp_lf_ptr(PLP_O_SCR, 0)
+    if plp_make_lf2(lf, atom1, 1, atom2, -1, 0 - c) == 0 { return 0 }
+    plp_add_guard_lf(op, lf)
+
+fn plp_add_guard_const(atom: u64, op: u64, c: i64) cap(io) -> u64 =
+    let lf: u64 = plp_lf_ptr(PLP_O_SCR, 0)
+    if plp_make_lf2(lf, atom, 1, 0, 0, 0 - c) == 0 { return 0 }
+    plp_add_guard_lf(op, lf)
+
+fn plp_add_post_cmp(atom1: u64, op: u64, atom2: u64, c: i64) cap(io) -> u64 =
+    let lf: u64 = plp_lf_ptr(PLP_O_SCR, 0)
+    if plp_make_lf2(lf, atom1, 1, atom2, -1, 0 - c) == 0 { return 0 }
+    plp_add_post_lf(op, lf)
+
+fn plp_add_post_const(atom: u64, op: u64, c: i64) cap(io) -> u64 =
+    let lf: u64 = plp_lf_ptr(PLP_O_SCR, 0)
+    if plp_make_lf2(lf, atom, 1, 0, 0, 0 - c) == 0 { return 0 }
+    plp_add_post_lf(op, lf)
+
+fn plp_add_trans() cap(io) -> u64 =
+    let t: u64 = plp_cnt[7]; if t >= PLP_MAX_TRANS { return 0 }
+    plp_trans_nupd[t] = 0; plp_cnt[7] = t + 1; t
+
+// Assign `dst_atom := rhs_lf` in transition `t` (dst_atom is var 0..15 or mapsum 24..27).
+fn plp_trans_assign_lf(t: u64, dst_atom: u64, rhs_lf: u64) cap(io) -> u64 =
+    let u: u64 = plp_trans_nupd[t]
+    if t >= plp_cnt[7] or u >= PLP_MAX_UPDATES or dst_atom >= PLP_ATOMS { return 0 }
+    let p: u64 = plp_slab[0] + PLP_O_UPD + (t * PLP_MAX_UPDATES + u) * PLP_CN_BYTES
+    _ = ptr_write_u64(p, dst_atom)
+    _ = plp_lf_copy(p + 8, rhs_lf)
+    plp_trans_nupd[t] = u + 1; 1
+
+fn plp_trans_assign_delta(t: u64, dst_atom: u64, src_atom: u64, delta: i64) cap(io) -> u64 =
+    let lf: u64 = plp_lf_ptr(PLP_O_SCR, 0)
+    if plp_make_lf2(lf, src_atom, 1, 0, 0, delta) == 0 { return 0 }
+    plp_trans_assign_lf(t, dst_atom, lf)
+
+// ===========================================================================
+// 3. Sound Linear-Fact Entailment Prover over Z (`Facts => op(target, 0)`)
+// ===========================================================================
+fn plp_facts_push(n_facts: u64, op: u64, lf: u64) cap(io) -> u64 =
+    if n_facts >= PLP_MAX_FACTS { return n_facts }
+    let p: u64 = plp_cn_ptr(PLP_O_FACTS, n_facts)
+    if plp_cn_write(p, op, lf) == 0 { return n_facts }
+    n_facts + 1
+
+fn plp_facts_push_cn(n_facts: u64, cn_ptr: u64) cap(io) -> u64 =
+    if n_facts >= PLP_MAX_FACTS { return n_facts }
+    let p: u64 = plp_cn_ptr(PLP_O_FACTS, n_facts)
+    _ = ptr_write_u64(p, ptr_read_u64(cn_ptr))
+    _ = plp_lf_copy(p + 8, cn_ptr + 8)
+    n_facts + 1
+
+// Negate a canonical constraint `op(lf, 0)` into scratch `dst_lf` (op = PLP_OP_GE).
+// For `lf >= 0`, negation is `-lf - 1 >= 0`.
+fn plp_negate_ge(dst_lf: u64, src_lf: u64) cap(io) -> u64 =
+    _ = plp_lf_zero(dst_lf)
+    if plp_lf_add_scaled(dst_lf, src_lf, -1) == 0 { return 0 }
+    let (ok: u64, nc: i64) = plp_i64_add_chk(plp_lf_c(dst_lf), -1)
+    if ok == 0 { return 0 }
+    _ = plp_lf_set_c(dst_lf, nc); 1
+
+// Check if `target` (after equality elimination) is soundly implied by facts[0..nf-1].
+// Supports:
+//   - Direct equality elimination (pivot any atom from Eq facts)
+//   - Constant tautology / contradiction
+//   - Direct positive domination (target == fact_i + nonneg_const, or scaled)
+//   - Single-pair non-negative combination (target == f_i + f_j + nonneg_const)
+fn plp_facts_prove_ge(nf: u64, target_lf: u64) cap(io) -> u64 =
+    let t: u64 = plp_lf_ptr(PLP_O_SCR, 2)
+    _ = plp_lf_copy(t, target_lf)
+    // Pass 1: eliminate equality facts via unit-coefficient substitution
+    let pass: u64 = 0
+    loop {
+        if pass >= 8 { break }
+        let changed: u64 = 0
+        let fi: u64 = 0
+        loop {
+            if fi >= nf { break }
+            let fp: u64 = plp_cn_ptr(PLP_O_FACTS, fi)
+            if ptr_read_u64(fp) == PLP_OP_EQ {
+                let flf: u64 = fp + 8
+                // Check if equality matches target directly (up to +/-1)
+                let eq_pos: u64 = plp_lf_ptr(PLP_O_SCR, 3)
+                _ = plp_lf_copy(eq_pos, t)
+                if plp_lf_add_scaled(eq_pos, flf, -1) == 1 and plp_lf_is_zero_coefs(eq_pos) == 1 and plp_lf_c(eq_pos) >= 0 {
+                    return 1
+                }
+                _ = plp_lf_copy(eq_pos, t)
+                if plp_lf_add_scaled(eq_pos, flf, 1) == 1 and plp_lf_is_zero_coefs(eq_pos) == 1 and plp_lf_c(eq_pos) >= 0 {
+                    return 1
+                }
+                // Pivot first atom with coef +/-1 that appears in target
+                let a: u64 = 0
+                loop {
+                    if a >= PLP_ATOMS { break }
+                    let tc: i64 = plp_lf_get(t, a)
+                    let fc: i64 = plp_lf_get(flf, a)
+                    if tc != 0 and (fc == 1 or fc == -1) {
+                        let scale: i64 = if fc == 1 { 0 - tc } else { tc }
+                        let bak: u64 = plp_lf_ptr(PLP_O_SCR, 4)
+                        _ = plp_lf_copy(bak, t)
+                        if plp_lf_add_scaled(t, flf, scale) == 1 { changed = 1; break }
+                        _ = plp_lf_copy(t, bak)
+                    }
+                    a = a + 1
+                }
+            }
+            fi = fi + 1
+        }
+        if changed == 0 { break }
+        pass = pass + 1
+    }
+    if plp_lf_is_zero_coefs(t) == 1 { return if plp_lf_c(t) >= 0 { 1 } else { 0 } }
+
+    // Pass 2: check if any fact is directly contradictory with another fact (false => anything)
+    let i: u64 = 0
+    loop {
+        if i >= nf { break }
+        let pi: u64 = plp_cn_ptr(PLP_O_FACTS, i)
+        let oi: u64 = ptr_read_u64(pi)
+        let li: u64 = pi + 8
+        if oi == PLP_OP_EQ and plp_lf_is_zero_coefs(li) == 1 and plp_lf_c(li) != 0 { return 1 }
+        if oi == PLP_OP_GE and plp_lf_is_zero_coefs(li) == 1 and plp_lf_c(li) < 0 { return 1 }
+        i = i + 1
+    }
+
+    // Pass 3: check direct domination `t - f_i >= 0` (with f_i substituted by Eq facts too)
+    // and pair domination `t - f_i - f_j >= 0`!
+    let tmp: u64 = plp_lf_ptr(PLP_O_SCR, 5)
+    let fi_sub: u64 = plp_lf_ptr(PLP_O_SCR, 6)
+    i = 0
+    loop {
+        if i >= nf { break }
+        let pi: u64 = plp_cn_ptr(PLP_O_FACTS, i)
+        if ptr_read_u64(pi) == PLP_OP_GE {
+            _ = plp_lf_copy(fi_sub, pi + 8)
+            // Substitute Eq facts into fi_sub as well
+            let ei: u64 = 0
+            loop {
+                if ei >= nf { break }
+                let ep: u64 = plp_cn_ptr(PLP_O_FACTS, ei)
+                if ptr_read_u64(ep) == PLP_OP_EQ {
+                    let elf: u64 = ep + 8
+                    let a: u64 = 0
+                    loop {
+                        if a >= PLP_ATOMS { break }
+                        let hc: i64 = plp_lf_get(fi_sub, a)
+                        let ec: i64 = plp_lf_get(elf, a)
+                        if hc != 0 and (ec == 1 or ec == -1) {
+                            let sc: i64 = if ec == 1 { 0 - hc } else { hc }
+                            let bak: u64 = plp_lf_ptr(PLP_O_SCR, 7)
+                            _ = plp_lf_copy(bak, fi_sub)
+                            if plp_lf_add_scaled(fi_sub, elf, sc) == 0 { _ = plp_lf_copy(fi_sub, bak) }
+                            break
+                        }
+                        a = a + 1
+                    }
+                }
+                ei = ei + 1
+            }
+            // Check single domination: t - fi_sub == const >= 0
+            _ = plp_lf_copy(tmp, t)
+            if plp_lf_add_scaled(tmp, fi_sub, -1) == 1 and plp_lf_is_zero_coefs(tmp) == 1 and plp_lf_c(tmp) >= 0 {
+                return 1
+            }
+            // Check scaled domination: k*fi_sub (k=2) or pair sum
+            let j: u64 = i
+            loop {
+                if j >= nf { break }
+                let pj: u64 = plp_cn_ptr(PLP_O_FACTS, j)
+                if ptr_read_u64(pj) == PLP_OP_GE {
+                    _ = plp_lf_copy(tmp, t)
+                    if plp_lf_add_scaled(tmp, pi + 8, -1) == 1 and plp_lf_add_scaled(tmp, pj + 8, -1) == 1 {
+                        if plp_lf_is_zero_coefs(tmp) == 1 and plp_lf_c(tmp) >= 0 { return 1 }
+                    }
+                    // Also check t - fi_sub - pj == const >= 0
+                    _ = plp_lf_copy(tmp, t)
+                    if plp_lf_add_scaled(tmp, fi_sub, -1) == 1 and plp_lf_add_scaled(tmp, pj + 8, -1) == 1 {
+                        if plp_lf_is_zero_coefs(tmp) == 1 and plp_lf_c(tmp) >= 0 { return 1 }
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    0
+
+fn plp_facts_prove_cn(nf: u64, cn_ptr: u64) cap(io) -> u64 =
+    let op: u64 = ptr_read_u64(cn_ptr)
+    let lf: u64 = cn_ptr + 8
+    if op == PLP_OP_EQ {
+        // Prove lf >= 0 AND -lf >= 0
+        if plp_facts_prove_ge(nf, lf) == 0 { return 0 }
+        let neg: u64 = plp_lf_ptr(PLP_O_SCR, 8)
+        _ = plp_lf_zero(neg)
+        if plp_lf_add_scaled(neg, lf, -1) == 0 { return 0 }
+        return plp_facts_prove_ge(nf, neg)
+    }
+    if op == PLP_OP_GE { return plp_facts_prove_ge(nf, lf) }
+    0
+
+// Apply transition `t` simultaneously to `lf` (compute weakest precondition `lf[s := trans(s)]`).
+fn plp_subst_trans(t: u64, dst_lf: u64, src_lf: u64) cap(io) -> u64 =
+    _ = plp_lf_zero(dst_lf)
+    _ = plp_lf_set_c(dst_lf, plp_lf_c(src_lf))
+    let nu: u64 = plp_trans_nupd[t]
+    let a: u64 = 0
+    loop {
+        if a >= PLP_ATOMS { break }
+        let coef: i64 = plp_lf_get(src_lf, a)
+        if coef != 0 {
+            let found: u64 = 0; let u: u64 = 0
+            loop {
+                if u >= nu { break }
+                let up: u64 = plp_slab[0] + PLP_O_UPD + (t * PLP_MAX_UPDATES + u) * PLP_CN_BYTES
+                if ptr_read_u64(up) == a {
+                    if plp_lf_add_scaled(dst_lf, up + 8, coef) == 0 { return 0 }
+                    found = 1; break
+                }
+                u = u + 1
+            }
+            if found == 0 {
+                let (ok: u64, nv: i64) = plp_i64_add_chk(plp_lf_get(dst_lf, a), coef)
+                if ok == 0 { return 0 }
+                _ = plp_lf_set(dst_lf, a, nv)
+            }
+        }
+        a = a + 1
+    }
+    1
+
+// Build facts list from Init
+fn plp_load_init_facts() cap(io) -> u64 =
+    let nf: u64 = 0; let i: u64 = 0
+    loop {
+        if i >= plp_cnt[3] { break }
+        nf = plp_facts_push_cn(nf, plp_cn_ptr(PLP_O_INIT, i))
+        i = i + 1
+    }
+    nf
+
+// Build facts list from active candidate invariants + optional Guard / !Guard
+fn plp_load_inv_facts(use_guard: u64, neg_guard_idx: u64) cap(io) -> u64 =
+    let nf: u64 = 0; let ci: u64 = 0
+    loop {
+        if ci >= plp_cnt[6] { break }
+        if plp_cand_act[ci] != 0 { nf = plp_facts_push_cn(nf, plp_cn_ptr(PLP_O_CAND, ci)) }
+        ci = ci + 1
+    }
+    if use_guard == 1 {
+        let gi: u64 = 0
+        loop {
+            if gi >= plp_cnt[4] { break }
+            nf = plp_facts_push_cn(nf, plp_cn_ptr(PLP_O_GUARD, gi))
+            gi = gi + 1
+        }
+    } else if use_guard == 2 and neg_guard_idx < plp_cnt[4] {
+        let gp: u64 = plp_cn_ptr(PLP_O_GUARD, neg_guard_idx)
+        if ptr_read_u64(gp) == PLP_OP_GE {
+            let ng: u64 = plp_lf_ptr(PLP_O_SCR, 9)
+            if plp_negate_ge(ng, gp + 8) == 1 {
+                nf = plp_facts_push(nf, PLP_OP_GE, ng)
+            }
+        }
+    }
+    nf
+
+// Check all 3 VCs for current active invariant set.
+fn plp_check_3_vcs() cap(io) -> (u64, u64, u64, u64) =
+    let n_kept: u64 = 0; let ci: u64 = 0
+    loop { if ci >= plp_cnt[6] { break }; if plp_cand_act[ci] != 0 { n_kept = n_kept + 1 }; ci = ci + 1 }
+    if n_kept == 0 { return (0, 0, 0, 0) }
+    // Base: Init => Inv
+    let nf_init: u64 = plp_load_init_facts()
+    let base_ok: u64 = 1; ci = 0
+    loop {
+        if ci >= plp_cnt[6] { break }
+        if plp_cand_act[ci] != 0 and plp_facts_prove_cn(nf_init, plp_cn_ptr(PLP_O_CAND, ci)) == 0 {
+            base_ok = 0; break
+        }
+        ci = ci + 1
+    }
+    // Step: Inv /\ Guard /\ Trans => Inv'
+    let nf_step: u64 = plp_load_inv_facts(1, 0)
+    let step_ok: u64 = 1
+    let post_lf: u64 = plp_lf_ptr(PLP_O_SCR, 10)
+    let post_cn: u64 = plp_lf_ptr(PLP_O_SCR, 11)
+    let t: u64 = 0
+    loop {
+        if t >= plp_cnt[7] or step_ok == 0 { break }
+        ci = 0
+        loop {
+            if ci >= plp_cnt[6] { break }
+            if plp_cand_act[ci] != 0 {
+                let cp: u64 = plp_cn_ptr(PLP_O_CAND, ci)
+                if plp_subst_trans(t, post_lf, cp + 8) == 0 { step_ok = 0; break }
+                _ = ptr_write_u64(post_cn, ptr_read_u64(cp))
+                _ = plp_lf_copy(post_cn + 8, post_lf)
+                if plp_facts_prove_cn(nf_step, post_cn) == 0 { step_ok = 0; break }
+            }
+            ci = ci + 1
+        }
+        t = t + 1
+    }
+    // Post: Inv /\ !Guard => Post (for conjunction of guards, !Guard is disjunction)
+    let post_ok: u64 = 1
+    let ng: u64 = plp_cnt[4]
+    if ng == 0 {
+        let nf_p: u64 = plp_load_inv_facts(0, 0)
+        let pi: u64 = 0
+        loop {
+            if pi >= plp_cnt[5] { break }
+            if plp_facts_prove_cn(nf_p, plp_cn_ptr(PLP_O_POST, pi)) == 0 { post_ok = 0; break }
+            pi = pi + 1
+        }
+    } else {
+        let gi: u64 = 0
+        loop {
+            if gi >= ng or post_ok == 0 { break }
+            let nf_p: u64 = plp_load_inv_facts(2, gi)
+            let pi: u64 = 0
+            loop {
+                if pi >= plp_cnt[5] { break }
+                if plp_facts_prove_cn(nf_p, plp_cn_ptr(PLP_O_POST, pi)) == 0 { post_ok = 0; break }
+                pi = pi + 1
+            }
+            gi = gi + 1
+        }
+    }
+    (base_ok, step_ok, post_ok, n_kept)
+
+// ===========================================================================
+// 4. Ranking-Function Termination Checker (`R >= 0` & `R - R' >= 1`)
+// ===========================================================================
+fn plp_check_ranking_lf(r_lf: u64) cap(io) -> u64 =
+    let nf: u64 = plp_load_inv_facts(1, 0)
+    // (1) Bounded below: Inv /\ Guard => R(s) >= 0
+    if plp_facts_prove_ge(nf, r_lf) == 0 { return 0 }
+    // (2) Strict decrease: Inv /\ Guard /\ Trans => R(s) - R(s') - 1 >= 0
+    let r_next: u64 = plp_lf_ptr(PLP_O_SCR, 12)
+    let diff: u64 = plp_lf_ptr(PLP_O_SCR, 13)
+    let t: u64 = 0
+    loop {
+        if t >= plp_cnt[7] { break }
+        if plp_subst_trans(t, r_next, r_lf) == 0 { return 0 }
+        _ = plp_lf_copy(diff, r_lf)
+        if plp_lf_add_scaled(diff, r_next, -1) == 0 { return 0 }
+        let (ok: u64, nc: i64) = plp_i64_add_chk(plp_lf_c(diff), -1)
+        if ok == 0 { return 0 }
+        _ = plp_lf_set_c(diff, nc)
+        if plp_facts_prove_ge(nf, diff) == 0 { return 0 }
+        t = t + 1
+    }
+    1
+
+fn plp_synthesize_ranking() cap(io) -> u64 =
+    // Try explicit ranking candidates first
+    let i: u64 = 0
+    loop {
+        if i >= plp_cnt[8] { break }
+        if plp_check_ranking_lf(plp_lf_ptr(PLP_O_RANK, i)) == 1 {
+            plp_cnt[14] = 1; plp_best_rank[0] = i + 1; return 1
+        }
+        i = i + 1
+    }
+    // Auto-synthesize standard linear ranking templates: v, v - 1, p - v, v1 - v2
+    let cand: u64 = plp_lf_ptr(PLP_O_SCR, 14)
+    let v: u64 = 0
+    loop {
+        if v >= plp_cnt[0] { break }
+        _ = plp_make_lf2(cand, v, 1, 0, 0, 0)
+        if plp_check_ranking_lf(cand) == 1 { plp_cnt[14] = 1; return 1 }
+        let p: u64 = 0
+        loop {
+            if p >= plp_cnt[1] { break }
+            _ = plp_make_lf2(cand, plp_atom_param(p), 1, v, -1, 0)
+            if plp_check_ranking_lf(cand) == 1 { plp_cnt[14] = 1; return 1 }
+            _ = plp_make_lf2(cand, plp_atom_param(p), 1, v, -1, -1)
+            if plp_check_ranking_lf(cand) == 1 { plp_cnt[14] = 1; return 1 }
+            p = p + 1
+        }
+        let v2: u64 = 0
+        loop {
+            if v2 >= plp_cnt[0] { break }
+            if v2 != v {
+                _ = plp_make_lf2(cand, v, 1, v2, -1, 0)
+                if plp_check_ranking_lf(cand) == 1 { plp_cnt[14] = 1; return 1 }
+            }
+            v2 = v2 + 1
+        }
+        v = v + 1
+    }
+    0
+
+// ===========================================================================
+// 5. Houdini Fixed-Point + CEGAR Strengthening Loop
+// ===========================================================================
+fn plp_houdini_run() cap(io) -> u64 =
+    let nc: u64 = plp_cnt[6]
+    let ci: u64 = 0
+    loop { if ci >= nc { break }; plp_cand_act[ci] = 1; ci = ci + 1 }
+    // Drop candidates violating Base
+    let nf_init: u64 = plp_load_init_facts()
+    ci = 0
+    loop {
+        if ci >= nc { break }
+        if plp_facts_prove_cn(nf_init, plp_cn_ptr(PLP_O_CAND, ci)) == 0 { plp_cand_act[ci] = 0 }
+        ci = ci + 1
+    }
+    // Greatest fixed point: drop candidates violating Step until convergence
+    let post_lf: u64 = plp_lf_ptr(PLP_O_SCR, 10)
+    let post_cn: u64 = plp_lf_ptr(PLP_O_SCR, 11)
+    let iter: u64 = 0
+    loop {
+        if iter >= PLP_MAX_CANDS + 1 { break }
+        let dropped: u64 = 0
+        let nf_step: u64 = plp_load_inv_facts(1, 0)
+        ci = 0
+        loop {
+            if ci >= nc { break }
+            if plp_cand_act[ci] != 0 {
+                let cp: u64 = plp_cn_ptr(PLP_O_CAND, ci)
+                let ok: u64 = 1; let t: u64 = 0
+                loop {
+                    if t >= plp_cnt[7] { break }
+                    if plp_subst_trans(t, post_lf, cp + 8) == 0 { ok = 0; break }
+                    _ = ptr_write_u64(post_cn, ptr_read_u64(cp))
+                    _ = plp_lf_copy(post_cn + 8, post_lf)
+                    if plp_facts_prove_cn(nf_step, post_cn) == 0 { ok = 0; break }
+                    t = t + 1
+                }
+                if ok == 0 { plp_cand_act[ci] = 0; dropped = 1 }
+            }
+            ci = ci + 1
+        }
+        if dropped == 0 { break }
+        iter = iter + 1
+    }
+    let kept: u64 = 0; ci = 0
+    loop { if ci >= nc { break }; if plp_cand_act[ci] != 0 { kept = kept + 1 }; ci = ci + 1 }
+    kept
+
+// Generate candidate invariant templates in CEGAR rounds:
+//   round 0: copy Post + simple bounds `v >= 0`, `v <= p`
+//   round 1: conservation equations `map_sum == v`, `v1 + v2 == p`, `v1 >= v2`
+//   round 2: tightened off-by-one bounds `v <= p + 1`, `v >= -1`
+fn plp_cegar_seed_round(round: u64) cap(io) -> u64 =
+    let added: u64 = 0
+    let lf: u64 = plp_lf_ptr(PLP_O_SCR, 15)
+    if round == 0 {
+        let pi: u64 = 0
+        loop {
+            if pi >= plp_cnt[5] { break }
+            let pp: u64 = plp_cn_ptr(PLP_O_POST, pi)
+            if plp_add_cand_lf(ptr_read_u64(pp), pp + 8) == 1 { added = added + 1 }
+            pi = pi + 1
+        }
+        let v: u64 = 0
+        loop {
+            if v >= plp_cnt[0] { break }
+            _ = plp_make_lf2(lf, v, 1, 0, 0, 0)
+            if plp_add_cand_lf(PLP_OP_GE, lf) == 1 { added = added + 1 }
+            let p: u64 = 0
+            loop {
+                if p >= plp_cnt[1] { break }
+                _ = plp_make_lf2(lf, plp_atom_param(p), 1, v, -1, 0)
+                if plp_add_cand_lf(PLP_OP_GE, lf) == 1 { added = added + 1 }
+                _ = plp_make_lf2(lf, v, 1, plp_atom_param(p), -1, 0)
+                if plp_add_cand_lf(PLP_OP_GE, lf) == 1 { added = added + 1 }
+                p = p + 1
+            }
+            v = v + 1
+        }
+    } else if round == 1 {
+        // Conservation templates: map_sum == var, map_sum == param, var1 + var2 == param
+        let m: u64 = 0
+        loop {
+            if m >= plp_cnt[2] { break }
+            let v: u64 = 0
+            loop {
+                if v >= plp_cnt[0] { break }
+                _ = plp_make_lf2(lf, plp_atom_mapsum(m), 1, v, -1, 0)
+                if plp_add_cand_lf(PLP_OP_EQ, lf) == 1 { added = added + 1 }
+                v = v + 1
+            }
+            let p: u64 = 0
+            loop {
+                if p >= plp_cnt[1] { break }
+                _ = plp_make_lf2(lf, plp_atom_mapsum(m), 1, plp_atom_param(p), -1, 0)
+                if plp_add_cand_lf(PLP_OP_EQ, lf) == 1 { added = added + 1 }
+                p = p + 1
+            }
+            m = m + 1
+        }
+        let v1: u64 = 0
+        loop {
+            if v1 >= plp_cnt[0] { break }
+            let v2: u64 = v1 + 1
+            loop {
+                if v2 >= plp_cnt[0] { break }
+                _ = plp_make_lf2(lf, v1, 1, v2, -1, 0)
+                if plp_add_cand_lf(PLP_OP_GE, lf) == 1 { added = added + 1 }
+                let p: u64 = 0
+                loop {
+                    if p >= plp_cnt[1] { break }
+                    _ = plp_make_lf2(lf, v1, 1, v2, 1, 0)
+                    _ = plp_lf_set(lf, plp_atom_param(p), -1)
+                    if plp_add_cand_lf(PLP_OP_EQ, lf) == 1 { added = added + 1 }
+                    p = p + 1
+                }
+                v2 = v2 + 1
+            }
+            v1 = v1 + 1
+        }
+    }
+    added
+
+// ===========================================================================
+// 6. Concrete Counterexample Trace Finder (verifies Init -> ... -> !Post)
+// ===========================================================================
+fn plp_eval_lf_state(lf: u64) cap(io) -> i64 =
+    let s: i64 = plp_lf_c(lf); let a: u64 = 0
+    loop {
+        if a >= PLP_ATOMS { break }
+        let c: i64 = plp_lf_get(lf, a)
+        if c != 0 { s = s + c * plp_wit_state[a] }
+        a = a + 1
+    }
+    s
+
+fn plp_eval_cn_state(cn_ptr: u64) cap(io) -> u64 =
+    let op: u64 = ptr_read_u64(cn_ptr)
+    let v: i64 = plp_eval_lf_state(cn_ptr + 8)
+    if op == PLP_OP_EQ { return if v == 0 { 1 } else { 0 } }
+    if op == PLP_OP_GE { return if v >= 0 { 1 } else { 0 } }
+    if op == PLP_OP_NE { return if v != 0 { 1 } else { 0 } }
+    0
+
+fn plp_init_matches_state() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= plp_cnt[3] { break }
+        if plp_eval_cn_state(plp_cn_ptr(PLP_O_INIT, i)) == 0 { return 0 }
+        i = i + 1
+    }
+    1
+
+fn plp_guard_matches_state() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= plp_cnt[4] { break }
+        if plp_eval_cn_state(plp_cn_ptr(PLP_O_GUARD, i)) == 0 { return 0 }
+        i = i + 1
+    }
+    1
+
+fn plp_post_matches_state() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= plp_cnt[5] { break }
+        if plp_eval_cn_state(plp_cn_ptr(PLP_O_POST, i)) == 0 { return 0 }
+        i = i + 1
+    }
+    1
+
+fn plp_step_state(t: u64) cap(io) -> u64 =
+    let nxt: [i64; 28]
+    let a: u64 = 0
+    loop { if a >= PLP_ATOMS { break }; nxt[a] = plp_wit_state[a]; a = a + 1 }
+    let u: u64 = 0
+    loop {
+        if u >= plp_trans_nupd[t] { break }
+        let up: u64 = plp_slab[0] + PLP_O_UPD + (t * PLP_MAX_UPDATES + u) * PLP_CN_BYTES
+        let dst: u64 = ptr_read_u64(up)
+        nxt[dst] = plp_eval_lf_state(up + 8)
+        u = u + 1
+    }
+    a = 0; loop { if a >= PLP_ATOMS { break }; plp_wit_state[a] = nxt[a]; a = a + 1 }
+    1
+
+// Bounded concrete execution search over small symbolic parameter values (0..6)
+fn plp_find_counterexample() cap(io) -> u64 =
+    if plp_cnt[7] == 0 or plp_cnt[5] == 0 { return 0 }
+    let p_val: i64 = 0
+    loop {
+        if p_val > 6 { break }
+        let a: u64 = 0
+        loop { if a >= PLP_ATOMS { break }; plp_wit_state[a] = 0; a = a + 1 }
+        // Set all parameters to p_val
+        let p: u64 = 0
+        loop { if p >= plp_cnt[1] { break }; plp_wit_state[plp_atom_param(p)] = p_val; p = p + 1 }
+        // Derive equality initializations for vars & map_sums (2 passes)
+        let pass: u64 = 0
+        loop {
+            if pass >= 3 { break }
+            let i: u64 = 0
+            loop {
+                if i >= plp_cnt[3] { break }
+                let ip: u64 = plp_cn_ptr(PLP_O_INIT, i)
+                if ptr_read_u64(ip) == PLP_OP_EQ {
+                    let ilf: u64 = ip + 8
+                    let v: u64 = 0
+                    loop {
+                        if v >= PLP_ATOMS { break }
+                        let c: i64 = plp_lf_get(ilf, v)
+                        if (c == 1 or c == -1) and v < 16 or (v >= 24 and v < 28) {
+                            let cur: i64 = plp_wit_state[v]
+                            let val: i64 = plp_eval_lf_state(ilf) - c * cur
+                            plp_wit_state[v] = if c == 1 { 0 - val } else { val }
+                            break
+                        }
+                        v = v + 1
+                    }
+                }
+                i = i + 1
+            }
+            pass = pass + 1
+        }
+        if plp_init_matches_state() == 1 {
+            let step: u64 = 0
+            loop {
+                if step > 16 { break }
+                if plp_guard_matches_state() == 0 {
+                    if plp_post_matches_state() == 0 {
+                        plp_wit_steps[0] = step
+                        plp_cnt[15] = 1
+                        return 1
+                    }
+                    break
+                }
+                _ = plp_step_state(0)
+                step = step + 1
+            }
+        }
+        p_val = p_val + 1
+    }
+    0
+
+// Main Houdini + CEGAR solver entrypoint
+fn plp_solve_cegar() cap(io) -> u64 =
+    plp_cnt[9] = PlpVerdict.Unknown
+    plp_cnt[10] = 0; plp_cnt[11] = 0; plp_cnt[12] = 0
+    plp_cnt[13] = 0; plp_cnt[14] = 0; plp_cnt[15] = 0
+    if plp_unsup[0] != 0 { return PlpVerdict.Unknown }
+    let rd: u64 = 0
+    loop {
+        if rd >= 3 { break }
+        _ = plp_cegar_seed_round(rd)
+        plp_cnt[13] = rd + 1
+        let kept: u64 = plp_houdini_run()
+        if kept > 0 {
+            let (bok: u64, sok: u64, pok: u64, nk: u64) = plp_check_3_vcs()
+            plp_cnt[10] = bok; plp_cnt[11] = sok; plp_cnt[12] = pok; plp_n_invs[0] = nk
+            if bok == 1 and sok == 1 and pok == 1 and nk > 0 {
+                _ = plp_synthesize_ranking()
+                plp_cnt[9] = PlpVerdict.Proved
+                return PlpVerdict.Proved
+            }
+        }
+        rd = rd + 1
+    }
+    if plp_find_counterexample() == 1 {
+        plp_cnt[9] = PlpVerdict.Refuted
+        return PlpVerdict.Refuted
+    }
+    PlpVerdict.Unknown
+
+// Accessors
+fn plp_verdict() cap(io) -> u64 = plp_cnt[9]
+fn plp_base_ok() cap(io) -> u64 = plp_cnt[10]
+fn plp_step_ok() cap(io) -> u64 = plp_cnt[11]
+fn plp_post_ok() cap(io) -> u64 = plp_cnt[12]
+fn plp_rounds() cap(io) -> u64 = plp_cnt[13]
+fn plp_term_ok() cap(io) -> u64 = plp_cnt[14]
+fn plp_wit_found() cap(io) -> u64 = plp_cnt[15]
+fn plp_n_invs_kept() cap(io) -> u64 = plp_n_invs[0]
+fn plp_wit_get(atom: u64) cap(io) -> i64 = if atom < PLP_ATOMS { plp_wit_state[atom] } else { 0 }
+
+// ===========================================================================
+// 7. Exact 104-byte `VIND1\0\0\0` Receipt Emitter & Verifier
+//    (byte-for-byte compatible with `prover_cert.vlv` & `loop_bridge.vlv`)
+// ===========================================================================
+fn plp_emit_vind1(dst: u64, fn_ptr: u64, fn_len: u64, hdr_va: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop { if i >= 8 { break }; _ = ptr_write_u8(dst + i, PLP_VIND1_MAGIC[i]); i = i + 1 }
+    _ = ptr_write_u32(dst + 8, u64(PLP_VIND1_VERSION))
+    _ = ptr_write_u32(dst + 12, plp_cnt[9])
+    _ = vcrt_sha256_bytes(fn_ptr, fn_len, dst + 16)
+    _ = ptr_write_u64(dst + 48, hdr_va)
+    _ = ptr_write_u32(dst + 56, plp_cnt[13])
+    _ = ptr_write_u32(dst + 60, plp_n_invs[0])
+    _ = ptr_write_u8(dst + 64, u8(plp_cnt[10]))
+    _ = ptr_write_u8(dst + 65, u8(plp_cnt[11]))
+    _ = ptr_write_u8(dst + 66, u8(plp_cnt[12]))
+    _ = ptr_write_u8(dst + 67, 0)
+    let flg: u64 = (if plp_cnt[15] != 0 { PLP_FLAG_WITNESS } else { 0 })
+                 | (if plp_unsup[0] != 0 { PLP_FLAG_UNSUP } else { 0 })
+                 | (if plp_cnt[14] != 0 { PLP_FLAG_TERM } else { 0 })
+    _ = ptr_write_u32(dst + 68, flg)
+    _ = vcrt_sha256_bytes(dst, 72, dst + 72)
+    PLP_VIND1_BYTES
+
+fn plp_verify_vind1(rec: u64, rec_len: u64, fn_ptr: u64, fn_len: u64) cap(io) -> (u64, u64) =
+    if rec_len != PLP_VIND1_BYTES { return (0, PLP_REC_BAD_LEN) }
+    let i: u64 = 0
+    loop { if i >= 8 { break }; if ptr_read_u8(rec + i) != PLP_VIND1_MAGIC[i] { return (0, PLP_REC_BAD_MAGIC) }; i = i + 1 }
+    if ptr_read_u32(rec + 8) != PLP_VIND1_VERSION { return (0, PLP_REC_BAD_VER) }
+    if ptr_read_u8(rec + 67) != 0 { return (0, PLP_REC_BAD_RESERVED) }
+    let h: [u8; 32]
+    _ = vcrt_sha256_bytes(rec, 72, ptr_of(h))
+    let d: u64 = 0; i = 0
+    loop { if i >= 32 { break }; d = d | (u64(h[i]) ^ u64(ptr_read_u8(rec + 72 + i))); i = i + 1 }
+    if d != 0 { return (0, PLP_REC_BAD_DIGEST) }
+    _ = vcrt_sha256_bytes(fn_ptr, fn_len, ptr_of(h))
+    d = 0; i = 0
+    loop { if i >= 32 { break }; d = d | (u64(h[i]) ^ u64(ptr_read_u8(rec + 16 + i))); i = i + 1 }
+    if d != 0 { return (0, PLP_REC_BAD_FN_SHA) }
+    let vd: u64 = u64(ptr_read_u32(rec + 12))
+    let n_rd: u64 = u64(ptr_read_u32(rec + 56))
+    let n_iv: u64 = u64(ptr_read_u32(rec + 60))
+    let ok3: u64 = if ptr_read_u8(rec + 64) == 1 and ptr_read_u8(rec + 65) == 1 and ptr_read_u8(rec + 66) == 1 { 1 } else { 0 }
+    let flg: u64 = u64(ptr_read_u32(rec + 68))
+    if vd == PlpVerdict.Proved {
+        return if ok3 == 1 and n_iv > 0 and n_rd > 0 and (flg & PLP_FLAG_UNSUP) == 0 { (1, PLP_REC_OK) } else { (0, PLP_REC_BAD_PROOF) }
+    }
+    if vd == PlpVerdict.Refuted {
+        return if (flg & PLP_FLAG_WITNESS) != 0 and (flg & PLP_FLAG_UNSUP) == 0 { (1, PLP_REC_OK) } else { (0, PLP_REC_BAD_WIT) }
+    }
+    if vd == PlpVerdict.Unknown { return (1, PLP_REC_OK) }
+    (0, PLP_REC_BAD_VERDICT)
+
+// ===========================================================================
+// 8. Built-in Self-Test (`0` = all pass, nonzero = failing check code)
+// ===========================================================================
+fn plp_self_test() cap(io) -> u64 =
+    // (0) Shared SHA-256 KAT: SHA-256("abc") via `vcrt_sha256_bytes`
+    let abc: [u8; 3]; abc[0] = 97; abc[1] = 98; abc[2] = 99
+    let dig: [u8; 32]; _ = vcrt_sha256_bytes(ptr_of(abc), 3, ptr_of(dig))
+    let i: u64 = 0
+    loop { if i >= 32 { break }; if dig[i] != VCRT_SHA256_KAT_ABC[i] { return 300 }; i = i + 1 }
+
+    let rec: [u8; 104]
+    let fn_tag: [u8; 8]
+    fn_tag[0] = 86; fn_tag[1] = 76; fn_tag[2] = 80; fn_tag[3] = 49
+    fn_tag[4] = 0;  fn_tag[5] = 0;  fn_tag[6] = 0;  fn_tag[7] = 1
+
+    // (1) Countdown loop: init i = n, n >= 0; while (i > 0) { i = i - 1 }; post: i == 0
+    // Must PROVE with 3 VCs + ranking function R = i (termination flag bit 2)!
+    if plp_reset(1, 1, 0) == 0 { return 301 }
+    let vi: u64 = plp_atom_var(0); let pn: u64 = plp_atom_param(0)
+    _ = plp_add_init_cmp(vi, PLP_OP_EQ, pn, 0)
+    _ = plp_add_init_const(pn, PLP_OP_GE, 0)
+    _ = plp_add_guard_const(vi, PLP_OP_GT, 0)
+    _ = plp_add_post_const(vi, PLP_OP_EQ, 0)
+    let t1: u64 = plp_add_trans()
+    _ = plp_trans_assign_delta(t1, vi, vi, -1)
+    if plp_solve_cegar() != PlpVerdict.Proved { return 302 }
+    if plp_base_ok() != 1 or plp_step_ok() != 1 or plp_post_ok() != 1 or plp_term_ok() != 1 { return 303 }
+    let rl1: u64 = plp_emit_vind1(ptr_of(rec), ptr_of(fn_tag), 8, 0x401000)
+    let (ok1: u64, r1: u64) = plp_verify_vind1(ptr_of(rec), rl1, ptr_of(fn_tag), 8)
+    if rl1 != 104 or ok1 != 1 or r1 != PLP_REC_OK or (u64(ptr_read_u32(ptr_of(rec) + 68)) & PLP_FLAG_TERM) == 0 { return 304 }
+
+    // (2) Accumulator conservation loop: sum(map) == total
+    // init: i=0, total=0, map_sum=0, n>=0; while (i < n) { i+=1; total+=5; map_sum+=5 }; post: map_sum == total
+    if plp_reset(2, 1, 1) == 0 { return 305 }
+    let idx: u64 = plp_atom_var(0); let tot: u64 = plp_atom_var(1)
+    let msum: u64 = plp_atom_mapsum(0); let lim: u64 = plp_atom_param(0)
+    _ = plp_add_init_const(idx, PLP_OP_EQ, 0)
+    _ = plp_add_init_const(tot, PLP_OP_EQ, 0)
+    _ = plp_add_init_const(msum, PLP_OP_EQ, 0)
+    _ = plp_add_init_const(lim, PLP_OP_GE, 0)
+    _ = plp_add_guard_cmp(idx, PLP_OP_LT, lim, 0)
+    _ = plp_add_post_cmp(msum, PLP_OP_EQ, tot, 0)
+    let t2: u64 = plp_add_trans()
+    _ = plp_trans_assign_delta(t2, idx, idx, 1)
+    _ = plp_trans_assign_delta(t2, tot, tot, 5)
+    _ = plp_trans_assign_delta(t2, msum, msum, 5)
+    if plp_solve_cegar() != PlpVerdict.Proved { return 306 }
+    if plp_term_ok() != 1 { return 307 }
+    let rl2: u64 = plp_emit_vind1(ptr_of(rec), ptr_of(fn_tag), 8, 0x402000)
+    let (ok2: u64, r2: u64) = plp_verify_vind1(ptr_of(rec), rl2, ptr_of(fn_tag), 8)
+    if ok2 != 1 or r2 != PLP_REC_OK { return 308 }
+
+    // (3) Off-by-one buggy loop: init i=0; while (i <= n) { i = i + 1 }; post: i == n
+    // Must REFUTE with concrete counterexample!
+    if plp_reset(1, 1, 0) == 0 { return 309 }
+    _ = plp_add_init_const(plp_atom_var(0), PLP_OP_EQ, 0)
+    _ = plp_add_init_const(plp_atom_param(0), PLP_OP_GE, 0)
+    _ = plp_add_guard_cmp(plp_atom_var(0), PLP_OP_LE, plp_atom_param(0), 0)
+    _ = plp_add_post_cmp(plp_atom_var(0), PLP_OP_EQ, plp_atom_param(0), 0)
+    let t3: u64 = plp_add_trans()
+    _ = plp_trans_assign_delta(t3, plp_atom_var(0), plp_atom_var(0), 1)
+    if plp_solve_cegar() != PlpVerdict.Refuted or plp_wit_found() != 1 { return 310 }
+    // Verify witness actually violates post: i == n + 1 != n
+    if plp_wit_get(plp_atom_var(0)) != plp_wit_get(plp_atom_param(0)) + 1 { return 311 }
+    let rl3: u64 = plp_emit_vind1(ptr_of(rec), ptr_of(fn_tag), 8, 0x403000)
+    let (ok3: u64, r3: u64) = plp_verify_vind1(ptr_of(rec), rl3, ptr_of(fn_tag), 8)
+    if ok3 != 1 or r3 != PLP_REC_OK { return 312 }
+
+    // (4) Tamper resistance on VIND1 receipt
+    rec[12] = rec[12] ^ 1
+    let (ok4: u64, r4: u64) = plp_verify_vind1(ptr_of(rec), rl3, ptr_of(fn_tag), 8)
+    if ok4 != 0 or r4 != PLP_REC_BAD_DIGEST { return 313 }
+    rec[12] = rec[12] ^ 1
+    fn_tag[7] = fn_tag[7] ^ 1
+    let (ok5: u64, r5: u64) = plp_verify_vind1(ptr_of(rec), rl3, ptr_of(fn_tag), 8)
+    if ok5 != 0 or r5 != PLP_REC_BAD_FN_SHA { return 314 }
+    0

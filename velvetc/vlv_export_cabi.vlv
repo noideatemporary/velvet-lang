@@ -1,0 +1,3685 @@
+// ===========================================================================
+// Velvet Certified C-ABI Bundle Packager (`vlv_export_cabi.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet packager (ZERO gcc/ld/python/bash, ZERO hardcoded paths):
+//
+// Usage:
+//   vlv_export_cabi <in.vlv> <out.so|.dll|.dylib> [header.h] [manifest.json] [lean.lean] [wasm.wasm] [vcert.vcert]
+//
+// Output format is auto-selected by <out> extension:
+//   .so    (default): ELF64 ET_DYN Linux x86-64 shared object (System V AMD64)
+//   .dll            : Windows x86-64 PE32+ DLL via sibling `vlv_win64_backend`
+//   .dylib          : macOS arm64 Mach-O MH_DYLIB via sibling `vlv_macho_arm64`
+//
+// When optional paths are omitted, they are derived next to <out> from its
+// basename (stripping leading "lib" if present and trailing ".so"/".dll"/".dylib"):
+//   /dir/libfoo.so -> /dir/foo.h, /dir/foo.py, /dir/foo.rs, /dir/foo.d.ts,
+//                     /dir/foo.manifest.json, /dir/foo.lean, /dir/foo.wasm,
+//                     /dir/foo.vcert
+//
+// Sibling binaries (`velvetc`, `vlv_x86_verify`, `vlv_frontend`,
+// `vlv_win64_backend`, `vlv_macho_arm64`) are resolved relative to
+// `/proc/self/exe` so this tool works identically from any working directory.
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/bytes.vlv"
+include "std/fmt.vlv"
+include "std/json.vlv"
+include "std/sha256.vlv"
+
+const MAX_SYMS: u64 = 64
+const MAX_SYM_NAME: u64 = 64
+const MAX_STR_POOL: u64 = 8192
+const MAX_FNS: u64 = 64
+const MAX_PARAMS_PER_FN: u64 = 16
+const MAX_TOTAL_PARAMS: u64 = 512
+
+// Formatters
+state f_json: [u64; 4]
+state f_hdr:  [u64; 4]
+state f_so:   [u64; 4]
+
+// Sibling resolution & path buffers
+state ec_exe_dir:   [u8; 4096]
+state cstr_buf:  [u8; 32768]
+state cstr_off:  [u64; 1]
+state argv_ptrs: [u64; 16]
+state envp_null: [u64; 1]
+
+state p_velvetc:  [u8; 4096]
+state p_verify:   [u8; 4096]
+state p_frontend: [u8; 4096]
+state p_win64:    [u8; 4096]
+state p_macho:    [u8; 4096]
+state ec_p_in:       [u8; 4096]
+state p_out_so:   [u8; 4096]
+state p_out_hdr:  [u8; 4096]
+state p_out_py:   [u8; 4096]
+state p_out_rs:   [u8; 4096]
+state p_out_dts:  [u8; 4096]
+state p_out_man:  [u8; 4096]
+state p_out_lean: [u8; 4096]
+state p_out_wasm: [u8; 4096]
+state p_out_vcrt: [u8; 4096]
+state p_tmp_elf:  [u8; 4096]
+state p_tmp_vcrt: [u8; 4096]
+state p_tmp_vir:  [u8; 4096]
+state p_tmp_tgt:  [u8; 4096]
+state p_soname:   [u8; 512]
+state p_stem:     [u8; 512]
+state p_dir:      [u8; 4096]
+state path_lens:  [u64; 18]
+// out_fmt[0]: 0 = .so (ELF64 ET_DYN), 1 = .dll (PE32+ DLL), 2 = .dylib (Mach-O arm64 MH_DYLIB)
+state out_fmt:    [u64; 2]
+
+// SHA-256 digests (32B raw scratch + 65B hex strings)
+state ec_sha_raw:   [u8; 32]
+state sha_so:    [u8; 68]
+state sha_wasm:  [u8; 68]
+state sha_lean:  [u8; 68]
+state sha_vcert: [u8; 68]
+
+// Parsed pure `.vlv` function table
+state vfn_name_off: [u64; 64]
+state vfn_name_len: [u64; 64]
+state vfn_sig_off:  [u64; 64]
+state vfn_sig_len:  [u64; 64]
+state vfn_req_off:  [u64; 64]
+state vfn_req_len:  [u64; 64]
+state vfn_ens_off:  [u64; 64]
+state vfn_ens_len:  [u64; 64]
+state vfn_ret_off:  [u64; 64]
+state vfn_ret_len:  [u64; 64]
+state vfn_p_start:  [u64; 64]
+state vfn_p_count:  [u64; 64]
+state vfn_count:    [u64; 1]
+
+state vpar_name_off:[u64; 512]
+state vpar_name_len:[u64; 512]
+state vpar_type_off:[u64; 512]
+state vpar_type_len:[u64; 512]
+state vpar_count:   [u64; 1]
+
+state vtext_pool:   [u8; 65536]
+state vtext_pos:    [u64; 1]
+
+// Parsed ELF64 symbol table (exported pure functions matched to .vlv)
+state sym_name_off: [u64; 64]
+state sym_name_len: [u64; 64]
+state sym_vaddr:    [u64; 64]
+state sym_size:     [u64; 64]
+state sym_rel_off:  [u64; 64]
+state sym_vfn_idx:  [u64; 64]
+state sym_pool:     [u8; 8192]
+state sym_pool_len: [u64; 1]
+state sym_count:    [u64; 1]
+
+// Dynamic symbol table helpers
+state dyn_sym_str_off:  [u64; 64]
+state dyn_hash_buckets: [u32; 64]
+state dyn_hash_chains:  [u32; 65]
+
+// VIR4 function order & SYMS footer pool (for .dll & .dylib export mapping)
+state vir_fn_order:     [u64; 16384]
+state vir_fn_defs:      [u64; 1]
+state vir_sym_off:      [u64; 16384]
+state vir_sym_len:      [u64; 16384]
+state vir_sym_pool:     [u8; 524288]
+state vir_sym_pool_pos: [u64; 1]
+state vir_sym_cnt:      [u64; 1]
+
+// PE32+ .edata sorting & Mach-O arm64 function discovery helpers
+state pe_sort_idx:      [u64; 64]
+state pe_name_rva_off:  [u64; 64]
+state macho_fn_off:     [u64; 16384]
+state macho_fn_sz:      [u64; 16384]
+state macho_thunk_off:  [u64; 64]
+state macho_thunk_sz:   [u64; 64]
+state cabi_thunk_off:   [u64; 64]
+state cabi_thunk_sz:    [u64; 64]
+
+// ---- Small I/O & C-string helpers ----
+
+fn log_str(s: slice[u8]) with Inline cap(io) -> u32 =
+    let n: u64 = s.len
+    if n == 0 { return 0 }
+    let tmp: [u8; 512]
+    let m: u64 = if n > 512 { 512 } else { n }
+    let p: u64 = ptr_of(tmp)
+    let i: u64 = 0
+    loop {
+        if i >= m { break }
+        _ = ptr_write_u8(p + i, u64(s[i]))
+        i = i + 1
+    }
+    _ = sys_write_buf(1, p, 0, m)
+    1
+
+fn err_str(s: slice[u8]) with Inline cap(io) -> u32 =
+    let n: u64 = s.len
+    if n == 0 { return 0 }
+    let tmp: [u8; 512]
+    let m: u64 = if n > 512 { 512 } else { n }
+    let p: u64 = ptr_of(tmp)
+    let i: u64 = 0
+    loop {
+        if i >= m { break }
+        _ = ptr_write_u8(p + i, u64(s[i]))
+        i = i + 1
+    }
+    _ = sys_write_buf(2, p, 0, m)
+    1
+
+fn log_u64(v: u64) cap(io) -> u32 =
+    let tmp: [u8; 24]
+    let p: u64 = ptr_of(tmp)
+    if v == 0 {
+        _ = ptr_write_u8(p, 48)
+        _ = sys_write_buf(1, p, 0, 1)
+        return 1
+    }
+    let pos: u64 = 24
+    let x: u64 = v
+    loop {
+        if x == 0 { break }
+        pos = pos - 1
+        _ = ptr_write_u8(p + pos, 48 + (x % 10))
+        x = x / 10
+    }
+    _ = sys_write_buf(1, p, pos, 24 - pos)
+    1
+
+fn cstr_reset() cap(io) -> u32 =
+    cstr_off[0] = 0
+    1
+
+fn cstr_put(s: slice[u8]) with Inline cap(io) -> u64 =
+    let base: u64 = ptr_of(cstr_buf)
+    let off: u64 = cstr_off[0]
+    let n: u64 = s.len
+    if off + n + 1 > 32768 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(base + off + i, u64(s[i]))
+        i = i + 1
+    }
+    _ = ptr_write_u8(base + off + n, 0)
+    cstr_off[0] = off + n + 1
+    base + off
+
+fn cstr_put_u64_dec(v: u64) cap(io) -> (u64, u64) =
+    let tmp: [u8; 24]
+    let p: u64 = ptr_of(tmp)
+    let len: u64 = 0
+    if v == 0 {
+        _ = ptr_write_u8(p, 48)
+        len = 1
+    } else {
+        let pos: u64 = 24
+        let x: u64 = v
+        loop {
+            if x == 0 { break }
+            pos = pos - 1
+            _ = ptr_write_u8(p + pos, 48 + (x % 10))
+            x = x / 10
+        }
+        len = 24 - pos
+        _ = bytes_copy(p, p + pos, len)
+    }
+    let base: u64 = ptr_of(cstr_buf)
+    let off: u64 = cstr_off[0]
+    if off + len + 1 > 32768 { return (0, 0) }
+    _ = bytes_copy(base + off, p, len)
+    _ = ptr_write_u8(base + off + len, 0)
+    cstr_off[0] = off + len + 1
+    (base + off, len)
+
+fn append_bytes_cstr(dst: u64, dst_cap: u64, a: u64, alen: u64, b: u64, blen: u64) cap(io) -> u64 =
+    if alen + blen + 1 > dst_cap { return 0 }
+    if alen > 0 { _ = bytes_copy(dst, a, alen) }
+    if blen > 0 { _ = bytes_copy(dst + alen, b, blen) }
+    _ = ptr_write_u8(dst + alen + blen, 0)
+    alen + blen
+
+fn append_slice_cstr(dst: u64, dst_cap: u64, a: u64, alen: u64, s: slice[u8]) with Inline cap(io) -> u64 =
+    let slen: u64 = s.len
+    if alen + slen + 1 > dst_cap { return 0 }
+    if alen > 0 { _ = bytes_copy(dst, a, alen) }
+    let i: u64 = 0
+    loop {
+        if i >= slen { break }
+        _ = ptr_write_u8(dst + alen + i, u64(s[i]))
+        i = i + 1
+    }
+    _ = ptr_write_u8(dst + alen + slen, 0)
+    alen + slen
+
+fn make_3part_path(dst: u64, dst_cap: u64, dir_p: u64, dir_l: u64, stem_p: u64, stem_l: u64, sfx: slice[u8]) with Inline cap(io) -> u64 =
+    let slen: u64 = sfx.len
+    if dir_l + stem_l + slen + 1 > dst_cap { return 0 }
+    if dir_l > 0 { _ = bytes_copy(dst, dir_p, dir_l) }
+    if stem_l > 0 { _ = bytes_copy(dst + dir_l, stem_p, stem_l) }
+    let i: u64 = 0
+    loop {
+        if i >= slen { break }
+        _ = ptr_write_u8(dst + dir_l + stem_l + i, u64(sfx[i]))
+        i = i + 1
+    }
+    _ = ptr_write_u8(dst + dir_l + stem_l + slen, 0)
+    dir_l + stem_l + slen
+
+fn ec_init_sibling_paths() cap(io) -> u32 =
+    let rl: i64 = sys_readlink("/proc/self/exe", ec_exe_dir, 4000)
+    let dlen: u64 = 0
+    if rl > 0 {
+        let rlen: u64 = if rl > 4000 { 4000 } else { u64(rl) }
+        let i: u64 = 0
+        loop {
+            if i >= rlen { break }
+            if ec_exe_dir[i] == 47 { dlen = i + 1 }
+            i = i + 1
+        }
+    }
+    if dlen == 0 {
+        ec_exe_dir[0] = 46
+        ec_exe_dir[1] = 47
+        dlen = 2
+    }
+    let l1: u64 = append_slice_cstr(ptr_of(p_velvetc), 4096, ptr_of(ec_exe_dir), dlen, "velvetc")
+    let l2: u64 = append_slice_cstr(ptr_of(p_verify), 4096, ptr_of(ec_exe_dir), dlen, "velvet-cert")
+    let l3: u64 = append_slice_cstr(ptr_of(p_frontend), 4096, ptr_of(ec_exe_dir), dlen, "vlv_frontend")
+    let l4: u64 = append_slice_cstr(ptr_of(p_win64), 4096, ptr_of(ec_exe_dir), dlen, "velvet-be")
+    let l5: u64 = append_slice_cstr(ptr_of(p_macho), 4096, ptr_of(ec_exe_dir), dlen, "velvet-be")
+    if l1 == 0 or l2 == 0 or l3 == 0 or l4 == 0 or l5 == 0 { return 0 }
+    1
+
+fn ends_with_slice(p: u64, n: u64, sfx: slice[u8]) with Inline cap(io) -> u32 =
+    let m: u64 = sfx.len
+    if n < m { return 0 }
+    let off: u64 = n - m
+    let i: u64 = 0
+    loop {
+        if i >= m { break }
+        if ptr_read_u8(p + off + i) != sfx[i] { return 0 }
+        i = i + 1
+    }
+    1
+
+fn derive_so_names() cap(io) -> u32 =
+    let so_p: u64 = ptr_of(p_out_so)
+    let so_l: u64 = path_lens[1]
+    let last_slash: u64 = 0
+    let has_slash: u32 = 0
+    let i: u64 = 0
+    loop {
+        if i >= so_l { break }
+        if ptr_read_u8(so_p + i) == 47 {
+            last_slash = i + 1
+            has_slash = 1
+        }
+        i = i + 1
+    }
+    let dir_l: u64 = if has_slash != 0 { last_slash } else { 0 }
+    if dir_l > 0 {
+        if dir_l >= 4096 { return 0 }
+        _ = bytes_copy(ptr_of(p_dir), so_p, dir_l)
+    }
+    _ = ptr_write_u8(ptr_of(p_dir) + dir_l, 0)
+    path_lens[7] = dir_l
+
+    let base_p: u64 = so_p + dir_l
+    let base_l: u64 = so_l - dir_l
+    if base_l == 0 or base_l >= 511 { return 0 }
+    _ = bytes_copy(ptr_of(p_soname), base_p, base_l)
+    _ = ptr_write_u8(ptr_of(p_soname) + base_l, 0)
+    path_lens[8] = base_l
+
+    // Detect output format by extension: .dll -> 1, .dylib -> 2, else .so -> 0
+    let fmt_id: u64 = 0
+    let ext_len: u64 = 0
+    if base_l > 4 and ends_with_slice(base_p, base_l, ".dll") != 0 {
+        fmt_id = 1
+        ext_len = 4
+    } else if base_l > 6 and ends_with_slice(base_p, base_l, ".dylib") != 0 {
+        fmt_id = 2
+        ext_len = 6
+    } else if base_l > 3 and ends_with_slice(base_p, base_l, ".so") != 0 {
+        fmt_id = 0
+        ext_len = 3
+    }
+    out_fmt[0] = fmt_id
+
+    // Strip leading "lib" if present and remaining > 0
+    let stem_start: u64 = 0
+    let stem_len: u64 = base_l
+    if base_l > 3 and ptr_read_u8(base_p) == 108 and ptr_read_u8(base_p + 1) == 105 and ptr_read_u8(base_p + 2) == 98 {
+        stem_start = 3
+        stem_len = base_l - 3
+    }
+    // Strip trailing ".so"/".dll"/".dylib" if present and remaining > 0
+    if ext_len > 0 and stem_len > ext_len {
+        stem_len = stem_len - ext_len
+    }
+    if stem_len == 0 or stem_len >= 511 { return 0 }
+    _ = bytes_copy(ptr_of(p_stem), base_p + stem_start, stem_len)
+    _ = ptr_write_u8(ptr_of(p_stem) + stem_len, 0)
+    path_lens[9] = stem_len
+    1
+
+fn write_all_fd(fd: i64, buf_p: u64, len: u64) cap(io) -> i64 =
+    let off: u64 = 0
+    loop {
+        if off >= len { break }
+        let nw: i64 = sys_write_buf(fd, buf_p, off, len - off)
+        if nw <= 0 { return -1 }
+        off = off + u64(nw)
+    }
+    0
+
+fn write_file(path_p: u64, buf_p: u64, len: u64) cap(io) -> i64 =
+    let fd: i64 = sys_open_file(path_p, 577, 420)
+    if fd < 0 { return fd }
+    let rc: i64 = write_all_fd(fd, buf_p, len)
+    _ = sys_close(fd)
+    rc
+
+fn read_file_alloc(path_p: u64) cap(io) -> (u64, u64, u64) =
+    let fd: i64 = sys_open_file(path_p, 0, 0)
+    if fd < 0 { return (0, 0, 0) }
+    let sz_i: i64 = sys_file_size(fd)
+    if sz_i <= 0 {
+        _ = sys_close(fd)
+        return (0, 0, 0)
+    }
+    let sz: u64 = u64(sz_i)
+    let map_sz: u64 = (sz + 4095) & 0xFFFFFFFFFFFFF000
+    let mp: i64 = sys_mmap_anon_rw(map_sz)
+    if mp <= 0 or u64(mp) >= 0xFFFFFFFFFFFFF000 {
+        _ = sys_close(fd)
+        return (0, 0, 0)
+    }
+    let dst: u64 = u64(mp)
+    let off: u64 = 0
+    loop {
+        if off >= sz { break }
+        let nr: i64 = sys_read_buf(fd, dst, off, sz - off)
+        if nr <= 0 { break }
+        off = off + u64(nr)
+    }
+    _ = sys_close(fd)
+    if off != sz {
+        _ = sys_munmap(dst, map_sz)
+        return (0, 0, 0)
+    }
+    (dst, sz, map_sz)
+
+fn copy_file(src_p: u64, dst_p: u64) cap(io) -> i64 =
+    let (p, sz, cap_sz) = read_file_alloc(src_p)
+    if p == 0 { return -1 }
+    let rc: i64 = write_file(dst_p, p, sz)
+    _ = sys_munmap(p, cap_sz)
+    if rc < 0 { return -1 }
+    i64(sz)
+
+fn ec_cleanup_temps() cap(io) -> u32 =
+    if path_lens[10] > 0 { _ = sys_unlink(ptr_of(p_tmp_elf)) }
+    if path_lens[11] > 0 { _ = sys_unlink(ptr_of(p_tmp_vcrt)) }
+    if path_lens[15] > 0 { _ = sys_unlink(ptr_of(p_tmp_vir)) }
+    if path_lens[16] > 0 { _ = sys_unlink(ptr_of(p_tmp_tgt)) }
+    1
+
+fn run_cmd(prog: u64, argc: u64) cap(io) -> i64 =
+    _ = ptr_write_u64(ptr_of(argv_ptrs) + argc * 8, 0)
+    _ = ptr_write_u64(ptr_of(envp_null), 0)
+    let pid: i64 = sys_fork()
+    if pid < 0 { return -1 }
+    if pid == 0 {
+        _ = sys_execve_env(prog, ptr_of(argv_ptrs), ptr_of(envp_null))
+        _ = sys_exit(127)
+    }
+    let st: [u64; 1]
+    let sp: u64 = ptr_of(st)
+    _ = ptr_write_u64(sp, 0)
+    let wr: i64 = sys_wait4(pid, sp, 0, 0)
+    if wr != pid { return -2 }
+    let wstatus: u64 = u64(ptr_read_u32(sp))
+    let sig: u64 = wstatus & 127
+    if sig != 0 { return -3 }
+    i64((wstatus >> 8) & 255)
+
+fn run_cmd_redir(prog: u64, argc: u64, in_path_p: u64, out_path_p: u64) cap(io) -> i64 =
+    let fd_in: i64 = sys_open_file(in_path_p, 0, 0)
+    if fd_in < 0 { return -10 }
+    let fd_out: i64 = sys_open_file(out_path_p, 577, 420)
+    if fd_out < 0 {
+        _ = sys_close(fd_in)
+        return -11
+    }
+    _ = ptr_write_u64(ptr_of(argv_ptrs) + argc * 8, 0)
+    _ = ptr_write_u64(ptr_of(envp_null), 0)
+    let pid: i64 = sys_fork()
+    if pid < 0 {
+        _ = sys_close(fd_in)
+        _ = sys_close(fd_out)
+        return -1
+    }
+    if pid == 0 {
+        if sys_dup2(fd_in, 0) < 0 { _ = sys_exit(125) }
+        if sys_dup2(fd_out, 1) < 0 { _ = sys_exit(126) }
+        _ = sys_close(fd_in)
+        _ = sys_close(fd_out)
+        _ = sys_execve_env(prog, ptr_of(argv_ptrs), ptr_of(envp_null))
+        _ = sys_exit(127)
+    }
+    _ = sys_close(fd_in)
+    _ = sys_close(fd_out)
+    let st: [u64; 1]
+    let sp: u64 = ptr_of(st)
+    _ = ptr_write_u64(sp, 0)
+    let wr: i64 = sys_wait4(pid, sp, 0, 0)
+    if wr != pid { return -2 }
+    let wstatus: u64 = u64(ptr_read_u32(sp))
+    let sig: u64 = wstatus & 127
+    if sig != 0 { return -3 }
+    i64((wstatus >> 8) & 255)
+
+// ---- Text pool & Velvet pure-fn declaration parser ----
+
+fn ec_is_ws(c: u64) with Inline -> u32 =
+    if c == 32 or c == 9 or c == 13 or c == 10 { 1 } else { 0 }
+
+fn is_hws(c: u64) with Inline -> u32 =
+    if c == 32 or c == 9 { 1 } else { 0 }
+
+fn ec_is_ident_char(c: u64) with Inline -> u32 =
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 { 1 } else { 0 }
+
+fn vpool_put(src: u64, n: u64) cap(io) -> (u64, u64) =
+    let off: u64 = vtext_pos[0]
+    if n == 0 { return (off, 0) }
+    if off + n > 65536 { return (off, 0) }
+    _ = bytes_copy(ptr_of(vtext_pool) + off, src, n)
+    vtext_pos[0] = off + n
+    (off, n)
+
+fn vpool_put_collapsed(src: u64, n: u64) cap(io) -> (u64, u64) =
+    let base: u64 = ptr_of(vtext_pool)
+    let start: u64 = vtext_pos[0]
+    let out: u64 = start
+    let i: u64 = 0
+    let prev_ws: u32 = 1
+    loop {
+        if i >= n or out >= 65536 { break }
+        let c: u8 = ptr_read_u8(src + i)
+        if ec_is_ws(c) != 0 {
+            if prev_ws == 0 {
+                _ = ptr_write_u8(base + out, 32)
+                out = out + 1
+                prev_ws = 1
+            }
+        } else {
+            _ = ptr_write_u8(base + out, u64(c))
+            out = out + 1
+            prev_ws = 0
+        }
+        i = i + 1
+    }
+    loop {
+        if out <= start { break }
+        if ptr_read_u8(base + out - 1) == 32 {
+            out = out - 1
+        } else {
+            break
+        }
+    }
+    vtext_pos[0] = out
+    (start, out - start)
+
+fn span_eq_slice(p: u64, n: u64, s: slice[u8]) with Inline cap(io) -> u32 =
+    if n != s.len { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if ptr_read_u8(p + i) != s[i] { return 0 }
+        i = i + 1
+    }
+    1
+
+fn span_contains_slice(p: u64, n: u64, needle: slice[u8]) with Inline cap(io) -> u32 =
+    let m: u64 = needle.len
+    if m == 0 { return 1 }
+    if n < m { return 0 }
+    let lim: u64 = n - m
+    let i: u64 = 0
+    loop {
+        if i > lim { break }
+        if span_eq_slice(p + i, m, needle) != 0 { return 1 }
+        i = i + 1
+    }
+    0
+
+fn span_has_word(p: u64, n: u64, word: slice[u8]) with Inline cap(io) -> u32 =
+    let m: u64 = word.len
+    if n < m { return 0 }
+    let lim: u64 = n - m
+    let i: u64 = 0
+    loop {
+        if i > lim { break }
+        let left_ok: u32 = if i == 0 { 1 } else { if ec_is_ident_char(ptr_read_u8(p + i - 1)) == 0 { 1 } else { 0 } }
+        let right_ok: u32 = if i + m >= n { 1 } else { if ec_is_ident_char(ptr_read_u8(p + i + m)) == 0 { 1 } else { 0 } }
+        if left_ok != 0 and right_ok != 0 and span_eq_slice(p + i, m, word) != 0 { return 1 }
+        i = i + 1
+    }
+    0
+
+fn skip_ws_and_comments(sp: u64, slen: u64, pos_in: u64) cap(io) -> u64 =
+    let p: u64 = pos_in
+    loop {
+        if p >= slen { break }
+        let c: u8 = ptr_read_u8(sp + p)
+        if ec_is_ws(c) != 0 {
+            p = p + 1
+        } else if c == 47 and p + 1 < slen and ptr_read_u8(sp + p + 1) == 47 {
+            p = p + 2
+            loop {
+                if p >= slen { break }
+                let lc: u8 = ptr_read_u8(sp + p)
+                p = p + 1
+                if lc == 10 { break }
+            }
+        } else if c == 47 and p + 1 < slen and ptr_read_u8(sp + p + 1) == 42 {
+            p = p + 2
+            loop {
+                if p + 1 >= slen { p = slen; break }
+                if ptr_read_u8(sp + p) == 42 and ptr_read_u8(sp + p + 1) == 47 {
+                    p = p + 2
+                    break
+                }
+                p = p + 1
+            }
+        } else {
+            break
+        }
+    }
+    p
+
+fn parse_fn_params(vfn_idx: u64, p_start_ptr: u64, p_len: u64) cap(io) -> u32 =
+    let start_idx: u64 = vpar_count[0]
+    let cur: u64 = 0
+    let pcnt: u64 = 0
+    loop {
+        if cur >= p_len or pcnt >= MAX_PARAMS_PER_FN or vpar_count[0] >= MAX_TOTAL_PARAMS { break }
+        // Trim leading ws
+        loop {
+            if cur >= p_len { break }
+            if ec_is_ws(ptr_read_u8(p_start_ptr + cur)) == 0 { break }
+            cur = cur + 1
+        }
+        if cur >= p_len { break }
+        // Find top-level comma delimiting this parameter
+        let item_s: u64 = cur
+        let depth: u64 = 0
+        loop {
+            if cur >= p_len { break }
+            let ch: u8 = ptr_read_u8(p_start_ptr + cur)
+            if ch == 40 or ch == 91 { depth = depth + 1 }
+            else if ch == 41 or ch == 93 {
+                if depth > 0 { depth = depth - 1 }
+            } else if ch == 44 and depth == 0 {
+                break
+            }
+            cur = cur + 1
+        }
+        let item_e: u64 = cur
+        if cur < p_len and ptr_read_u8(p_start_ptr + cur) == 44 { cur = cur + 1 }
+        // Split at ':'
+        let colon: u64 = item_e
+        let k: u64 = item_s
+        loop {
+            if k >= item_e { break }
+            if ptr_read_u8(p_start_ptr + k) == 58 { colon = k; break }
+            k = k + 1
+        }
+        if colon < item_e {
+            // Parameter name: trim item_s..colon
+            let ns: u64 = item_s
+            let ne: u64 = colon
+            loop {
+                if ns >= ne or ec_is_ws(ptr_read_u8(p_start_ptr + ns)) == 0 { break }
+                ns = ns + 1
+            }
+            loop {
+                if ne <= ns or ec_is_ws(ptr_read_u8(p_start_ptr + ne - 1)) == 0 { break }
+                ne = ne - 1
+            }
+            // Type token: first identifier right after ':' (strip `.wrap` etc.)
+            let ts: u64 = colon + 1
+            loop {
+                if ts >= item_e or ec_is_ws(ptr_read_u8(p_start_ptr + ts)) == 0 { break }
+                ts = ts + 1
+            }
+            let te: u64 = ts
+            loop {
+                if te >= item_e or ec_is_ident_char(ptr_read_u8(p_start_ptr + te)) == 0 { break }
+                te = te + 1
+            }
+            if ne > ns and te > ts {
+                let (no, nl) = vpool_put(p_start_ptr + ns, ne - ns)
+                let (to, tl) = vpool_put(p_start_ptr + ts, te - ts)
+                let idx: u64 = vpar_count[0]
+                vpar_name_off[idx] = no
+                vpar_name_len[idx] = nl
+                vpar_type_off[idx] = to
+                vpar_type_len[idx] = tl
+                vpar_count[0] = idx + 1
+                pcnt = pcnt + 1
+            }
+        }
+    }
+    vfn_p_start[vfn_idx] = start_idx
+    vfn_p_count[vfn_idx] = pcnt
+    1
+
+fn parse_vlv_pure_fns(sp: u64, slen: u64) cap(io) -> u64 =
+    vfn_count[0] = 0
+    vpar_count[0] = 0
+    vtext_pos[0] = 0
+    let p: u64 = 0
+    let at_line_start: u32 = 1
+    loop {
+        if p >= slen or vfn_count[0] >= MAX_FNS { break }
+        let c: u8 = ptr_read_u8(sp + p)
+        // Skip comments anywhere
+        if c == 47 and p + 1 < slen and ptr_read_u8(sp + p + 1) == 47 {
+            p = p + 2
+            loop {
+                if p >= slen { break }
+                let lc: u8 = ptr_read_u8(sp + p)
+                p = p + 1
+                if lc == 10 { at_line_start = 1; break }
+            }
+            continue
+        }
+        if c == 47 and p + 1 < slen and ptr_read_u8(sp + p + 1) == 42 {
+            p = p + 2
+            loop {
+                if p + 1 >= slen { p = slen; break }
+                let bc: u8 = ptr_read_u8(sp + p)
+                if bc == 10 { at_line_start = 1 }
+                if bc == 42 and ptr_read_u8(sp + p + 1) == 47 { p = p + 2; break }
+                p = p + 1
+            }
+            continue
+        }
+        if at_line_start != 0 {
+            if is_hws(c) != 0 {
+                p = p + 1
+                continue
+            }
+            if c == 10 or c == 13 {
+                p = p + 1
+                continue
+            }
+            // Skip optional `pub ` visibility prefix followed by horizontal whitespace
+            let fn_p: u64 = p
+            let decl_s: u64 = p
+            if p + 4 <= slen and c == 112 and ptr_read_u8(sp + p + 1) == 117 and ptr_read_u8(sp + p + 2) == 98 and is_hws(ptr_read_u8(sp + p + 3)) != 0 {
+                let t: u64 = p + 4
+                loop {
+                    if t >= slen or is_hws(ptr_read_u8(sp + t)) == 0 { break }
+                    t = t + 1
+                }
+                fn_p = t
+            }
+            // Check for `fn ` declaration (or `pub fn `)
+            if fn_p + 3 <= slen and ptr_read_u8(sp + fn_p) == 102 and ptr_read_u8(sp + fn_p + 1) == 110 and is_hws(ptr_read_u8(sp + fn_p + 2)) != 0 {
+                let q: u64 = skip_ws_and_comments(sp, slen, fn_p + 2)
+                let name_s: u64 = q
+                loop {
+                    if q >= slen or ec_is_ident_char(ptr_read_u8(sp + q)) == 0 { break }
+                    q = q + 1
+                }
+                let name_e: u64 = q
+                q = skip_ws_and_comments(sp, slen, q)
+                if name_e > name_s and q < slen and ptr_read_u8(sp + q) == 40 {
+                    let par_s: u64 = q + 1
+                    let depth: u64 = 1
+                    q = q + 1
+                    loop {
+                        if q >= slen or depth == 0 { break }
+                        let pc: u8 = ptr_read_u8(sp + q)
+                        if pc == 40 { depth = depth + 1 }
+                        else if pc == 41 { depth = depth - 1 }
+                        q = q + 1
+                    }
+                    if depth == 0 {
+                        let par_e: u64 = q - 1
+                        // Scan header clauses until top-level '=' (definition separator)
+                        let hdr_s: u64 = q
+                        let hdr_e: u64 = q
+                        let rdepth: u64 = 0
+                        loop {
+                            if hdr_e >= slen { break }
+                            let hc: u8 = ptr_read_u8(sp + hdr_e)
+                            // Skip line comments inside header
+                            if hc == 47 and hdr_e + 1 < slen and ptr_read_u8(sp + hdr_e + 1) == 47 {
+                                hdr_e = hdr_e + 2
+                                loop {
+                                    if hdr_e >= slen { break }
+                                    let lcc: u8 = ptr_read_u8(sp + hdr_e)
+                                    hdr_e = hdr_e + 1
+                                    if lcc == 10 { break }
+                                }
+                                continue
+                            }
+                            if hc == 40 or hc == 91 { rdepth = rdepth + 1 }
+                            else if hc == 41 or hc == 93 {
+                                if rdepth > 0 { rdepth = rdepth - 1 }
+                            } else if hc == 61 and rdepth == 0 {
+                                let prev: u8 = if hdr_e > hdr_s { ptr_read_u8(sp + hdr_e - 1) } else { 0 }
+                                let next: u8 = if hdr_e + 1 < slen { ptr_read_u8(sp + hdr_e + 1) } else { 0 }
+                                if prev != 61 and prev != 33 and prev != 60 and prev != 62 and prev != 46 and next != 61 and next != 62 {
+                                    break
+                                }
+                            }
+                            hdr_e = hdr_e + 1
+                        }
+                        let is_main: u32 = if span_eq_slice(sp + name_s, name_e - name_s, "main") != 0 or span_eq_slice(sp + name_s, name_e - name_s, "_start") != 0 { 1 } else { 0 }
+                        let is_impure: u32 = if span_contains_slice(sp + hdr_s, hdr_e - hdr_s, "cap(") != 0 { 1 } else { 0 }
+                        if is_main == 0 and is_impure == 0 and hdr_e > hdr_s {
+                            // Extract return type token after "->"
+                            let ret_s: u64 = 0
+                            let ret_e: u64 = 0
+                            let rk: u64 = hdr_s
+                            loop {
+                                if rk + 1 >= hdr_e { break }
+                                if ptr_read_u8(sp + rk) == 45 and ptr_read_u8(sp + rk + 1) == 62 {
+                                    let rs: u64 = rk + 2
+                                    loop {
+                                        if rs >= hdr_e or ec_is_ws(ptr_read_u8(sp + rs)) == 0 { break }
+                                        rs = rs + 1
+                                    }
+                                    let re: u64 = rs
+                                    loop {
+                                        if re >= hdr_e or ec_is_ident_char(ptr_read_u8(sp + re)) == 0 { break }
+                                        re = re + 1
+                                    }
+                                    ret_s = rs
+                                    ret_e = re
+                                    break
+                                }
+                                rk = rk + 1
+                            }
+                            // Extract requires / ensures clauses if present and trim signature before them
+                            let sig_e: u64 = hdr_e
+                            let req_s: u64 = 0
+                            let req_e: u64 = 0
+                            let ens_s: u64 = 0
+                            let ens_e: u64 = 0
+                            let ck: u64 = hdr_s
+                            loop {
+                                if ck >= hdr_e { break }
+                                let ls: u64 = ck
+                                let le: u64 = ck
+                                loop {
+                                    if le >= hdr_e { break }
+                                    if ptr_read_u8(sp + le) == 10 { break }
+                                    le = le + 1
+                                }
+                                let ts: u64 = ls
+                                loop {
+                                    if ts >= le or is_hws(ptr_read_u8(sp + ts)) == 0 { break }
+                                    ts = ts + 1
+                                }
+                                let tl: u64 = le - ts
+                                if tl >= 9 and span_eq_slice(sp + ts, 9, "requires ") != 0 {
+                                    if ts < sig_e { sig_e = ts }
+                                    req_s = ts
+                                    req_e = le
+                                } else if tl >= 8 and span_eq_slice(sp + ts, 8, "ensures ") != 0 {
+                                    if ts < sig_e { sig_e = ts }
+                                    ens_s = ts
+                                    ens_e = le
+                                }
+                                ck = if le < hdr_e { le + 1 } else { hdr_e }
+                            }
+                            if ret_e > ret_s {
+                                let idx: u64 = vfn_count[0]
+                                let (no, nl) = vpool_put(sp + name_s, name_e - name_s)
+                                let (so, sl) = vpool_put_collapsed(sp + decl_s, sig_e - decl_s)
+                                let (ro, rl) = vpool_put(sp + ret_s, ret_e - ret_s)
+                                let (rqo, rql) = if req_e > req_s { vpool_put_collapsed(sp + req_s, req_e - req_s) } else { (0, 0) }
+                                let (eo, el) = if ens_e > ens_s { vpool_put_collapsed(sp + ens_s, ens_e - ens_s) } else { (0, 0) }
+                                vfn_name_off[idx] = no
+                                vfn_name_len[idx] = nl
+                                vfn_sig_off[idx] = so
+                                vfn_sig_len[idx] = sl
+                                vfn_ret_off[idx] = ro
+                                vfn_ret_len[idx] = rl
+                                vfn_req_off[idx] = rqo
+                                vfn_req_len[idx] = rql
+                                vfn_ens_off[idx] = eo
+                                vfn_ens_len[idx] = el
+                                _ = parse_fn_params(idx, sp + par_s, par_e - par_s)
+                                vfn_count[0] = idx + 1
+                            }
+                        }
+                        p = if hdr_e < slen { hdr_e + 1 } else { slen }
+                        at_line_start = 0
+                        continue
+                    }
+                }
+            }
+            at_line_start = 0
+        }
+        if c == 10 { at_line_start = 1 }
+        p = p + 1
+    }
+    vfn_count[0]
+
+fn find_vfn_by_name(np: u64, nl: u64) cap(io) -> i64 =
+    let cnt: u64 = vfn_count[0]
+    let base: u64 = ptr_of(vtext_pool)
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        if vfn_name_len[i] == nl {
+            if bytes_eq(base + vfn_name_off[i], np, nl) != 0 {
+                return i64(i)
+            }
+        }
+        i = i + 1
+    }
+    -1
+
+fn fmt_c_type(h: u64, tp: u64, tl: u64) cap(io) -> u32 =
+    if span_eq_slice(tp, tl, "u8") != 0 { return fmt_slice(h, "uint8_t") }
+    if span_eq_slice(tp, tl, "u16") != 0 { return fmt_slice(h, "uint16_t") }
+    if span_eq_slice(tp, tl, "u32") != 0 { return fmt_slice(h, "uint32_t") }
+    if span_eq_slice(tp, tl, "u64") != 0 { return fmt_slice(h, "uint64_t") }
+    if span_eq_slice(tp, tl, "i8") != 0 { return fmt_slice(h, "int8_t") }
+    if span_eq_slice(tp, tl, "i16") != 0 { return fmt_slice(h, "int16_t") }
+    if span_eq_slice(tp, tl, "i32") != 0 { return fmt_slice(h, "int32_t") }
+    if span_eq_slice(tp, tl, "i64") != 0 { return fmt_slice(h, "int64_t") }
+    if span_eq_slice(tp, tl, "bool") != 0 { return fmt_slice(h, "uint8_t") }
+    if span_eq_slice(tp, tl, "f32") != 0 { return fmt_slice(h, "float") }
+    if span_eq_slice(tp, tl, "f64") != 0 { return fmt_slice(h, "double") }
+    fmt_slice(h, "uint64_t")
+
+fn fmt_py_ctype(h: u64, tp: u64, tl: u64) cap(io) -> u32 =
+    if span_eq_slice(tp, tl, "u8") != 0 { return fmt_slice(h, "ctypes.c_uint8") }
+    if span_eq_slice(tp, tl, "u16") != 0 { return fmt_slice(h, "ctypes.c_uint16") }
+    if span_eq_slice(tp, tl, "u32") != 0 { return fmt_slice(h, "ctypes.c_uint32") }
+    if span_eq_slice(tp, tl, "u64") != 0 { return fmt_slice(h, "ctypes.c_uint64") }
+    if span_eq_slice(tp, tl, "i8") != 0 { return fmt_slice(h, "ctypes.c_int8") }
+    if span_eq_slice(tp, tl, "i16") != 0 { return fmt_slice(h, "ctypes.c_int16") }
+    if span_eq_slice(tp, tl, "i32") != 0 { return fmt_slice(h, "ctypes.c_int32") }
+    if span_eq_slice(tp, tl, "i64") != 0 { return fmt_slice(h, "ctypes.c_int64") }
+    if span_eq_slice(tp, tl, "bool") != 0 { return fmt_slice(h, "ctypes.c_bool") }
+    if span_eq_slice(tp, tl, "f32") != 0 { return fmt_slice(h, "ctypes.c_float") }
+    if span_eq_slice(tp, tl, "f64") != 0 { return fmt_slice(h, "ctypes.c_double") }
+    fmt_slice(h, "ctypes.c_uint64")
+
+fn fmt_py_hint(h: u64, tp: u64, tl: u64) cap(io) -> u32 =
+    if span_eq_slice(tp, tl, "bool") != 0 { return fmt_slice(h, "bool") }
+    if span_eq_slice(tp, tl, "f32") != 0 { return fmt_slice(h, "float") }
+    if span_eq_slice(tp, tl, "f64") != 0 { return fmt_slice(h, "float") }
+    fmt_slice(h, "int")
+
+fn fmt_rs_type(h: u64, tp: u64, tl: u64) cap(io) -> u32 =
+    if span_eq_slice(tp, tl, "u8") != 0 { return fmt_slice(h, "u8") }
+    if span_eq_slice(tp, tl, "u16") != 0 { return fmt_slice(h, "u16") }
+    if span_eq_slice(tp, tl, "u32") != 0 { return fmt_slice(h, "u32") }
+    if span_eq_slice(tp, tl, "u64") != 0 { return fmt_slice(h, "u64") }
+    if span_eq_slice(tp, tl, "i8") != 0 { return fmt_slice(h, "i8") }
+    if span_eq_slice(tp, tl, "i16") != 0 { return fmt_slice(h, "i16") }
+    if span_eq_slice(tp, tl, "i32") != 0 { return fmt_slice(h, "i32") }
+    if span_eq_slice(tp, tl, "i64") != 0 { return fmt_slice(h, "i64") }
+    if span_eq_slice(tp, tl, "bool") != 0 { return fmt_slice(h, "bool") }
+    if span_eq_slice(tp, tl, "f32") != 0 { return fmt_slice(h, "f32") }
+    if span_eq_slice(tp, tl, "f64") != 0 { return fmt_slice(h, "f64") }
+    fmt_slice(h, "u64")
+
+fn fmt_doc_escaped(h: u64, src: u64, n: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let c: u64 = u64(ptr_read_u8(src + i))
+        if c == 92 {
+            if fmt_byte(h, 92) == 0 { return 0 }
+            if fmt_byte(h, 92) == 0 { return 0 }
+        } else if c == 34 {
+            if fmt_byte(h, 92) == 0 { return 0 }
+            if fmt_byte(h, 34) == 0 { return 0 }
+        } else {
+            if fmt_byte(h, c) == 0 { return 0 }
+        }
+        i = i + 1
+    }
+    1
+
+fn fmt_pascal_bytes(h: u64, src: u64, n: u64) cap(io) -> u32 =
+    let upper_next: u32 = 1
+    let emitted: u32 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let c: u64 = u64(ptr_read_u8(src + i))
+        let is_lower: u32 = if c >= 97 and c <= 122 { 1 } else { 0 }
+        let is_upper: u32 = if c >= 65 and c <= 90 { 1 } else { 0 }
+        let is_digit: u32 = if c >= 48 and c <= 57 { 1 } else { 0 }
+        if is_lower != 0 or is_upper != 0 or is_digit != 0 {
+            if emitted == 0 and is_digit != 0 {
+                if fmt_byte(h, 95) == 0 { return 0 }
+            }
+            let out_c: u64 = if upper_next != 0 and is_lower != 0 { c - 32 } else { c }
+            if fmt_byte(h, out_c) == 0 { return 0 }
+            upper_next = 0
+            emitted = 1
+        } else {
+            upper_next = 1
+        }
+        i = i + 1
+    }
+    if emitted == 0 {
+        return fmt_slice(h, "Module")
+    }
+    1
+
+fn basename_span(p: u64, n: u64) cap(io) -> (u64, u64) =
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if ptr_read_u8(p + i) == 47 { start = i + 1 }
+        i = i + 1
+    }
+    (p + start, n - start)
+
+fn read_uleb128(base: u64, lim: u64, off_in: u64) cap(io) -> (u64, u64, u32) =
+    let val: u64 = 0
+    let shift: u64 = 0
+    let off: u64 = off_in
+    let steps: u64 = 0
+    loop {
+        if off >= lim or steps >= 10 { return (0, off, 0) }
+        let b: u64 = u64(ptr_read_u8(base + off))
+        off = off + 1
+        if shift < 64 {
+            val = val | ((b & 127) << shift)
+        }
+        if (b & 128) == 0 { return (val, off, 1) }
+        shift = shift + 7
+        steps = steps + 1
+    }
+    (0, off, 0)
+
+fn is_prefixed_digits(p: u64, n: u64, pfx: u64) cap(io) -> u32 =
+    if n < 2 { return 0 }
+    if u64(ptr_read_u8(p)) != pfx { return 0 }
+    let i: u64 = 1
+    loop {
+        if i >= n { break }
+        let c: u64 = u64(ptr_read_u8(p + i))
+        if c < 48 or c > 57 { return 0 }
+        i = i + 1
+    }
+    1
+
+// Parse WASM Export section (id = 7) to get exact f0..f{nf-1} and w0..w{nw-1} counts.
+fn parse_wasm_exports(wp: u64, wlen: u64) cap(io) -> (u64, u64, u32) =
+    if wlen < 8 { return (0, 0, 0) }
+    if ptr_read_u8(wp) != 0 or ptr_read_u8(wp + 1) != 97 or ptr_read_u8(wp + 2) != 115 or ptr_read_u8(wp + 3) != 109 {
+        return (0, 0, 0)
+    }
+    if ptr_read_u8(wp + 4) != 1 or ptr_read_u8(wp + 5) != 0 or ptr_read_u8(wp + 6) != 0 or ptr_read_u8(wp + 7) != 0 {
+        return (0, 0, 0)
+    }
+    let off: u64 = 8
+    let n_f: u64 = 0
+    let n_w: u64 = 0
+    loop {
+        if off >= wlen { break }
+        let sec_id: u64 = u64(ptr_read_u8(wp + off))
+        off = off + 1
+        let (sec_sz, next_off, ok1) = read_uleb128(wp, wlen, off)
+        if ok1 == 0 or sec_sz > wlen - next_off { return (0, 0, 0) }
+        let sec_end: u64 = next_off + sec_sz
+        if sec_id == 7 {
+            let (exp_cnt, p, ok2) = read_uleb128(wp, sec_end, next_off)
+            if ok2 == 0 { return (0, 0, 0) }
+            let k: u64 = 0
+            loop {
+                if k >= exp_cnt { break }
+                let (name_len, np, ok3) = read_uleb128(wp, sec_end, p)
+                if ok3 == 0 or name_len > sec_end - np { return (0, 0, 0) }
+                let after_name: u64 = np + name_len
+                if after_name >= sec_end { return (0, 0, 0) }
+                let kind: u64 = u64(ptr_read_u8(wp + after_name))
+                let (_idx, p2, ok4) = read_uleb128(wp, sec_end, after_name + 1)
+                if ok4 == 0 { return (0, 0, 0) }
+                if kind == 0 {
+                    if is_prefixed_digits(wp + np, name_len, 102) != 0 {
+                        n_f = n_f + 1
+                    } else if is_prefixed_digits(wp + np, name_len, 119) != 0 {
+                        n_w = n_w + 1
+                    }
+                }
+                p = p2
+                k = k + 1
+            }
+            return (n_f, n_w, 1)
+        }
+        off = sec_end
+    }
+    (0, 0, 0)
+
+// ---- Binary emitter helpers for std/fmt.vlv ----
+
+fn fmt_zeroes(h: u64, n: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if fmt_byte(h, 0) == 0 { return 0 }
+        i = i + 1
+    }
+    1
+
+fn fmt_pad_to(h: u64, target: u64) cap(io) -> u32 =
+    let cur: u64 = fmt_len(h)
+    if target <= cur { return 1 }
+    fmt_zeroes(h, target - cur)
+
+fn fmt_u16_le(h: u64, v: u64) cap(io) -> u32 =
+    if fmt_byte(h, v & 255) == 0 { return 0 }
+    fmt_byte(h, (v >> 8) & 255)
+
+fn fmt_u32_le(h: u64, v: u64) cap(io) -> u32 =
+    if fmt_u16_le(h, v & 0xFFFF) == 0 { return 0 }
+    fmt_u16_le(h, (v >> 16) & 0xFFFF)
+
+fn fmt_u64_le(h: u64, v: u64) cap(io) -> u32 =
+    if fmt_u32_le(h, v & 0xFFFFFFFF) == 0 { return 0 }
+    fmt_u32_le(h, (v >> 32) & 0xFFFFFFFF)
+
+fn fmt_u32_be(h: u64, v: u64) cap(io) -> u32 =
+    if fmt_byte(h, (v >> 24) & 255) == 0 { return 0 }
+    if fmt_byte(h, (v >> 16) & 255) == 0 { return 0 }
+    if fmt_byte(h, (v >> 8) & 255) == 0 { return 0 }
+    fmt_byte(h, v & 255)
+
+fn fmt_u64_be(h: u64, v: u64) cap(io) -> u32 =
+    if fmt_u32_be(h, (v >> 32) & 0xFFFFFFFF) == 0 { return 0 }
+    fmt_u32_be(h, v & 0xFFFFFFFF)
+
+fn wr_u32_le_at(base: u64, off: u64, v: u64) cap(io) -> u32 =
+    _ = ptr_write_u32(base + off, v & 0xFFFFFFFF)
+    1
+
+fn wr_u16_le_at(base: u64, off: u64, v: u64) cap(io) -> u32 =
+    _ = ptr_write_u16(base + off, v & 0xFFFF)
+    1
+
+fn align_up16k(v: u64) with Inline -> u64 =
+    let m: u64 = 16383
+    if v > 0xFFFFFFFFFFFFFFFF - m { return v }
+    (v + m) & (0xFFFFFFFFFFFFFFFF ^ m)
+
+fn fmt_phdr(h: u64, p_type: u64, p_flags: u64, p_off: u64, p_va: u64, p_filesz: u64, p_memsz: u64, p_align: u64) cap(io) -> u32 =
+    _ = fmt_u32_le(h, p_type)
+    _ = fmt_u32_le(h, p_flags)
+    _ = fmt_u64_le(h, p_off)
+    _ = fmt_u64_le(h, p_va)
+    _ = fmt_u64_le(h, p_va)
+    _ = fmt_u64_le(h, p_filesz)
+    _ = fmt_u64_le(h, p_memsz)
+    fmt_u64_le(h, p_align)
+
+fn fmt_shdr(h: u64, sh_name: u64, sh_type: u64, sh_flags: u64, sh_addr: u64, sh_off: u64, sh_size: u64, sh_link: u64, sh_info: u64, sh_align: u64, sh_entsz: u64) cap(io) -> u32 =
+    _ = fmt_u32_le(h, sh_name)
+    _ = fmt_u32_le(h, sh_type)
+    _ = fmt_u64_le(h, sh_flags)
+    _ = fmt_u64_le(h, sh_addr)
+    _ = fmt_u64_le(h, sh_off)
+    _ = fmt_u64_le(h, sh_size)
+    _ = fmt_u32_le(h, sh_link)
+    _ = fmt_u32_le(h, sh_info)
+    _ = fmt_u64_le(h, sh_align)
+    fmt_u64_le(h, sh_entsz)
+
+fn fmt_dyn(h: u64, tag: u64, val: u64) cap(io) -> u32 =
+    _ = fmt_u64_le(h, tag)
+    fmt_u64_le(h, val)
+
+fn fmt_cstr_slice(h: u64, s: slice[u8]) with Inline cap(io) -> u32 =
+    _ = fmt_slice(h, s)
+    fmt_byte(h, 0)
+
+fn align_up(v: u64, a: u64 in 1..=4096) with Inline -> u64 =
+    let m: u64 = a - 1
+    if v > 0xFFFFFFFFFFFFFFFF - m { return v }
+    (v + m) & (0xFFFFFFFFFFFFFFFF ^ m)
+
+fn elf_sysv_hash(p: u64, n: u64) cap(io) -> u32 =
+    let h: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let c: u64 = u64(ptr_read_u8(p + i))
+        h = ((h << 4) + c) & 0xFFFFFFFF
+        let g: u64 = h & 0xF0000000
+        if g != 0 {
+            h = h ^ (g >> 24)
+        }
+        h = h & (0xFFFFFFFF ^ g)
+        i = i + 1
+    }
+    u32(h)
+
+// Scan extracted machine code for raw syscall/int80/sysenter opcodes.
+fn scan_forbidden_syscalls(p: u64, n: u64) cap(io) -> u64 =
+    if n < 2 { return 0 }
+    let i: u64 = 0
+    let lim: u64 = n - 1
+    loop {
+        if i >= lim { break }
+        let b0: u8 = ptr_read_u8(p + i)
+        let b1: u8 = ptr_read_u8(p + i + 1)
+        if b0 == 0x0F and b1 == 0x05 { return i + 1 }
+        if b0 == 0xCD and b1 == 0x80 { return i + 1 }
+        if b0 == 0x0F and b1 == 0x34 { return i + 1 }
+        i = i + 1
+    }
+    0
+
+// Parse certified ELF64 binary and extract ALL pure non-main functions matching `.vlv`.
+fn parse_certified_elf(ep: u64, elen: u64) cap(io) -> (u64, u64, u32) =
+    if elen < 64 { return (0, 0, 0) }
+    if ptr_read_u8(ep) != 0x7F or ptr_read_u8(ep + 1) != 69 or ptr_read_u8(ep + 2) != 76 or ptr_read_u8(ep + 3) != 70 {
+        return (0, 0, 0)
+    }
+    if ptr_read_u8(ep + 4) != 2 or ptr_read_u8(ep + 5) != 1 { return (0, 0, 0) }
+    if ptr_read_u16(ep + 18) != 62 { return (0, 0, 0) }
+
+    let shoff: u64 = ptr_read_u64(ep + 40)
+    let shent: u64 = u64(ptr_read_u16(ep + 58))
+    let shnum: u64 = u64(ptr_read_u16(ep + 60))
+    if shent < 64 or shnum == 0 or shoff > elen { return (0, 0, 0) }
+
+    let text_va: u64 = 0
+    let text_off: u64 = 0
+    let text_sz: u64 = 0
+    let symtab_off: u64 = 0
+    let symtab_sz: u64 = 0
+    let symtab_link: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= shnum { break }
+        let so: u64 = shoff + i * shent
+        if so + 64 > elen { break }
+        let sh_type: u64 = u64(ptr_read_u32(ep + so + 4))
+        let sh_flags: u64 = ptr_read_u64(ep + so + 8)
+        let sh_addr: u64 = ptr_read_u64(ep + so + 16)
+        let sh_offset: u64 = ptr_read_u64(ep + so + 24)
+        let sh_size: u64 = ptr_read_u64(ep + so + 32)
+        let sh_link: u64 = u64(ptr_read_u32(ep + so + 40))
+        if sh_type == 1 and (sh_flags & 4) != 0 and text_sz == 0 {
+            text_va = sh_addr
+            text_off = sh_offset
+            text_sz = sh_size
+        }
+        if sh_type == 2 {
+            symtab_off = sh_offset
+            symtab_sz = sh_size
+            symtab_link = sh_link
+        }
+        i = i + 1
+    }
+    if text_sz == 0 or symtab_sz == 0 or symtab_link >= shnum { return (0, 0, 0) }
+    if text_off > elen or text_sz > elen - text_off { return (0, 0, 0) }
+    if symtab_off > elen or symtab_sz > elen - symtab_off { return (0, 0, 0) }
+
+    let str_hdr: u64 = shoff + symtab_link * shent
+    if str_hdr + 64 > elen { return (0, 0, 0) }
+    let strtab_off: u64 = ptr_read_u64(ep + str_hdr + 24)
+    let strtab_sz: u64 = ptr_read_u64(ep + str_hdr + 32)
+    if strtab_off > elen or strtab_sz > elen - strtab_off { return (0, 0, 0) }
+
+    let n_ents: u64 = symtab_sz / 24
+    let cnt: u64 = 0
+    let pool_pos: u64 = 0
+    let min_va: u64 = 0xFFFFFFFFFFFFFFFF
+    let max_end_va: u64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= n_ents or cnt >= MAX_SYMS { break }
+        let se: u64 = ep + symtab_off + k * 24
+        let st_name: u64 = u64(ptr_read_u32(se))
+        let st_info: u8 = ptr_read_u8(se + 4)
+        let st_shndx: u64 = u64(ptr_read_u16(se + 6))
+        let st_val: u64 = ptr_read_u64(se + 8)
+        let st_size: u64 = ptr_read_u64(se + 16)
+        let st_type: u8 = st_info & 0x0F
+        if st_type == 2 and st_shndx != 0 and st_size > 0 and st_name < strtab_sz {
+            let np: u64 = ep + strtab_off + st_name
+            let max_n: u64 = strtab_sz - st_name
+            if max_n > MAX_SYM_NAME { max_n = MAX_SYM_NAME }
+            let nlen: u64 = 0
+            loop {
+                if nlen >= max_n { break }
+                if ptr_read_u8(np + nlen) == 0 { break }
+                nlen = nlen + 1
+            }
+            if nlen > 0 and span_eq_slice(np, nlen, "_start") == 0 and span_eq_slice(np, nlen, "main") == 0 {
+                let vfi: i64 = find_vfn_by_name(np, nlen)
+                if vfi >= 0 and pool_pos + nlen + 1 <= MAX_STR_POOL {
+                    _ = bytes_copy(ptr_of(sym_pool) + pool_pos, np, nlen)
+                    _ = ptr_write_u8(ptr_of(sym_pool) + pool_pos + nlen, 0)
+                    sym_name_off[cnt] = pool_pos
+                    sym_name_len[cnt] = nlen
+                    sym_vaddr[cnt] = st_val
+                    sym_size[cnt] = st_size
+                    sym_vfn_idx[cnt] = u64(vfi)
+                    pool_pos = pool_pos + nlen + 1
+                    if st_val < min_va { min_va = st_val }
+                    if st_val + st_size > max_end_va { max_end_va = st_val + st_size }
+                    cnt = cnt + 1
+                }
+            }
+        }
+        k = k + 1
+    }
+    if cnt == 0 or min_va < text_va or max_end_va > text_va + text_sz or max_end_va <= min_va {
+        return (0, 0, 0)
+    }
+    sym_count[0] = cnt
+    sym_pool_len[0] = pool_pos
+    let s: u64 = 0
+    loop {
+        if s >= cnt { break }
+        sym_rel_off[s] = sym_vaddr[s] - min_va
+        s = s + 1
+    }
+    let code_file_off: u64 = text_off + (min_va - text_va)
+    let code_len: u64 = max_end_va - min_va
+    (code_file_off, code_len, 1)
+
+// Classify narrow integer/bool parameter extension needed at C-ABI boundary:
+//   0 = none (u64, i64, f32, f64, ptr/other)
+//   1 = i8   (sign-extend 8 -> 64)
+//   2 = i16  (sign-extend 16 -> 64)
+//   3 = i32  (sign-extend 32 -> 64)
+//   4 = u8   (zero-extend 8 -> 64)
+//   5 = u16  (zero-extend 16 -> 64)
+//   6 = u32  (zero-extend 32 -> 64)
+//   7 = bool (zero-extend 1 -> 64, i.e., & 1)
+fn classify_cabi_int_ext(tp: u64, tl: u64) with Inline cap(io) -> u64 =
+    if span_eq_slice(tp, tl, "i8") != 0 { return 1 }
+    if span_eq_slice(tp, tl, "i16") != 0 { return 2 }
+    if span_eq_slice(tp, tl, "i32") != 0 { return 3 }
+    if span_eq_slice(tp, tl, "u8") != 0 { return 4 }
+    if span_eq_slice(tp, tl, "u16") != 0 { return 5 }
+    if span_eq_slice(tp, tl, "u32") != 0 { return 6 }
+    if span_eq_slice(tp, tl, "bool") != 0 { return 7 }
+    0
+
+fn ms_x64_arg_reg(i: u64) with Inline -> u64 =
+    if i == 0 { return 1 }
+    if i == 1 { return 2 }
+    if i == 2 { return 8 }
+    9
+
+fn x86_ext_reg_size(reg: u64, ext: u64) with Inline -> u64 =
+    let hi: u64 = (reg >> 3) & 1
+    if ext == 1 or ext == 2 or ext == 4 { return 4 }
+    if ext == 3 { return 3 }
+    if ext == 5 { return if hi != 0 { 4 } else { 3 } }
+    if ext == 6 { return if hi != 0 { 3 } else { 2 } }
+    if ext == 7 { return 4 }
+    0
+
+fn emit_x86_ext_reg(h: u64, reg: u64, ext: u64) cap(io) -> u32 =
+    let hi: u64 = (reg >> 3) & 1
+    let lo: u64 = reg & 7
+    let modrm: u64 = 0xC0 | (lo << 3) | lo
+    let rex_w: u64 = 0x48 | (hi << 2) | hi
+    let rex_r: u64 = 0x40 | (hi << 2) | hi
+    if ext == 1 {
+        _ = fmt_byte(h, rex_w)
+        _ = fmt_byte(h, 0x0F)
+        _ = fmt_byte(h, 0xBE)
+        return fmt_byte(h, modrm)
+    }
+    if ext == 2 {
+        _ = fmt_byte(h, rex_w)
+        _ = fmt_byte(h, 0x0F)
+        _ = fmt_byte(h, 0xBF)
+        return fmt_byte(h, modrm)
+    }
+    if ext == 3 {
+        _ = fmt_byte(h, rex_w)
+        _ = fmt_byte(h, 0x63)
+        return fmt_byte(h, modrm)
+    }
+    if ext == 4 {
+        _ = fmt_byte(h, rex_r)
+        _ = fmt_byte(h, 0x0F)
+        _ = fmt_byte(h, 0xB6)
+        return fmt_byte(h, modrm)
+    }
+    if ext == 5 {
+        if hi != 0 { _ = fmt_byte(h, rex_r) }
+        _ = fmt_byte(h, 0x0F)
+        _ = fmt_byte(h, 0xB7)
+        return fmt_byte(h, modrm)
+    }
+    if ext == 6 {
+        if hi != 0 { _ = fmt_byte(h, rex_r) }
+        _ = fmt_byte(h, 0x89)
+        return fmt_byte(h, modrm)
+    }
+    if ext == 7 {
+        _ = fmt_byte(h, 0x48 | hi)
+        _ = fmt_byte(h, 0x83)
+        _ = fmt_byte(h, 0xE0 | lo)
+        return fmt_byte(h, 0x01)
+    }
+    1
+
+fn emit_x86_branch_rel32(h: u64, op: u64, target_addr: u64, insn_addr: u64) cap(io) -> u32 =
+    let diff: i64 = i64(target_addr) - i64(insn_addr + 5)
+    if diff < -2147483648 or diff > 2147483647 {
+        _ = err_str("ERROR [cabi]: x86-64 thunk rel32 out of range\n")
+        return 0
+    }
+    let rel: u64 = 0
+    if diff >= 0 {
+        rel = u64(diff) & 0xFFFFFFFF
+    } else {
+        rel = (0 - u64(0 - diff)) & 0xFFFFFFFF
+    }
+    if fmt_byte(h, op) == 0 { return 0 }
+    fmt_u32_le(h, rel)
+
+fn emit_x86_jmp_rel32(h: u64, target_addr: u64, jmp_addr: u64) with Inline cap(io) -> u32 =
+    emit_x86_branch_rel32(h, 0xE9, target_addr, jmp_addr)
+
+fn emit_arm64_ext_reg(h: u64, d: u64, ext: u64) cap(io) -> u32 =
+    if ext == 1 { return fmt_u32_le(h, 0x93401C00 | (d << 5) | d) }  // sxtb x<d>, w<d>
+    if ext == 2 { return fmt_u32_le(h, 0x93403C00 | (d << 5) | d) }  // sxth x<d>, w<d>
+    if ext == 3 { return fmt_u32_le(h, 0x93407C00 | (d << 5) | d) }  // sxtw x<d>, w<d>
+    if ext == 4 { return fmt_u32_le(h, 0x12001C00 | (d << 5) | d) }  // and  w<d>, w<d>, #0xff
+    if ext == 5 { return fmt_u32_le(h, 0x12003C00 | (d << 5) | d) }  // and  w<d>, w<d>, #0xffff
+    if ext == 6 { return fmt_u32_le(h, 0x2A0003E0 | (d << 16) | d) } // mov  w<d>, w<d>
+    if ext == 7 { return fmt_u32_le(h, 0x12000000 | (d << 5) | d) }  // and  w<d>, w<d>, #1
+    1
+
+// Build real ELF64 ET_DYN shared object into `f_so`.
+fn build_shared_object(code_p: u64, code_len: u64) cap(io) -> (u64, u64, u32) =
+    let h: u64 = ptr_of(f_so)
+    let cnt: u64 = sym_count[0]
+    if cnt == 0 { return (0, 0, 0) }
+
+    let soname_p: u64 = ptr_of(p_soname)
+    let soname_l: u64 = path_lens[8]
+    let code_off: u64 = 0x200
+    let tpool: u64 = ptr_of(vtext_pool)
+
+    // Pre-compute SysV x86-64 C-ABI entry thunks (args 6..7 stack forwarding + narrow int ext)
+    let thunks_rel_base: u64 = align_up(code_len, 16)
+    let thunks_sz: u64 = 0
+    let ti: u64 = 0
+    loop {
+        if ti >= cnt { break }
+        let vfi: u64 = sym_vfn_idx[ti]
+        let ps: u64 = vfn_p_start[vfi]
+        let pc: u64 = vfn_p_count[vfi]
+        if pc > 20 {
+            _ = err_str("ERROR [cabi:so]: SysV x86-64 thunk supports at most 20 scalar args\n")
+            return (0, 0, 0)
+        }
+        let need: u64 = if pc > 6 { 1 } else { 0 }
+        let tsz: u64 = 0
+        if pc > 6 { tsz = tsz + 5 }   // mov r10, [rsp+8]
+        if pc > 7 { tsz = tsz + 5 }   // mov r11, [rsp+16]
+        let reg_pc: u64 = if pc <= 8 { pc } else { 8 }
+        let pi: u64 = 0
+        loop {
+            if pi >= reg_pc { break }
+            let pidx: u64 = ps + pi
+            let ext: u64 = classify_cabi_int_ext(tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+            if ext != 0 {
+                need = 1
+                tsz = tsz + x86_ext_reg_size(vir4_arg_reg(pi), ext)
+            }
+            pi = pi + 1
+        }
+        if pc > 8 {
+            let n_stk: u64 = pc - 8
+            if (n_stk & 1) == 0 { tsz = tsz + 1 }  // push rax (16B align before call)
+            let sk: u64 = pc
+            loop {
+                if sk <= 8 { break }
+                sk = sk - 1
+                let sidx: u64 = ps + sk
+                let sext: u64 = classify_cabi_int_ext(tpool + vpar_type_off[sidx], vpar_type_len[sidx])
+                if sext != 0 {
+                    tsz = tsz + 6 + x86_ext_reg_size(0, sext)
+                } else {
+                    tsz = tsz + 4
+                }
+            }
+            tsz = tsz + 10            // call rel32 (5) + add rsp, imm8 (4) + ret (1)
+        } else if need != 0 {
+            tsz = tsz + 5             // jmp rel32
+        }
+        if need != 0 {
+            cabi_thunk_off[ti] = thunks_sz
+            cabi_thunk_sz[ti] = tsz
+            thunks_sz = thunks_sz + tsz
+        } else {
+            cabi_thunk_off[ti] = 0
+            cabi_thunk_sz[ti] = 0
+        }
+        ti = ti + 1
+    }
+    let thunks_off: u64 = code_off + thunks_rel_base
+    let text_sec_sz: u64 = if thunks_sz > 0 { thunks_rel_base + thunks_sz } else { code_len }
+
+    // .dynstr: "\0<soname>\0<sym0>\0<sym1>\0..."
+    let dynstr_sz: u64 = 1 + soname_l + 1
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        dyn_sym_str_off[i] = dynstr_sz
+        dynstr_sz = dynstr_sz + sym_name_len[i] + 1
+        i = i + 1
+    }
+
+    let dynstr_off: u64 = align_up(code_off + text_sec_sz, 16)
+    let dynsym_off: u64 = align_up(dynstr_off + dynstr_sz, 16)
+    let dynsym_sz: u64 = (1 + cnt) * 24
+
+    // SysV ELF hash table with prime bucket count
+    let nbucket: u64 = if cnt > 20 { 31 } else if cnt > 7 { 17 } else { 7 }
+    let nchain: u64 = 1 + cnt
+    let bi: u64 = 0
+    loop {
+        if bi >= nbucket { break }
+        dyn_hash_buckets[bi] = 0
+        bi = bi + 1
+    }
+    let ci: u64 = 0
+    loop {
+        if ci < nchain {
+            dyn_hash_chains[ci] = 0
+            ci = ci + 1
+        } else {
+            break
+        }
+    }
+    let si: u64 = 0
+    loop {
+        if si >= cnt { break }
+        let np: u64 = ptr_of(sym_pool) + sym_name_off[si]
+        let nl: u64 = sym_name_len[si]
+        let hv: u64 = u64(elf_sysv_hash(np, nl))
+        let b: u64 = hv % nbucket
+        let sym_idx: u32 = u32(si + 1)
+        let prev: u32 = dyn_hash_buckets[b]
+        dyn_hash_buckets[b] = sym_idx
+        dyn_hash_chains[si + 1] = prev
+        si = si + 1
+    }
+
+    let hash_off: u64 = align_up(dynsym_off + dynsym_sz, 16)
+    let hash_sz: u64 = (2 + nbucket + nchain) * 4
+    let rx_filesz: u64 = hash_off + hash_sz
+
+    let rw_off: u64 = align_up(rx_filesz, 4096)
+    let dyn_off: u64 = rw_off
+    let dyn_sz: u64 = 7 * 16
+
+    let shstr_off: u64 = align_up(dyn_off + dyn_sz, 16)
+    let shstr_sz: u64 = 48
+    let shoff: u64 = align_up(shstr_off + shstr_sz, 16)
+    let shnum: u64 = 7
+
+    let so_cap: u64 = align_up(shoff + shnum * 64 + 4096, 4096)
+    if fmt_init(h, if so_cap < 65536 { 65536 } else { so_cap }) == 0 { return (0, 0, 0) }
+
+    // --- ELF64 Header (64B) ---
+    _ = fmt_byte(h, 0x7F); _ = fmt_byte(h, 69); _ = fmt_byte(h, 76); _ = fmt_byte(h, 70)
+    _ = fmt_byte(h, 2)
+    _ = fmt_byte(h, 1)
+    _ = fmt_byte(h, 1)
+    _ = fmt_byte(h, 0)
+    _ = fmt_zeroes(h, 8)
+    _ = fmt_u16_le(h, 3)         // ET_DYN
+    _ = fmt_u16_le(h, 62)        // EM_X86_64
+    _ = fmt_u32_le(h, 1)         // EV_CURRENT
+    _ = fmt_u64_le(h, 0)         // e_entry = 0
+    _ = fmt_u64_le(h, 64)        // e_phoff
+    _ = fmt_u64_le(h, shoff)     // e_shoff
+    _ = fmt_u32_le(h, 0)         // e_flags
+    _ = fmt_u16_le(h, 64)        // e_ehsize
+    _ = fmt_u16_le(h, 56)        // e_phentsize
+    _ = fmt_u16_le(h, 4)         // e_phnum
+    _ = fmt_u16_le(h, 64)        // e_shentsize
+    _ = fmt_u16_le(h, shnum)     // e_shnum
+    _ = fmt_u16_le(h, 6)         // e_shstrndx
+
+    // --- 4 Program Headers ---
+    _ = fmt_phdr(h, 1, 5, 0, 0, rx_filesz, rx_filesz, 4096)
+    _ = fmt_phdr(h, 1, 6, rw_off, rw_off, dyn_sz, dyn_sz, 4096)
+    _ = fmt_phdr(h, 2, 6, dyn_off, dyn_off, dyn_sz, dyn_sz, 8)
+    _ = fmt_phdr(h, 0x6474E551, 6, 0, 0, 0, 0, 16)
+
+    // --- Pure PIC .text at 0x200 ---
+    _ = fmt_pad_to(h, code_off)
+    _ = fmt_bytes(h, code_p, code_len)
+
+    // --- SysV x86-64 C-ABI entry thunks (appended after .text, zero shifts) ---
+    if thunks_sz > 0 {
+        let pad_lim: u64 = thunks_off
+        loop {
+            if fmt_len(h) >= pad_lim { break }
+            _ = fmt_byte(h, 0xCC)
+        }
+        let tj: u64 = 0
+        loop {
+            if tj >= cnt { break }
+            let tsz: u64 = cabi_thunk_sz[tj]
+            if tsz > 0 {
+                let emit_start: u64 = fmt_len(h)
+                if emit_start != thunks_off + cabi_thunk_off[tj] {
+                    _ = err_str("ERROR [cabi:so]: SysV thunk offset mismatch\n")
+                    return (0, 0, 0)
+                }
+                let vfi: u64 = sym_vfn_idx[tj]
+                let ps: u64 = vfn_p_start[vfi]
+                let pc: u64 = vfn_p_count[vfi]
+                let target_off: u64 = code_off + sym_rel_off[tj]
+                if pc > 6 {
+                    // mov r10, [rsp+8]
+                    _ = fmt_byte(h, 0x4C); _ = fmt_byte(h, 0x8B); _ = fmt_byte(h, 0x54)
+                    _ = fmt_byte(h, 0x24); _ = fmt_byte(h, 0x08)
+                }
+                if pc > 7 {
+                    // mov r11, [rsp+16]
+                    _ = fmt_byte(h, 0x4C); _ = fmt_byte(h, 0x8B); _ = fmt_byte(h, 0x5C)
+                    _ = fmt_byte(h, 0x24); _ = fmt_byte(h, 0x10)
+                }
+                let reg_pc: u64 = if pc <= 8 { pc } else { 8 }
+                let pi: u64 = 0
+                loop {
+                    if pi >= reg_pc { break }
+                    let pidx: u64 = ps + pi
+                    let ext: u64 = classify_cabi_int_ext(tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+                    if ext != 0 {
+                        _ = emit_x86_ext_reg(h, vir4_arg_reg(pi), ext)
+                    }
+                    pi = pi + 1
+                }
+                if pc > 8 {
+                    let n_stk: u64 = pc - 8
+                    let n_pad: u64 = if (n_stk & 1) == 0 { 1 } else { 0 }
+                    let stk_disp: u64 = 24 + (n_stk - 1 + n_pad) * 8
+                    let stk_b: u64 = (n_stk + n_pad) * 8
+                    if n_pad != 0 { _ = fmt_byte(h, 0x50) }
+                    let sk: u64 = pc
+                    loop {
+                        if sk <= 8 { break }
+                        sk = sk - 1
+                        let sidx: u64 = ps + sk
+                        let sext: u64 = classify_cabi_int_ext(tpool + vpar_type_off[sidx], vpar_type_len[sidx])
+                        if sext != 0 {
+                            _ = fmt_byte(h, 0x48); _ = fmt_byte(h, 0x8B); _ = fmt_byte(h, 0x44)
+                            _ = fmt_byte(h, 0x24); _ = fmt_byte(h, stk_disp)
+                            _ = emit_x86_ext_reg(h, 0, sext)
+                            _ = fmt_byte(h, 0x50)
+                        } else {
+                            _ = fmt_byte(h, 0xFF); _ = fmt_byte(h, 0x74)
+                            _ = fmt_byte(h, 0x24); _ = fmt_byte(h, stk_disp)
+                        }
+                    }
+                    if emit_x86_branch_rel32(h, 0xE8, target_off, fmt_len(h)) == 0 {
+                        return (0, 0, 0)
+                    }
+                    _ = fmt_byte(h, 0x48); _ = fmt_byte(h, 0x83); _ = fmt_byte(h, 0xC4); _ = fmt_byte(h, stk_b)
+                    _ = fmt_byte(h, 0xC3)
+                } else {
+                    if emit_x86_jmp_rel32(h, target_off, fmt_len(h)) == 0 {
+                        return (0, 0, 0)
+                    }
+                }
+                if fmt_len(h) != emit_start + tsz {
+                    _ = err_str("ERROR [cabi:so]: SysV thunk size mismatch\n")
+                    return (0, 0, 0)
+                }
+                sym_rel_off[tj] = thunks_rel_base + cabi_thunk_off[tj]
+                sym_size[tj] = tsz
+            }
+            tj = tj + 1
+        }
+    }
+
+    // --- .dynstr ---
+    _ = fmt_pad_to(h, dynstr_off)
+    _ = fmt_byte(h, 0)
+    _ = fmt_bytes(h, soname_p, soname_l)
+    _ = fmt_byte(h, 0)
+    let di: u64 = 0
+    loop {
+        if di >= cnt { break }
+        _ = fmt_bytes(h, ptr_of(sym_pool) + sym_name_off[di], sym_name_len[di])
+        _ = fmt_byte(h, 0)
+        di = di + 1
+    }
+
+    // --- .dynsym ---
+    _ = fmt_pad_to(h, dynsym_off)
+    _ = fmt_zeroes(h, 24)
+    let sj: u64 = 0
+    loop {
+        if sj >= cnt { break }
+        _ = fmt_u32_le(h, dyn_sym_str_off[sj])
+        _ = fmt_byte(h, 0x12)                        // STB_GLOBAL | STT_FUNC
+        _ = fmt_byte(h, 0)                           // STV_DEFAULT
+        _ = fmt_u16_le(h, 1)                         // .text
+        _ = fmt_u64_le(h, code_off + sym_rel_off[sj])
+        _ = fmt_u64_le(h, sym_size[sj])
+        sj = sj + 1
+    }
+
+    // --- .hash (SysV) ---
+    _ = fmt_pad_to(h, hash_off)
+    _ = fmt_u32_le(h, nbucket)
+    _ = fmt_u32_le(h, nchain)
+    let hb: u64 = 0
+    loop {
+        if hb >= nbucket { break }
+        _ = fmt_u32_le(h, u64(dyn_hash_buckets[hb]))
+        hb = hb + 1
+    }
+    let hc: u64 = 0
+    loop {
+        if hc >= nchain { break }
+        _ = fmt_u32_le(h, u64(dyn_hash_chains[hc]))
+        hc = hc + 1
+    }
+
+    // --- .dynamic ---
+    _ = fmt_pad_to(h, dyn_off)
+    _ = fmt_dyn(h, 4, hash_off)
+    _ = fmt_dyn(h, 5, dynstr_off)
+    _ = fmt_dyn(h, 6, dynsym_off)
+    _ = fmt_dyn(h, 10, dynstr_sz)
+    _ = fmt_dyn(h, 11, 24)
+    _ = fmt_dyn(h, 14, 1)          // DT_SONAME
+    _ = fmt_dyn(h, 0, 0)
+
+    // --- .shstrtab ---
+    _ = fmt_pad_to(h, shstr_off)
+    _ = fmt_byte(h, 0)
+    _ = fmt_cstr_slice(h, ".text")
+    _ = fmt_cstr_slice(h, ".dynstr")
+    _ = fmt_cstr_slice(h, ".dynsym")
+    _ = fmt_cstr_slice(h, ".hash")
+    _ = fmt_cstr_slice(h, ".dynamic")
+    _ = fmt_cstr_slice(h, ".shstrtab")
+
+    // --- 7 Section Headers ---
+    _ = fmt_pad_to(h, shoff)
+    _ = fmt_zeroes(h, 64)
+    _ = fmt_shdr(h, 1,  1, 6, code_off,   code_off,   text_sec_sz, 0, 0, 16, 0)
+    _ = fmt_shdr(h, 7,  3, 2, dynstr_off, dynstr_off, dynstr_sz, 0, 0, 1,  0)
+    _ = fmt_shdr(h, 15, 11, 2, dynsym_off, dynsym_off, dynsym_sz, 2, 1, 8, 24)
+    _ = fmt_shdr(h, 23, 5, 2, hash_off,   hash_off,   hash_sz,   3, 0, 4,  4)
+    _ = fmt_shdr(h, 29, 6, 3, dyn_off,    dyn_off,    dyn_sz,    2, 0, 8,  16)
+    _ = fmt_shdr(h, 38, 3, 0, 0,          shstr_off,  shstr_sz,  0, 0, 1,  0)
+
+    if fmt_ok(h) == 0 { return (0, 0, 0) }
+    (code_off, fmt_len(h), 1)
+
+// ---- VIR4 function order & "SYMS" footer parser ----
+
+fn parse_vir_fns(vp: u64, vlen: u64) cap(io) -> u32 =
+    vir_fn_defs[0] = 0
+    vir_sym_cnt[0] = 0
+    vir_sym_pool_pos[0] = 0
+    if vlen < 24 { return 0 }
+    if ptr_read_u8(vp) != 0x56 or ptr_read_u8(vp + 1) != 0x49 or ptr_read_u8(vp + 2) != 0x52 or ptr_read_u8(vp + 3) != 0x34 {
+        return 0
+    }
+    let ro: u64 = u64(ptr_read_u32(vp + 8))
+    let ni: u64 = u64(ptr_read_u32(vp + 16))
+    let hl: u64 = 24
+    if hl > vlen or ro > vlen - hl { return 0 }
+    let ioff: u64 = hl + ro
+    if ni > (vlen - ioff) / 8 { return 0 }
+
+    // Record exact FUNC_DEF (opcode 30) order matching win64 & macho emitters
+    let ndefs: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= ni { break }
+        let ip: u64 = vp + ioff + i * 8
+        if ptr_read_u8(ip) == 30 {
+            let fid: u64 = (u64(ptr_read_u8(ip + 1)) | ((u64(ptr_read_u8(ip + 2)) & 127) << 8)) & 32767
+            if ndefs >= 16384 { return 0 }
+            vir_fn_order[ndefs] = fid
+            ndefs = ndefs + 1
+        }
+        i = i + 1
+    }
+    vir_fn_defs[0] = ndefs
+
+    // Parse trailing "SYMS" footer: "SYMS" + u32 count + count NUL-terminated names
+    let syms_off: u64 = ioff + ni * 8
+    if syms_off + 8 > vlen { return 0 }
+    if ptr_read_u8(vp + syms_off) != 0x53 or ptr_read_u8(vp + syms_off + 1) != 0x59
+       or ptr_read_u8(vp + syms_off + 2) != 0x4D or ptr_read_u8(vp + syms_off + 3) != 0x53 {
+        return 0
+    }
+    let raw_c: u64 = u64(ptr_read_u32(vp + syms_off + 4))
+    let cnt: u64 = if raw_c > 16384 { 16384 } else { raw_c }
+    let cur: u64 = syms_off + 8
+    let spos: u64 = 0
+    let fid_i: u64 = 0
+    loop {
+        if fid_i >= cnt or cur >= vlen { break }
+        let start: u64 = cur
+        let slen: u64 = 0
+        loop {
+            if cur >= vlen { break }
+            let ch: u8 = ptr_read_u8(vp + cur)
+            cur = cur + 1
+            if ch == 0 { break }
+            slen = slen + 1
+        }
+        if slen > 0 and spos + slen + 1 <= 524288 {
+            _ = bytes_copy(ptr_of(vir_sym_pool) + spos, vp + start, slen)
+            _ = ptr_write_u8(ptr_of(vir_sym_pool) + spos + slen, 0)
+            vir_sym_off[fid_i] = spos
+            vir_sym_len[fid_i] = slen
+            spos = spos + slen + 1
+        } else {
+            vir_sym_off[fid_i] = 0
+            vir_sym_len[fid_i] = 0
+        }
+        fid_i = fid_i + 1
+    }
+    vir_sym_cnt[0] = fid_i
+    vir_sym_pool_pos[0] = spos
+    if ndefs > 0 and fid_i > 0 { 1 } else { 0 }
+
+// Check if symbol name a < b lexicographically in ASCII byte order
+fn sym_name_lt(a_idx: u64, b_idx: u64) cap(io) -> u32 =
+    let sp: u64 = ptr_of(sym_pool)
+    let ap: u64 = sp + sym_name_off[a_idx]
+    let al: u64 = sym_name_len[a_idx]
+    let bp: u64 = sp + sym_name_off[b_idx]
+    let bl: u64 = sym_name_len[b_idx]
+    let ml: u64 = if al < bl { al } else { bl }
+    let i: u64 = 0
+    loop {
+        if i >= ml { break }
+        let ca: u8 = ptr_read_u8(ap + i)
+        let cb: u8 = ptr_read_u8(bp + i)
+        if ca < cb { return 1 }
+        if ca > cb { return 0 }
+        i = i + 1
+    }
+    if al < bl { 1 } else { 0 }
+
+fn scan_forbidden_arm64_svc(p: u64, n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i + 4 > n { break }
+        if ptr_read_u32(p + i) == 0xD4001001 { return i + 1 }
+        i = i + 4
+    }
+    0
+
+// ---- Windows x86-64 PE32+ DLL Builder (from `vlv_win64_backend` output) ----
+
+fn fmt_pe_sec_hdr(h: u64, sname: slice[u8], vsz: u64, va: u64, rsz: u64, rptr: u64, ch: u64) with Inline cap(io) -> u32 =
+    let n: u64 = if sname.len > 8 { 8 } else { sname.len }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = fmt_byte(h, u64(sname[i]))
+        i = i + 1
+    }
+    if n < 8 { _ = fmt_zeroes(h, 8 - n) }
+    _ = fmt_u32_le(h, vsz)
+    _ = fmt_u32_le(h, va)
+    _ = fmt_u32_le(h, rsz)
+    _ = fmt_u32_le(h, rptr)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u32_le(h, 0)
+    fmt_u32_le(h, ch)
+
+fn build_pe_dll(ep: u64, elen: u64) cap(io) -> (u64, u64, u64, u32) =
+    if elen < 0x400 { return (0, 0, 0, 0) }
+    if ptr_read_u16(ep) != 0x5A4D { return (0, 0, 0, 0) }
+    let pe_off: u64 = u64(ptr_read_u32(ep + 60))
+    if pe_off + 24 + 240 > elen { return (0, 0, 0, 0) }
+    if ptr_read_u32(ep + pe_off) != 0x00004550 { return (0, 0, 0, 0) }
+    let coff: u64 = ep + pe_off + 4
+    if ptr_read_u16(coff) != 0x8664 { return (0, 0, 0, 0) }
+    let nsec: u64 = u64(ptr_read_u16(coff + 2))
+    let opt_sz: u64 = u64(ptr_read_u16(coff + 16))
+    let oh_in: u64 = coff + 20
+    if ptr_read_u16(oh_in) != 0x020B { return (0, 0, 0, 0) }
+    let sh_in: u64 = oh_in + opt_sz
+    if nsec < 3 or pe_off + 24 + opt_sz + nsec * 40 > elen { return (0, 0, 0, 0) }
+
+    // Section 0 = .text, 1 = .rdata, 2 = .pdata, 3 = .bss (optional)
+    let text_vsz: u64 = u64(ptr_read_u32(sh_in + 8))
+    let text_rva: u64 = u64(ptr_read_u32(sh_in + 12))
+    let text_rsz: u64 = u64(ptr_read_u32(sh_in + 16))
+    let text_raw: u64 = u64(ptr_read_u32(sh_in + 20))
+    let rdata_vsz: u64 = u64(ptr_read_u32(sh_in + 48))
+    let rdata_rva: u64 = u64(ptr_read_u32(sh_in + 52))
+    let rdata_rsz: u64 = u64(ptr_read_u32(sh_in + 56))
+    let rdata_raw: u64 = u64(ptr_read_u32(sh_in + 60))
+    let pdata_vsz: u64 = u64(ptr_read_u32(sh_in + 88))
+    let pdata_rva: u64 = u64(ptr_read_u32(sh_in + 92))
+    let pdata_rsz: u64 = u64(ptr_read_u32(sh_in + 96))
+    let pdata_raw: u64 = u64(ptr_read_u32(sh_in + 100))
+    let has_bss: u32 = if nsec >= 4 { 1 } else { 0 }
+    let bss_vsz: u64 = if has_bss != 0 { u64(ptr_read_u32(sh_in + 128)) } else { 0 }
+    let bss_rva: u64 = if has_bss != 0 { u64(ptr_read_u32(sh_in + 132)) } else { 0 }
+
+    if text_raw + text_rsz > elen or text_vsz > text_rsz { return (0, 0, 0, 0) }
+    if rdata_raw + rdata_rsz > elen or rdata_vsz > rdata_rsz { return (0, 0, 0, 0) }
+    if pdata_raw + pdata_rsz > elen or pdata_vsz > pdata_rsz { return (0, 0, 0, 0) }
+
+    // Map .pdata RUNTIME_FUNCTION entries [2..2+n_vir_defs) to VIR FUNC_DEF order
+    let n_pdata: u64 = pdata_vsz / 12
+    let n_defs: u64 = vir_fn_defs[0]
+    if n_pdata != 2 + n_defs { return (0, 0, 0, 0) }
+
+    let cnt: u64 = 0
+    let pool_pos: u64 = 0
+    let vsp: u64 = ptr_of(vir_sym_pool)
+    let k: u64 = 0
+    loop {
+        if k >= n_defs or cnt >= MAX_SYMS { break }
+        let fid: u64 = vir_fn_order[k]
+        if fid < vir_sym_cnt[0] and vir_sym_len[fid] > 0 {
+            let np: u64 = vsp + vir_sym_off[fid]
+            let nl: u64 = vir_sym_len[fid]
+            if span_eq_slice(np, nl, "_start") == 0 and span_eq_slice(np, nl, "main") == 0 {
+                let vfi: i64 = find_vfn_by_name(np, nl)
+                if vfi >= 0 and pool_pos + nl + 1 <= MAX_STR_POOL {
+                    let rf: u64 = ep + pdata_raw + (2 + k) * 12
+                    let beg_rva: u64 = u64(ptr_read_u32(rf))
+                    let end_rva: u64 = u64(ptr_read_u32(rf + 4))
+                    if beg_rva < text_rva or end_rva <= beg_rva or end_rva > text_rva + text_vsz {
+                        return (0, 0, 0, 0)
+                    }
+                    let rel_off: u64 = beg_rva - text_rva
+                    let fsz: u64 = end_rva - beg_rva
+                    if scan_forbidden_syscalls(ep + text_raw + rel_off, fsz) != 0 {
+                        return (0, 0, 0, 0)
+                    }
+                    _ = bytes_copy(ptr_of(sym_pool) + pool_pos, np, nl)
+                    _ = ptr_write_u8(ptr_of(sym_pool) + pool_pos + nl, 0)
+                    sym_name_off[cnt] = pool_pos
+                    sym_name_len[cnt] = nl
+                    sym_vaddr[cnt] = beg_rva
+                    sym_size[cnt] = fsz
+                    sym_rel_off[cnt] = rel_off
+                    sym_vfn_idx[cnt] = u64(vfi)
+                    pool_pos = pool_pos + nl + 1
+                    cnt = cnt + 1
+                }
+            }
+        }
+        k = k + 1
+    }
+    if cnt == 0 { return (0, 0, 0, 0) }
+    sym_count[0] = cnt
+    sym_pool_len[0] = pool_pos
+
+    // Sort export name table indices alphabetically (insertion sort)
+    let si: u64 = 0
+    loop {
+        if si >= cnt { break }
+        pe_sort_idx[si] = si
+        si = si + 1
+    }
+    si = 1
+    loop {
+        if si >= cnt { break }
+        let key: u64 = pe_sort_idx[si]
+        let j: u64 = si
+        loop {
+            if j == 0 { break }
+            if sym_name_lt(key, pe_sort_idx[j - 1]) == 0 { break }
+            pe_sort_idx[j] = pe_sort_idx[j - 1]
+            j = j - 1
+        }
+        pe_sort_idx[j] = key
+        si = si + 1
+    }
+
+    // Pre-compute MS x64 C-ABI entry thunks for narrow integer/bool parameter extension
+    let tpool: u64 = ptr_of(vtext_pool)
+    let thunks_rel_base: u64 = align_up(text_vsz, 16)
+    let thunks_sz: u64 = 0
+    let ti: u64 = 0
+    loop {
+        if ti >= cnt { break }
+        let vfi: u64 = sym_vfn_idx[ti]
+        let ps: u64 = vfn_p_start[vfi]
+        let pc: u64 = vfn_p_count[vfi]
+        if pc > 8 {
+            _ = err_str("ERROR [cabi:dll]: MS x64 thunk supports at most 8 scalar args\n")
+            return (0, 0, 0, 0)
+        }
+        let need: u64 = 0
+        let tsz: u64 = 0
+        let pi: u64 = 0
+        loop {
+            if pi >= pc { break }
+            let pidx: u64 = ps + pi
+            let ext: u64 = classify_cabi_int_ext(tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+            if ext != 0 {
+                need = 1
+                if pi < 4 {
+                    tsz = tsz + x86_ext_reg_size(ms_x64_arg_reg(pi), ext)
+                } else {
+                    // mov rax, [rsp+disp8] (5B) + ext(rax) + mov [rsp+disp8], rax (5B)
+                    tsz = tsz + 10 + x86_ext_reg_size(0, ext)
+                }
+            }
+            pi = pi + 1
+        }
+        if need != 0 {
+            tsz = tsz + 5             // jmp rel32
+            cabi_thunk_off[ti] = thunks_sz
+            cabi_thunk_sz[ti] = tsz
+            thunks_sz = thunks_sz + tsz
+        } else {
+            cabi_thunk_off[ti] = 0
+            cabi_thunk_sz[ti] = 0
+        }
+        ti = ti + 1
+    }
+    let text_max_vsz: u64 = if rdata_rva > text_rva { rdata_rva - text_rva } else { align_up(text_vsz, 4096) }
+    if thunks_sz > 0 and (thunks_rel_base > text_max_vsz or thunks_sz > text_max_vsz - thunks_rel_base) {
+        _ = err_str("ERROR [cabi:dll]: insufficient .text RVA space before .rdata for C-ABI thunks\n")
+        return (0, 0, 0, 0)
+    }
+    let text_vsz_out: u64 = if thunks_sz > 0 { thunks_rel_base + thunks_sz } else { text_vsz }
+    let text_rsz_out: u64 = if thunks_sz > 0 and text_vsz_out > text_rsz { align_up(text_vsz_out, 512) } else { text_rsz }
+
+    // Compute PE32+ DLL section layout (keep .text/.rdata/.pdata/.bss RVAs intact)
+    let text_foff: u64 = 0x400
+    let rdata_foff: u64 = text_foff + text_rsz_out
+    let pdata_foff: u64 = rdata_foff + rdata_rsz
+    let max_prev_end: u64 = pdata_rva + align_up(pdata_vsz, 4096)
+    if has_bss != 0 {
+        let bss_end: u64 = bss_rva + align_up(bss_vsz, 4096)
+        if bss_end > max_prev_end { max_prev_end = bss_end }
+    }
+    let edata_rva: u64 = align_up(max_prev_end, 4096)
+    let edata_foff: u64 = pdata_foff + pdata_rsz
+    let out_nsec: u64 = if has_bss != 0 { 5 } else { 4 }
+
+    // .edata internal offsets
+    let soname_p: u64 = ptr_of(p_soname)
+    let soname_l: u64 = path_lens[8]
+    let eat_off: u64 = 40
+    let enpt_off: u64 = eat_off + cnt * 4
+    let eot_off: u64 = enpt_off + cnt * 4
+    let dll_name_off: u64 = align_up(eot_off + cnt * 2, 2)
+    let names_pos: u64 = dll_name_off + soname_l + 1
+    let ni: u64 = 0
+    loop {
+        if ni >= cnt { break }
+        pe_name_rva_off[ni] = names_pos
+        names_pos = names_pos + sym_name_len[ni] + 1
+        ni = ni + 1
+    }
+    let edata_vsz: u64 = names_pos
+    let edata_rsz: u64 = align_up(edata_vsz, 512)
+    let file_sz: u64 = edata_foff + edata_rsz
+    let image_sz: u64 = edata_rva + align_up(edata_vsz, 4096)
+
+    let h: u64 = ptr_of(f_so)
+    if fmt_init(h, file_sz + 4096) == 0 { return (0, 0, 0, 0) }
+
+    // DOS header + stub (preserve PE offset at 0x80)
+    _ = fmt_bytes(h, ep, 0x80)
+    // PE signature + COFF header (Machine=AMD64, Characteristics=0x2022)
+    _ = fmt_u32_le(h, 0x00004550)
+    _ = fmt_u16_le(h, 0x8664)
+    _ = fmt_u16_le(h, out_nsec)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u16_le(h, 240)
+    _ = fmt_u16_le(h, 0x2022)   // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+
+    // PE32+ Optional Header (240 bytes)
+    let oh_file_off: u64 = fmt_len(h)
+    _ = fmt_u16_le(h, 0x020B)   // PE32+
+    _ = fmt_byte(h, 14); _ = fmt_byte(h, 0)
+    _ = fmt_u32_le(h, text_rsz_out)
+    _ = fmt_u32_le(h, rdata_rsz + pdata_rsz + edata_rsz)
+    _ = fmt_u32_le(h, align_up(bss_vsz, 512))
+    _ = fmt_u32_le(h, 0)        // AddressOfEntryPoint = 0 (pure DLL, no DllMain)
+    _ = fmt_u32_le(h, text_rva) // BaseOfCode
+    _ = fmt_u64_le(h, 0x180000000) // Standard 64-bit DLL ImageBase
+    _ = fmt_u32_le(h, 0x1000)   // SectionAlignment
+    _ = fmt_u32_le(h, 0x200)    // FileAlignment
+    _ = fmt_u16_le(h, 6); _ = fmt_u16_le(h, 0)
+    _ = fmt_u16_le(h, 0); _ = fmt_u16_le(h, 0)
+    _ = fmt_u16_le(h, 6); _ = fmt_u16_le(h, 0)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u32_le(h, image_sz)
+    _ = fmt_u32_le(h, 0x400)    // SizeOfHeaders
+    _ = fmt_u32_le(h, 0)        // CheckSum (filled below)
+    _ = fmt_u16_le(h, 3)        // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    _ = fmt_u16_le(h, 0x0100)   // NX_COMPAT
+    _ = fmt_u64_le(h, 0x100000); _ = fmt_u64_le(h, 0x1000)
+    _ = fmt_u64_le(h, 0x100000); _ = fmt_u64_le(h, 0x1000)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u32_le(h, 16)       // NumberOfRvaAndSizes
+
+    // 16 Data Directories
+    _ = fmt_u32_le(h, edata_rva); _ = fmt_u32_le(h, edata_vsz)  // [0] Export Table
+    _ = fmt_u32_le(h, 0);         _ = fmt_u32_le(h, 0)          // [1] Import Table (zero imports)
+    _ = fmt_u32_le(h, 0);         _ = fmt_u32_le(h, 0)          // [2] Resource
+    _ = fmt_u32_le(h, pdata_rva); _ = fmt_u32_le(h, pdata_vsz)  // [3] Exception Table (.pdata)
+    _ = fmt_zeroes(h, 12 * 8)                                   // [4..15] zero (incl. IAT=0)
+
+    // Section Headers (strictly ascending RVAs)
+    _ = fmt_pe_sec_hdr(h, ".text",  text_vsz_out, text_rva,  text_rsz_out, text_foff,  0x60000020)
+    _ = fmt_pe_sec_hdr(h, ".rdata", rdata_vsz, rdata_rva, rdata_rsz, rdata_foff, 0x40000040)
+    _ = fmt_pe_sec_hdr(h, ".pdata", pdata_vsz, pdata_rva, pdata_rsz, pdata_foff, 0x40000040)
+    if has_bss != 0 {
+        _ = fmt_pe_sec_hdr(h, ".bss", bss_vsz, bss_rva, 0, 0, 0xC0000080)
+    }
+    _ = fmt_pe_sec_hdr(h, ".edata", edata_vsz, edata_rva, edata_rsz, edata_foff, 0x40000040)
+
+    // .text (verbatim, optional C-ABI thunks appended in slack, padded with 0xCC)
+    _ = fmt_pad_to(h, text_foff)
+    if thunks_sz > 0 {
+        _ = fmt_bytes(h, ep + text_raw, text_vsz)
+        let pad_lim: u64 = text_foff + thunks_rel_base
+        loop {
+            if fmt_len(h) >= pad_lim { break }
+            _ = fmt_byte(h, 0xCC)
+        }
+        let tj: u64 = 0
+        loop {
+            if tj >= cnt { break }
+            let tsz: u64 = cabi_thunk_sz[tj]
+            if tsz > 0 {
+                let emit_start: u64 = fmt_len(h)
+                if emit_start != text_foff + thunks_rel_base + cabi_thunk_off[tj] {
+                    _ = err_str("ERROR [cabi:dll]: MS x64 thunk offset mismatch\n")
+                    return (0, 0, 0, 0)
+                }
+                let thunk_rva: u64 = text_rva + thunks_rel_base + cabi_thunk_off[tj]
+                let target_rva: u64 = sym_vaddr[tj]
+                let vfi: u64 = sym_vfn_idx[tj]
+                let ps: u64 = vfn_p_start[vfi]
+                let pc: u64 = vfn_p_count[vfi]
+                let pi: u64 = 0
+                loop {
+                    if pi >= pc { break }
+                    let pidx: u64 = ps + pi
+                    let ext: u64 = classify_cabi_int_ext(tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+                    if ext != 0 {
+                        if pi < 4 {
+                            _ = emit_x86_ext_reg(h, ms_x64_arg_reg(pi), ext)
+                        } else {
+                            let disp8: u64 = 0x28 + 8 * (pi - 4)
+                            // mov rax, [rsp+disp8]
+                            _ = fmt_byte(h, 0x48); _ = fmt_byte(h, 0x8B); _ = fmt_byte(h, 0x44)
+                            _ = fmt_byte(h, 0x24); _ = fmt_byte(h, disp8)
+                            _ = emit_x86_ext_reg(h, 0, ext)
+                            // mov [rsp+disp8], rax
+                            _ = fmt_byte(h, 0x48); _ = fmt_byte(h, 0x89); _ = fmt_byte(h, 0x44)
+                            _ = fmt_byte(h, 0x24); _ = fmt_byte(h, disp8)
+                        }
+                    }
+                    pi = pi + 1
+                }
+                let cur_rva: u64 = thunk_rva + (fmt_len(h) - emit_start)
+                if emit_x86_jmp_rel32(h, target_rva, cur_rva) == 0 {
+                    return (0, 0, 0, 0)
+                }
+                if fmt_len(h) != emit_start + tsz {
+                    _ = err_str("ERROR [cabi:dll]: MS x64 thunk size mismatch\n")
+                    return (0, 0, 0, 0)
+                }
+                sym_vaddr[tj] = thunk_rva
+                sym_rel_off[tj] = thunks_rel_base + cabi_thunk_off[tj]
+                sym_size[tj] = tsz
+            }
+            tj = tj + 1
+        }
+        let end_t: u64 = text_foff + text_rsz_out
+        loop {
+            if fmt_len(h) >= end_t { break }
+            _ = fmt_byte(h, 0xCC)
+        }
+    } else {
+        _ = fmt_bytes(h, ep + text_raw, text_rsz)
+    }
+
+    // .rdata (verbatim, zero out unused IAT/IDT/ILT/hint/KERNEL32 prefix [0..416))
+    _ = fmt_pad_to(h, rdata_foff)
+    _ = fmt_bytes(h, ep + rdata_raw, rdata_rsz)
+    let wipe_n: u64 = if rdata_vsz < 416 { rdata_vsz } else { 416 }
+    if wipe_n > 0 {
+        let base_r: u64 = fmt_ptr(h)
+        let wi: u64 = 0
+        loop {
+            if wi >= wipe_n { break }
+            _ = ptr_write_u8(base_r + rdata_foff + wi, 0)
+            wi = wi + 1
+        }
+    }
+
+    // .pdata (verbatim)
+    _ = fmt_pad_to(h, pdata_foff)
+    _ = fmt_bytes(h, ep + pdata_raw, pdata_rsz)
+
+    // .edata: IMAGE_EXPORT_DIRECTORY + EAT + ENPT (sorted) + EOT + DLL name + symbol names
+    _ = fmt_pad_to(h, edata_foff)
+    _ = fmt_u32_le(h, 0)                         // Characteristics
+    _ = fmt_u32_le(h, 0)                         // TimeDateStamp
+    _ = fmt_u16_le(h, 0); _ = fmt_u16_le(h, 0)   // Major/MinorVersion
+    _ = fmt_u32_le(h, edata_rva + dll_name_off)  // Name RVA
+    _ = fmt_u32_le(h, 1)                         // Base = 1
+    _ = fmt_u32_le(h, cnt)                       // NumberOfFunctions
+    _ = fmt_u32_le(h, cnt)                       // NumberOfNames
+    _ = fmt_u32_le(h, edata_rva + eat_off)       // AddressOfFunctions
+    _ = fmt_u32_le(h, edata_rva + enpt_off)      // AddressOfNames
+    _ = fmt_u32_le(h, edata_rva + eot_off)       // AddressOfNameOrdinals
+
+    // EAT (in ordinal order 0..cnt-1)
+    let ei: u64 = 0
+    loop {
+        if ei >= cnt { break }
+        _ = fmt_u32_le(h, sym_vaddr[ei])
+        ei = ei + 1
+    }
+    // ENPT (sorted alphabetically)
+    ei = 0
+    loop {
+        if ei >= cnt { break }
+        let idx: u64 = pe_sort_idx[ei]
+        _ = fmt_u32_le(h, edata_rva + pe_name_rva_off[idx])
+        ei = ei + 1
+    }
+    // EOT (0-based index into EAT for each sorted ENPT entry)
+    ei = 0
+    loop {
+        if ei >= cnt { break }
+        _ = fmt_u16_le(h, pe_sort_idx[ei])
+        ei = ei + 1
+    }
+    _ = fmt_pad_to(h, edata_foff + dll_name_off)
+    _ = fmt_bytes(h, soname_p, soname_l)
+    _ = fmt_byte(h, 0)
+    ei = 0
+    loop {
+        if ei >= cnt { break }
+        _ = fmt_bytes(h, ptr_of(sym_pool) + sym_name_off[ei], sym_name_len[ei])
+        _ = fmt_byte(h, 0)
+        ei = ei + 1
+    }
+    _ = fmt_pad_to(h, file_sz)
+
+    if fmt_ok(h) == 0 { return (0, 0, 0, 0) }
+    let out_p: u64 = fmt_ptr(h)
+    let fsz: u64 = fmt_len(h)
+
+    // Compute PE CheckSum
+    let ck_off: u64 = oh_file_off + 64
+    let sum: u64 = 0
+    let ci: u64 = 0
+    loop {
+        if ci + 1 >= fsz { break }
+        if ci != ck_off and ci != ck_off + 2 {
+            let w: u64 = u64(ptr_read_u16(out_p + ci))
+            sum = sum + w
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        ci = ci + 2
+    }
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    _ = wr_u32_le_at(out_p, ck_off, (sum & 0xFFFF) + fsz)
+
+    (text_rva, text_vsz, fsz, 1)
+
+// ---- macOS arm64 Mach-O MH_DYLIB Builder (from `vlv_macho_arm64` output) ----
+
+fn fmt_macho_name16(h: u64, s: slice[u8]) with Inline cap(io) -> u32 =
+    let n: u64 = if s.len > 16 { 16 } else { s.len }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = fmt_byte(h, u64(s[i]))
+        i = i + 1
+    }
+    if n < 16 { _ = fmt_zeroes(h, 16 - n) }
+    1
+
+fn fmt_macho_seg64(h: u64, segname: slice[u8], vmaddr: u64, vmsize: u64, fileoff: u64, filesize: u64, prot: u64, nsects: u64) with Inline cap(io) -> u32 =
+    _ = fmt_u32_le(h, 0x19)
+    _ = fmt_u32_le(h, 72 + nsects * 80)
+    _ = fmt_macho_name16(h, segname)
+    _ = fmt_u64_le(h, vmaddr)
+    _ = fmt_u64_le(h, vmsize)
+    _ = fmt_u64_le(h, fileoff)
+    _ = fmt_u64_le(h, filesize)
+    _ = fmt_u32_le(h, prot)
+    _ = fmt_u32_le(h, prot)
+    _ = fmt_u32_le(h, nsects)
+    fmt_u32_le(h, 0)
+
+fn fmt_macho_sect64(h: u64, sname: slice[u8], segname: slice[u8], addr: u64, size: u64, fileoff: u64, align_log2: u64, flags: u64) with Inline cap(io) -> u32 =
+    _ = fmt_macho_name16(h, sname)
+    _ = fmt_macho_name16(h, segname)
+    _ = fmt_u64_le(h, addr)
+    _ = fmt_u64_le(h, size)
+    _ = fmt_u32_le(h, fileoff)
+    _ = fmt_u32_le(h, align_log2)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u32_le(h, flags)
+    _ = fmt_u32_le(h, 0)
+    _ = fmt_u32_le(h, 0)
+    fmt_u32_le(h, 0)
+
+// Classify scalar ABI class from type token in vtext_pool:
+//   0 = integer/pointer, 1 = f32, 2 = f64
+fn classify_cabi_scalar(tp: u64, tl: u64) with Inline cap(io) -> u64 =
+    if span_eq_slice(tp, tl, "f32") != 0 { return 1 }
+    if span_eq_slice(tp, tl, "f64") != 0 { return 2 }
+    0
+
+fn vir4_arg_reg(i: u64) with Inline -> u64 =
+    if i == 0 { return 7 }
+    if i == 1 { return 6 }
+    if i == 2 { return 2 }
+    if i == 3 { return 1 }
+    if i == 4 { return 8 }
+    if i == 5 { return 9 }
+    if i == 6 { return 10 }
+    11
+
+fn build_macho_dylib(mp: u64, mlen: u64) cap(io) -> (u64, u64, u64, u32) =
+    if mlen < 32 { return (0, 0, 0, 0) }
+    if ptr_read_u32(mp) != 0xFEEDFACF { return (0, 0, 0, 0) }
+    if ptr_read_u32(mp + 4) != 0x0100000C { return (0, 0, 0, 0) }
+    if ptr_read_u32(mp + 12) != 2 { return (0, 0, 0, 0) }
+    let ncmds_in: u64 = u64(ptr_read_u32(mp + 16))
+    let sizeofcmds_in: u64 = u64(ptr_read_u32(mp + 20))
+    if 32 + sizeofcmds_in > mlen { return (0, 0, 0, 0) }
+
+    // Walk load commands to locate __TEXT/__text, __TEXT/__const, __DATA/__bss
+    let orig_text_off: u64 = 0
+    let orig_text_sz: u64 = 0
+    let orig_ro_off: u64 = 0
+    let orig_ro_sz: u64 = 0
+    let orig_text_fsz: u64 = 0
+    let orig_bss_sz: u64 = 0
+    let lc: u64 = 32
+    let ci: u64 = 0
+    loop {
+        if ci >= ncmds_in or lc + 8 > mlen { break }
+        let cmd: u64 = u64(ptr_read_u32(mp + lc))
+        let csz: u64 = u64(ptr_read_u32(mp + lc + 4))
+        if csz < 8 or lc + csz > mlen { return (0, 0, 0, 0) }
+        if cmd == 0x19 and csz >= 72 {
+            let nsects: u64 = u64(ptr_read_u32(mp + lc + 64))
+            if span_eq_slice(mp + lc + 8, 6, "__TEXT") != 0 and ptr_read_u8(mp + lc + 14) == 0 {
+                orig_text_fsz = ptr_read_u64(mp + lc + 48)
+                let si: u64 = 0
+                loop {
+                    if si >= nsects { break }
+                    let sp: u64 = mp + lc + 72 + si * 80
+                    if sp + 80 > mp + mlen { break }
+                    if span_eq_slice(sp, 6, "__text") != 0 and ptr_read_u8(sp + 6) == 0 {
+                        orig_text_sz = ptr_read_u64(sp + 40)
+                        orig_text_off = u64(ptr_read_u32(sp + 48))
+                    } else if span_eq_slice(sp, 7, "__const") != 0 and ptr_read_u8(sp + 7) == 0 {
+                        orig_ro_sz = ptr_read_u64(sp + 40)
+                        orig_ro_off = u64(ptr_read_u32(sp + 48))
+                    }
+                    si = si + 1
+                }
+            } else if span_eq_slice(mp + lc + 8, 6, "__DATA") != 0 and ptr_read_u8(mp + lc + 14) == 0 {
+                if nsects >= 1 and lc + 72 + 80 <= mlen {
+                    orig_bss_sz = ptr_read_u64(mp + lc + 72 + 40)
+                }
+            }
+        }
+        lc = lc + csz
+        ci = ci + 1
+    }
+    if orig_text_off == 0 or orig_text_sz == 0 or orig_text_fsz == 0 { return (0, 0, 0, 0) }
+    if orig_text_off + orig_text_sz > mlen or orig_ro_off + orig_ro_sz > mlen { return (0, 0, 0, 0) }
+
+    // Scan __text for exact 6-instruction open_function() prologue sequence
+    let n_found: u64 = 0
+    let tp: u64 = 0
+    loop {
+        if tp + 24 > orig_text_sz { break }
+        let p: u64 = mp + orig_text_off + tp
+        if ptr_read_u32(p) == 0xA9BF7BFD
+           and ptr_read_u32(p + 4) == 0x910003FD
+           and ptr_read_u32(p + 8) == 0xD100C3FF
+           and ptr_read_u32(p + 12) == 0xA93D33A3
+           and ptr_read_u32(p + 16) == 0xA93E3BAD
+           and ptr_read_u32(p + 20) == 0xF81F03AF {
+            if n_found >= 16384 { return (0, 0, 0, 0) }
+            macho_fn_off[n_found] = tp
+            n_found = n_found + 1
+            tp = tp + 24
+        } else {
+            tp = tp + 4
+        }
+    }
+    let n_defs: u64 = vir_fn_defs[0]
+    if n_found != n_defs { return (0, 0, 0, 0) }
+
+    let fi: u64 = 0
+    loop {
+        if fi >= n_found { break }
+        let next_off: u64 = if fi + 1 < n_found { macho_fn_off[fi + 1] } else { orig_text_sz }
+        macho_fn_sz[fi] = next_off - macho_fn_off[fi]
+        fi = fi + 1
+    }
+
+    // Match VIR FUNC_DEF order -> "SYMS" -> declared pure non-main fns
+    let cnt: u64 = 0
+    let pool_pos: u64 = 0
+    let vsp: u64 = ptr_of(vir_sym_pool)
+    let k: u64 = 0
+    loop {
+        if k >= n_defs or cnt >= MAX_SYMS { break }
+        let fid: u64 = vir_fn_order[k]
+        if fid < vir_sym_cnt[0] and vir_sym_len[fid] > 0 {
+            let np: u64 = vsp + vir_sym_off[fid]
+            let nl: u64 = vir_sym_len[fid]
+            if span_eq_slice(np, nl, "_start") == 0 and span_eq_slice(np, nl, "main") == 0 {
+                let vfi: i64 = find_vfn_by_name(np, nl)
+                if vfi >= 0 and pool_pos + nl + 1 <= MAX_STR_POOL {
+                    let foff: u64 = macho_fn_off[k]
+                    let fsz: u64 = macho_fn_sz[k]
+                    if scan_forbidden_arm64_svc(mp + orig_text_off + foff, fsz) != 0 {
+                        return (0, 0, 0, 0)
+                    }
+                    _ = bytes_copy(ptr_of(sym_pool) + pool_pos, np, nl)
+                    _ = ptr_write_u8(ptr_of(sym_pool) + pool_pos + nl, 0)
+                    sym_name_off[cnt] = pool_pos
+                    sym_name_len[cnt] = nl
+                    sym_vaddr[cnt] = foff
+                    sym_size[cnt] = fsz
+                    sym_rel_off[cnt] = foff
+                    sym_vfn_idx[cnt] = u64(vfi)
+                    pool_pos = pool_pos + nl + 1
+                    cnt = cnt + 1
+                }
+            }
+        }
+        k = k + 1
+    }
+    if cnt == 0 { return (0, 0, 0, 0) }
+    sym_count[0] = cnt
+    sym_pool_len[0] = pool_pos
+
+    // Compute MH_DYLIB layout (preserve 16KB page alignment so every ADRP/ADD/BL is exact)
+    let soname_p: u64 = ptr_of(p_soname)
+    let soname_l: u64 = path_lens[8]
+    let id_cmd_sz: u64 = align_up(24 + soname_l + 1, 8)
+    let ncmds: u64 = 9
+    let sizeofcmds: u64 = 312 + 152 + 72 + id_cmd_sz + 24 + 80 + 24 + 24 + 16
+    let hdr_need: u64 = 32 + sizeofcmds
+    let shift: u64 = if hdr_need <= orig_text_off { 0 } else { align_up16k(hdr_need - orig_text_off) }
+    let code_off: u64 = orig_text_off + shift
+    let ro_off: u64 = orig_ro_off + shift
+    let text_fsz: u64 = orig_text_fsz + shift
+    let ro_end: u64 = if orig_ro_sz > 0 { ro_off + orig_ro_sz } else { code_off + orig_text_sz }
+    let tpool: u64 = ptr_of(vtext_pool)
+    let thunk_off: u64 = align_up(ro_end, 16)
+    let thunks_sz: u64 = 0
+    let ti: u64 = 0
+    loop {
+        if ti >= cnt { break }
+        let vfi: u64 = sym_vfn_idx[ti]
+        let ps: u64 = vfn_p_start[vfi]
+        let pc: u64 = vfn_p_count[vfi]
+        let ret_fp: u64 = classify_cabi_scalar(tpool + vfn_ret_off[vfi], vfn_ret_len[vfi])
+        let gp_idx: u64 = 0
+        let fp_idx: u64 = 0
+        let ext_cnt: u64 = 0
+        let pi: u64 = 0
+        loop {
+            if pi >= pc { break }
+            let pidx: u64 = ps + pi
+            let pty: u64 = classify_cabi_scalar(tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+            if pty == 0 { gp_idx = gp_idx + 1 } else { fp_idx = fp_idx + 1 }
+            if classify_cabi_int_ext(tpool + vpar_type_off[pidx], vpar_type_len[pidx]) != 0 {
+                ext_cnt = ext_cnt + 1
+            }
+            pi = pi + 1
+        }
+        let has_fp_arg: u64 = if fp_idx != 0 { 1 } else { 0 }
+        let tsz: u64 = 40
+        if has_fp_arg != 0 or ret_fp != 0 or ext_cnt != 0 {
+            if pc > 8 or gp_idx > 8 or fp_idx > 8 {
+                _ = err_str("ERROR [macho:dylib]: AAPCS64 thunk supports at most 8 scalar args (gp/fp <= 8)\n")
+                return (0, 0, 0, 0)
+            }
+        }
+        if has_fp_arg != 0 {
+            let words: u64 = 2 + 2 * pc + fp_idx
+            if ret_fp != 0 {
+                words = words + 5   // stp + bl + fmov + ldp + ret
+            } else {
+                words = words + 1   // b
+            }
+            tsz = words * 4
+        } else if ret_fp != 0 {
+            // has_fp_arg == 0 and ret_fp != 0: stp + 9 movs + bl + fmov + ldp + ret
+            tsz = 56
+        }
+        tsz = tsz + ext_cnt * 4
+        macho_thunk_off[ti] = thunks_sz
+        macho_thunk_sz[ti] = tsz
+        thunks_sz = thunks_sz + tsz
+        ti = ti + 1
+    }
+    if thunk_off > text_fsz or thunks_sz > text_fsz - thunk_off {
+        _ = err_str("ERROR [macho:dylib]: insufficient 16KB page slack for AAPCS64 thunks before __DATA,__bss\n")
+        return (0, 0, 0, 0)
+    }
+    let bss_sz: u64 = if orig_bss_sz > 0 { orig_bss_sz } else { 4096 }
+    let data_vmsz: u64 = align_up16k(bss_sz)
+    let le_off: u64 = text_fsz
+    let le_vm: u64 = text_fsz + data_vmsz
+
+    // __LINKEDIT: nlist_64 array + strtab ("\0_<name>\0...") + ad-hoc LC_CODE_SIGNATURE
+    let sym_off: u64 = le_off
+    let sym_sz: u64 = cnt * 16
+    let str_off: u64 = sym_off + sym_sz
+    let str_raw_sz: u64 = 1
+    let si: u64 = 0
+    loop {
+        if si >= cnt { break }
+        dyn_sym_str_off[si] = str_raw_sz
+        str_raw_sz = str_raw_sz + 1 + sym_name_len[si] + 1  // '_' + name + '\0'
+        si = si + 1
+    }
+    let str_sz: u64 = align_up(if str_raw_sz < 8 { 8 } else { str_raw_sz }, 8)
+    let sig_off: u64 = align_up(str_off + str_sz, 16)
+    let nslots: u64 = (sig_off + 4095) / 4096
+    let id_len: u64 = soname_l + 1
+    let cd_hash_off: u64 = 88 + id_len
+    let cd_len: u64 = cd_hash_off + nslots * 32
+    let sb_len: u64 = 20 + cd_len
+    let sig_size: u64 = align_up(sb_len, 16)
+    let le_fsz: u64 = (sig_off - le_off) + sig_size
+    let file_len: u64 = le_off + le_fsz
+
+    let h: u64 = ptr_of(f_so)
+    if fmt_init(h, file_len + 4096) == 0 { return (0, 0, 0, 0) }
+
+    // mach_header_64 (32B)
+    _ = fmt_u32_le(h, 0xFEEDFACF)
+    _ = fmt_u32_le(h, 0x0100000C)   // CPU_TYPE_ARM64
+    _ = fmt_u32_le(h, 0)            // CPU_SUBTYPE_ARM64_ALL
+    _ = fmt_u32_le(h, 6)            // MH_DYLIB
+    _ = fmt_u32_le(h, ncmds)
+    _ = fmt_u32_le(h, sizeofcmds)
+    _ = fmt_u32_le(h, 0x00100085)   // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_NO_REEXPORTED_DYLIBS
+    _ = fmt_u32_le(h, 0)
+
+    // 1. LC_SEGMENT_64 __TEXT (r-x) with __text + __const + __vlv_aapcs
+    _ = fmt_macho_seg64(h, "__TEXT", 0, text_fsz, 0, text_fsz, 5, 3)
+    _ = fmt_macho_sect64(h, "__text",      "__TEXT", code_off,  orig_text_sz, code_off,  2, 0x80000400)
+    _ = fmt_macho_sect64(h, "__const",     "__TEXT", ro_off,    orig_ro_sz,   ro_off,    4, 0)
+    _ = fmt_macho_sect64(h, "__vlv_aapcs", "__TEXT", thunk_off, thunks_sz,    thunk_off, 2, 0x80000400)
+    // 2. LC_SEGMENT_64 __DATA (rw-) with zero-fill __bss
+    _ = fmt_macho_seg64(h, "__DATA", text_fsz, data_vmsz, le_off, 0, 3, 1)
+    _ = fmt_macho_sect64(h, "__bss", "__DATA", text_fsz, bss_sz, 0, 4, 1)
+    // 3. LC_SEGMENT_64 __LINKEDIT (r--)
+    _ = fmt_macho_seg64(h, "__LINKEDIT", le_vm, align_up16k(le_fsz), le_off, le_fsz, 1, 0)
+    // 4. LC_ID_DYLIB
+    _ = fmt_u32_le(h, 0x0D)
+    _ = fmt_u32_le(h, id_cmd_sz)
+    _ = fmt_u32_le(h, 24)           // name.offset
+    _ = fmt_u32_le(h, 2)            // timestamp
+    _ = fmt_u32_le(h, 0x00010000)   // current_version 1.0.0
+    _ = fmt_u32_le(h, 0x00010000)   // compatibility_version 1.0.0
+    _ = fmt_bytes(h, soname_p, soname_l)
+    _ = fmt_byte(h, 0)
+    _ = fmt_pad_to(h, 32 + 312 + 152 + 72 + id_cmd_sz)
+    // 5. LC_SYMTAB
+    _ = fmt_u32_le(h, 0x02)
+    _ = fmt_u32_le(h, 24)
+    _ = fmt_u32_le(h, sym_off)
+    _ = fmt_u32_le(h, cnt)
+    _ = fmt_u32_le(h, str_off)
+    _ = fmt_u32_le(h, str_sz)
+    // 6. LC_DYSYMTAB
+    _ = fmt_u32_le(h, 0x0B)
+    _ = fmt_u32_le(h, 80)
+    _ = fmt_u32_le(h, 0); _ = fmt_u32_le(h, 0)       // ilocalsym, nlocalsym
+    _ = fmt_u32_le(h, 0); _ = fmt_u32_le(h, cnt)     // iextdefsym, nextdefsym
+    _ = fmt_u32_le(h, cnt); _ = fmt_u32_le(h, 0)     // iundefsym, nundefsym
+    _ = fmt_zeroes(h, 48)
+    // 7. LC_UUID (filled below from SHA-256 of __text..__const)
+    let uuid_file_off: u64 = fmt_len(h)
+    _ = fmt_u32_le(h, 0x1B)
+    _ = fmt_u32_le(h, 24)
+    _ = fmt_zeroes(h, 16)
+    // 8. LC_BUILD_VERSION (macOS 14.0, SDK 14.0)
+    _ = fmt_u32_le(h, 0x32)
+    _ = fmt_u32_le(h, 24)
+    _ = fmt_u32_le(h, 1)            // PLATFORM_MACOS
+    _ = fmt_u32_le(h, 0x000E0000)
+    _ = fmt_u32_le(h, 0x000E0000)
+    _ = fmt_u32_le(h, 0)
+    // 9. LC_CODE_SIGNATURE
+    _ = fmt_u32_le(h, 0x1D)
+    _ = fmt_u32_le(h, 16)
+    _ = fmt_u32_le(h, sig_off)
+    _ = fmt_u32_le(h, sig_size)
+
+    // __text + __const payloads
+    _ = fmt_pad_to(h, code_off)
+    _ = fmt_bytes(h, mp + orig_text_off, orig_text_sz)
+    if orig_ro_sz > 0 {
+        _ = fmt_pad_to(h, ro_off)
+        _ = fmt_bytes(h, mp + orig_ro_off, orig_ro_sz)
+    }
+
+    // __TEXT,__vlv_aapcs: AAPCS64 -> VIR4 ARM64 entry thunks
+    _ = fmt_pad_to(h, thunk_off)
+    let tj: u64 = 0
+    loop {
+        if tj >= cnt { break }
+        let vfi: u64 = sym_vfn_idx[tj]
+        let ps: u64 = vfn_p_start[vfi]
+        let pc: u64 = vfn_p_count[vfi]
+        let ret_fp: u64 = classify_cabi_scalar(tpool + vfn_ret_off[vfi], vfn_ret_len[vfi])
+        let has_fp_arg: u64 = 0
+        let pi: u64 = 0
+        loop {
+            if pi >= pc { break }
+            let pidx: u64 = ps + pi
+            if classify_cabi_scalar(tpool + vpar_type_off[pidx], vpar_type_len[pidx]) != 0 {
+                has_fp_arg = 1
+            }
+            pi = pi + 1
+        }
+        let target_off: u64 = code_off + sym_rel_off[tj]
+        let emit_start: u64 = fmt_len(h)
+        if emit_start != thunk_off + macho_thunk_off[tj] {
+            _ = err_str("ERROR [macho:dylib]: AAPCS64 thunk offset mismatch\n")
+            return (0, 0, 0, 0)
+        }
+        if ret_fp != 0 {
+            _ = fmt_u32_le(h, 0xA9BF7BFD)             // stp x29, x30, [sp, #-16]!
+        }
+        if has_fp_arg != 0 {
+            _ = fmt_u32_le(h, 0xD10103FF)             // sub sp, sp, #64
+            let gp_idx: u64 = 0
+            let fp_idx: u64 = 0
+            pi = 0
+            loop {
+                if pi >= pc { break }
+                let pidx: u64 = ps + pi
+                let pty: u64 = classify_cabi_scalar(tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+                if pty == 0 {
+                    _ = fmt_u32_le(h, 0xF90003E0 | (pi << 10) | gp_idx)     // str x<gp>, [sp, #8*pi]
+                    gp_idx = gp_idx + 1
+                } else if pty == 1 {
+                    _ = fmt_u32_le(h, 0x1E260010 | (fp_idx << 5))           // fmov w16, s<fp>
+                    _ = fmt_u32_le(h, 0xF90003E0 | (pi << 10) | 16)         // str x16, [sp, #8*pi]
+                    fp_idx = fp_idx + 1
+                } else {
+                    _ = fmt_u32_le(h, 0x9E660010 | (fp_idx << 5))           // fmov x16, d<fp>
+                    _ = fmt_u32_le(h, 0xF90003E0 | (pi << 10) | 16)         // str x16, [sp, #8*pi]
+                    fp_idx = fp_idx + 1
+                }
+                pi = pi + 1
+            }
+            pi = 0
+            loop {
+                if pi >= pc { break }
+                let vir: u64 = vir4_arg_reg(pi)
+                _ = fmt_u32_le(h, 0xF94003E0 | (pi << 10) | vir)            // ldr x<vir>, [sp, #8*pi]
+                pi = pi + 1
+            }
+            _ = fmt_u32_le(h, 0x910103FF)             // add sp, sp, #64
+        } else {
+            _ = fmt_u32_le(h, 0xAA0003F0)             // mov x16, x0   (save aapcs arg0 -> vir x7)
+            _ = fmt_u32_le(h, 0xAA0103F1)             // mov x17, x1   (save aapcs arg1 -> vir x6)
+            _ = fmt_u32_le(h, 0xAA0303E1)             // mov x1,  x3   (aapcs arg3 -> vir x1)
+            _ = fmt_u32_le(h, 0xAA0403E8)             // mov x8,  x4   (aapcs arg4 -> vir x8)
+            _ = fmt_u32_le(h, 0xAA0503E9)             // mov x9,  x5   (aapcs arg5 -> vir x9)
+            _ = fmt_u32_le(h, 0xAA0603EA)             // mov x10, x6   (aapcs arg6 -> vir x10)
+            _ = fmt_u32_le(h, 0xAA0703EB)             // mov x11, x7   (aapcs arg7 -> vir x11)
+            _ = fmt_u32_le(h, 0xAA1003E7)             // mov x7,  x16  (aapcs arg0 -> vir x7)
+            _ = fmt_u32_le(h, 0xAA1103E6)             // mov x6,  x17  (aapcs arg1 -> vir x6)
+        }
+        // Narrow integer/bool sign- or zero-extension into VIR4 argument registers
+        pi = 0
+        loop {
+            if pi >= pc { break }
+            let pidx: u64 = ps + pi
+            let ext: u64 = classify_cabi_int_ext(tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+            if ext != 0 {
+                _ = emit_arm64_ext_reg(h, vir4_arg_reg(pi), ext)
+            }
+            pi = pi + 1
+        }
+        let pc_off: u64 = fmt_len(h)
+        let diff: i64 = i64(target_off) - i64(pc_off)
+        if (diff & 3) != 0 or diff < -134217728 or diff > 134217724 {
+            _ = err_str("ERROR [macho:dylib]: AAPCS64 thunk branch out of range\n")
+            return (0, 0, 0, 0)
+        }
+        let rel_words: u64 = 0
+        if diff >= 0 {
+            rel_words = (u64(diff) >> 2) & 0x03FFFFFF
+        } else {
+            let abs_w: u64 = u64(0 - diff) >> 2
+            rel_words = (0 - abs_w) & 0x03FFFFFF
+        }
+        if ret_fp == 0 {
+            _ = fmt_u32_le(h, 0x14000000 | rel_words) // b <internal_fn>
+        } else {
+            _ = fmt_u32_le(h, 0x94000000 | rel_words) // bl <internal_fn>
+            if ret_fp == 1 {
+                _ = fmt_u32_le(h, 0x1E270000)         // fmov s0, w0
+            } else {
+                _ = fmt_u32_le(h, 0x9E670000)         // fmov d0, x0
+            }
+            _ = fmt_u32_le(h, 0xA8C17BFD)             // ldp x29, x30, [sp], #16
+            _ = fmt_u32_le(h, 0xD65F03C0)             // ret
+        }
+        if fmt_len(h) != emit_start + macho_thunk_sz[tj] {
+            _ = err_str("ERROR [macho:dylib]: AAPCS64 thunk size mismatch\n")
+            return (0, 0, 0, 0)
+        }
+        tj = tj + 1
+    }
+
+    // __LINKEDIT: nlist_64 table
+    _ = fmt_pad_to(h, sym_off)
+    let sj: u64 = 0
+    loop {
+        if sj >= cnt { break }
+        let thunk_va: u64 = thunk_off + macho_thunk_off[sj]
+        _ = fmt_u32_le(h, dyn_sym_str_off[sj])
+        _ = fmt_byte(h, 0x0F)       // N_SECT | N_EXT
+        _ = fmt_byte(h, 3)          // section 3 = __TEXT,__vlv_aapcs
+        _ = fmt_u16_le(h, 0)        // n_desc
+        _ = fmt_u64_le(h, thunk_va)
+        sym_rel_off[sj] = thunk_va - code_off
+        sym_size[sj] = macho_thunk_sz[sj]
+        sj = sj + 1
+    }
+
+    // String table ("\0_<name>\0...")
+    _ = fmt_pad_to(h, str_off)
+    _ = fmt_byte(h, 0)
+    sj = 0
+    loop {
+        if sj >= cnt { break }
+        _ = fmt_byte(h, 95)         // '_' Mach-O C symbol prefix
+        _ = fmt_bytes(h, ptr_of(sym_pool) + sym_name_off[sj], sym_name_len[sj])
+        _ = fmt_byte(h, 0)
+        sj = sj + 1
+    }
+    _ = fmt_pad_to(h, sig_off)
+
+    // Fill LC_UUID from SHA-256(__text + padding + __const + padding + __vlv_aapcs)
+    let text_end_p: u64 = thunk_off + thunks_sz
+    _ = sha256_bytes(fmt_ptr(h) + code_off, text_end_p - code_off, ptr_of(ec_sha_raw))
+    let ubase: u64 = fmt_ptr(h)
+    let ui: u64 = 0
+    loop {
+        if ui >= 16 { break }
+        _ = ptr_write_u8(ubase + uuid_file_off + 8 + ui, u64(ec_sha_raw[ui]))
+        ui = ui + 1
+    }
+    let u6: u8 = ptr_read_u8(ubase + uuid_file_off + 14)
+    _ = ptr_write_u8(ubase + uuid_file_off + 14, u64((u6 & 0x0F) | 0x40))
+    let u8b: u8 = ptr_read_u8(ubase + uuid_file_off + 16)
+    _ = ptr_write_u8(ubase + uuid_file_off + 16, u64((u8b & 0x3F) | 0x80))
+
+    // Embedded ad-hoc CodeSignature (big-endian SuperBlob + CodeDirectory)
+    _ = fmt_u32_be(h, 0xFADE0CC0)
+    _ = fmt_u32_be(h, sb_len)
+    _ = fmt_u32_be(h, 1)
+    _ = fmt_u32_be(h, 0)            // CSSLOT_CODEDIRECTORY
+    _ = fmt_u32_be(h, 20)
+
+    _ = fmt_u32_be(h, 0xFADE0C02)
+    _ = fmt_u32_be(h, cd_len)
+    _ = fmt_u32_be(h, 0x20400)      // version
+    _ = fmt_u32_be(h, 0x20002)      // CS_ADHOC | CS_LINKER_SIGNED
+    _ = fmt_u32_be(h, cd_hash_off)
+    _ = fmt_u32_be(h, 88)           // identOffset
+    _ = fmt_u32_be(h, 0)            // nSpecialSlots
+    _ = fmt_u32_be(h, nslots)
+    _ = fmt_u32_be(h, sig_off)      // codeLimit
+    _ = fmt_byte(h, 32)             // hashSize
+    _ = fmt_byte(h, 2)              // CS_HASHTYPE_SHA256
+    _ = fmt_byte(h, 0)              // platform
+    _ = fmt_byte(h, 12)             // pageSize = log2(4096)
+    _ = fmt_zeroes(h, 24)           // spare2, scatterOffset, teamOffset, spare3, codeLimit64
+    _ = fmt_u64_be(h, 0)            // execSegBase
+    _ = fmt_u64_be(h, text_fsz)     // execSegLimit
+    _ = fmt_u64_be(h, 0)            // execSegFlags (0 for MH_DYLIB)
+    _ = fmt_bytes(h, soname_p, soname_l)
+    _ = fmt_byte(h, 0)
+
+    // Reserve hash slots, then compute SHA-256 of each 4KB page of [0, sig_off)
+    let hashes_file_off: u64 = fmt_len(h)
+    _ = fmt_zeroes(h, nslots * 32)
+    _ = fmt_pad_to(h, file_len)
+    if fmt_ok(h) == 0 { return (0, 0, 0, 0) }
+    let obase: u64 = fmt_ptr(h)
+    let pg: u64 = 0
+    loop {
+        if pg >= nslots { break }
+        let start: u64 = pg * 4096
+        let ln: u64 = if start + 4096 <= sig_off { 4096 } else { sig_off - start }
+        _ = sha256_bytes(obase + start, ln, obase + hashes_file_off + pg * 32)
+        pg = pg + 1
+    }
+
+    (code_off, orig_text_sz, fmt_len(h), 1)
+
+fn fmt_so_desc(h: u64) cap(io) -> u32 =
+    let fm: u64 = out_fmt[0]
+    if fm == 1 { fmt_slice(h, " bytes, PE32+ DLL, x86-64, W^X, zero imports)\n") }
+    else if fm == 2 { fmt_slice(h, " bytes, Mach-O 64-bit MH_DYLIB, arm64, ad-hoc signed, W^X)\n") }
+    else { fmt_slice(h, " bytes, ELF64 ET_DYN, PIC, W^X)\n") }
+
+fn fmt_abi_desc(h: u64) cap(io) -> u32 =
+    let fm: u64 = out_fmt[0]
+    if fm == 1 { fmt_slice(h, "Microsoft x64 (rcx, rdx, r8, r9 -> rax)") }
+    else if fm == 2 { fmt_slice(h, "AAPCS64 scalar ABI (x0..x7 / s0..s7 / d0..d7 -> x0 / s0 / d0; structs not yet lowered)") }
+    else { fmt_slice(h, "System V AMD64 (rdi, rsi, ... -> rax)") }
+
+fn emit_header(code_off: u64, code_len: u64, elf_sz: u64, vcert_sz: u64, so_sz: u64, wasm_sz: u64, lean_sz: u64) cap(io) -> u64 =
+    let h: u64 = ptr_of(f_hdr)
+    if fmt_init(h, 8192) == 0 { return 0 }
+    let tpool: u64 = ptr_of(vtext_pool)
+    let fm: u64 = out_fmt[0]
+    _ = fmt_slice(h, "#pragma once\n")
+    _ = fmt_slice(h, "/* ==========================================================================\n")
+    _ = fmt_slice(h, " * Velvet Certified C-ABI Header: ")
+    _ = fmt_bytes(h, ptr_of(p_stem), path_lens[9])
+    _ = fmt_slice(h, ".h\n")
+    _ = fmt_slice(h, " * Generated by pure-Velvet vlv_export_cabi (zero gcc/ld/python/bash).\n")
+    _ = fmt_slice(h, " * Source        : ")
+    _ = fmt_bytes(h, ptr_of(ec_p_in), path_lens[0])
+    _ = fmt_slice(h, "\n * Shared library: ")
+    _ = fmt_bytes(h, ptr_of(p_soname), path_lens[8])
+    _ = fmt_slice(h, " (")
+    _ = fmt_dec(h, so_sz)
+    _ = fmt_so_desc(h)
+    _ = fmt_slice(h, " *   sha256      : ")
+    _ = fmt_bytes(h, ptr_of(sha_so), 64)
+    _ = fmt_slice(h, "\n * Certified ELF : ")
+    _ = fmt_dec(h, elf_sz)
+    _ = fmt_slice(h, " bytes (wall1=PROVED x86_verify=OK)\n")
+    _ = fmt_slice(h, " * Sidecar cert  : ")
+    _ = fmt_dec(h, vcert_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_vcert), 64)
+    _ = fmt_slice(h, "\n * Lean 4 export : ")
+    _ = fmt_dec(h, lean_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_lean), 64)
+    _ = fmt_slice(h, "\n * WASM module   : ")
+    _ = fmt_dec(h, wasm_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_wasm), 64)
+    _ = fmt_slice(h, "\n * Pure .text    : offset 0x")
+    _ = fmt_hex(h, code_off)
+    _ = fmt_slice(h, ", size ")
+    _ = fmt_dec(h, code_len)
+    _ = fmt_slice(h, " bytes, user_syscalls=0\n")
+    _ = fmt_slice(h, " * ABI           : ")
+    _ = fmt_abi_desc(h)
+    _ = fmt_slice(h, "\n * ========================================================================== */\n\n")
+    _ = fmt_slice(h, "#include <stdint.h>\n\n")
+    if fm == 1 {
+        _ = fmt_slice(h, "#ifdef _WIN32\n#define VLV_API __declspec(dllimport)\n#else\n#define VLV_API\n#endif\n\n")
+    }
+    _ = fmt_slice(h, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+
+    let cnt: u64 = sym_count[0]
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let vfi: u64 = sym_vfn_idx[i]
+        _ = fmt_slice(h, "/* WALL-1 PROVED | zero-syscall | x86_verify=OK | vcert+lean\n")
+        _ = fmt_slice(h, " * Velvet: ")
+        _ = fmt_bytes(h, tpool + vfn_sig_off[vfi], vfn_sig_len[vfi])
+        if vfn_req_len[vfi] > 0 {
+            _ = fmt_slice(h, "\n *   ")
+            _ = fmt_bytes(h, tpool + vfn_req_off[vfi], vfn_req_len[vfi])
+        }
+        if vfn_ens_len[vfi] > 0 {
+            _ = fmt_slice(h, "\n *   ")
+            _ = fmt_bytes(h, tpool + vfn_ens_off[vfi], vfn_ens_len[vfi])
+        }
+        _ = fmt_slice(h, " */\n")
+        if fm == 1 { _ = fmt_slice(h, "VLV_API ") }
+        _ = fmt_c_type(h, tpool + vfn_ret_off[vfi], vfn_ret_len[vfi])
+        _ = fmt_byte(h, 32)
+        _ = fmt_bytes(h, ptr_of(sym_pool) + sym_name_off[i], sym_name_len[i])
+        _ = fmt_byte(h, 40)
+        let ps: u64 = vfn_p_start[vfi]
+        let pc: u64 = vfn_p_count[vfi]
+        if pc == 0 {
+            _ = fmt_slice(h, "void")
+        } else {
+            let j: u64 = 0
+            loop {
+                if j >= pc { break }
+                if j > 0 { _ = fmt_slice(h, ", ") }
+                let pidx: u64 = ps + j
+                _ = fmt_c_type(h, tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+                _ = fmt_byte(h, 32)
+                _ = fmt_bytes(h, tpool + vpar_name_off[pidx], vpar_name_len[pidx])
+                j = j + 1
+            }
+        }
+        _ = fmt_slice(h, ");\n\n")
+        i = i + 1
+    }
+
+    _ = fmt_slice(h, "#ifdef __cplusplus\n}\n#endif\n")
+    if fmt_ok(h) == 0 { return 0 }
+    fmt_len(h)
+
+fn emit_python(elf_sz: u64, vcert_sz: u64, so_sz: u64, wasm_sz: u64, lean_sz: u64) cap(io) -> u64 =
+    let h: u64 = ptr_of(f_hdr)
+    if fmt_init(h, 8192) == 0 { return 0 }
+    let tpool: u64 = ptr_of(vtext_pool)
+    _ = fmt_slice(h, "\"\"\"Velvet Certified C-ABI Python Bindings: ")
+    _ = fmt_bytes(h, ptr_of(p_stem), path_lens[9])
+    _ = fmt_slice(h, ".py\n\n")
+    _ = fmt_slice(h, "Generated by pure-Velvet vlv_export_cabi (zero gcc/ld/python/bash).\n")
+    _ = fmt_slice(h, "Source        : ")
+    _ = fmt_doc_escaped(h, ptr_of(ec_p_in), path_lens[0])
+    _ = fmt_slice(h, "\nShared library: ")
+    _ = fmt_doc_escaped(h, ptr_of(p_soname), path_lens[8])
+    _ = fmt_slice(h, " (")
+    _ = fmt_dec(h, so_sz)
+    _ = fmt_so_desc(h)
+    _ = fmt_slice(h, "  sha256      : ")
+    _ = fmt_bytes(h, ptr_of(sha_so), 64)
+    _ = fmt_slice(h, "\nCertified ELF : ")
+    _ = fmt_dec(h, elf_sz)
+    _ = fmt_slice(h, " bytes (wall1=PROVED x86_verify=OK)\n")
+    _ = fmt_slice(h, "Sidecar cert  : ")
+    _ = fmt_dec(h, vcert_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_vcert), 64)
+    _ = fmt_slice(h, "\nLean 4 export : ")
+    _ = fmt_dec(h, lean_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_lean), 64)
+    _ = fmt_slice(h, "\nWASM module   : ")
+    _ = fmt_dec(h, wasm_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_wasm), 64)
+    _ = fmt_slice(h, "\nABI           : ")
+    _ = fmt_abi_desc(h)
+    _ = fmt_slice(h, " (zero-syscall, WALL-1 PROVED, x86_verify=OK)\n")
+    _ = fmt_slice(h, "\"\"\"\n\n")
+    _ = fmt_slice(h, "from __future__ import annotations\n\n")
+    _ = fmt_slice(h, "import ctypes\n")
+    _ = fmt_slice(h, "from pathlib import Path\n\n")
+    _ = fmt_slice(h, "SO_NAME = \"")
+    _ = fmt_doc_escaped(h, ptr_of(p_soname), path_lens[8])
+    _ = fmt_slice(h, "\"\nSO_SHA256 = \"")
+    _ = fmt_bytes(h, ptr_of(sha_so), 64)
+    _ = fmt_slice(h, "\"\n_LIB = ctypes.CDLL(str(Path(__file__).with_name(\"")
+    _ = fmt_doc_escaped(h, ptr_of(p_soname), path_lens[8])
+    _ = fmt_slice(h, "\")))\n\n")
+
+    let cnt: u64 = sym_count[0]
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let vfi: u64 = sym_vfn_idx[i]
+        let snp: u64 = ptr_of(sym_pool) + sym_name_off[i]
+        let snl: u64 = sym_name_len[i]
+        _ = fmt_slice(h, "_LIB.")
+        _ = fmt_bytes(h, snp, snl)
+        _ = fmt_slice(h, ".argtypes = [")
+        let ps: u64 = vfn_p_start[vfi]
+        let pc: u64 = vfn_p_count[vfi]
+        let j: u64 = 0
+        loop {
+            if j >= pc { break }
+            if j > 0 { _ = fmt_slice(h, ", ") }
+            let pidx: u64 = ps + j
+            _ = fmt_py_ctype(h, tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+            j = j + 1
+        }
+        _ = fmt_slice(h, "]\n_LIB.")
+        _ = fmt_bytes(h, snp, snl)
+        _ = fmt_slice(h, ".restype = ")
+        _ = fmt_py_ctype(h, tpool + vfn_ret_off[vfi], vfn_ret_len[vfi])
+        _ = fmt_slice(h, "\n\n\ndef ")
+        _ = fmt_bytes(h, snp, snl)
+        _ = fmt_byte(h, 40)
+        j = 0
+        loop {
+            if j >= pc { break }
+            if j > 0 { _ = fmt_slice(h, ", ") }
+            let pidx: u64 = ps + j
+            _ = fmt_bytes(h, tpool + vpar_name_off[pidx], vpar_name_len[pidx])
+            _ = fmt_slice(h, ": ")
+            _ = fmt_py_hint(h, tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+            j = j + 1
+        }
+        _ = fmt_slice(h, ") -> ")
+        _ = fmt_py_hint(h, tpool + vfn_ret_off[vfi], vfn_ret_len[vfi])
+        _ = fmt_slice(h, ":\n    \"\"\"WALL-1 PROVED | zero-syscall | x86_verify=OK | vcert+lean\n\n    Velvet: ")
+        _ = fmt_doc_escaped(h, tpool + vfn_sig_off[vfi], vfn_sig_len[vfi])
+        if vfn_req_len[vfi] > 0 {
+            _ = fmt_slice(h, "\n      ")
+            _ = fmt_doc_escaped(h, tpool + vfn_req_off[vfi], vfn_req_len[vfi])
+        }
+        if vfn_ens_len[vfi] > 0 {
+            _ = fmt_slice(h, "\n      ")
+            _ = fmt_doc_escaped(h, tpool + vfn_ens_off[vfi], vfn_ens_len[vfi])
+        }
+        _ = fmt_slice(h, "\n    so_sha256: ")
+        _ = fmt_bytes(h, ptr_of(sha_so), 64)
+        _ = fmt_slice(h, "\n    \"\"\"\n    return _LIB.")
+        _ = fmt_bytes(h, snp, snl)
+        _ = fmt_byte(h, 40)
+        j = 0
+        loop {
+            if j >= pc { break }
+            if j > 0 { _ = fmt_slice(h, ", ") }
+            let pidx: u64 = ps + j
+            _ = fmt_bytes(h, tpool + vpar_name_off[pidx], vpar_name_len[pidx])
+            j = j + 1
+        }
+        _ = fmt_slice(h, ")\n\n")
+        i = i + 1
+    }
+
+    _ = fmt_slice(h, "\n__all__ = [\n    \"SO_NAME\",\n    \"SO_SHA256\",\n")
+    i = 0
+    loop {
+        if i >= cnt { break }
+        _ = fmt_slice(h, "    \"")
+        _ = fmt_bytes(h, ptr_of(sym_pool) + sym_name_off[i], sym_name_len[i])
+        _ = fmt_slice(h, "\",\n")
+        i = i + 1
+    }
+    _ = fmt_slice(h, "]\n")
+    if fmt_ok(h) == 0 { return 0 }
+    fmt_len(h)
+
+fn emit_rust(elf_sz: u64, vcert_sz: u64, so_sz: u64, wasm_sz: u64, lean_sz: u64) cap(io) -> u64 =
+    let h: u64 = ptr_of(f_hdr)
+    if fmt_init(h, 8192) == 0 { return 0 }
+    let tpool: u64 = ptr_of(vtext_pool)
+    _ = fmt_slice(h, "//! Velvet Certified C-ABI Rust Bindings: ")
+    _ = fmt_bytes(h, ptr_of(p_stem), path_lens[9])
+    _ = fmt_slice(h, ".rs\n")
+    _ = fmt_slice(h, "//! Generated by pure-Velvet vlv_export_cabi (zero gcc/ld/python/bash).\n")
+    _ = fmt_slice(h, "//! Source        : ")
+    _ = fmt_bytes(h, ptr_of(ec_p_in), path_lens[0])
+    _ = fmt_slice(h, "\n//! Shared library: ")
+    _ = fmt_bytes(h, ptr_of(p_soname), path_lens[8])
+    _ = fmt_slice(h, " (")
+    _ = fmt_dec(h, so_sz)
+    _ = fmt_so_desc(h)
+    _ = fmt_slice(h, "//!   sha256      : ")
+    _ = fmt_bytes(h, ptr_of(sha_so), 64)
+    _ = fmt_slice(h, "\n//! Certified ELF : ")
+    _ = fmt_dec(h, elf_sz)
+    _ = fmt_slice(h, " bytes (wall1=PROVED x86_verify=OK)\n")
+    _ = fmt_slice(h, "//! Sidecar cert  : ")
+    _ = fmt_dec(h, vcert_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_vcert), 64)
+    _ = fmt_slice(h, "\n//! Lean 4 export : ")
+    _ = fmt_dec(h, lean_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_lean), 64)
+    _ = fmt_slice(h, "\n//! WASM module   : ")
+    _ = fmt_dec(h, wasm_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_wasm), 64)
+    _ = fmt_slice(h, "\n//! ABI           : ")
+    _ = fmt_abi_desc(h)
+    _ = fmt_slice(h, " (zero-syscall, WALL-1 PROVED, x86_verify=OK)\n\n")
+    _ = fmt_slice(h, "#[allow(dead_code)]\npub const SO_NAME: &str = \"")
+    _ = fmt_doc_escaped(h, ptr_of(p_soname), path_lens[8])
+    _ = fmt_slice(h, "\";\n#[allow(dead_code)]\npub const SO_SHA256: &str = \"")
+    _ = fmt_bytes(h, ptr_of(sha_so), 64)
+    _ = fmt_slice(h, "\";\n\n")
+    _ = fmt_slice(h, "#[link(name = \"")
+    _ = fmt_doc_escaped(h, ptr_of(p_stem), path_lens[9])
+    _ = fmt_slice(h, "\")]\nextern \"C\" {\n")
+
+    let cnt: u64 = sym_count[0]
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let vfi: u64 = sym_vfn_idx[i]
+        if i > 0 { _ = fmt_byte(h, 10) }
+        _ = fmt_slice(h, "    /// WALL-1 PROVED | zero-syscall | x86_verify=OK | vcert+lean\n")
+        _ = fmt_slice(h, "    /// Velvet: ")
+        _ = fmt_bytes(h, tpool + vfn_sig_off[vfi], vfn_sig_len[vfi])
+        if vfn_req_len[vfi] > 0 {
+            _ = fmt_slice(h, "\n    ///   ")
+            _ = fmt_bytes(h, tpool + vfn_req_off[vfi], vfn_req_len[vfi])
+        }
+        if vfn_ens_len[vfi] > 0 {
+            _ = fmt_slice(h, "\n    ///   ")
+            _ = fmt_bytes(h, tpool + vfn_ens_off[vfi], vfn_ens_len[vfi])
+        }
+        _ = fmt_slice(h, "\n    pub fn ")
+        _ = fmt_bytes(h, ptr_of(sym_pool) + sym_name_off[i], sym_name_len[i])
+        _ = fmt_byte(h, 40)
+        let ps: u64 = vfn_p_start[vfi]
+        let pc: u64 = vfn_p_count[vfi]
+        let j: u64 = 0
+        loop {
+            if j >= pc { break }
+            if j > 0 { _ = fmt_slice(h, ", ") }
+            let pidx: u64 = ps + j
+            _ = fmt_bytes(h, tpool + vpar_name_off[pidx], vpar_name_len[pidx])
+            _ = fmt_slice(h, ": ")
+            _ = fmt_rs_type(h, tpool + vpar_type_off[pidx], vpar_type_len[pidx])
+            j = j + 1
+        }
+        _ = fmt_slice(h, ") -> ")
+        _ = fmt_rs_type(h, tpool + vfn_ret_off[vfi], vfn_ret_len[vfi])
+        _ = fmt_slice(h, ";\n")
+        i = i + 1
+    }
+
+    _ = fmt_slice(h, "}\n")
+    if fmt_ok(h) == 0 { return 0 }
+    fmt_len(h)
+
+fn emit_dts(elf_sz: u64, vcert_sz: u64, so_sz: u64, wasm_sz: u64, lean_sz: u64, wasm_nf: u64, wasm_nw: u64) cap(io) -> u64 =
+    let h: u64 = ptr_of(f_hdr)
+    if fmt_init(h, 16384) == 0 { return 0 }
+    let tpool: u64 = ptr_of(vtext_pool)
+    let (wasm_base_p, wasm_base_l) = basename_span(ptr_of(p_out_wasm), path_lens[5])
+    _ = fmt_slice(h, "/* ==========================================================================\n")
+    _ = fmt_slice(h, " * Velvet Certified Zero-Import WASM TypeScript Declarations: ")
+    _ = fmt_bytes(h, ptr_of(p_stem), path_lens[9])
+    _ = fmt_slice(h, ".d.ts\n")
+    _ = fmt_slice(h, " * Generated by pure-Velvet vlv_export_cabi (zero gcc/ld/python/bash).\n")
+    _ = fmt_slice(h, " * Source        : ")
+    _ = fmt_bytes(h, ptr_of(ec_p_in), path_lens[0])
+    _ = fmt_slice(h, "\n * WASM module   : ")
+    _ = fmt_bytes(h, wasm_base_p, wasm_base_l)
+    _ = fmt_slice(h, " (")
+    _ = fmt_dec(h, wasm_sz)
+    _ = fmt_slice(h, " bytes, zero imports, Wall-2 syscall-free)\n")
+    _ = fmt_slice(h, " *   sha256      : ")
+    _ = fmt_bytes(h, ptr_of(sha_wasm), 64)
+    _ = fmt_slice(h, "\n * Shared object : ")
+    _ = fmt_bytes(h, ptr_of(p_soname), path_lens[8])
+    _ = fmt_slice(h, " (")
+    _ = fmt_dec(h, so_sz)
+    _ = fmt_slice(h, " bytes) | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_so), 64)
+    _ = fmt_slice(h, "\n * Certified ELF : ")
+    _ = fmt_dec(h, elf_sz)
+    _ = fmt_slice(h, " bytes (wall1=PROVED x86_verify=OK)\n")
+    _ = fmt_slice(h, " * Sidecar cert  : ")
+    _ = fmt_dec(h, vcert_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_vcert), 64)
+    _ = fmt_slice(h, "\n * Lean 4 export : ")
+    _ = fmt_dec(h, lean_sz)
+    _ = fmt_slice(h, " bytes | sha256: ")
+    _ = fmt_bytes(h, ptr_of(sha_lean), 64)
+    _ = fmt_slice(h, "\n *\n")
+    _ = fmt_slice(h, " * WASM ABI notes (matching vlv_wasm_backend_core.vlv):\n")
+    _ = fmt_slice(h, " *   - Zero imports: instantiate with WebAssembly.instantiate(bytes).\n")
+    _ = fmt_slice(h, " *   - memory: linear memory (RO_BASE=0, BSS_BASE=align64(rodata_len),\n")
+    _ = fmt_slice(h, " *     optional shadow stack [STACK_LO, STACK_TOP)).\n")
+    _ = fmt_slice(h, " *   - __bss_base: immutable i32 global = BSS_BASE.\n")
+    _ = fmt_slice(h, " *   - main / w0..wN: plain JS number wrappers (f64 x 8 -> f64).\n")
+    _ = fmt_slice(h, " *     Params convert via i64.trunc_sat_f64_s (NaN/undefined -> 0,\n")
+    _ = fmt_slice(h, " *     truncates toward 0, +-Inf/beyond i64 saturate; never traps).\n")
+    _ = fmt_slice(h, " *     Result converts via f64.convert_i64_s (exact for |r| <= 2^53).\n")
+    _ = fmt_slice(h, " *   - main64 / f0..fN: exact 64-bit functions (i64 x 8 -> i64, BigInt).\n")
+    _ = fmt_slice(h, " *     WebAssembly JS API requires all 8 bigint arguments.\n")
+    _ = fmt_slice(h, " *\n")
+    _ = fmt_slice(h, " * Certified pure Velvet functions in source (positional f/w exports):\n")
+    let cnt: u64 = sym_count[0]
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let vfi: u64 = sym_vfn_idx[i]
+        _ = fmt_slice(h, " *   - ")
+        _ = fmt_bytes(h, tpool + vfn_sig_off[vfi], vfn_sig_len[vfi])
+        if vfn_req_len[vfi] > 0 {
+            _ = fmt_slice(h, "\n *       ")
+            _ = fmt_bytes(h, tpool + vfn_req_off[vfi], vfn_req_len[vfi])
+        }
+        if vfn_ens_len[vfi] > 0 {
+            _ = fmt_slice(h, "\n *       ")
+            _ = fmt_bytes(h, tpool + vfn_ens_off[vfi], vfn_ens_len[vfi])
+        }
+        _ = fmt_byte(h, 10)
+        i = i + 1
+    }
+    _ = fmt_slice(h, " * ========================================================================== */\n\n")
+
+    _ = fmt_slice(h, "export interface ")
+    _ = fmt_pascal_bytes(h, ptr_of(p_stem), path_lens[9])
+    _ = fmt_slice(h, "Wasm {\n")
+    _ = fmt_slice(h, "  /** Linear memory: RO_BASE=0, BSS_BASE=align64(rodata_len), optional shadow stack. */\n")
+    _ = fmt_slice(h, "  readonly memory: WebAssembly.Memory;\n")
+    _ = fmt_slice(h, "  /** Immutable i32 global equal to BSS_BASE. */\n")
+    _ = fmt_slice(h, "  readonly __bss_base: WebAssembly.Global;\n")
+    _ = fmt_slice(h, "  /** Entry function wrapper (f64 x 8 -> f64; exact for |result| <= 2^53). */\n")
+    _ = fmt_slice(h, "  main(a0?: number, a1?: number, a2?: number, a3?: number, a4?: number, a5?: number, a6?: number, a7?: number): number;\n")
+    _ = fmt_slice(h, "  /** Exact 64-bit entry function (i64 x 8 -> i64, BigInt). */\n")
+    _ = fmt_slice(h, "  main64(a0: bigint, a1: bigint, a2: bigint, a3: bigint, a4: bigint, a5: bigint, a6: bigint, a7: bigint): bigint;\n")
+
+    let fi: u64 = 0
+    loop {
+        if fi >= wasm_nf { break }
+        _ = fmt_slice(h, "  f")
+        _ = fmt_dec(h, fi)
+        _ = fmt_slice(h, "(a0: bigint, a1: bigint, a2: bigint, a3: bigint, a4: bigint, a5: bigint, a6: bigint, a7: bigint): bigint;\n")
+        fi = fi + 1
+    }
+    let wi: u64 = 0
+    loop {
+        if wi >= wasm_nw { break }
+        _ = fmt_slice(h, "  w")
+        _ = fmt_dec(h, wi)
+        _ = fmt_slice(h, "(a0?: number, a1?: number, a2?: number, a3?: number, a4?: number, a5?: number, a6?: number, a7?: number): number;\n")
+        wi = wi + 1
+    }
+    _ = fmt_slice(h, "}\n\nexport type ")
+    _ = fmt_pascal_bytes(h, ptr_of(p_stem), path_lens[9])
+    _ = fmt_slice(h, "WasmExports = ")
+    _ = fmt_pascal_bytes(h, ptr_of(p_stem), path_lens[9])
+    _ = fmt_slice(h, "Wasm;\n\nexport default ")
+    _ = fmt_pascal_bytes(h, ptr_of(p_stem), path_lens[9])
+    _ = fmt_slice(h, "Wasm;\n")
+    if fmt_ok(h) == 0 { return 0 }
+    fmt_len(h)
+
+fn emit_manifest(code_off: u64, code_len: u64, elf_sz: u64, vcert_sz: u64, so_sz: u64, wasm_sz: u64, lean_sz: u64, hdr_sz: u64) cap(io) -> u64 =
+    let h: u64 = ptr_of(f_json)
+    let fm: u64 = out_fmt[0]
+    if fmt_init(h, 8192) == 0 { return 0 }
+    _ = json_obj_open(h)
+    _ = json_key(h, "library", 0)
+    _ = json_str_bytes(h, ptr_of(p_stem), path_lens[9])
+    _ = json_key(h, "soname", 1)
+    _ = json_str_bytes(h, ptr_of(p_soname), path_lens[8])
+    if fm == 1 {
+        _ = json_kv_str(h, "format", "pe32plus_dll", 1)
+        _ = json_kv_str(h, "abi", "ms_x64", 1)
+    } else if fm == 2 {
+        _ = json_kv_str(h, "format", "macho64_dylib", 1)
+        _ = json_kv_str(h, "abi", "aapcs64", 1)
+    } else {
+        _ = json_kv_str(h, "format", "elf64_et_dyn", 1)
+        _ = json_kv_str(h, "abi", "sysv_amd64", 1)
+    }
+    _ = json_kv_bool(h, "certified", 1, 1)
+    _ = json_kv_bool(h, "pic", 1, 1)
+    _ = json_kv_bool(h, "zero_syscalls", 1, 1)
+    _ = json_kv_bool(h, "w_xor_x", 1, 1)
+    _ = json_kv_u64(h, "elf_bytes", elf_sz, 1)
+    _ = json_kv_u64(h, "vcert_bytes", vcert_sz, 1)
+    _ = json_kv_u64(h, "so_bytes", so_sz, 1)
+    _ = json_kv_u64(h, "wasm_bytes", wasm_sz, 1)
+    _ = json_kv_u64(h, "lean_bytes", lean_sz, 1)
+    _ = json_kv_u64(h, "header_bytes", hdr_sz, 1)
+    _ = json_key(h, "so_sha256", 1)
+    _ = json_str_bytes(h, ptr_of(sha_so), 64)
+    _ = json_key(h, "wasm_sha256", 1)
+    _ = json_str_bytes(h, ptr_of(sha_wasm), 64)
+    _ = json_key(h, "lean_sha256", 1)
+    _ = json_str_bytes(h, ptr_of(sha_lean), 64)
+    _ = json_key(h, "vcert_sha256", 1)
+    _ = json_str_bytes(h, ptr_of(sha_vcert), 64)
+    _ = json_kv_u64(h, "code_offset", code_off, 1)
+    _ = json_kv_u64(h, "code_size", code_len, 1)
+    _ = json_key(h, "bindings", 1)
+    _ = json_obj_open(h)
+    let (bh_p, bh_l) = basename_span(ptr_of(p_out_hdr), path_lens[2])
+    _ = json_key(h, "header", 0)
+    _ = json_str_bytes(h, bh_p, bh_l)
+    let (bp_p, bp_l) = basename_span(ptr_of(p_out_py), path_lens[12])
+    _ = json_key(h, "python", 1)
+    _ = json_str_bytes(h, bp_p, bp_l)
+    let (br_p, br_l) = basename_span(ptr_of(p_out_rs), path_lens[13])
+    _ = json_key(h, "rust", 1)
+    _ = json_str_bytes(h, br_p, br_l)
+    let (bt_p, bt_l) = basename_span(ptr_of(p_out_dts), path_lens[14])
+    _ = json_key(h, "typescript_wasm", 1)
+    _ = json_str_bytes(h, bt_p, bt_l)
+    _ = json_obj_close(h)
+    _ = json_key(h, "symbols", 1)
+    _ = json_arr_open(h)
+    let cnt: u64 = sym_count[0]
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        if i > 0 { _ = fmt_byte(h, 44) }
+        _ = json_obj_open(h)
+        _ = json_key(h, "name", 0)
+        _ = json_str_bytes(h, ptr_of(sym_pool) + sym_name_off[i], sym_name_len[i])
+        _ = json_kv_u64(h, "offset", code_off + sym_rel_off[i], 1)
+        _ = json_kv_u64(h, "size", sym_size[i], 1)
+        if fm == 1 {
+            _ = json_kv_str(h, "section", ".text", 1)
+            _ = json_kv_str(h, "binding", "EXPORT", 1)
+            _ = json_kv_str(h, "type", "FUNC", 1)
+        } else if fm == 2 {
+            _ = json_kv_str(h, "section", "__TEXT,__vlv_aapcs", 1)
+            _ = json_kv_str(h, "binding", "N_EXT", 1)
+            _ = json_kv_str(h, "type", "N_SECT", 1)
+        } else {
+            _ = json_kv_str(h, "section", ".text", 1)
+            _ = json_kv_str(h, "binding", "STB_GLOBAL", 1)
+            _ = json_kv_str(h, "type", "STT_FUNC", 1)
+        }
+        _ = json_obj_close(h)
+        i = i + 1
+    }
+    _ = json_arr_close(h)
+    _ = json_obj_close(h)
+    _ = fmt_byte(h, 10)
+    if fmt_ok(h) == 0 { return 0 }
+    fmt_len(h)
+
+fn fail_clean(msg: slice[u8], code: i64) with Inline cap(io) -> i64 =
+    _ = ec_cleanup_temps()
+    _ = err_str(msg)
+    code
+
+fn ec_main(arg_base: u64) cap(io) -> i64 =
+    _ = cstr_reset()
+    let l_in: i64 = sys_argv_copy(arg_base, ptr_of(ec_p_in), 4090)
+    let l_so: i64 = sys_argv_copy(arg_base + 1, ptr_of(p_out_so), 4090)
+    if l_in <= 0 or l_so <= 0 {
+        _ = err_str("usage: vlv_export_cabi <in.vlv> <out.so|.dll|.dylib> [header.h] [manifest.json] [lean.lean] [wasm.wasm] [vcert.vcert]\n")
+        return 1
+    }
+    ec_p_in[u64(l_in)] = 0
+    p_out_so[u64(l_so)] = 0
+    path_lens[0] = u64(l_in)
+    path_lens[1] = u64(l_so)
+
+    if sha256_self_test() == 0 {
+        _ = err_str("ERROR: sha256 KAT self-test failed\n")
+        return 1
+    }
+    if ec_init_sibling_paths() == 0 {
+        _ = err_str("ERROR: failed to resolve sibling compiler binaries\n")
+        return 1
+    }
+    if derive_so_names() == 0 {
+        _ = err_str("ERROR: invalid <out.so> path\n")
+        return 1
+    }
+
+    let dir_p: u64 = ptr_of(p_dir)
+    let dir_l: u64 = path_lens[7]
+    let stem_p: u64 = ptr_of(p_stem)
+    let stem_l: u64 = path_lens[9]
+
+    let l_hdr: i64 = sys_argv_copy(arg_base + 2, ptr_of(p_out_hdr), 4090)
+    if l_hdr > 0 {
+        p_out_hdr[u64(l_hdr)] = 0
+        path_lens[2] = u64(l_hdr)
+    } else {
+        path_lens[2] = make_3part_path(ptr_of(p_out_hdr), 4096, dir_p, dir_l, stem_p, stem_l, ".h")
+    }
+    let l_man: i64 = sys_argv_copy(arg_base + 3, ptr_of(p_out_man), 4090)
+    if l_man > 0 {
+        p_out_man[u64(l_man)] = 0
+        path_lens[3] = u64(l_man)
+    } else {
+        path_lens[3] = make_3part_path(ptr_of(p_out_man), 4096, dir_p, dir_l, stem_p, stem_l, ".manifest.json")
+    }
+    let l_lean: i64 = sys_argv_copy(arg_base + 4, ptr_of(p_out_lean), 4090)
+    if l_lean > 0 {
+        p_out_lean[u64(l_lean)] = 0
+        path_lens[4] = u64(l_lean)
+    } else {
+        path_lens[4] = make_3part_path(ptr_of(p_out_lean), 4096, dir_p, dir_l, stem_p, stem_l, ".lean")
+    }
+    let l_wasm: i64 = sys_argv_copy(arg_base + 5, ptr_of(p_out_wasm), 4090)
+    if l_wasm > 0 {
+        p_out_wasm[u64(l_wasm)] = 0
+        path_lens[5] = u64(l_wasm)
+    } else {
+        path_lens[5] = make_3part_path(ptr_of(p_out_wasm), 4096, dir_p, dir_l, stem_p, stem_l, ".wasm")
+    }
+    let l_vcrt: i64 = sys_argv_copy(arg_base + 6, ptr_of(p_out_vcrt), 4090)
+    if l_vcrt > 0 {
+        p_out_vcrt[u64(l_vcrt)] = 0
+        path_lens[6] = u64(l_vcrt)
+    } else {
+        path_lens[6] = make_3part_path(ptr_of(p_out_vcrt), 4096, dir_p, dir_l, stem_p, stem_l, ".vcert")
+    }
+    path_lens[12] = make_3part_path(ptr_of(p_out_py), 4096, dir_p, dir_l, stem_p, stem_l, ".py")
+    path_lens[13] = make_3part_path(ptr_of(p_out_rs), 4096, dir_p, dir_l, stem_p, stem_l, ".rs")
+    path_lens[14] = make_3part_path(ptr_of(p_out_dts), 4096, dir_p, dir_l, stem_p, stem_l, ".d.ts")
+    if path_lens[2] == 0 or path_lens[3] == 0 or path_lens[4] == 0 or path_lens[5] == 0 or path_lens[6] == 0 or path_lens[12] == 0 or path_lens[13] == 0 or path_lens[14] == 0 {
+        _ = err_str("ERROR: output path too long\n")
+        return 1
+    }
+
+    // Build PID-scoped temp paths in /tmp for certified ELF + sidecar
+    let pid_i: i64 = sys_syscall(39)
+    let pid_u: u64 = if pid_i > 0 { u64(pid_i) } else { 0 }
+    let p_pfx: u64 = cstr_put("/tmp/vlv_export_")
+    let (p_pid_s, pid_l) = cstr_put_u64_dec(pid_u)
+    let pfx_len: u64 = append_bytes_cstr(ptr_of(p_tmp_elf), 4096, p_pfx, 16, p_pid_s, pid_l)
+    let tmp_elf_l: u64 = append_slice_cstr(ptr_of(p_tmp_elf), 4096, ptr_of(p_tmp_elf), pfx_len, ".elf")
+    let tmp_vcrt_l: u64 = append_slice_cstr(ptr_of(p_tmp_vcrt), 4096, ptr_of(p_tmp_elf), tmp_elf_l, ".vcert")
+    let tmp_vir_l: u64 = append_slice_cstr(ptr_of(p_tmp_vir), 4096, ptr_of(p_tmp_elf), pfx_len, ".vir")
+    let tmp_tgt_l: u64 = append_slice_cstr(ptr_of(p_tmp_tgt), 4096, ptr_of(p_tmp_elf), pfx_len, ".tgt")
+    path_lens[10] = tmp_elf_l
+    path_lens[11] = tmp_vcrt_l
+    path_lens[15] = tmp_vir_l
+    path_lens[16] = tmp_tgt_l
+    if tmp_elf_l == 0 or tmp_vcrt_l == 0 or tmp_vir_l == 0 or tmp_tgt_l == 0 {
+        _ = err_str("ERROR: temp path too long\n")
+        return 1
+    }
+
+    // Parse pure fn declarations + contracts from <in.vlv>
+    let (src_p, src_sz, src_cap) = read_file_alloc(ptr_of(ec_p_in))
+    if src_p == 0 {
+        _ = err_str("ERROR: failed to read input .vlv\n")
+        return 1
+    }
+    let n_vfns: u64 = parse_vlv_pure_fns(src_p, src_sz)
+    _ = sys_munmap(src_p, src_cap)
+    if n_vfns == 0 {
+        _ = err_str("ERROR: no pure non-main fn declarations found in input .vlv\n")
+        return 2
+    }
+
+    let p_f_cert: u64 = cstr_put("--cert")
+    let p_f_lean: u64 = cstr_put("--export-lean")
+    let p_f_tgt:  u64 = cstr_put("--target")
+    let p_f_wasm: u64 = cstr_put("wasm")
+    let p_f_o:    u64 = cstr_put("-o")
+    let p_one:    u64 = cstr_put("1")
+
+    // 1. Compile with --cert
+    argv_ptrs[0] = ptr_of(p_velvetc)
+    argv_ptrs[1] = p_f_cert
+    argv_ptrs[2] = ptr_of(ec_p_in)
+    argv_ptrs[3] = p_f_o
+    argv_ptrs[4] = ptr_of(p_tmp_elf)
+    if run_cmd(ptr_of(p_velvetc), 5) != 0 {
+        return fail_clean("ERROR: velvetc --cert failed\n", 3)
+    }
+
+    // 2. Verify strict pure with velvet-cert verify 1
+    argv_ptrs[0] = ptr_of(p_verify)
+    argv_ptrs[1] = ptr_of("verify\u0000")
+    argv_ptrs[2] = p_one
+    argv_ptrs[3] = ptr_of(p_tmp_elf)
+    if run_cmd(ptr_of(p_verify), 4) != 0 {
+        return fail_clean("ERROR: velvet-cert verify 1 rejected certified ELF\n", 4)
+    }
+
+    // 3. Export Lean 4 obligations
+    argv_ptrs[0] = ptr_of(p_velvetc)
+    argv_ptrs[1] = p_f_lean
+    argv_ptrs[2] = ptr_of(ec_p_in)
+    argv_ptrs[3] = p_f_o
+    argv_ptrs[4] = ptr_of(p_out_lean)
+    if run_cmd(ptr_of(p_velvetc), 5) != 0 {
+        return fail_clean("ERROR: velvetc --export-lean failed\n", 5)
+    }
+
+    // 4. Compile zero-import WASM
+    argv_ptrs[0] = ptr_of(p_velvetc)
+    argv_ptrs[1] = p_f_tgt
+    argv_ptrs[2] = p_f_wasm
+    argv_ptrs[3] = ptr_of(ec_p_in)
+    argv_ptrs[4] = p_f_o
+    argv_ptrs[5] = ptr_of(p_out_wasm)
+    if run_cmd(ptr_of(p_velvetc), 6) != 0 {
+        return fail_clean("ERROR: velvetc --target wasm failed\n", 6)
+    }
+
+    // 5. Copy .vcert sidecar
+    let vcert_sz_i: i64 = copy_file(ptr_of(p_tmp_vcrt), ptr_of(p_out_vcrt))
+    if vcert_sz_i <= 0 {
+        return fail_clean("ERROR: failed to copy .vcert sidecar\n", 7)
+    }
+    let vcert_sz: u64 = u64(vcert_sz_i)
+
+    // 6. Read certified ELF64 & verify pure PIC symbols + zero syscalls
+    let (ep, elf_sz, elf_cap) = read_file_alloc(ptr_of(p_tmp_elf))
+    if ep == 0 {
+        return fail_clean("ERROR: failed to read certified ELF\n", 8)
+    }
+    let (code_file_off, elf_code_len, parse_ok) = parse_certified_elf(ep, elf_sz)
+    if parse_ok == 0 {
+        _ = sys_munmap(ep, elf_cap)
+        return fail_clean("ERROR: parse_certified_elf found no matching pure symbols\n", 9)
+    }
+    if scan_forbidden_syscalls(ep + code_file_off, elf_code_len) != 0 {
+        _ = sys_munmap(ep, elf_cap)
+        return fail_clean("ERROR: forbidden syscall opcode in extracted .text\n", 10)
+    }
+
+    // 7. Build target shared library (.so / .dll / .dylib)
+    let fm: u64 = out_fmt[0]
+    let code_off: u64 = 0
+    let code_len: u64 = elf_code_len
+    let so_sz: u64 = 0
+    if fm == 0 {
+        let (so_coff, so_len, so_ok) = build_shared_object(ep + code_file_off, elf_code_len)
+        _ = sys_munmap(ep, elf_cap)
+        if so_ok == 0 {
+            return fail_clean("ERROR: build_shared_object failed\n", 11)
+        }
+        code_off = so_coff
+        so_sz = so_len
+    } else {
+        _ = sys_munmap(ep, elf_cap)
+        // Compile VIR4 IR via sibling vlv_frontend 0 (stdin=<in.vlv>, stdout=<tmp.vir>)
+        let p_zero: u64 = cstr_put("0")
+        argv_ptrs[0] = ptr_of(p_frontend)
+        argv_ptrs[1] = p_zero
+        if run_cmd_redir(ptr_of(p_frontend), 2, ptr_of(ec_p_in), ptr_of(p_tmp_vir)) != 0 {
+            return fail_clean("ERROR: vlv_frontend 0 failed\n", 11)
+        }
+        let (vp, vlen, vcap) = read_file_alloc(ptr_of(p_tmp_vir))
+        if vp == 0 {
+            return fail_clean("ERROR: failed to read VIR IR\n", 11)
+        }
+        let v_ok: u32 = parse_vir_fns(vp, vlen)
+        _ = sys_munmap(vp, vcap)
+        if v_ok == 0 {
+            return fail_clean("ERROR: failed to parse VIR4 header/FUNC_DEF/SYMS metadata\n", 11)
+        }
+        if fm == 1 {
+            // Compile PE32+ executable via sibling velvet-be win64 -> transform to PE32+ DLL
+            argv_ptrs[0] = ptr_of(p_win64)
+            argv_ptrs[1] = ptr_of("win64\u0000")
+            if run_cmd_redir(ptr_of(p_win64), 2, ptr_of(p_tmp_vir), ptr_of(p_tmp_tgt)) != 0 {
+                return fail_clean("ERROR: velvet-be win64 failed\n", 11)
+            }
+            let (tp, tlen, tcap) = read_file_alloc(ptr_of(p_tmp_tgt))
+            if tp == 0 {
+                return fail_clean("ERROR: failed to read win64 PE32+ output\n", 11)
+            }
+            let (dc, dl, dsz, dok) = build_pe_dll(tp, tlen)
+            _ = sys_munmap(tp, tcap)
+            if dok == 0 {
+                return fail_clean("ERROR: build_pe_dll failed\n", 11)
+            }
+            code_off = dc
+            code_len = dl
+            so_sz = dsz
+        } else {
+            // Compile arm64 Mach-O via sibling velvet-be macho -> transform to MH_DYLIB
+            argv_ptrs[0] = ptr_of(p_macho)
+            argv_ptrs[1] = ptr_of("macho\u0000")
+            if run_cmd_redir(ptr_of(p_macho), 2, ptr_of(p_tmp_vir), ptr_of(p_tmp_tgt)) != 0 {
+                return fail_clean("ERROR: velvet-be macho failed\n", 11)
+            }
+            let (tp, tlen, tcap) = read_file_alloc(ptr_of(p_tmp_tgt))
+            if tp == 0 {
+                return fail_clean("ERROR: failed to read macho arm64 output\n", 11)
+            }
+            let (mc, ml, msz, mok) = build_macho_dylib(tp, tlen)
+            _ = sys_munmap(tp, tcap)
+            if mok == 0 {
+                return fail_clean("ERROR: build_macho_dylib failed\n", 11)
+            }
+            code_off = mc
+            code_len = ml
+            so_sz = msz
+        }
+    }
+    if write_file(ptr_of(p_out_so), fmt_ptr(ptr_of(f_so)), so_sz) < 0 {
+        _ = fmt_free(ptr_of(f_so))
+        return fail_clean("ERROR: failed to write output shared library\n", 12)
+    }
+    _ = sha256_bytes(fmt_ptr(ptr_of(f_so)), so_sz, ptr_of(ec_sha_raw))
+    _ = sha256_to_hex(ptr_of(ec_sha_raw), ptr_of(sha_so))
+    _ = fmt_free(ptr_of(f_so))
+
+    // Hash .wasm, .lean, .vcert and record exact sizes
+    let wasm_sz_i: i64 = sha256_file(ptr_of(p_out_wasm), ptr_of(ec_sha_raw))
+    if wasm_sz_i <= 0 {
+        return fail_clean("ERROR: failed to hash .wasm output\n", 13)
+    }
+    let wasm_sz: u64 = u64(wasm_sz_i)
+    _ = sha256_to_hex(ptr_of(ec_sha_raw), ptr_of(sha_wasm))
+
+    let lean_sz_i: i64 = sha256_file(ptr_of(p_out_lean), ptr_of(ec_sha_raw))
+    if lean_sz_i <= 0 {
+        return fail_clean("ERROR: failed to hash .lean output\n", 14)
+    }
+    let lean_sz: u64 = u64(lean_sz_i)
+    _ = sha256_to_hex(ptr_of(ec_sha_raw), ptr_of(sha_lean))
+
+    let vcert_h_i: i64 = sha256_file(ptr_of(p_out_vcrt), ptr_of(ec_sha_raw))
+    if vcert_h_i <= 0 {
+        return fail_clean("ERROR: failed to hash .vcert output\n", 15)
+    }
+    _ = sha256_to_hex(ptr_of(ec_sha_raw), ptr_of(sha_vcert))
+
+    // 8. Emit C-ABI header
+    let hdr_sz: u64 = emit_header(code_off, code_len, elf_sz, vcert_sz, so_sz, wasm_sz, lean_sz)
+    if hdr_sz == 0 or write_file(ptr_of(p_out_hdr), fmt_ptr(ptr_of(f_hdr)), hdr_sz) < 0 {
+        _ = fmt_free(ptr_of(f_hdr))
+        return fail_clean("ERROR: failed to write C-ABI header\n", 16)
+    }
+    _ = fmt_free(ptr_of(f_hdr))
+
+    // 8b. Emit Python ctypes wrapper
+    let py_sz: u64 = emit_python(elf_sz, vcert_sz, so_sz, wasm_sz, lean_sz)
+    if py_sz == 0 or write_file(ptr_of(p_out_py), fmt_ptr(ptr_of(f_hdr)), py_sz) < 0 {
+        _ = fmt_free(ptr_of(f_hdr))
+        return fail_clean("ERROR: failed to write Python binding\n", 17)
+    }
+    _ = fmt_free(ptr_of(f_hdr))
+
+    // 8c. Emit Rust extern "C" binding
+    let rs_sz: u64 = emit_rust(elf_sz, vcert_sz, so_sz, wasm_sz, lean_sz)
+    if rs_sz == 0 or write_file(ptr_of(p_out_rs), fmt_ptr(ptr_of(f_hdr)), rs_sz) < 0 {
+        _ = fmt_free(ptr_of(f_hdr))
+        return fail_clean("ERROR: failed to write Rust binding\n", 18)
+    }
+    _ = fmt_free(ptr_of(f_hdr))
+
+    // 8d. Parse WASM Export section and emit TypeScript .d.ts declarations
+    let (wp, wlen, wcap) = read_file_alloc(ptr_of(p_out_wasm))
+    if wp == 0 {
+        return fail_clean("ERROR: failed to read .wasm output\n", 19)
+    }
+    let (wasm_nf, wasm_nw, w_ok) = parse_wasm_exports(wp, wlen)
+    _ = sys_munmap(wp, wcap)
+    if w_ok == 0 {
+        return fail_clean("ERROR: failed to parse .wasm export section\n", 20)
+    }
+    let dts_sz: u64 = emit_dts(elf_sz, vcert_sz, so_sz, wasm_sz, lean_sz, wasm_nf, wasm_nw)
+    if dts_sz == 0 or write_file(ptr_of(p_out_dts), fmt_ptr(ptr_of(f_hdr)), dts_sz) < 0 {
+        _ = fmt_free(ptr_of(f_hdr))
+        return fail_clean("ERROR: failed to write TypeScript WASM declaration\n", 21)
+    }
+    _ = fmt_free(ptr_of(f_hdr))
+
+    // 9. Emit JSON manifest
+    let json_sz: u64 = emit_manifest(code_off, code_len, elf_sz, vcert_sz, so_sz, wasm_sz, lean_sz, hdr_sz)
+    if json_sz == 0 or write_file(ptr_of(p_out_man), fmt_ptr(ptr_of(f_json)), json_sz) < 0 {
+        _ = fmt_free(ptr_of(f_json))
+        return fail_clean("ERROR: failed to write manifest JSON\n", 22)
+    }
+    _ = fmt_free(ptr_of(f_json))
+
+    _ = ec_cleanup_temps()
+
+    if fm == 1 {
+        _ = log_str("EXPORTED [cabi:dll:ok] symbols=")
+    } else if fm == 2 {
+        _ = log_str("EXPORTED [cabi:dylib:ok] symbols=")
+    } else {
+        _ = log_str("EXPORTED [cabi:ok] symbols=")
+    }
+    _ = log_u64(sym_count[0])
+    if fm == 1 {
+        _ = log_str(" dll_bytes=")
+    } else if fm == 2 {
+        _ = log_str(" dylib_bytes=")
+    } else {
+        _ = log_str(" so_bytes=")
+    }
+    _ = log_u64(so_sz)
+    _ = log_str(" wasm_bytes=")
+    _ = log_u64(wasm_sz)
+    _ = log_str(" lean_bytes=")
+    _ = log_u64(lean_sz)
+    _ = log_str(" vcert_bytes=")
+    _ = log_u64(vcert_sz)
+    _ = log_str(" bindings=h,py,rs,dts\n")
+    0

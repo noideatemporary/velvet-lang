@@ -1,0 +1,1001 @@
+// ===========================================================================
+// Velvet Stage 26 Prover: Unified Bit-Vector, Affine, DBM, Known-Bits &
+// 1-Bit Boolean Truth-Table Solver (`velvet-lang/prover/prover_bv.vlv`)
+// ===========================================================================
+// Pure Velvet, zero external dependencies, compact `.bss` (~6.5 KiB), zero-copy
+// binding to 16-byte expression & path-constraint slab layouts.
+//
+// Fail-closed soundness contract:
+//   - `PbvResult.Unsat`   (1): soundly proven unsatisfiable (no assignment).
+//   - `PbvResult.Sat`     (0): soundly proven satisfiable (tautology/witness).
+//   - `PbvResult.Unknown` (2): undetermined (never fabricate Unsat or Sat).
+//
+// Engines:
+//   1. Mod-2^w affine linear-form normalizer (up to 256 bits) + XOR-const
+//      peeling + PC equality substitution.
+//   2. 256-bit carry-chain equality extraction (`v == v + 1`, `ByteOf(v+c, k)`,
+//      multi-limb `Adc`/`Sbb`).
+//   3. Relational difference-bound graph (unsigned & signed Floyd-Warshall)
+//      with checked i64 arithmetic and negative-cycle detection.
+//   4. Known-bits `(k0, k1)` abstract domain up to 256 bits over bitwise,
+//      shifts, extensions, byte extract/concat, and Add/Sub/Neg.
+//   5. Exact 1-bit Boolean truth-table implication checker (up to 6 Boolean
+//      variables = 64-bit truth table) and exact bitwise mask implication
+//      `(x & a) == 0 ==> (x & b) == 0`.
+// ===========================================================================
+
+const PBV_K_CONST: u64 = 0;     const PBV_K_SYMBYTE: u64 = 1;   const PBV_K_ADD: u64 = 2
+const PBV_K_SUB: u64 = 3;       const PBV_K_MUL: u64 = 4;       const PBV_K_AND: u64 = 5
+const PBV_K_OR: u64 = 6;        const PBV_K_XOR: u64 = 7;       const PBV_K_NOT: u64 = 8
+const PBV_K_NEG: u64 = 9;       const PBV_K_SHL: u64 = 10;      const PBV_K_SHR: u64 = 11
+const PBV_K_SAR: u64 = 12;      const PBV_K_ZEXT: u64 = 13;     const PBV_K_SEXT: u64 = 14
+const PBV_K_BYTEOF: u64 = 15;   const PBV_K_CONCAT: u64 = 16;   const PBV_K_KECCAKBYTE: u64 = 17
+const PBV_K_HASHU64: u64 = 18;  const PBV_K_ADDCARRY: u64 = 19; const PBV_K_SUBBORROW: u64 = 20
+const PBV_K_ADC: u64 = 21;      const PBV_K_SBB: u64 = 22;      const PBV_K_EQBOOL: u64 = 23
+const PBV_K_NEBOOL: u64 = 24;   const PBV_K_EQBYTE: u64 = 25;   const PBV_K_UNK: u64 = 26
+
+const PBV_AFF_MAX: u64 = 8
+const PBV_DBM_MAX: u64 = 24
+const PBV_KB_OV:   u64 = 16
+const PBV_REP_MAX: u64 = 16
+const PBV_INF:     i64 = 4611686018427387903   // (1<<62)-1, overflow-safe headroom
+const PBV_MASK64:  u64 = 0xFFFFFFFFFFFFFFFF
+
+// Truth-table variable basis masks for up to 6 Boolean variables (64 rows)
+const PBV_TT_V0: u64 = 0xAAAAAAAAAAAAAAAA
+const PBV_TT_V1: u64 = 0xCCCCCCCCCCCCCCCC
+const PBV_TT_V2: u64 = 0xF0F0F0F0F0F0F0F0
+const PBV_TT_V3: u64 = 0xFF00FF00FF00FF00
+const PBV_TT_V4: u64 = 0xFFFF0000FFFF0000
+const PBV_TT_V5: u64 = 0xFFFFFFFF00000000
+
+// 1-bit Boolean AST opcodes for truth-table builder
+const PBV_B_CONST: u64 = 0
+const PBV_B_VAR:   u64 = 1
+const PBV_B_NOT:   u64 = 2
+const PBV_B_AND:   u64 = 3
+const PBV_B_OR:    u64 = 4
+const PBV_B_XOR:   u64 = 5
+const PBV_B_IMP:   u64 = 6
+const PBV_B_EQ:    u64 = 7
+const PBV_B_NE:    u64 = 8
+const PBV_B_MAX:   u64 = 64
+
+enum PbvResult {
+    Sat     = 0,
+    Unsat   = 1,
+    Unknown = 2,
+}
+
+state pbv_ctx:      [u64; 5]    // 0=expr_ptr, 1=val_ptr, 2=n_expr, 3=pc_ptr, 4=n_pc
+state pbv_aff_var:  [u32; 8]
+state pbv_aff_coef: [i64; 8]
+state pbv_aff_cnt:  [u64; 1]
+state pbv_aff_c:    [u64; 4]
+state pbv_dbm_id:   [u32; 24]   // slot 0 = constant ZERO
+state pbv_dbm_n:    [u64; 1]
+state pbv_dbm_ovf:  [u64; 1]
+state pbv_dbm_d:    [i64; 576]  // 24 * 24
+state pbv_kbo_n:    [u64; 1]
+state pbv_kbo_id:   [u32; 16]
+state pbv_kbo_k0:   [u64; 64]   // 16 * 4 limbs
+state pbv_kbo_k1:   [u64; 64]
+state pbv_rep_n:    [u64; 1]
+state pbv_rep_src:  [u32; 16]
+state pbv_rep_dst:  [u32; 16]
+state pbv_b_op:     [u8; 64]
+state pbv_b_a:      [u8; 64]
+state pbv_b_b:      [u8; 64]
+state pbv_b_n:      [u64; 1]
+
+fn pbv_bind_xse(ep: u64, vp: u64, ne: u64, pp: u64, np: u64) cap(io) -> u64 =
+    pbv_ctx[0] = ep; pbv_ctx[1] = vp; pbv_ctx[2] = ne; pbv_ctx[3] = pp; pbv_ctx[4] = np; 1
+
+fn pbv_nd_kind(id: u32) cap(io) -> u64 = u64(ptr_read_u8(pbv_ctx[0] + u64(id) * 16))
+fn pbv_nd_wd(id: u32) cap(io) -> u64 = u64(ptr_read_u8(pbv_ctx[0] + u64(id) * 16 + 1))
+fn pbv_nd_a(id: u32) cap(io) -> u32 = u32(ptr_read_u32(pbv_ctx[0] + u64(id) * 16 + 4))
+fn pbv_nd_b(id: u32) cap(io) -> u32 = u32(ptr_read_u32(pbv_ctx[0] + u64(id) * 16 + 8))
+fn pbv_nd_aux(id: u32) cap(io) -> u32 = u32(ptr_read_u32(pbv_ctx[0] + u64(id) * 16 + 12))
+fn pbv_nd_val(id: u32) cap(io) -> u64 = ptr_read_u64(pbv_ctx[1] + u64(id) * 8)
+
+fn pbv_strip_zext(id: u32) cap(io) -> u32 =
+    let x: u32 = id; let n: u64 = 0
+    loop {
+        if n >= 8 or x == 0 or pbv_nd_kind(x) != PBV_K_ZEXT { break }
+        x = pbv_nd_a(x); n = n + 1
+    }
+    x
+
+// ---- 256-bit 4-limb unsigned modular primitives (wd in bytes, 0..32) ----
+fn pbv_u256_set(dst: u64, v0: u64) cap(io) -> u64 =
+    _ = ptr_write_u64(dst, v0); _ = ptr_write_u64(dst + 8, 0)
+    _ = ptr_write_u64(dst + 16, 0); _ = ptr_write_u64(dst + 24, 0); 0
+
+fn pbv_u256_copy(dst: u64, src: u64) cap(io) -> u64 =
+    _ = ptr_write_u64(dst, ptr_read_u64(src)); _ = ptr_write_u64(dst + 8, ptr_read_u64(src + 8))
+    _ = ptr_write_u64(dst + 16, ptr_read_u64(src + 16)); _ = ptr_write_u64(dst + 24, ptr_read_u64(src + 24)); 0
+
+fn pbv_u256_mask_val(dst: u64, wd: u64) cap(io) -> u64 =
+    let w: u64 = if wd > 32 { 32 } else { wd }; let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let lo_b: u64 = i * 8; let lim: u64 = ptr_read_u64(dst + i * 8)
+        if w <= lo_b { lim = 0 }
+        else if w < lo_b + 8 { lim = lim & ((u64(1) << ((w - lo_b) * 8)) - 1) }
+        _ = ptr_write_u64(dst + i * 8, lim); i = i + 1
+    }
+    0
+
+fn pbv_u256_mask_bits(dst: u64, wd: u64) cap(io) -> u64 =
+    _ = ptr_write_u64(dst, PBV_MASK64); _ = ptr_write_u64(dst + 8, PBV_MASK64)
+    _ = ptr_write_u64(dst + 16, PBV_MASK64); _ = ptr_write_u64(dst + 24, PBV_MASK64)
+    pbv_u256_mask_val(dst, wd)
+
+fn pbv_u256_is_zero(a: u64) cap(io) -> u64 =
+    if (ptr_read_u64(a) | ptr_read_u64(a + 8) | ptr_read_u64(a + 16) | ptr_read_u64(a + 24)) == 0 { 1 } else { 0 }
+
+fn pbv_u256_eq(a: u64, b: u64) cap(io) -> u64 =
+    if ptr_read_u64(a) == ptr_read_u64(b) and ptr_read_u64(a + 8) == ptr_read_u64(b + 8)
+       and ptr_read_u64(a + 16) == ptr_read_u64(b + 16) and ptr_read_u64(a + 24) == ptr_read_u64(b + 24) { 1 } else { 0 }
+
+fn pbv_u256_add(dst: u64, a: u64, b: u64, wd: u64) cap(io) -> u64 =
+    let c: u64 = 0; let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let ai: u64 = ptr_read_u64(a + i * 8); let bi: u64 = ptr_read_u64(b + i * 8)
+        let t: u64.wrap = ai + bi; let c1: u64 = if t < ai { 1 } else { 0 }
+        let s: u64.wrap = t + c; let c2: u64 = if s < t { 1 } else { 0 }
+        _ = ptr_write_u64(dst + i * 8, s); c = c1 + c2; i = i + 1
+    }
+    pbv_u256_mask_val(dst, wd)
+
+fn pbv_u256_sub(dst: u64, a: u64, b: u64, wd: u64) cap(io) -> u64 =
+    let bw: u64 = 0; let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let ai: u64 = ptr_read_u64(a + i * 8); let bi: u64 = ptr_read_u64(b + i * 8)
+        let t: u64.wrap = ai - bi; let b1: u64 = if ai < bi { 1 } else { 0 }
+        let s: u64.wrap = t - bw; let b2: u64 = if t < bw { 1 } else { 0 }
+        _ = ptr_write_u64(dst + i * 8, s); bw = b1 + b2; i = i + 1
+    }
+    pbv_u256_mask_val(dst, wd)
+
+fn pbv_u256_neg(dst: u64, a: u64, wd: u64) cap(io) -> u64 =
+    let z: [u64; 4]; _ = pbv_u256_set(ptr_of(z), 0); pbv_u256_sub(dst, ptr_of(z), a, wd)
+
+fn pbv_u256_not(dst: u64, a: u64, wd: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        _ = ptr_write_u64(dst + i * 8, ptr_read_u64(a + i * 8) ^ PBV_MASK64); i = i + 1
+    }
+    pbv_u256_mask_val(dst, wd)
+
+fn pbv_u256_bin(op: u64, dst: u64, a: u64, b: u64, wd: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let x: u64 = ptr_read_u64(a + i * 8); let y: u64 = ptr_read_u64(b + i * 8)
+        let r: u64 = if op == 0 { x & y } else if op == 1 { x | y } else { x ^ y }
+        _ = ptr_write_u64(dst + i * 8, r); i = i + 1
+    }
+    pbv_u256_mask_val(dst, wd)
+
+fn pbv_u256_get_bit(a: u64, bit: u64) cap(io) -> u64 =
+    if bit >= 256 { 0 } else { (ptr_read_u64(a + (bit >> 6) * 8) >> (bit & 63)) & 1 }
+
+fn pbv_u256_get_byte(a: u64, idx: u64) cap(io) -> u64 =
+    if idx >= 32 { 0 } else { (ptr_read_u64(a + (idx >> 3) * 8) >> ((idx & 7) * 8)) & 255 }
+
+fn pbv_u256_lowest_nz_byte(a: u64, wd: u64) cap(io) -> i64 =
+    let w: u64 = if wd > 32 { 32 } else { wd }; let i: u64 = 0
+    loop {
+        if i >= w { break }
+        if pbv_u256_get_byte(a, i) != 0 { return i64(i) }
+        i = i + 1
+    }
+    -1
+
+fn pbv_u256_shl(dst: u64, a: u64, sh: u64, wd: u64) cap(io) -> u64 =
+    let t: [u64; 4]; _ = pbv_u256_set(ptr_of(t), 0)
+    if sh < 256 {
+        let ls: u64 = sh >> 6; let bs: u64 = sh & 63; let i: u64 = ls
+        loop {
+            if i >= 4 { break }
+            let v: u64 = ptr_read_u64(a + (i - ls) * 8) << bs
+            if bs != 0 and i > ls { v = v | (ptr_read_u64(a + (i - ls - 1) * 8) >> (64 - bs)) }
+            t[i] = v; i = i + 1
+        }
+    }
+    _ = pbv_u256_copy(dst, ptr_of(t)); pbv_u256_mask_val(dst, wd)
+
+fn pbv_u256_shr(dst: u64, a: u64, sh: u64, wd: u64) cap(io) -> u64 =
+    let t: [u64; 4]; _ = pbv_u256_set(ptr_of(t), 0)
+    if sh < 256 {
+        let ls: u64 = sh >> 6; let bs: u64 = sh & 63; let i: u64 = 0
+        loop {
+            if i + ls >= 4 { break }
+            let v: u64 = ptr_read_u64(a + (i + ls) * 8) >> bs
+            if bs != 0 and i + ls + 1 < 4 { v = v | (ptr_read_u64(a + (i + ls + 1) * 8) << (64 - bs)) }
+            t[i] = v; i = i + 1
+        }
+    }
+    _ = pbv_u256_copy(dst, ptr_of(t)); pbv_u256_mask_val(dst, wd)
+
+fn pbv_eval_const256(id: u32, dst: u64, depth: u64) cap(io) -> u64 =
+    if id == 0 or depth >= 40 { return 0 }
+    let k: u64 = pbv_nd_kind(id); let wd: u64 = pbv_nd_wd(id)
+    if wd > 32 { return 0 }
+    if k == PBV_K_CONST { _ = pbv_u256_set(dst, pbv_nd_val(id)); _ = pbv_u256_mask_val(dst, wd); return 1 }
+    if k == PBV_K_ZEXT {
+        if pbv_eval_const256(pbv_nd_a(id), dst, depth + 1) == 0 { return 0 }
+        _ = pbv_u256_mask_val(dst, wd); return 1
+    }
+    if k == PBV_K_CONCAT {
+        let lo: u32 = pbv_nd_a(id); let hi: u32 = pbv_nd_b(id)
+        let clo: [u64; 4]; let chi: [u64; 4]
+        if pbv_eval_const256(lo, ptr_of(clo), depth + 1) == 0 or pbv_eval_const256(hi, ptr_of(chi), depth + 1) == 0 { return 0 }
+        _ = pbv_u256_shl(ptr_of(chi), ptr_of(chi), pbv_nd_wd(lo) * 8, wd)
+        _ = pbv_u256_bin(1, dst, ptr_of(clo), ptr_of(chi), wd); return 1
+    }
+    if k == PBV_K_NEG or k == PBV_K_NOT {
+        let ca: [u64; 4]
+        if pbv_eval_const256(pbv_nd_a(id), ptr_of(ca), depth + 1) == 0 { return 0 }
+        if k == PBV_K_NEG { _ = pbv_u256_neg(dst, ptr_of(ca), wd) } else { _ = pbv_u256_not(dst, ptr_of(ca), wd) }
+        return 1
+    }
+    if k == PBV_K_ADD or k == PBV_K_SUB or k == PBV_K_AND or k == PBV_K_OR or k == PBV_K_XOR {
+        let ca: [u64; 4]; let cb: [u64; 4]
+        if pbv_eval_const256(pbv_nd_a(id), ptr_of(ca), depth + 1) == 0 or pbv_eval_const256(pbv_nd_b(id), ptr_of(cb), depth + 1) == 0 { return 0 }
+        let bop: u64 = if k == PBV_K_AND { 0 } else if k == PBV_K_OR { 1 } else { 2 }
+        if k == PBV_K_ADD { _ = pbv_u256_add(dst, ptr_of(ca), ptr_of(cb), wd) }
+        else if k == PBV_K_SUB { _ = pbv_u256_sub(dst, ptr_of(ca), ptr_of(cb), wd) }
+        else { _ = pbv_u256_bin(bop, dst, ptr_of(ca), ptr_of(cb), wd) }
+        return 1
+    }
+    0
+
+fn pbv_concat_byte_of(id: u32, idx: u64, depth: u64) cap(io) -> u32 =
+    if id == 0 or depth >= 40 { return 0 }
+    let k: u64 = pbv_nd_kind(id)
+    if k == PBV_K_BYTEOF and u64(pbv_nd_aux(id)) == idx { return id }
+    if k == PBV_K_CONCAT {
+        let lo: u32 = pbv_nd_a(id); let lw: u64 = pbv_nd_wd(lo)
+        if idx < lw { return pbv_concat_byte_of(lo, idx, depth + 1) }
+        return pbv_concat_byte_of(pbv_nd_b(id), idx - lw, depth + 1)
+    }
+    if k == PBV_K_ZEXT {
+        let a: u32 = pbv_nd_a(id)
+        return if idx < pbv_nd_wd(a) { pbv_concat_byte_of(a, idx, depth + 1) } else { 0 }
+    }
+    if (k == PBV_K_SYMBYTE or k == PBV_K_KECCAKBYTE or k == PBV_K_EQBYTE or k == PBV_K_EQBOOL or k == PBV_K_NEBOOL) and idx == 0 { return id }
+    0
+
+// ---- PC equality substitution & known-bits overrides ----
+fn pbv_rep_find(id: u32) cap(io) -> u32 =
+    let cur: u32 = id; let hops: u64 = 0
+    loop {
+        if hops >= PBV_REP_MAX { break }
+        let i: u64 = 0; let moved: u64 = 0
+        loop {
+            if i >= pbv_rep_n[0] { break }
+            if pbv_rep_src[i] == cur { cur = pbv_rep_dst[i]; moved = 1; break }
+            i = i + 1
+        }
+        if moved == 0 { break }
+        hops = hops + 1
+    }
+    cur
+
+fn pbv_seed_from_pc() cap(io) -> u64 =
+    pbv_kbo_n[0] = 0; pbv_rep_n[0] = 0
+    let pp: u64 = pbv_ctx[3]; let np: u64 = pbv_ctx[4]
+    if pp == 0 { return PbvResult.Unknown }
+    let i: u64 = 0; let cv: [u64; 4]; let nk0: [u64; 4]; let conf: [u64; 4]
+    loop {
+        if i >= np { break }
+        let off: u64 = pp + i * 16
+        let cc: u64 = u64(ptr_read_u8(off)); let tr: u64 = u64(ptr_read_u8(off + 1)); let wd: u64 = u64(ptr_read_u8(off + 2))
+        if (cc == 4 and tr == 1) or (cc == 5 and tr == 0) {
+            let lhs: u32 = u32(ptr_read_u32(off + 4)); let rhs: u32 = u32(ptr_read_u32(off + 8))
+            let sym: u32 = 0; let cst: u32 = 0
+            if pbv_eval_const256(rhs, ptr_of(cv), 0) == 1 { sym = lhs; cst = rhs }
+            else if pbv_eval_const256(lhs, ptr_of(cv), 0) == 1 { sym = rhs; cst = lhs }
+            if sym != 0 and cst != 0 and wd > 0 and wd <= 32 {
+                _ = pbv_u256_not(ptr_of(nk0), ptr_of(cv), 32)
+                let j: u64 = 0; let found: u64 = 0
+                loop {
+                    if j >= pbv_kbo_n[0] { break }
+                    if pbv_kbo_id[j] == sym {
+                        _ = pbv_u256_bin(1, ptr_of(pbv_kbo_k0) + j * 32, ptr_of(pbv_kbo_k0) + j * 32, ptr_of(nk0), 32)
+                        _ = pbv_u256_bin(1, ptr_of(pbv_kbo_k1) + j * 32, ptr_of(pbv_kbo_k1) + j * 32, ptr_of(cv), 32)
+                        _ = pbv_u256_bin(0, ptr_of(conf), ptr_of(pbv_kbo_k0) + j * 32, ptr_of(pbv_kbo_k1) + j * 32, 32)
+                        if pbv_u256_is_zero(ptr_of(conf)) == 0 { return PbvResult.Unsat }
+                        found = 1; break
+                    }
+                    j = j + 1
+                }
+                if found == 0 and pbv_kbo_n[0] < PBV_KB_OV {
+                    let s: u64 = pbv_kbo_n[0]
+                    pbv_kbo_id[s] = sym
+                    _ = pbv_u256_copy(ptr_of(pbv_kbo_k0) + s * 32, ptr_of(nk0))
+                    _ = pbv_u256_copy(ptr_of(pbv_kbo_k1) + s * 32, ptr_of(cv))
+                    pbv_kbo_n[0] = s + 1
+                }
+            } else if lhs != 0 and rhs != 0 and lhs != rhs and pbv_nd_wd(lhs) == pbv_nd_wd(rhs) and pbv_rep_n[0] < PBV_REP_MAX {
+                let lk: u64 = pbv_nd_kind(lhs); let rk: u64 = pbv_nd_kind(rhs)
+                if lk != PBV_K_ADD and lk != PBV_K_SUB and lk != PBV_K_NEG and rk != PBV_K_ADD and rk != PBV_K_SUB and rk != PBV_K_NEG {
+                    let r1: u32 = pbv_rep_find(lhs); let r2: u32 = pbv_rep_find(rhs)
+                    if r1 != r2 {
+                        let src: u32 = if r1 > r2 { r1 } else { r2 }
+                        let dst: u32 = if r1 > r2 { r2 } else { r1 }
+                        let rn: u64 = pbv_rep_n[0]
+                        pbv_rep_src[rn] = src; pbv_rep_dst[rn] = dst; pbv_rep_n[0] = rn + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    PbvResult.Unknown
+
+// ---- Engine 1: Mod-2^w Affine Linear Form ----
+fn pbv_aff_add_term(v: u32, coef: i64) cap(io) -> u64 =
+    if coef == 0 { return 1 }
+    let n: u64 = pbv_aff_cnt[0]; let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if pbv_aff_var[i] == v {
+            let cur: i64 = pbv_aff_coef[i]
+            if (coef > 0 and cur > 9223372036854775807 - coef) or (coef < 0 and cur < -9223372036854775807 - coef) { return 0 }
+            let nv: i64 = cur + coef
+            if nv == 0 { pbv_aff_var[i] = pbv_aff_var[n - 1]; pbv_aff_coef[i] = pbv_aff_coef[n - 1]; pbv_aff_cnt[0] = n - 1 }
+            else { pbv_aff_coef[i] = nv }
+            return 1
+        }
+        i = i + 1
+    }
+    if n >= PBV_AFF_MAX { return 0 }
+    pbv_aff_var[n] = v; pbv_aff_coef[n] = coef; pbv_aff_cnt[0] = n + 1; 1
+
+fn pbv_aff_extract_rec(id0: u32, sign: i64, wd: u64, depth: u64) cap(io) -> u64 =
+    if id0 == 0 or depth >= 20 { return 0 }
+    let k0: u64 = pbv_nd_kind(id0)
+    let id: u32 = if k0 == PBV_K_ADD or k0 == PBV_K_SUB or k0 == PBV_K_NEG { id0 } else { pbv_rep_find(id0) }
+    let ctmp: [u64; 4]
+    if pbv_eval_const256(id, ptr_of(ctmp), 0) == 1 {
+        if sign > 0 { _ = pbv_u256_add(ptr_of(pbv_aff_c), ptr_of(pbv_aff_c), ptr_of(ctmp), wd) }
+        else { _ = pbv_u256_sub(ptr_of(pbv_aff_c), ptr_of(pbv_aff_c), ptr_of(ctmp), wd) }
+        return 1
+    }
+    let k: u64 = pbv_nd_kind(id)
+    if pbv_nd_wd(id) == wd {
+        if k == PBV_K_ADD {
+            return if pbv_aff_extract_rec(pbv_nd_a(id), sign, wd, depth + 1) == 1 { pbv_aff_extract_rec(pbv_nd_b(id), sign, wd, depth + 1) } else { 0 }
+        }
+        if k == PBV_K_SUB {
+            return if pbv_aff_extract_rec(pbv_nd_a(id), sign, wd, depth + 1) == 1 { pbv_aff_extract_rec(pbv_nd_b(id), 0 - sign, wd, depth + 1) } else { 0 }
+        }
+        if k == PBV_K_NEG { return pbv_aff_extract_rec(pbv_nd_a(id), 0 - sign, wd, depth + 1) }
+    }
+    pbv_aff_add_term(id, sign)
+
+fn pbv_affine_cmp_eq(lhs: u32, rhs: u32, wd: u64) cap(io) -> u64 =
+    if wd == 0 or wd > 32 { return PbvResult.Unknown }
+    pbv_aff_cnt[0] = 0; _ = pbv_u256_set(ptr_of(pbv_aff_c), 0)
+    if pbv_aff_extract_rec(lhs, 1, wd, 0) == 0 or pbv_aff_extract_rec(rhs, -1, wd, 0) == 0 { return PbvResult.Unknown }
+    if pbv_aff_cnt[0] == 0 { return if pbv_u256_is_zero(ptr_of(pbv_aff_c)) == 1 { PbvResult.Sat } else { PbvResult.Unsat } }
+    PbvResult.Unknown
+
+fn pbv_peel_xor_const(id: u32, dst_c: u64, wd: u64) cap(io) -> u32 =
+    _ = pbv_u256_set(dst_c, 0); let cur: u32 = pbv_rep_find(id); let n: u64 = 0; let ct: [u64; 4]
+    loop {
+        if n >= 8 or cur == 0 or pbv_nd_kind(cur) != PBV_K_XOR or pbv_nd_wd(cur) != wd { break }
+        let a: u32 = pbv_nd_a(cur); let b: u32 = pbv_nd_b(cur)
+        if pbv_eval_const256(b, ptr_of(ct), 0) == 1 { _ = pbv_u256_bin(2, dst_c, dst_c, ptr_of(ct), wd); cur = pbv_rep_find(a); n = n + 1 }
+        else if pbv_eval_const256(a, ptr_of(ct), 0) == 1 { _ = pbv_u256_bin(2, dst_c, dst_c, ptr_of(ct), wd); cur = pbv_rep_find(b); n = n + 1 }
+        else { break }
+    }
+    cur
+
+// ---- Engine 4: Known-bits domain `(k0, k1)` up to 256 bits ----
+fn pbv_kb_ext_sign(dst_k0: u64, dst_k1: u64, src_k0: u64, src_k1: u64, sbit: u64, fill_lo: u64, wd: u64) cap(io) -> u64 =
+    let lo_m: [u64; 4]
+    _ = pbv_u256_mask_bits(ptr_of(lo_m), 32)
+    _ = pbv_u256_shl(ptr_of(lo_m), ptr_of(lo_m), fill_lo, wd)
+    if pbv_u256_get_bit(src_k0, sbit) == 1 { _ = pbv_u256_bin(1, dst_k0, dst_k0, ptr_of(lo_m), 32) }
+    else if pbv_u256_get_bit(src_k1, sbit) == 1 { _ = pbv_u256_bin(1, dst_k1, dst_k1, ptr_of(lo_m), wd) }
+    0
+
+fn pbv_kb_addsub(is_sub: u64, dst_k0: u64, dst_k1: u64, a0p: u64, a1p: u64, b0p: u64, b1p: u64, wd: u64) cap(io) -> u64 =
+    let mask: [u64; 4]; let hi_z: [u64; 4]; let b0: [u64; 4]; let b1: [u64; 4]
+    let amax: [u64; 4]; let bmax: [u64; 4]; let ck0: [u64; 4]; let ck1: [u64; 4]
+    let p0: [u64; 4]; let p1: [u64; 4]; let t0: [u64; 4]; let t1: [u64; 4]; let one: [u64; 4]
+    let mp: u64 = ptr_of(mask); let hp: u64 = ptr_of(hi_z)
+    _ = pbv_u256_mask_bits(mp, wd); _ = pbv_u256_not(hp, mp, 32)
+    if is_sub == 1 {
+        _ = pbv_u256_bin(0, ptr_of(b0), b1p, mp, 32)
+        _ = pbv_u256_bin(0, ptr_of(b1), b0p, mp, 32)
+    } else {
+        _ = pbv_u256_copy(ptr_of(b0), b0p); _ = pbv_u256_copy(ptr_of(b1), b1p)
+    }
+    _ = pbv_u256_not(ptr_of(amax), a0p, wd); _ = pbv_u256_not(ptr_of(bmax), ptr_of(b0), wd)
+    _ = pbv_u256_add(ptr_of(t0), a1p, ptr_of(b1), wd); _ = pbv_u256_add(ptr_of(t1), ptr_of(amax), ptr_of(bmax), wd)
+    if is_sub == 1 {
+        _ = pbv_u256_set(ptr_of(one), 1)
+        _ = pbv_u256_add(ptr_of(t0), ptr_of(t0), ptr_of(one), wd)
+        _ = pbv_u256_add(ptr_of(t1), ptr_of(t1), ptr_of(one), wd)
+    }
+    _ = pbv_u256_bin(2, ptr_of(ck1), ptr_of(t0), a1p, wd)
+    _ = pbv_u256_bin(2, ptr_of(ck1), ptr_of(ck1), ptr_of(b1), wd)
+    _ = pbv_u256_bin(2, ptr_of(ck0), ptr_of(t1), ptr_of(amax), wd)
+    _ = pbv_u256_bin(2, ptr_of(ck0), ptr_of(ck0), ptr_of(bmax), wd)
+    _ = pbv_u256_not(ptr_of(ck0), ptr_of(ck0), wd)
+    _ = pbv_u256_bin(0, ptr_of(t0), a0p, ptr_of(b0), wd); _ = pbv_u256_bin(0, ptr_of(t1), a1p, ptr_of(b1), wd)
+    _ = pbv_u256_bin(1, ptr_of(p0), ptr_of(t0), ptr_of(t1), wd)
+    _ = pbv_u256_bin(0, ptr_of(t0), a0p, ptr_of(b1), wd); _ = pbv_u256_bin(0, ptr_of(t1), a1p, ptr_of(b0), wd)
+    _ = pbv_u256_bin(1, ptr_of(p1), ptr_of(t0), ptr_of(t1), wd)
+    _ = pbv_u256_bin(0, ptr_of(t0), ptr_of(p0), ptr_of(ck0), wd); _ = pbv_u256_bin(0, ptr_of(t1), ptr_of(p1), ptr_of(ck1), wd)
+    _ = pbv_u256_bin(1, dst_k0, ptr_of(t0), ptr_of(t1), wd)
+    _ = pbv_u256_bin(0, ptr_of(t0), ptr_of(p0), ptr_of(ck1), wd); _ = pbv_u256_bin(0, ptr_of(t1), ptr_of(p1), ptr_of(ck0), wd)
+    _ = pbv_u256_bin(1, dst_k1, ptr_of(t0), ptr_of(t1), wd)
+    _ = pbv_u256_bin(1, dst_k0, dst_k0, hp, 32); 1
+
+fn pbv_kb_logic(k: u64, dst_k0: u64, dst_k1: u64, a0p: u64, a1p: u64, b0p: u64, b1p: u64, hp: u64, wd: u64) cap(io) -> u64 =
+    let t0: [u64; 4]; let t1: [u64; 4]
+    if k == PBV_K_AND { _ = pbv_u256_bin(1, dst_k0, a0p, b0p, 32); _ = pbv_u256_bin(0, dst_k1, a1p, b1p, wd) }
+    else if k == PBV_K_OR { _ = pbv_u256_bin(0, dst_k0, a0p, b0p, 32); _ = pbv_u256_bin(1, dst_k1, a1p, b1p, wd) }
+    else {
+        _ = pbv_u256_bin(0, ptr_of(t0), a0p, b0p, 32); _ = pbv_u256_bin(0, ptr_of(t1), a1p, b1p, 32)
+        _ = pbv_u256_bin(1, dst_k0, ptr_of(t0), ptr_of(t1), 32)
+        _ = pbv_u256_bin(0, ptr_of(t0), a0p, b1p, wd); _ = pbv_u256_bin(0, ptr_of(t1), a1p, b0p, wd)
+        _ = pbv_u256_bin(1, dst_k1, ptr_of(t0), ptr_of(t1), wd)
+    }
+    _ = pbv_u256_bin(1, dst_k0, dst_k0, hp, 32); 1
+
+fn pbv_known_bits(id: u32, dst_k0: u64, dst_k1: u64, depth: u64) cap(io) -> u64 =
+    if id == 0 or depth >= 16 { _ = pbv_u256_set(dst_k0, 0); _ = pbv_u256_set(dst_k1, 0); return 0 }
+    let wd: u64 = pbv_nd_wd(id)
+    if wd == 0 or wd > 32 { _ = pbv_u256_set(dst_k0, 0); _ = pbv_u256_set(dst_k1, 0); return 0 }
+    let mask: [u64; 4]; let hi_z: [u64; 4]
+    _ = pbv_u256_mask_bits(ptr_of(mask), wd); _ = pbv_u256_not(ptr_of(hi_z), ptr_of(mask), 32)
+    let oi: u64 = 0
+    loop {
+        if oi >= pbv_kbo_n[0] { break }
+        if pbv_kbo_id[oi] == id {
+            _ = pbv_u256_bin(1, dst_k0, ptr_of(pbv_kbo_k0) + oi * 32, ptr_of(hi_z), 32)
+            _ = pbv_u256_bin(0, dst_k1, ptr_of(pbv_kbo_k1) + oi * 32, ptr_of(mask), 32); return 1
+        }
+        oi = oi + 1
+    }
+    let k: u64 = pbv_nd_kind(id)
+    if k == PBV_K_CONST {
+        let cv: [u64; 4]; _ = pbv_u256_set(ptr_of(cv), pbv_nd_val(id)); _ = pbv_u256_mask_val(ptr_of(cv), wd)
+        _ = pbv_u256_copy(dst_k1, ptr_of(cv)); _ = pbv_u256_not(dst_k0, ptr_of(cv), 32); return 1
+    }
+    if k == PBV_K_EQBOOL or k == PBV_K_NEBOOL or k == PBV_K_ADDCARRY or k == PBV_K_SUBBORROW {
+        _ = pbv_u256_set(dst_k1, 0); _ = pbv_u256_set(dst_k0, 1); _ = pbv_u256_not(dst_k0, dst_k0, 32); return 1
+    }
+    let a0: [u64; 4]; let a1: [u64; 4]; let b0: [u64; 4]; let b1: [u64; 4]
+    if k == PBV_K_NOT or k == PBV_K_ZEXT or k == PBV_K_SEXT {
+        let a: u32 = pbv_nd_a(id); _ = pbv_known_bits(a, ptr_of(a0), ptr_of(a1), depth + 1)
+        if k == PBV_K_NOT {
+            _ = pbv_u256_bin(0, dst_k0, ptr_of(a1), ptr_of(mask), 32); _ = pbv_u256_bin(0, dst_k1, ptr_of(a0), ptr_of(mask), 32)
+        } else {
+            let aw: u64 = pbv_nd_wd(a)
+            if k == PBV_K_SEXT and aw > 0 and aw < wd {
+                _ = pbv_u256_mask_bits(ptr_of(b0), aw)
+                _ = pbv_u256_bin(0, dst_k0, ptr_of(a0), ptr_of(b0), 32)
+                _ = pbv_u256_bin(0, dst_k1, ptr_of(a1), ptr_of(b0), 32)
+                _ = pbv_kb_ext_sign(dst_k0, dst_k1, ptr_of(a0), ptr_of(a1), aw * 8 - 1, aw * 8, wd)
+            } else {
+                _ = pbv_u256_bin(0, dst_k0, ptr_of(a0), ptr_of(mask), 32)
+                _ = pbv_u256_bin(0, dst_k1, ptr_of(a1), ptr_of(mask), 32)
+            }
+        }
+        _ = pbv_u256_bin(1, dst_k0, dst_k0, ptr_of(hi_z), 32); return 1
+    }
+    if k == PBV_K_BYTEOF {
+        let a: u32 = pbv_nd_a(id); let idx: u64 = u64(pbv_nd_aux(id))
+        if idx >= pbv_nd_wd(a) { _ = pbv_u256_mask_bits(dst_k0, 32); _ = pbv_u256_set(dst_k1, 0); return 1 }
+        _ = pbv_known_bits(a, ptr_of(a0), ptr_of(a1), depth + 1)
+        _ = pbv_u256_set(dst_k0, pbv_u256_get_byte(ptr_of(a0), idx))
+        _ = pbv_u256_bin(1, dst_k0, dst_k0, ptr_of(hi_z), 32)
+        _ = pbv_u256_set(dst_k1, pbv_u256_get_byte(ptr_of(a1), idx)); return 1
+    }
+    if k == PBV_K_CONCAT {
+        let lo: u32 = pbv_nd_a(id); let hi: u32 = pbv_nd_b(id); let lw: u64 = pbv_nd_wd(lo)
+        _ = pbv_known_bits(lo, ptr_of(a0), ptr_of(a1), depth + 1); _ = pbv_known_bits(hi, ptr_of(b0), ptr_of(b1), depth + 1)
+        let lm: [u64; 4]; _ = pbv_u256_mask_bits(ptr_of(lm), lw)
+        _ = pbv_u256_bin(0, ptr_of(a0), ptr_of(a0), ptr_of(lm), 32); _ = pbv_u256_bin(0, ptr_of(a1), ptr_of(a1), ptr_of(lm), 32)
+        _ = pbv_u256_shl(ptr_of(b0), ptr_of(b0), lw * 8, wd); _ = pbv_u256_shl(ptr_of(b1), ptr_of(b1), lw * 8, wd)
+        _ = pbv_u256_bin(1, dst_k0, ptr_of(a0), ptr_of(b0), 32); _ = pbv_u256_bin(1, dst_k0, dst_k0, ptr_of(hi_z), 32)
+        _ = pbv_u256_bin(1, dst_k1, ptr_of(a1), ptr_of(b1), wd); return 1
+    }
+    if k == PBV_K_AND or k == PBV_K_OR or k == PBV_K_XOR {
+        _ = pbv_known_bits(pbv_nd_a(id), ptr_of(a0), ptr_of(a1), depth + 1)
+        _ = pbv_known_bits(pbv_nd_b(id), ptr_of(b0), ptr_of(b1), depth + 1)
+        return pbv_kb_logic(k, dst_k0, dst_k1, ptr_of(a0), ptr_of(a1), ptr_of(b0), ptr_of(b1), ptr_of(hi_z), wd)
+    }
+    if (k == PBV_K_SHL or k == PBV_K_SHR or k == PBV_K_SAR) and pbv_nd_kind(pbv_nd_b(id)) == PBV_K_CONST {
+        let sh: u64 = pbv_nd_val(pbv_nd_b(id)); let bits: u64 = wd * 8
+        _ = pbv_known_bits(pbv_nd_a(id), ptr_of(a0), ptr_of(a1), depth + 1)
+        if k == PBV_K_SAR {
+            let eff: u64 = if sh >= bits { bits - 1 } else { sh }
+            _ = pbv_u256_bin(0, ptr_of(b0), ptr_of(a0), ptr_of(mask), wd)
+            _ = pbv_u256_shr(dst_k0, ptr_of(b0), eff, wd); _ = pbv_u256_shr(dst_k1, ptr_of(a1), eff, wd)
+            _ = pbv_kb_ext_sign(dst_k0, dst_k1, ptr_of(a0), ptr_of(a1), bits - 1, bits - eff, wd)
+        } else if sh >= bits {
+            _ = pbv_u256_mask_bits(dst_k0, 32); _ = pbv_u256_set(dst_k1, 0); return 1
+        } else if k == PBV_K_SHL {
+            _ = pbv_u256_shl(dst_k0, ptr_of(a0), sh, wd); _ = pbv_u256_shl(dst_k1, ptr_of(a1), sh, wd)
+            _ = pbv_u256_mask_bits(ptr_of(b0), 32); _ = pbv_u256_shl(ptr_of(b0), ptr_of(b0), sh, wd)
+            _ = pbv_u256_not(ptr_of(b0), ptr_of(b0), wd); _ = pbv_u256_bin(1, dst_k0, dst_k0, ptr_of(b0), 32)
+        } else {
+            _ = pbv_u256_shr(dst_k0, ptr_of(a0), sh, wd); _ = pbv_u256_shr(dst_k1, ptr_of(a1), sh, wd)
+            _ = pbv_u256_shr(ptr_of(b0), ptr_of(mask), sh, wd); _ = pbv_u256_not(ptr_of(b0), ptr_of(b0), wd)
+            _ = pbv_u256_bin(1, dst_k0, dst_k0, ptr_of(b0), 32)
+        }
+        _ = pbv_u256_bin(1, dst_k0, dst_k0, ptr_of(hi_z), 32); return 1
+    }
+    if k == PBV_K_ADD or k == PBV_K_SUB or k == PBV_K_NEG {
+        if k == PBV_K_NEG {
+            _ = pbv_u256_mask_bits(ptr_of(a0), 32); _ = pbv_u256_set(ptr_of(a1), 0)
+            _ = pbv_known_bits(pbv_nd_a(id), ptr_of(b0), ptr_of(b1), depth + 1)
+        } else {
+            _ = pbv_known_bits(pbv_nd_a(id), ptr_of(a0), ptr_of(a1), depth + 1)
+            _ = pbv_known_bits(pbv_nd_b(id), ptr_of(b0), ptr_of(b1), depth + 1)
+        }
+        let is_sub: u64 = if k == PBV_K_ADD { 0 } else { 1 }
+        return pbv_kb_addsub(is_sub, dst_k0, dst_k1, ptr_of(a0), ptr_of(a1), ptr_of(b0), ptr_of(b1), wd)
+    }
+    _ = pbv_u256_copy(dst_k0, ptr_of(hi_z)); _ = pbv_u256_set(dst_k1, 0); 1
+
+fn pbv_kb_conflict(a: u32, b: u32) cap(io) -> u64 =
+    let a0: [u64; 4]; let a1: [u64; 4]; let b0: [u64; 4]; let b1: [u64; 4]; let c0: [u64; 4]; let c1: [u64; 4]
+    _ = pbv_known_bits(a, ptr_of(a0), ptr_of(a1), 0); _ = pbv_known_bits(b, ptr_of(b0), ptr_of(b1), 0)
+    _ = pbv_u256_bin(0, ptr_of(c0), ptr_of(a0), ptr_of(b1), 32); _ = pbv_u256_bin(0, ptr_of(c1), ptr_of(a1), ptr_of(b0), 32)
+    if pbv_u256_is_zero(ptr_of(c0)) == 0 or pbv_u256_is_zero(ptr_of(c1)) == 0 { 1 } else { 0 }
+
+// ---- Engine 2: Carry-chain byte & multi-limb Adc/Sbb UNSAT ----
+fn pbv_carry_byte_eq_unsat(lhs: u32, rhs: u32) cap(io) -> u64 =
+    let target: u32 = 0; let other: u32 = 0; let idx: u64 = 0
+    if pbv_nd_kind(lhs) == PBV_K_BYTEOF { target = pbv_nd_a(lhs); idx = u64(pbv_nd_aux(lhs)); other = rhs }
+    else if pbv_nd_kind(rhs) == PBV_K_BYTEOF { target = pbv_nd_a(rhs); idx = u64(pbv_nd_aux(rhs)); other = lhs }
+    else { return 0 }
+    let tk: u64 = pbv_nd_kind(target); let twd: u64 = pbv_nd_wd(target)
+    if (tk == PBV_K_ADD or tk == PBV_K_SUB) and twd <= 32 and idx < twd {
+        let ta: u32 = pbv_nd_a(target); let tb: u32 = pbv_nd_b(target)
+        let base: u32 = 0; let cst: u32 = 0; let cv: [u64; 4]
+        if pbv_eval_const256(tb, ptr_of(cv), 0) == 1 { base = ta; cst = tb }
+        else if tk == PBV_K_ADD and pbv_eval_const256(ta, ptr_of(cv), 0) == 1 { base = tb; cst = ta }
+        if base != 0 and cst != 0 and pbv_u256_lowest_nz_byte(ptr_of(cv), twd) == i64(idx) {
+            let ob: u32 = pbv_concat_byte_of(base, idx, 0)
+            if ob != 0 and ob == other { return 1 }
+            if idx == 0 and pbv_strip_zext(base) == pbv_strip_zext(other) { return 1 }
+            if pbv_nd_kind(other) == PBV_K_BYTEOF and pbv_nd_a(other) == base and u64(pbv_nd_aux(other)) == idx { return 1 }
+        }
+    }
+    0
+
+fn pbv_adc_sbb_eq_unsat(lhs: u32, rhs: u32, wd: u64) cap(io) -> u64 =
+    let op: u32 = 0; let base: u32 = 0
+    if pbv_nd_kind(lhs) == PBV_K_ADC or pbv_nd_kind(lhs) == PBV_K_SBB { op = lhs; base = rhs }
+    else if pbv_nd_kind(rhs) == PBV_K_ADC or pbv_nd_kind(rhs) == PBV_K_SBB { op = rhs; base = lhs }
+    else { return 0 }
+    if wd == 0 or wd > 32 { return 0 }
+    let a: u32 = pbv_nd_a(op); let b: u32 = pbv_nd_b(op); let cin: u32 = pbv_nd_aux(op)
+    let cnode: u32 = 0
+    if a == base { cnode = b } else if pbv_nd_kind(op) == PBV_K_ADC and b == base { cnode = a } else { return 0 }
+    let cv: [u64; 4]; let all_f: [u64; 4]
+    if pbv_eval_const256(cnode, ptr_of(cv), 0) == 0 { return 0 }
+    _ = pbv_u256_mask_bits(ptr_of(all_f), wd)
+    let is_z: u64 = pbv_u256_is_zero(ptr_of(cv)); let is_m1: u64 = pbv_u256_eq(ptr_of(cv), ptr_of(all_f))
+    if is_z == 0 and is_m1 == 0 { return 1 }
+    if (cin == 0 or (pbv_nd_kind(cin) == PBV_K_CONST and pbv_nd_val(cin) == 0)) and is_z == 0 { return 1 }
+    if cin != 0 and pbv_nd_kind(cin) == PBV_K_CONST and pbv_nd_val(cin) == 1 and is_m1 == 0 { return 1 }
+    0
+
+// ---- Unified equality & condition decision ----
+fn pbv_query_eq_rec(lhs: u32, rhs: u32, wd: u64, depth: u64) cap(io) -> u64 =
+    if lhs == rhs { return PbvResult.Sat }
+    if lhs == 0 or rhs == 0 or wd == 0 or wd > 32 or depth >= 8 { return PbvResult.Unknown }
+    if pbv_kb_conflict(lhs, rhs) == 1 { return PbvResult.Unsat }
+    let ar: u64 = pbv_affine_cmp_eq(lhs, rhs, wd)
+    if ar != PbvResult.Unknown { return ar }
+    let xc1: [u64; 4]; let xc2: [u64; 4]
+    let xb1: u32 = pbv_peel_xor_const(lhs, ptr_of(xc1), wd)
+    let xb2: u32 = pbv_peel_xor_const(rhs, ptr_of(xc2), wd)
+    if pbv_affine_cmp_eq(xb1, xb2, wd) == PbvResult.Sat {
+        return if pbv_u256_eq(ptr_of(xc1), ptr_of(xc2)) == 1 { PbvResult.Sat } else { PbvResult.Unsat }
+    }
+    if pbv_carry_byte_eq_unsat(lhs, rhs) == 1 or pbv_adc_sbb_eq_unsat(lhs, rhs, wd) == 1 { return PbvResult.Unsat }
+    if pbv_nd_kind(lhs) == PBV_K_CONCAT and pbv_nd_kind(rhs) == PBV_K_CONCAT {
+        let l0: u32 = pbv_nd_a(lhs); let r0: u32 = pbv_nd_a(rhs); let lw: u64 = pbv_nd_wd(l0)
+        if lw == pbv_nd_wd(r0) {
+            let q0: u64 = pbv_query_eq_rec(l0, r0, lw, depth + 1)
+            if q0 == PbvResult.Unsat { return PbvResult.Unsat }
+            let q1: u64 = pbv_query_eq_rec(pbv_nd_b(lhs), pbv_nd_b(rhs), wd - lw, depth + 1)
+            if q1 == PbvResult.Unsat { return PbvResult.Unsat }
+            if q0 == PbvResult.Sat and q1 == PbvResult.Sat { return PbvResult.Sat }
+        }
+    }
+    PbvResult.Unknown
+
+fn pbv_query_eq(lhs: u32, rhs: u32, wd: u64) cap(io) -> u64 =
+    if pbv_seed_from_pc() == PbvResult.Unsat { return PbvResult.Unsat }
+    pbv_query_eq_rec(lhs, rhs, wd, 0)
+
+fn pbv_query_cc(a: u32, b: u32, cc: u64, wd: u64) cap(io) -> u64 =
+    if cc == 4 { return pbv_query_eq_rec(a, b, wd, 0) }
+    if cc == 5 {
+        let r: u64 = pbv_query_eq_rec(a, b, wd, 0)
+        return if r == PbvResult.Sat { PbvResult.Unsat } else if r == PbvResult.Unsat { PbvResult.Sat } else { PbvResult.Unknown }
+    }
+    if pbv_query_eq_rec(a, b, wd, 0) == PbvResult.Sat {
+        if cc == 3 or cc == 6 or cc == 13 or cc == 14 { return PbvResult.Sat }
+        if cc == 2 or cc == 7 or cc == 12 or cc == 15 { return PbvResult.Unsat }
+    }
+    PbvResult.Unknown
+
+// ---- Engine 3: Relational Difference-Bound Graph (Floyd-Warshall) ----
+fn pbv_dbm_reset() cap(io) -> u64 =
+    pbv_dbm_n[0] = 1; pbv_dbm_ovf[0] = 0; pbv_dbm_id[0] = 0
+    let i: u64 = 0
+    loop {
+        if i >= PBV_DBM_MAX { break }
+        let j: u64 = 0
+        loop {
+            if j >= PBV_DBM_MAX { break }
+            pbv_dbm_d[i * PBV_DBM_MAX + j] = if i == j { 0 } else { PBV_INF }; j = j + 1
+        }
+        i = i + 1
+    }
+    0
+
+fn pbv_dbm_find(id: u32) cap(io) -> i64 =
+    let i: u64 = 0
+    loop {
+        if i >= pbv_dbm_n[0] { break }
+        if pbv_dbm_id[i] == id { return i64(i) }
+        i = i + 1
+    }
+    -1
+
+fn pbv_dbm_intern(id: u32) cap(io) -> i64 =
+    let f: i64 = pbv_dbm_find(id)
+    if f >= 0 { return f }
+    let n: u64 = pbv_dbm_n[0]
+    if n >= PBV_DBM_MAX { pbv_dbm_ovf[0] = 1; return -1 }
+    pbv_dbm_id[n] = id; pbv_dbm_n[0] = n + 1; i64(n)
+
+fn pbv_dbm_add_diff(u: u32, v: u32, d: i64) cap(io) -> u64 =
+    let ui: i64 = pbv_dbm_intern(u); let vi: i64 = pbv_dbm_intern(v)
+    if ui < 0 or vi < 0 { return 1 }
+    let idx: u64 = u64(ui) * PBV_DBM_MAX + u64(vi)
+    if d < pbv_dbm_d[idx] { pbv_dbm_d[idx] = d }
+    if pbv_dbm_d[u64(ui) * PBV_DBM_MAX + u64(ui)] < 0 { 0 } else { 1 }
+
+fn pbv_dbm_add_raw(ui: u64, vi: u64, d: i64) cap(io) -> u64 =
+    let idx: u64 = ui * PBV_DBM_MAX + vi
+    if d < pbv_dbm_d[idx] { pbv_dbm_d[idx] = d }
+    if pbv_dbm_d[ui * PBV_DBM_MAX + ui] < 0 { 0 } else { 1 }
+
+fn pbv_dbm_check_sat() cap(io) -> u64 =
+    let n: u64 = pbv_dbm_n[0]; let dropped: u64 = pbv_dbm_ovf[0]; let k: u64 = 0
+    loop {
+        if k >= n { break }
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let dik: i64 = pbv_dbm_d[i * PBV_DBM_MAX + k]
+            if dik < PBV_INF {
+                let j: u64 = 0
+                loop {
+                    if j >= n { break }
+                    let dkj: i64 = pbv_dbm_d[k * PBV_DBM_MAX + j]
+                    if dkj < PBV_INF {
+                        if (dkj > 0 and dik > PBV_INF - dkj) or (dkj < 0 and dik < -PBV_INF - dkj) { dropped = 1 }
+                        else {
+                            let nd: i64 = dik + dkj; let dij: u64 = i * PBV_DBM_MAX + j
+                            if nd < pbv_dbm_d[dij] { pbv_dbm_d[dij] = nd }
+                        }
+                    }
+                    j = j + 1
+                }
+            }
+            if pbv_dbm_d[i * PBV_DBM_MAX + i] < 0 { return PbvResult.Unsat }
+            i = i + 1
+        }
+        k = k + 1
+    }
+    if dropped == 0 { PbvResult.Sat } else { PbvResult.Unknown }
+
+fn pbv_dbm_node_off(id: u32, signed_mode: u64) cap(io) -> (u64, u32, i64) =
+    if pbv_nd_kind(id) == PBV_K_CONST {
+        let v: u64 = pbv_nd_val(id)
+        if signed_mode == 0 and v <= 1152921504606846975 { return (1, 0, i64(v)) }
+        let sv: i64 = i64(v)
+        if signed_mode == 1 and pbv_nd_wd(id) == 8 and sv >= -1152921504606846975 and sv <= 1152921504606846975 {
+            return (1, 0, sv)
+        }
+        return (0, id, 0)
+    }
+    (1, pbv_rep_find(pbv_strip_zext(id)), 0)
+
+fn pbv_dbm_add_bv_edge(cc0: u64, tr: u64, a0: u32, b0: u32, signed_mode: u64) cap(io) -> u64 =
+    let cc: u64 = if tr == 1 { cc0 } else { cc0 ^ 1 }
+    if a0 == 0 or b0 == 0 { return 1 }
+    let (oka: u64, a: u32, ca: i64) = pbv_dbm_node_off(a0, signed_mode)
+    let (okb: u64, b: u32, cb: i64) = pbv_dbm_node_off(b0, signed_mode)
+    if oka == 0 or okb == 0 { return 1 }
+    let ui: i64 = if a == 0 { 0 } else { pbv_dbm_intern(a) }
+    let vi: i64 = if b == 0 { 0 } else { pbv_dbm_intern(b) }
+    if ui < 0 or vi < 0 { return 1 }
+    if signed_mode == 0 {
+        if ui > 0 { _ = pbv_dbm_add_raw(0, u64(ui), 0) }
+        if vi > 0 { _ = pbv_dbm_add_raw(0, u64(vi), 0) }
+    }
+    let u: u64 = u64(ui); let v: u64 = u64(vi); let d_ab: i64 = cb - ca; let d_ba: i64 = ca - cb
+    if cc == 4 { return if pbv_dbm_add_raw(u, v, d_ab) == 1 { pbv_dbm_add_raw(v, u, d_ba) } else { 0 } }
+    if signed_mode == 0 {
+        if cc == 2 { return pbv_dbm_add_raw(u, v, d_ab - 1) }
+        if cc == 6 { return pbv_dbm_add_raw(u, v, d_ab) }
+        if cc == 3 { return pbv_dbm_add_raw(v, u, d_ba) }
+        if cc == 7 { return pbv_dbm_add_raw(v, u, d_ba - 1) }
+    } else {
+        if cc == 12 { return pbv_dbm_add_raw(u, v, d_ab - 1) }
+        if cc == 14 { return pbv_dbm_add_raw(u, v, d_ab) }
+        if cc == 13 { return pbv_dbm_add_raw(v, u, d_ba) }
+        if cc == 15 { return pbv_dbm_add_raw(v, u, d_ba - 1) }
+    }
+    1
+
+fn pbv_check_pc_ne_unsat(cc: u64, tr: u64, l: u32, r: u32, mode: u64) cap(io) -> u64 =
+    let eff: u64 = if tr == 1 { cc } else { cc ^ 1 }
+    if eff != 5 { return 0 }
+    let (oka: u64, a: u32, ca: i64) = pbv_dbm_node_off(l, mode)
+    let (okb: u64, b: u32, cb: i64) = pbv_dbm_node_off(r, mode)
+    if oka == 0 or okb == 0 { return 0 }
+    let ui: i64 = if a == 0 { 0 } else { pbv_dbm_find(a) }
+    let vi: i64 = if b == 0 { 0 } else { pbv_dbm_find(b) }
+    if ui < 0 or vi < 0 { return 0 }
+    let d1: i64 = pbv_dbm_d[u64(ui) * PBV_DBM_MAX + u64(vi)]
+    let d2: i64 = pbv_dbm_d[u64(vi) * PBV_DBM_MAX + u64(ui)]
+    if d1 <= cb - ca and d2 <= ca - cb { 1 } else { 0 }
+
+fn pbv_check_pc_core(has_extra: u64, ecc: u64, etr: u64, ewd: u64, el: u32, er: u32) cap(io) -> u64 =
+    if pbv_seed_from_pc() == PbvResult.Unsat { return PbvResult.Unsat }
+    let pp: u64 = pbv_ctx[3]; let np: u64 = pbv_ctx[4]
+    let eeff: u64 = if etr == 1 { ecc } else { ecc ^ 1 }
+    if has_extra == 1 and pbv_query_cc(el, er, eeff, ewd) == PbvResult.Unsat { return PbvResult.Unsat }
+    let i: u64 = 0
+    loop {
+        if i >= np { break }
+        let off: u64 = pp + i * 16
+        let cc: u64 = u64(ptr_read_u8(off)); let tr: u64 = u64(ptr_read_u8(off + 1)); let wd: u64 = u64(ptr_read_u8(off + 2))
+        let eff: u64 = if tr == 1 { cc } else { cc ^ 1 }
+        if pbv_query_cc(u32(ptr_read_u32(off + 4)), u32(ptr_read_u32(off + 8)), eff, wd) == PbvResult.Unsat {
+            return PbvResult.Unsat
+        }
+        i = i + 1
+    }
+    let mode: u64 = 0
+    loop {
+        if mode >= 2 { break }
+        _ = pbv_dbm_reset(); let ok: u64 = 1; i = 0
+        loop {
+            if i >= np or ok == 0 { break }
+            let off: u64 = pp + i * 16
+            ok = pbv_dbm_add_bv_edge(u64(ptr_read_u8(off)), u64(ptr_read_u8(off + 1)), u32(ptr_read_u32(off + 4)), u32(ptr_read_u32(off + 8)), mode)
+            i = i + 1
+        }
+        if ok == 1 and has_extra == 1 { ok = pbv_dbm_add_bv_edge(ecc, etr, el, er, mode) }
+        if ok == 0 or pbv_dbm_check_sat() == PbvResult.Unsat { return PbvResult.Unsat }
+        i = 0
+        loop {
+            if i >= np { break }
+            let off: u64 = pp + i * 16
+            if pbv_check_pc_ne_unsat(u64(ptr_read_u8(off)), u64(ptr_read_u8(off + 1)), u32(ptr_read_u32(off + 4)), u32(ptr_read_u32(off + 8)), mode) == 1 {
+                return PbvResult.Unsat
+            }
+            i = i + 1
+        }
+        if has_extra == 1 and pbv_check_pc_ne_unsat(ecc, etr, el, er, mode) == 1 { return PbvResult.Unsat }
+        mode = mode + 1
+    }
+    if np == 0 and has_extra == 0 { PbvResult.Sat } else { PbvResult.Unknown }
+
+fn pbv_check_pc_sat() cap(io) -> u64 = pbv_check_pc_core(0, 0, 0, 0, 0, 0)
+fn pbv_check_pc_with(cc: u64, truth: u64, wd: u64, lhs: u32, rhs: u32) cap(io) -> u64 =
+    pbv_check_pc_core(1, cc, truth, wd, lhs, rhs)
+
+// ---- Engine 5: Exact 1-Bit Boolean Truth-Table Checker ----
+fn pbv_tt_mask(n_vars: u64) cap(io) -> u64 =
+    if n_vars >= 6 { PBV_MASK64 } else { (u64(1) << (u64(1) << n_vars)) - 1 }
+
+fn pbv_tt_var(v: u64) cap(io) -> u64 =
+    if v == 0 { PBV_TT_V0 } else if v == 1 { PBV_TT_V1 } else if v == 2 { PBV_TT_V2 }
+    else if v == 3 { PBV_TT_V3 } else if v == 4 { PBV_TT_V4 } else { PBV_TT_V5 }
+
+fn pbv_tt_implies(tt_pre: u64, tt_post: u64, n_vars: u64) cap(io) -> u64 =
+    let m: u64 = pbv_tt_mask(n_vars)
+    if (tt_pre & (tt_post ^ m) & m) == 0 { 1 } else { 0 }
+
+fn pbv_tt_is_taut(tt: u64, n_vars: u64) cap(io) -> u64 =
+    let m: u64 = pbv_tt_mask(n_vars)
+    if (tt & m) == m { 1 } else { 0 }
+
+fn pbv_tt_is_unsat(tt: u64, n_vars: u64) cap(io) -> u64 =
+    let m: u64 = pbv_tt_mask(n_vars)
+    if (tt & m) == 0 { 1 } else { 0 }
+
+// Exact per-bit truth-table check for `(x & a) == 0 ==> (x & b) == 0`.
+// Returns 1 iff for EVERY bit i and BOTH x_i in {0, 1}, (x_i & a_i) == 0 => (x_i & b_i) == 0.
+fn pbv_and_eq0_implies(a: u64, b: u64) cap(io) -> u64 =
+    // Bit-wise exact: true iff no bit has b_i = 1 and a_i = 0 (counterexample x = 1 << i).
+    let diff: u64 = b & (a ^ PBV_MASK64)
+    if diff == 0 { 1 } else { 0 }
+
+// Boolean AST builder (up to 6 vars, 64 nodes) evaluated into 64-bit truth table
+fn pbv_b_reset() cap(io) -> u64 = pbv_b_n[0] = 0; 0
+
+fn pbv_b_node(op: u64, a: u64, b: u64) cap(io) -> u64 =
+    let id: u64 = pbv_b_n[0]
+    if id >= PBV_B_MAX { return PBV_B_MAX }
+    pbv_b_op[id] = u8(op); pbv_b_a[id] = u8(a); pbv_b_b[id] = u8(b)
+    pbv_b_n[0] = id + 1
+    id
+
+fn pbv_b_eval_tt(root: u64, n_vars: u64) cap(io) -> (u64, u64) =
+    if root >= pbv_b_n[0] or n_vars > 6 { return (0, 0) }
+    let m: u64 = pbv_tt_mask(n_vars)
+    let vals: [u64; 64]
+    let i: u64 = 0
+    loop {
+        if i > root { break }
+        let op: u64 = u64(pbv_b_op[i])
+        let a: u64 = u64(pbv_b_a[i]); let b: u64 = u64(pbv_b_b[i])
+        let v: u64 = 0
+        if op == PBV_B_CONST { v = if a != 0 { m } else { 0 } }
+        else if op == PBV_B_VAR {
+            if a >= n_vars { return (0, 0) }
+            v = pbv_tt_var(a) & m
+        } else if op == PBV_B_NOT { v = (vals[a] ^ m) & m }
+        else if op == PBV_B_AND { v = vals[a] & vals[b] }
+        else if op == PBV_B_OR { v = vals[a] | vals[b] }
+        else if op == PBV_B_XOR { v = vals[a] ^ vals[b] }
+        else if op == PBV_B_IMP { v = ((vals[a] ^ m) | vals[b]) & m }
+        else if op == PBV_B_EQ { v = ((vals[a] ^ vals[b]) ^ m) & m }
+        else if op == PBV_B_NE { v = vals[a] ^ vals[b] }
+        else { return (0, 0) }
+        vals[i] = v
+        i = i + 1
+    }
+    (1, vals[root])
+
+// ---- Built-in Self-Test (`0` = all pass, nonzero = failing check code) ----
+fn pbv_st_node(ep: u64, vp: u64, id: u32, k: u64, wd: u64, a: u32, b: u32, aux: u32, val: u64) cap(io) -> u32 =
+    let off: u64 = ep + u64(id) * 16
+    _ = ptr_write_u8(off, k); _ = ptr_write_u8(off + 1, wd); _ = ptr_write_u16(off + 2, 0)
+    _ = ptr_write_u32(off + 4, u64(a)); _ = ptr_write_u32(off + 8, u64(b)); _ = ptr_write_u32(off + 12, u64(aux))
+    _ = ptr_write_u64(vp + u64(id) * 8, val); id
+
+fn pbv_st_pc(pp: u64, i: u64, cc: u64, tr: u64, wd: u64, l: u32, r: u32) cap(io) -> u64 =
+    let off: u64 = pp + i * 16
+    _ = ptr_write_u8(off, cc); _ = ptr_write_u8(off + 1, tr); _ = ptr_write_u8(off + 2, wd); _ = ptr_write_u8(off + 3, 0)
+    _ = ptr_write_u32(off + 4, u64(l)); _ = ptr_write_u32(off + 8, u64(r)); _ = ptr_write_u32(off + 12, 0); 0
+
+fn pbv_self_test() cap(io) -> u64 =
+    let exprs: [u64; 256]; let vals: [u64; 128]; let pcs: [u64; 64]
+    let ep: u64 = ptr_of(exprs); let vp: u64 = ptr_of(vals); let pp: u64 = ptr_of(pcs)
+    _ = pbv_bind_xse(ep, vp, 128, pp, 0)
+    let c0: u32 = pbv_st_node(ep, vp, 1, PBV_K_CONST, 8, 0, 0, 0, 0)
+    let c1: u32 = pbv_st_node(ep, vp, 2, PBV_K_CONST, 8, 0, 0, 0, 1)
+    let c2: u32 = pbv_st_node(ep, vp, 3, PBV_K_CONST, 8, 0, 0, 0, 2)
+    let c4: u32 = pbv_st_node(ep, vp, 4, PBV_K_CONST, 8, 0, 0, 0, 4)
+    let cff: u32 = pbv_st_node(ep, vp, 5, PBV_K_CONST, 8, 0, 0, 0, PBV_MASK64)
+    let x: u32 = pbv_st_node(ep, vp, 6, PBV_K_UNK, 8, 0, 0, 0, 0)
+    let y: u32 = pbv_st_node(ep, vp, 7, PBV_K_UNK, 8, 0, 0, 0, 0)
+    let z: u32 = pbv_st_node(ep, vp, 8, PBV_K_UNK, 8, 0, 0, 0, 0)
+    // 1. Affine identities, contradictions, XOR peeling
+    let xp0: u32 = pbv_st_node(ep, vp, 9, PBV_K_ADD, 8, x, c0, 0, 0)
+    let xp1: u32 = pbv_st_node(ep, vp, 10, PBV_K_ADD, 8, x, c1, 0, 0)
+    let xp2: u32 = pbv_st_node(ep, vp, 11, PBV_K_ADD, 8, x, c2, 0, 0)
+    let xmx: u32 = pbv_st_node(ep, vp, 12, PBV_K_SUB, 8, x, x, 0, 0)
+    let xpy: u32 = pbv_st_node(ep, vp, 13, PBV_K_ADD, 8, x, y, 0, 0)
+    let ypx: u32 = pbv_st_node(ep, vp, 14, PBV_K_ADD, 8, y, x, 0, 0)
+    let xx1: u32 = pbv_st_node(ep, vp, 15, PBV_K_XOR, 8, x, c1, 0, 0)
+    if pbv_query_eq(xp0, x, 8) != PbvResult.Sat { return 901 }
+    if pbv_query_eq(xmx, c0, 8) != PbvResult.Sat { return 902 }
+    if pbv_query_eq(xpy, ypx, 8) != PbvResult.Sat { return 903 }
+    if pbv_query_eq(xp1, xp2, 8) != PbvResult.Unsat { return 904 }
+    if pbv_query_eq(x, xp1, 8) != PbvResult.Unsat { return 905 }
+    if pbv_query_eq(xx1, x, 8) != PbvResult.Unsat { return 906 }
+    // 2. 256-bit carry chain `v == v + 1 (mod 2^256)` UNSAT
+    let nid: u32 = 20; let bi: u64 = 0; let acc: u32 = 0; let b0: u32 = 0
+    loop {
+        if bi >= 32 { break }
+        let sb: u32 = pbv_st_node(ep, vp, nid, PBV_K_SYMBYTE, 1, 0, 0, 0, bi); nid = nid + 1
+        if bi == 0 { b0 = sb; acc = sb }
+        else { acc = pbv_st_node(ep, vp, nid, PBV_K_CONCAT, bi + 1, acc, sb, 0, 0); nid = nid + 1 }
+        bi = bi + 1
+    }
+    let c1_32: u32 = pbv_st_node(ep, vp, 85, PBV_K_CONST, 32, 0, 0, 0, 1)
+    let c0_32: u32 = pbv_st_node(ep, vp, 86, PBV_K_CONST, 32, 0, 0, 0, 0)
+    let vp1: u32 = pbv_st_node(ep, vp, 87, PBV_K_ADD, 32, acc, c1_32, 0, 0)
+    let b0_vp1: u32 = pbv_st_node(ep, vp, 88, PBV_K_BYTEOF, 1, vp1, 0, 0, 0)
+    let c100_32: u32 = pbv_st_node(ep, vp, 89, PBV_K_CONST, 32, 0, 0, 0, 0x100)
+    let vp100: u32 = pbv_st_node(ep, vp, 90, PBV_K_ADD, 32, acc, c100_32, 0, 0)
+    let b0_vp100: u32 = pbv_st_node(ep, vp, 91, PBV_K_BYTEOF, 1, vp100, 0, 0, 0)
+    if pbv_query_eq(acc, vp1, 32) != PbvResult.Unsat { return 910 }
+    if pbv_query_eq(b0, b0_vp1, 1) != PbvResult.Unsat { return 911 }
+    if pbv_query_eq(b0, b0_vp100, 1) == PbvResult.Unsat { return 912 }
+    // 3. 256-bit wraparound `(2^256 - 1) + 1 == 0` MUST be SAT
+    let lo16: u32 = pbv_st_node(ep, vp, 92, PBV_K_CONCAT, 16, cff, cff, 0, 0)
+    let max256: u32 = pbv_st_node(ep, vp, 93, PBV_K_CONCAT, 32, lo16, lo16, 0, 0)
+    let wrap_s: u32 = pbv_st_node(ep, vp, 94, PBV_K_ADD, 32, max256, c1_32, 0, 0)
+    if pbv_query_eq(wrap_s, c0_32, 32) != PbvResult.Sat { return 913 }
+    // 4. Multi-limb Adc carry chain
+    let cin_u: u32 = pbv_st_node(ep, vp, 95, PBV_K_ADDCARRY, 1, y, z, 0, 0)
+    let adc2: u32 = pbv_st_node(ep, vp, 96, PBV_K_ADC, 8, x, c2, cin_u, 0)
+    if pbv_query_eq(x, adc2, 8) != PbvResult.Unsat { return 914 }
+    // 5. Known-bits domain
+    let xa1: u32 = pbv_st_node(ep, vp, 97, PBV_K_AND, 8, x, c1, 0, 0)
+    let xo4: u32 = pbv_st_node(ep, vp, 98, PBV_K_OR, 8, x, c4, 0, 0)
+    let c400: u32 = pbv_st_node(ep, vp, 99, PBV_K_CONST, 8, 0, 0, 0, 0x400)
+    let xo400: u32 = pbv_st_node(ep, vp, 100, PBV_K_OR, 8, x, c400, 0, 0)
+    let b1_o400: u32 = pbv_st_node(ep, vp, 101, PBV_K_BYTEOF, 1, xo400, 0, 1, 0)
+    let c0_1: u32 = pbv_st_node(ep, vp, 102, PBV_K_CONST, 1, 0, 0, 0, 0)
+    let xsh2: u32 = pbv_st_node(ep, vp, 103, PBV_K_SHL, 8, x, c2, 0, 0)
+    if pbv_query_eq(xa1, c2, 8) != PbvResult.Unsat { return 920 }
+    if pbv_query_eq(xo4, c0, 8) != PbvResult.Unsat { return 921 }
+    if pbv_query_eq(b1_o400, c0_1, 1) != PbvResult.Unsat { return 922 }
+    if pbv_query_eq(xsh2, c2, 8) != PbvResult.Unsat { return 923 }
+    // 6. Relational cycles (unsigned & signed) + const bounds + equality subst
+    _ = pbv_st_pc(pp, 0, 2, 1, 8, x, y); _ = pbv_st_pc(pp, 1, 2, 1, 8, y, z); _ = pbv_st_pc(pp, 2, 6, 1, 8, z, x)
+    pbv_ctx[4] = 3; if pbv_check_pc_sat() != PbvResult.Unsat { return 930 }
+    _ = pbv_st_pc(pp, 0, 12, 1, 8, x, y); _ = pbv_st_pc(pp, 1, 12, 1, 8, y, z); _ = pbv_st_pc(pp, 2, 14, 1, 8, z, x)
+    if pbv_check_pc_sat() != PbvResult.Unsat { return 931 }
+    _ = pbv_st_pc(pp, 0, 3, 1, 8, x, pbv_st_node(ep, vp, 104, PBV_K_CONST, 8, 0, 0, 0, 10))
+    _ = pbv_st_pc(pp, 1, 6, 1, 8, x, pbv_st_node(ep, vp, 105, PBV_K_CONST, 8, 0, 0, 0, 5))
+    pbv_ctx[4] = 2; if pbv_check_pc_sat() != PbvResult.Unsat { return 932 }
+    _ = pbv_st_pc(pp, 0, 4, 1, 8, x, y); _ = pbv_st_pc(pp, 1, 4, 1, 8, y, xp1)
+    if pbv_check_pc_sat() != PbvResult.Unsat { return 933 }
+    _ = pbv_dbm_reset(); _ = pbv_dbm_add_diff(x, y, -6); _ = pbv_dbm_add_diff(y, x, 3)
+    if pbv_dbm_check_sat() != PbvResult.Unsat { return 934 }
+    // 7. Fail-closed wrapping check: `x + 5 < y && y <= x + 3` mod 2^64 MUST NOT claim Unsat!
+    let xp5: u32 = pbv_st_node(ep, vp, 106, PBV_K_ADD, 8, x, pbv_st_node(ep, vp, 107, PBV_K_CONST, 8, 0, 0, 0, 5), 0, 0)
+    let xp3: u32 = pbv_st_node(ep, vp, 108, PBV_K_ADD, 8, x, pbv_st_node(ep, vp, 109, PBV_K_CONST, 8, 0, 0, 0, 3), 0, 0)
+    _ = pbv_st_pc(pp, 0, 2, 1, 8, xp5, y); _ = pbv_st_pc(pp, 1, 6, 1, 8, y, xp3)
+    pbv_ctx[4] = 2; if pbv_check_pc_sat() == PbvResult.Unsat { return 935 }
+    // 8. 1-bit Boolean truth-table positive & negative checks!
+    // (a) Positive: (x & 0x0F) == 0 ==> (x & 0x03) == 0 (subset mask)
+    if pbv_and_eq0_implies(0x0F, 0x03) != 1 { return 940 }
+    // (b) Negative: (x & 0x03) == 0 ==> (x & 0x05) == 0 MUST NOT be proved (x=4 breaks it!)
+    if pbv_and_eq0_implies(0x03, 0x05) != 0 { return 941 }
+    // (c) Negative: (x & 0xAA) == 0 ==> (x & 0x55) == 0 MUST NOT be proved
+    if pbv_and_eq0_implies(0xAA, 0x55) != 0 { return 942 }
+    // (d) De Morgan tautology: !(a && b) == (!a || !b)
+    _ = pbv_b_reset()
+    let bv0: u64 = pbv_b_node(PBV_B_VAR, 0, 0)
+    let bv1: u64 = pbv_b_node(PBV_B_VAR, 1, 0)
+    let blhs: u64 = pbv_b_node(PBV_B_NOT, pbv_b_node(PBV_B_AND, bv0, bv1), 0)
+    let brhs: u64 = pbv_b_node(PBV_B_OR, pbv_b_node(PBV_B_NOT, bv0, 0), pbv_b_node(PBV_B_NOT, bv1, 0))
+    let (ok_dm: u64, tt_dm: u64) = pbv_b_eval_tt(pbv_b_node(PBV_B_EQ, blhs, brhs), 2)
+    if ok_dm != 1 or pbv_tt_is_taut(tt_dm, 2) != 1 { return 943 }
+    // (e) Negative Boolean: (a || b) ==> (a && b) MUST NOT be proved!
+    let bor: u64 = pbv_b_node(PBV_B_OR, bv0, bv1)
+    let band: u64 = pbv_b_node(PBV_B_AND, bv0, bv1)
+    let (ok_or: u64, tt_or: u64) = pbv_b_eval_tt(bor, 2)
+    let (ok_and: u64, tt_and: u64) = pbv_b_eval_tt(band, 2)
+    if ok_or != 1 or ok_and != 1 or pbv_tt_implies(tt_or, tt_and, 2) != 0 { return 944 }
+    // (f) Positive Boolean: (a && b) ==> (a || b) MUST be proved!
+    if pbv_tt_implies(tt_and, tt_or, 2) != 1 { return 945 }
+    // (g) Contrapositive: (a ==> b) ==> (!b ==> !a)
+    let bimp1: u64 = pbv_b_node(PBV_B_IMP, bv0, bv1)
+    let bimp2: u64 = pbv_b_node(PBV_B_IMP, pbv_b_node(PBV_B_NOT, bv1, 0), pbv_b_node(PBV_B_NOT, bv0, 0))
+    let (ok_c1: u64, tt_c1: u64) = pbv_b_eval_tt(bimp1, 2)
+    let (ok_c2: u64, tt_c2: u64) = pbv_b_eval_tt(bimp2, 2)
+    if ok_c1 != 1 or ok_c2 != 1 or pbv_tt_implies(tt_c1, tt_c2, 2) != 1 { return 946 }
+    0

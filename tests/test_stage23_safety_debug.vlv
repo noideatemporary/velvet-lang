@@ -1,0 +1,117 @@
+// ===========================================================================
+// Stage 23 Regression Suite: Compiler Safety, Diagnostics & Debug Symbols
+// (`tests/test_stage23_safety_debug.vlv`)
+// ---------------------------------------------------------------------------
+// Modes (argv[1]):
+//   0 (default) : Run all positive tests:
+//                 - @sizeof / @offset compile-time constants (const & expr)
+//                 - TelemetryHdr.read / TelemetryHdr.write zero-cost typed pointer views
+//                 - --bounds-check in-bounds buf[i] & state[i] accesses
+//                 - pure Wall-1 proved contract helper
+//   1           : Intentional OOB write in buf[7] (len 4) (under --bounds-check) ->
+//                 prints `VELVET_OOB_TRAP fn=checked_buf_oob_write idx=7 len=4` & exits 134
+//   2           : Intentional OOB read in state[11] (len 8) (under --bounds-check) ->
+//                 prints `VELVET_OOB_TRAP fn=state_oob_read idx=11 len=8` & exits 134
+//   3           : Intentional null-pointer dereference through 3-deep Velvet call stack
+//                 (under --crash-trace) -> prints VELVET_CRASH + Velvet frame trace & exits 139
+// ===========================================================================
+
+include "std/linux.vlv"
+
+struct TelemetryHdr {
+    kind: u8,
+    flags: u16,
+    seq: u32,
+    delta: i32,
+    ts_ns: u64,
+    signed_val: i64
+}
+
+const HDR_BYTES: u64 = @sizeof(TelemetryHdr)
+const OFF_FLAGS: u64 = @offset(TelemetryHdr, flags)
+const OFF_SEQ:   u64 = @offset(TelemetryHdr, seq)
+const OFF_DELTA: u64 = @offset(TelemetryHdr, delta)
+const OFF_TS:    u64 = @offset(TelemetryHdr, ts_ns)
+const OFF_SVAL:  u64 = @offset(TelemetryHdr, signed_val)
+
+state g_ring: [u64; 8]
+
+// Pure Wall-1 proved helper verifying struct layout math
+fn pure_layout_check(a: u64 in 0..=1024) -> u64
+    ensures result == a + 32
+=
+    a + @sizeof(TelemetryHdr)
+
+fn test_struct_pointer_views() cap(io) -> u64 =
+    if HDR_BYTES != 32 { return 10 }
+    if @offset(TelemetryHdr, kind) != 0 { return 11 }
+    if OFF_FLAGS != 2 { return 12 }
+    if OFF_SEQ != 4 { return 13 }
+    if OFF_DELTA != 8 { return 14 }
+    if OFF_TS != 16 { return 15 }
+    if OFF_SVAL != 24 { return 16 }
+
+    let slab: [u8; 64]
+    let p0: u64 = ptr_of(slab)
+    let p1: u64 = p0 + @sizeof(TelemetryHdr)
+
+    // Write via zero-cost local-ptr field views (single [reg + const_off] store!)
+    _ = TelemetryHdr.write(p0, kind, 0xAB)
+    _ = TelemetryHdr.write(p0, flags, 0xCAFE)
+    _ = TelemetryHdr.write(p0, seq, 123456789)
+    _ = TelemetryHdr.write(p0, delta, -42)
+    _ = TelemetryHdr.write(p0, ts_ns, 0x1122334455667788)
+    _ = TelemetryHdr.write(p0, signed_val, -9876543210)
+
+    // Write via computed-expression pointer (non-local base ptr path)
+    _ = TelemetryHdr.write(p0 + HDR_BYTES, seq, 777)
+    _ = TelemetryHdr.write(p1, delta, -7)
+
+    // Read back and verify exact values (incl. signed extension for i32/i64!)
+    if u64(TelemetryHdr.read(p0, kind)) != 0xAB { return 20 }
+    if u64(TelemetryHdr.read(p0, flags)) != 0xCAFE { return 21 }
+    if u64(TelemetryHdr.read(p0, seq)) != 123456789 { return 22 }
+    if TelemetryHdr.read(p0, delta) != -42 { return 23 }
+    if TelemetryHdr.read(p0, ts_ns) != 0x1122334455667788 { return 24 }
+    if TelemetryHdr.read(p0, signed_val) != -9876543210 { return 25 }
+    if u64(TelemetryHdr.read(p0 + HDR_BYTES, seq)) != 777 { return 26 }
+    if TelemetryHdr.read(p1, delta) != -7 { return 27 }
+    if pure_layout_check(8) != 40 { return 28 }
+    0
+
+fn checked_buf_oob_write(idx: u64) cap(io) -> u64 =
+    let b: [u64; 4]
+    b[0] = 100
+    b[1] = 200
+    b[2] = 300
+    b[3] = 400
+    b[idx] = 999
+    b[idx]
+
+fn state_oob_read(idx: u64) cap(io) -> u64 =
+    g_ring[idx]
+
+fn crash_inner_null(p: u64) cap(io) -> u64 =
+    ptr_read_u64(p)
+
+fn crash_middle(p: u64) cap(io) -> u64 =
+    let v: u64 = crash_inner_null(p)
+    v + 1
+
+fn crash_outer(p: u64) cap(io) -> u64 =
+    let v: u64 = crash_middle(p)
+    v + 2
+
+fn main(mode: u64) cap(io) -> u64 =
+    if mode == 1 { return checked_buf_oob_write(7) }
+    if mode == 2 { return state_oob_read(11) }
+    if mode == 3 { return crash_outer(0) }
+
+    let r_sp: u64 = test_struct_pointer_views()
+    if r_sp != 0 { return r_sp }
+
+    // In-bounds checked buf write/read and state write/read
+    if checked_buf_oob_write(2) != 999 { return 30 }
+    g_ring[3] = 555
+    if state_oob_read(3) != 555 { return 31 }
+    0

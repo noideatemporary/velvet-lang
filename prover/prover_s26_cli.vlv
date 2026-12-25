@@ -1,0 +1,2420 @@
+// ===========================================================================
+// Velvet Stage 26b: Unified CLI Dispatch for `prove-cli`
+// (`velvet/prover/prover_s26_cli.vlv`)
+// ===========================================================================
+// Subcommands exposed on `prove-cli` (leaving default `math -` 100% unchanged):
+//   prove-cli --self-test
+//   prove-cli verify-cert <vcert> [elf]
+//   prove-cli superopt <-|preset> [--out <path>]
+//   prove-cli ct <-|preset> [--out <path>]
+//   prove-cli synth <-|preset> [--out <path>]
+//   prove-cli emit-vcert <elf> <out.vcert> [--math <math.json>] [--rw-log <rw.log>]
+//   prove-cli testgen <name> <width> <expected> <v0> [v1 ...]
+// ===========================================================================
+
+state s26_a1:       [u8; 256]
+state s26_a2:       [u8; 4096]
+state s26_a3:       [u8; 4096]
+state s26_a4:       [u8; 4096]
+state s26_a5:       [u8; 256]
+state s26_math_p:   [u8; 4096]
+state s26_rw_p:     [u8; 4096]
+state s26_out_p:    [u8; 4096]
+state s26_obuf:     [u8; 16384]
+state s26_olen:     [u64; 1]
+state s26_in_buf:   [u8; 16384]
+state s26_rw_in:    [u8; 65536]
+state s26_io_buf:   [u8; 4096]
+state s26_expr1:    [u8; 4096]
+state s26_expr2:    [u8; 4096]
+state s26_sha:      [u8; 32]
+state s26_sha2:     [u8; 32]
+state s26_sha3:     [u8; 32]
+state s26_sha4:     [u8; 32]
+state s26_zero_sha: [u8; 32]
+state s26_tmp:      [u8; 64]
+state s26_cex1:     [u64; 8]
+state s26_cex2:     [u64; 8]
+state s26_tvals:    [u64; 8]
+state s26_rup_a:    [u64; 1]
+state s26_cert_a:   [u64; 1]
+state s26_elf_a:    [u64; 1]
+state s26_out_id:   [u32; 1]
+state s26_out_hv:   [u64; 1]
+state s26_test_b:   [u8; 4096]
+state s26_vtrc:     [u8; 4096]
+state s26_fork_pc:  [u64; 16]
+
+// Parser / formatter state
+state s26_pptr:     [u64; 1]
+state s26_plen:     [u64; 1]
+state s26_ppos:     [u64; 1]
+state s26_perr:     [u64; 1]
+state s26_f_dst:    [u64; 1]
+state s26_f_cap:    [u64; 1]
+state s26_f_pos:    [u64; 1]
+state s26_f_ovf:    [u64; 1]
+state s26_rw_lnum:  [u64; 1]
+state s26_rw_cnt:   [u64; 1]
+state s26_rc_cnt:   [u64; 1]
+state s26_rc_sha1:  [u8; 4096]
+state s26_rc_sha2:  [u8; 4096]
+state s26_rc_w:     [u64; 128]
+state s26_rc_idx:   [u32; 128]
+state s26_p_w:      [u64; 1]
+state s26_p_pm:     [u64; 1]
+state s26_p_sm:     [u64; 1]
+state s26_p_hv:     [u64; 1]
+state s26_p_ninp:   [u64; 1]
+
+const S26_RUP_CAP:    u64 = 1048576
+const S26_CERT_CAP:   u64 = 4194304
+const S26_ELF_CAP:    u64 = 8388608
+const S26_IN_CAP:     u64 = 16384
+const S26_RW_CAP:     u64 = 65536
+const S26_EXPR_CAP:   u64 = 4096
+const S26_MAX_DEPTH:  u64 = 32
+const S26_MAX_FORKS:  u64 = 16
+
+// Parser error codes
+const S26_ERR_NONE:          u64 = 0
+const S26_ERR_EOF:           u64 = 1
+const S26_ERR_UNEXP_RPAREN:  u64 = 2
+const S26_ERR_EMPTY_EXPR:    u64 = 3
+const S26_ERR_EXPECTED_OP:   u64 = 4
+const S26_ERR_UNKNOWN_OP:    u64 = 5
+const S26_ERR_WRONG_ARITY:   u64 = 6
+const S26_ERR_UNMATCHED:     u64 = 7
+const S26_ERR_INVALID_VAR:   u64 = 8
+const S26_ERR_INVALID_NUM:   u64 = 9
+const S26_ERR_DEPTH:         u64 = 10
+const S26_ERR_TRAILING:      u64 = 11
+const S26_ERR_ARENA:         u64 = 12
+const S26_ERR_INVALID_TOK:   u64 = 13
+const S26_ERR_MISSING_W:     u64 = 14
+const S26_ERR_INVALID_W:     u64 = 15
+const S26_ERR_MISSING_PUB:   u64 = 16
+const S26_ERR_MISSING_SEC:   u64 = 17
+const S26_ERR_INVALID_MASK:  u64 = 18
+const S26_ERR_OVERLAP_MASK:  u64 = 19
+const S26_ERR_MISSING_HOLE:  u64 = 20
+const S26_ERR_INVALID_HOLE:  u64 = 21
+const S26_ERR_MISSING_NINP:  u64 = 22
+const S26_ERR_INVALID_NINP:  u64 = 23
+const S26_ERR_UNKNOWN_DIR:   u64 = 24
+
+fn s26_ensure_bufs() cap(io) -> u64 =
+    let p: i64 = 0
+    if s26_rup_a[0] == 0 {
+        p = sys_mmap_anon_rw(S26_RUP_CAP)
+        if p <= 0 { return 0 }
+        s26_rup_a[0] = u64(p)
+    }
+    if s26_cert_a[0] == 0 {
+        p = sys_mmap_anon_rw(S26_CERT_CAP)
+        if p <= 0 { return 0 }
+        s26_cert_a[0] = u64(p)
+    }
+    if s26_elf_a[0] == 0 {
+        p = sys_mmap_anon_rw(S26_ELF_CAP)
+        if p <= 0 { return 0 }
+        s26_elf_a[0] = u64(p)
+    }
+    1
+
+fn s26_cstr_len(p: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 4096 or ptr_read_u8(p + i) == 0 { break }
+        i = i + 1
+    }
+    i
+
+fn s26_eq_str(bp: u64, blen: u64, s: u64) cap(io) -> u64 =
+    let sl: u64 = s26_cstr_len(s)
+    if blen != sl { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= sl { break }
+        if ptr_read_u8(bp + i) != ptr_read_u8(s + i) { return 0 }
+        i = i + 1
+    }
+    1
+
+fn s26_starts_with(bp: u64, blen: u64, prefix: u64) cap(io) -> u64 =
+    let pl: u64 = s26_cstr_len(prefix)
+    if blen < pl { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= pl { break }
+        if ptr_read_u8(bp + i) != ptr_read_u8(prefix + i) { return 0 }
+        i = i + 1
+    }
+    1
+
+fn s26_copy_bytes(dst: u64, src: u64, n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + i, u64(ptr_read_u8(src + i)))
+        i = i + 1
+    }
+    0
+
+fn s26_copy_cstr(dst: u64, src: u64, cap_b: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i + 1 >= cap_b { break }
+        let b: u64 = u64(ptr_read_u8(src + i))
+        _ = ptr_write_u8(dst + i, b)
+        if b == 0 { return i }
+        i = i + 1
+    }
+    _ = ptr_write_u8(dst + i, 0)
+    i
+
+fn s26_o_byte(b: u8) cap(io) -> u64 =
+    let p: u64 = s26_olen[0]
+    if p < 16384 {
+        s26_obuf[p] = b
+        s26_olen[0] = p + 1
+    }
+    0
+
+fn s26_o_str(s: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    let b: u8 = 0
+    loop {
+        if i >= 4096 { break }
+        b = ptr_read_u8(s + i)
+        if b == 0 { break }
+        _ = s26_o_byte(b)
+        i = i + 1
+    }
+    0
+
+fn s26_o_bytes(ptr: u64, ln: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= ln { break }
+        _ = s26_o_byte(u8(ptr_read_u8(ptr + i)))
+        i = i + 1
+    }
+    0
+
+fn s26_o_json_str(ptr: u64, ln: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    let b: u64 = 0
+    loop {
+        if i >= ln { break }
+        b = u64(ptr_read_u8(ptr + i))
+        if b == 34 {
+            _ = s26_o_byte(92); _ = s26_o_byte(34)
+        } else if b == 92 {
+            _ = s26_o_byte(92); _ = s26_o_byte(92)
+        } else if b == 10 {
+            _ = s26_o_byte(92); _ = s26_o_byte(110)
+        } else if b == 13 {
+            _ = s26_o_byte(92); _ = s26_o_byte(114)
+        } else if b == 9 {
+            _ = s26_o_byte(92); _ = s26_o_byte(116)
+        } else if b >= 32 {
+            _ = s26_o_byte(u8(b))
+        }
+        i = i + 1
+    }
+    0
+
+fn s26_o_u64(v: u64) cap(io) -> u64 =
+    if v == 0 { return s26_o_byte(48) }
+    let n: u64 = v
+    let k: u64 = 0
+    loop {
+        if n == 0 or k >= 24 { break }
+        s26_tmp[k] = u8(48 + (n % 10))
+        n = n / 10
+        k = k + 1
+    }
+    loop {
+        if k == 0 { break }
+        k = k - 1
+        _ = s26_o_byte(s26_tmp[k])
+    }
+    0
+
+fn s26_o_hex_u64(v: u64) cap(io) -> u64 =
+    _ = s26_o_str("0x")
+    if v == 0 { return s26_o_byte(48) }
+    let k: u64 = 0
+    let n: u64 = v
+    let d: u64 = 0
+    loop {
+        if n == 0 or k >= 16 { break }
+        d = n & 15
+        s26_tmp[k] = u8(if d < 10 { 48 + d } else { 87 + d })
+        n = n >> 4
+        k = k + 1
+    }
+    loop {
+        if k == 0 { break }
+        k = k - 1
+        _ = s26_o_byte(s26_tmp[k])
+    }
+    0
+
+fn s26_o_hex32(p: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    let b: u64 = 0
+    let hi: u64 = 0
+    let lo: u64 = 0
+    loop {
+        if i >= 32 { break }
+        b = u64(ptr_read_u8(p + i))
+        hi = b >> 4
+        lo = b & 15
+        _ = s26_o_byte(u8(if hi < 10 { 48 + hi } else { 87 + hi }))
+        _ = s26_o_byte(u8(if lo < 10 { 48 + lo } else { 87 + lo }))
+        i = i + 1
+    }
+    0
+
+fn s26_o_flush(fd: i64) cap(io) -> u64 =
+    let n: u64 = s26_olen[0]
+    if n > 0 { _ = sys_write_buf(fd, s26_obuf, 0, u32(n)) }
+    s26_olen[0] = 0
+    0
+
+fn s26_emit_err(reason: u64) cap(io) -> i64 =
+    _ = s26_o_str("{\"verdict\":\"error\",\"reason\":\"")
+    _ = s26_o_str(reason)
+    _ = s26_o_str("\"}\n")
+    _ = s26_o_flush(2)
+    2
+
+fn s26_err_reason(code: u64) cap(io) -> u64 =
+    if code == S26_ERR_EOF { return "unexpected_eof" }
+    if code == S26_ERR_UNEXP_RPAREN { return "unexpected_rparen" }
+    if code == S26_ERR_EMPTY_EXPR { return "empty_expr" }
+    if code == S26_ERR_EXPECTED_OP { return "expected_op" }
+    if code == S26_ERR_UNKNOWN_OP { return "unknown_op" }
+    if code == S26_ERR_WRONG_ARITY { return "wrong_arity" }
+    if code == S26_ERR_UNMATCHED { return "unmatched_paren" }
+    if code == S26_ERR_INVALID_VAR { return "invalid_var" }
+    if code == S26_ERR_INVALID_NUM { return "invalid_number" }
+    if code == S26_ERR_DEPTH { return "depth_exceeded" }
+    if code == S26_ERR_TRAILING { return "trailing_tokens" }
+    if code == S26_ERR_ARENA { return "arena_overflow" }
+    if code == S26_ERR_INVALID_TOK { return "invalid_token" }
+    if code == S26_ERR_MISSING_W { return "missing_width" }
+    if code == S26_ERR_INVALID_W { return "invalid_width" }
+    if code == S26_ERR_MISSING_PUB { return "missing_pub" }
+    if code == S26_ERR_MISSING_SEC { return "missing_sec" }
+    if code == S26_ERR_INVALID_MASK { return "invalid_mask" }
+    if code == S26_ERR_OVERLAP_MASK { return "overlapping_pub_sec" }
+    if code == S26_ERR_MISSING_HOLE { return "missing_hole" }
+    if code == S26_ERR_INVALID_HOLE { return "invalid_hole" }
+    if code == S26_ERR_MISSING_NINP { return "missing_ninp" }
+    if code == S26_ERR_INVALID_NINP { return "invalid_ninp" }
+    if code == S26_ERR_UNKNOWN_DIR { return "unknown_directive" }
+    "parse_error"
+
+fn s26_parse_u64(ptr: u64, ln: u64) cap(io) -> (u64, u64) =
+    if ln == 0 { return (0, 0) }
+    let i: u64 = 0
+    let base: u64 = 10
+    if ln >= 2 and ptr_read_u8(ptr) == 48 and (ptr_read_u8(ptr + 1) == 120 or ptr_read_u8(ptr + 1) == 88) {
+        base = 16
+        i = 2
+        if i >= ln { return (0, 0) }
+    }
+    let acc: u64 = 0
+    let c: u64 = 0
+    let d: u64 = 99
+    loop {
+        if i >= ln { break }
+        c = u64(ptr_read_u8(ptr + i))
+        d = 99
+        if c >= 48 and c <= 57 { d = c - 48 }
+        else if base == 16 and c >= 97 and c <= 102 { d = c - 87 }
+        else if base == 16 and c >= 65 and c <= 70 { d = c - 55 }
+        if d >= base { return (0, 0) }
+        if acc > (0xFFFFFFFFFFFFFFFF - d) / base { return (0, 0) }
+        acc = acc * base + d
+        i = i + 1
+    }
+    (1, acc)
+
+fn s26_zero32(p: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop { if i >= 32 { break }; _ = ptr_write_u8(p + i, 0); i = i + 1 }
+    0
+
+fn s26_read_stdin(dst_ptr: u64, cap_b: u64) cap(io) -> (u64, u64) =
+    let tot: u64 = 0
+    let rem: u64 = 0
+    let chunk: u32 = 0
+    let nr: i64 = 0
+    let probe: i64 = 0
+    loop {
+        if tot >= cap_b {
+            probe = sys_read_buf(0, s26_tmp, 0, 1)
+            if probe > 0 { return (0, 0) }
+            return (1, tot)
+        }
+        rem = cap_b - tot
+        chunk = if rem > 4096 { 4096 } else { u32(rem) }
+        nr = sys_read_buf(0, dst_ptr + tot, 0, chunk)
+        if nr < 0 { return (0, 0) }
+        if nr == 0 { break }
+        tot = tot + u64(nr)
+    }
+    (1, tot)
+
+fn s26_is_reg_fd(fd: i64) cap(io) -> u64 =
+    let st: [u64; 18]
+    let p: u64 = ptr_of(st)
+    if sys_syscall(5, fd, p) < 0 { return 0 }
+    let mode: u64 = u64(ptr_read_u32(p + 24))
+    if (mode & 0xF000) == 0x8000 { 1 } else { 0 }
+
+fn s26_read_file(path_ptr: u64, dst_ptr: u64, cap_b: u64) cap(io) -> (u64, u64) =
+    // Open with O_RDONLY | O_NONBLOCK (0x800) so FIFOs cannot block; require S_ISREG via fstat
+    let fd: i64 = sys_open_file(path_ptr, 0x800, 0)
+    if fd < 0 { return (0, 0) }
+    if s26_is_reg_fd(fd) == 0 { _ = sys_close(fd); return (0, 0) }
+    let tot: u64 = 0
+    let rem: u64 = 0
+    let chunk: u32 = 0
+    let nr: i64 = 0
+    let probe: i64 = 0
+    loop {
+        if tot >= cap_b {
+            probe = sys_read_buf(fd, s26_tmp, 0, 1)
+            _ = sys_close(fd)
+            if probe > 0 { return (0, 0) }
+            return (1, tot)
+        }
+        rem = cap_b - tot
+        chunk = if rem > 65536 { 65536 } else { u32(rem) }
+        nr = sys_read_buf(fd, dst_ptr + tot, 0, chunk)
+        if nr < 0 { _ = sys_close(fd); return (0, 0) }
+        if nr == 0 { break }
+        tot = tot + u64(nr)
+    }
+    _ = sys_close(fd)
+    (1, tot)
+
+fn s26_sha256_file(path_ptr: u64, out_sha: u64) cap(io) -> u64 =
+    let fd: i64 = sys_open_file(path_ptr, 0x800, 0)
+    if fd < 0 { return 0 }
+    if s26_is_reg_fd(fd) == 0 { _ = sys_close(fd); return 0 }
+    _ = vcrt_sha256_init()
+    let nr: i64 = 0
+    loop {
+        nr = sys_read_buf(fd, s26_io_buf, 0, 4096)
+        if nr < 0 { _ = sys_close(fd); return 0 }
+        if nr == 0 { break }
+        _ = vcrt_sha256_update_ptr(ptr_of(s26_io_buf), u64(nr))
+    }
+    _ = sys_close(fd)
+    _ = vcrt_sha256_final()
+    _ = s26_copy_bytes(out_sha, ptr_of(vcrt_sha_out), 32)
+    1
+
+fn s26_write_file(path_ptr: u64, src_ptr: u64, ln: u64) cap(io) -> u64 =
+    // O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW (0x20241 = 131649) prevents symlink overwrite
+    let fd: i64 = sys_open_file(path_ptr, 0x20241, 420)
+    if fd < 0 { return 0 }
+    let off: u64 = 0
+    let rem: u64 = 0
+    let chunk: u32 = 0
+    let nw: i64 = 0
+    loop {
+        if off >= ln { break }
+        rem = ln - off
+        chunk = if rem > 65536 { 65536 } else { u32(rem) }
+        nw = sys_write_buf(fd, src_ptr + off, 0, chunk)
+        if nw <= 0 { _ = sys_close(fd); return 0 }
+        off = off + u64(nw)
+    }
+    _ = sys_close(fd)
+    1
+
+fn s26_maybe_write_out(cp: u64, cl: u64) cap(io) -> u64 =
+    let l3: i64 = sys_argv_copy(3, s26_a3, 4095)
+    if l3 < 0 { return 1 }
+    if l3 == 5 and s26_eq_str(ptr_of(s26_a3), 5, "--out") == 1 {
+        let l4: i64 = sys_argv_copy(4, s26_out_p, 4095)
+        if l4 <= 0 { return 0 }
+        if sys_argv_copy(5, s26_a5, 255) >= 0 { return 0 }
+        return s26_write_file(ptr_of(s26_out_p), cp, cl)
+    }
+    0
+
+// Locate the single executable PT_LOAD segment (`PF_X = 1`) in ELF64 bytes with strict W^X / entry checks.
+fn s26_find_elf_text(elf_ptr: u64, elf_len: u64) cap(io) -> (u64, u64, u64, u64) =
+    if elf_len < 64 { return (0, 0, 0, 0) }
+    if ptr_read_u8(elf_ptr) != 0x7F or ptr_read_u8(elf_ptr + 1) != 69
+        or ptr_read_u8(elf_ptr + 2) != 76 or ptr_read_u8(elf_ptr + 3) != 70 {
+        return (0, 0, 0, 0)
+    }
+    if ptr_read_u8(elf_ptr + 4) != 2 or ptr_read_u8(elf_ptr + 5) != 1 { return (0, 0, 0, 0) }
+    if u64(ptr_read_u16(elf_ptr + 18)) != 62 { return (0, 0, 0, 0) }
+    let e_entry: u64 = ptr_read_u64(elf_ptr + 24)
+    let phoff: u64 = ptr_read_u64(elf_ptr + 32)
+    let phent: u64 = u64(ptr_read_u16(elf_ptr + 54))
+    let phnum: u64 = u64(ptr_read_u16(elf_ptr + 56))
+    if phent != 56 or phnum == 0 or phnum > 16 or phoff > elf_len or phnum * 56 > elf_len - phoff {
+        return (0, 0, 0, 0)
+    }
+    let n_exec: u64 = 0
+    let entry_ok: u64 = 0
+    let out_ptr: u64 = 0
+    let out_va: u64 = 0
+    let out_fsz: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= phnum { break }
+        let po: u64 = phoff + i * 56
+        let p_type: u64 = u64(ptr_read_u32(elf_ptr + po))
+        let p_flags: u64 = u64(ptr_read_u32(elf_ptr + po + 4))
+        let p_off: u64 = ptr_read_u64(elf_ptr + po + 8)
+        let p_va: u64 = ptr_read_u64(elf_ptr + po + 16)
+        let p_fsz: u64 = ptr_read_u64(elf_ptr + po + 32)
+        let p_msz: u64 = ptr_read_u64(elf_ptr + po + 40)
+        if p_type == 1 {
+            // Reject RWX (PF_W | PF_X), p_memsz < p_filesz, and absurd p_memsz (> 1 GiB)
+            if (p_flags & 3) == 3 { return (0, 0, 0, 0) }
+            if p_msz < p_fsz or p_msz > 0x40000000 { return (0, 0, 0, 0) }
+            if (p_flags & 1) != 0 {
+                n_exec = n_exec + 1
+                if n_exec > 1 { return (0, 0, 0, 0) }
+                if p_fsz == 0 or p_off > elf_len or p_fsz > elf_len - p_off { return (0, 0, 0, 0) }
+                out_ptr = elf_ptr + p_off
+                out_va = p_va
+                out_fsz = p_fsz
+                if e_entry >= p_va and e_entry - p_va < p_fsz { entry_ok = 1 }
+            }
+        } else if p_type == 0x6474E551 {
+            if (p_flags & 1) != 0 { return (0, 0, 0, 0) }
+        }
+        i = i + 1
+    }
+    if n_exec != 1 or entry_ok == 0 { return (0, 0, 0, 0) }
+    (1, out_ptr, out_va, out_fsz)
+
+// ===========================================================================
+// 1. Recursive-Descent S-Expression BV Expression Parser & Canonical Printer
+// ===========================================================================
+
+fn s26_is_ws(b: u64) -> u64 =
+    if b == 32 or b == 9 or b == 10 or b == 13 { 1 } else { 0 }
+
+fn s26_p_init(ptr: u64, ln: u64) cap(io) -> u64 =
+    s26_pptr[0] = ptr
+    s26_plen[0] = ln
+    s26_ppos[0] = 0
+    s26_perr[0] = S26_ERR_NONE
+    1
+
+fn s26_skip_ws_cmt() cap(io) -> u64 =
+    let base: u64 = s26_pptr[0]
+    let ln: u64 = s26_plen[0]
+    let pos: u64 = s26_ppos[0]
+    let b: u64 = 0
+    loop {
+        if pos >= ln { break }
+        b = u64(ptr_read_u8(base + pos))
+        if s26_is_ws(b) == 1 {
+            pos = pos + 1
+        } else if b == 59 {
+            // `;` comment to end of line
+            loop {
+                if pos >= ln { break }
+                if ptr_read_u8(base + pos) == 10 { pos = pos + 1; break }
+                pos = pos + 1
+            }
+        } else if b == 47 and pos + 1 < ln and ptr_read_u8(base + pos + 1) == 47 {
+            // `//` comment to end of line
+            pos = pos + 2
+            loop {
+                if pos >= ln { break }
+                if ptr_read_u8(base + pos) == 10 { pos = pos + 1; break }
+                pos = pos + 1
+            }
+        } else {
+            break
+        }
+    }
+    s26_ppos[0] = pos
+    pos
+
+fn s26_read_tok() cap(io) -> (u64, u64) =
+    let base: u64 = s26_pptr[0]
+    let ln: u64 = s26_plen[0]
+    let start: u64 = s26_ppos[0]
+    let pos: u64 = start
+    let b: u64 = 0
+    loop {
+        if pos >= ln { break }
+        b = u64(ptr_read_u8(base + pos))
+        if s26_is_ws(b) == 1 or b == 40 or b == 41 or b == 59 { break }
+        if b == 47 and pos + 1 < ln and ptr_read_u8(base + pos + 1) == 47 { break }
+        pos = pos + 1
+    }
+    s26_ppos[0] = pos
+    (base + start, pos - start)
+
+fn s26_lookup_op(tp: u64, tl: u64) cap(io) -> (u64, u64) =
+    if s26_eq_str(tp, tl, "add") == 1  { return (PCG_OP_ADD, 2) }
+    if s26_eq_str(tp, tl, "sub") == 1  { return (PCG_OP_SUB, 2) }
+    if s26_eq_str(tp, tl, "mul") == 1  { return (PCG_OP_MUL, 2) }
+    if s26_eq_str(tp, tl, "and") == 1  { return (PCG_OP_AND, 2) }
+    if s26_eq_str(tp, tl, "or") == 1   { return (PCG_OP_OR, 2) }
+    if s26_eq_str(tp, tl, "xor") == 1  { return (PCG_OP_XOR, 2) }
+    if s26_eq_str(tp, tl, "not") == 1  { return (PCG_OP_NOT, 1) }
+    if s26_eq_str(tp, tl, "neg") == 1  { return (PCG_OP_NEG, 1) }
+    if s26_eq_str(tp, tl, "shl") == 1  { return (PCG_OP_SHL, 2) }
+    if s26_eq_str(tp, tl, "lshr") == 1 { return (PCG_OP_LSHR, 2) }
+    if s26_eq_str(tp, tl, "ashr") == 1 { return (PCG_OP_ASHR, 2) }
+    if s26_eq_str(tp, tl, "eq") == 1   { return (PCG_OP_EQ, 2) }
+    if s26_eq_str(tp, tl, "ne") == 1   { return (PCG_OP_NE, 2) }
+    if s26_eq_str(tp, tl, "ult") == 1  { return (PCG_OP_ULT, 2) }
+    if s26_eq_str(tp, tl, "ule") == 1  { return (PCG_OP_ULE, 2) }
+    if s26_eq_str(tp, tl, "slt") == 1  { return (PCG_OP_SLT, 2) }
+    if s26_eq_str(tp, tl, "sle") == 1  { return (PCG_OP_SLE, 2) }
+    if s26_eq_str(tp, tl, "ite") == 1  { return (PCG_OP_ITE, 3) }
+    (0, 0)
+
+fn s26_op_name(op: u64) cap(io) -> u64 =
+    if op == PCG_OP_ADD  { return "add" }
+    if op == PCG_OP_SUB  { return "sub" }
+    if op == PCG_OP_MUL  { return "mul" }
+    if op == PCG_OP_AND  { return "and" }
+    if op == PCG_OP_OR   { return "or" }
+    if op == PCG_OP_XOR  { return "xor" }
+    if op == PCG_OP_NOT  { return "not" }
+    if op == PCG_OP_NEG  { return "neg" }
+    if op == PCG_OP_SHL  { return "shl" }
+    if op == PCG_OP_LSHR { return "lshr" }
+    if op == PCG_OP_ASHR { return "ashr" }
+    if op == PCG_OP_EQ   { return "eq" }
+    if op == PCG_OP_NE   { return "ne" }
+    if op == PCG_OP_ULT  { return "ult" }
+    if op == PCG_OP_ULE  { return "ule" }
+    if op == PCG_OP_SLT  { return "slt" }
+    if op == PCG_OP_SLE  { return "sle" }
+    if op == PCG_OP_ITE  { return "ite" }
+    "?"
+
+fn s26_parse_var_idx(tp: u64, tl: u64) cap(io) -> (u64, u64) =
+    if tl != 2 { return (0, 0) }
+    if ptr_read_u8(tp) != 118 { return (0, 0) }
+    let d: u64 = u64(ptr_read_u8(tp + 1))
+    if d < 48 or d > 55 { return (0, 0) }
+    (1, d - 48)
+
+fn s26_parse_var_mask(tp: u64, tl: u64) cap(io) -> (u64, u64) =
+    if tl == 0 { return (0, 0) }
+    let first: u64 = u64(ptr_read_u8(tp))
+    if first >= 48 and first <= 57 {
+        let (ok: u64, mv: u64) = s26_parse_u64(tp, tl)
+        if ok == 0 or mv > 0xFF { return (0, 0) }
+        return (1, mv)
+    }
+    let mask: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    let vok: u64 = 0
+    let vi: u64 = 0
+    loop {
+        if i >= tl { break }
+        j = i
+        loop {
+            if j >= tl or ptr_read_u8(tp + j) == 44 { break }
+            j = j + 1
+        }
+        let (a: u64, b: u64) = s26_parse_var_idx(tp + i, j - i)
+        vok = a; vi = b
+        if vok == 0 { return (0, 0) }
+        mask = mask | (u64(1) << vi)
+        if j < tl and ptr_read_u8(tp + j) == 44 {
+            i = j + 1
+            if i >= tl { return (0, 0) }
+        } else {
+            break
+        }
+    }
+    (1, mask)
+
+fn s26_parse_expr(depth: u64) cap(io) -> u32 =
+    if depth > S26_MAX_DEPTH {
+        s26_perr[0] = S26_ERR_DEPTH
+        return PCG_NONE
+    }
+    let pos: u64 = s26_skip_ws_cmt()
+    let ln: u64 = s26_plen[0]
+    let base: u64 = s26_pptr[0]
+    if pos >= ln {
+        s26_perr[0] = S26_ERR_EOF
+        return PCG_NONE
+    }
+    let ch: u64 = u64(ptr_read_u8(base + pos))
+    if ch == 41 {
+        s26_perr[0] = S26_ERR_UNEXP_RPAREN
+        return PCG_NONE
+    }
+    if ch == 40 {
+        s26_ppos[0] = pos + 1
+        pos = s26_skip_ws_cmt()
+        if pos >= ln {
+            s26_perr[0] = S26_ERR_UNMATCHED
+            return PCG_NONE
+        }
+        ch = u64(ptr_read_u8(base + pos))
+        if ch == 41 {
+            s26_perr[0] = S26_ERR_EMPTY_EXPR
+            return PCG_NONE
+        }
+        if ch == 40 {
+            s26_perr[0] = S26_ERR_EXPECTED_OP
+            return PCG_NONE
+        }
+        let (tp: u64, tl: u64) = s26_read_tok()
+        if tl == 0 {
+            s26_perr[0] = S26_ERR_EXPECTED_OP
+            return PCG_NONE
+        }
+        let (op: u64, arity: u64) = s26_lookup_op(tp, tl)
+        if arity == 0 {
+            s26_perr[0] = S26_ERR_UNKNOWN_OP
+            return PCG_NONE
+        }
+        let a0: u32 = 0
+        let a1: u32 = 0
+        let a2: u32 = 0
+        let ai: u64 = 0
+        let ae: u32 = 0
+        loop {
+            if ai >= arity { break }
+            pos = s26_skip_ws_cmt()
+            if pos >= ln {
+                s26_perr[0] = S26_ERR_UNMATCHED
+                return PCG_NONE
+            }
+            if ptr_read_u8(base + pos) == 41 {
+                s26_perr[0] = S26_ERR_WRONG_ARITY
+                return PCG_NONE
+            }
+            ae = s26_parse_expr(depth + 1)
+            if ae == PCG_NONE { return PCG_NONE }
+            if ai == 0 { a0 = ae }
+            else if ai == 1 { a1 = ae }
+            else { a2 = ae }
+            ai = ai + 1
+        }
+        pos = s26_skip_ws_cmt()
+        if pos >= ln {
+            s26_perr[0] = S26_ERR_UNMATCHED
+            return PCG_NONE
+        }
+        if ptr_read_u8(base + pos) != 41 {
+            s26_perr[0] = S26_ERR_WRONG_ARITY
+            return PCG_NONE
+        }
+        s26_ppos[0] = pos + 1
+        let res: u32 = PCG_NONE
+        if arity == 1 { res = pcg_mk_un(op, a0) }
+        else if arity == 2 { res = pcg_mk_bin(op, a0, a1) }
+        else { res = pcg_mk_ite(a0, a1, a2) }
+        if res == PCG_NONE or pcg_ovf[0] != 0 {
+            s26_perr[0] = S26_ERR_ARENA
+            return PCG_NONE
+        }
+        return res
+    }
+    let (ap: u64, al: u64) = s26_read_tok()
+    if al == 0 {
+        s26_perr[0] = S26_ERR_INVALID_TOK
+        return PCG_NONE
+    }
+    let fc: u64 = u64(ptr_read_u8(ap))
+    let nid: u32 = PCG_NONE
+    if fc == 118 {
+        let (vok: u64, vi: u64) = s26_parse_var_idx(ap, al)
+        if vok == 0 {
+            s26_perr[0] = S26_ERR_INVALID_VAR
+            return PCG_NONE
+        }
+        nid = pcg_mk_var(vi)
+        if nid == PCG_NONE or pcg_ovf[0] != 0 {
+            s26_perr[0] = S26_ERR_ARENA
+            return PCG_NONE
+        }
+        return nid
+    }
+    if fc >= 48 and fc <= 57 {
+        let (nok: u64, nv: u64) = s26_parse_u64(ap, al)
+        if nok == 0 {
+            s26_perr[0] = S26_ERR_INVALID_NUM
+            return PCG_NONE
+        }
+        nid = pcg_mk_const(nv)
+        if nid == PCG_NONE or pcg_ovf[0] != 0 {
+            s26_perr[0] = S26_ERR_ARENA
+            return PCG_NONE
+        }
+        return nid
+    }
+    s26_perr[0] = S26_ERR_INVALID_TOK
+    PCG_NONE
+
+fn s26_parse_full_expr() cap(io) -> u32 =
+    let id: u32 = s26_parse_expr(0)
+    if id == PCG_NONE { return PCG_NONE }
+    let pos: u64 = s26_skip_ws_cmt()
+    if pos != s26_plen[0] {
+        s26_perr[0] = S26_ERR_TRAILING
+        return PCG_NONE
+    }
+    id
+
+fn s26_f_byte(b: u8) cap(io) -> u64 =
+    let p: u64 = s26_f_pos[0]
+    if p >= s26_f_cap[0] {
+        s26_f_ovf[0] = 1
+        return 0
+    }
+    _ = ptr_write_u8(s26_f_dst[0] + p, u64(b))
+    s26_f_pos[0] = p + 1
+    0
+
+fn s26_f_str(s: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    let b: u8 = 0
+    loop {
+        if i >= 64 { break }
+        b = ptr_read_u8(s + i)
+        if b == 0 { break }
+        _ = s26_f_byte(b)
+        i = i + 1
+    }
+    0
+
+fn s26_f_u64(v: u64) cap(io) -> u64 =
+    if v == 0 { return s26_f_byte(48) }
+    let n: u64 = v
+    let k: u64 = 0
+    loop {
+        if n == 0 or k >= 24 { break }
+        s26_tmp[k] = u8(48 + (n % 10))
+        n = n / 10
+        k = k + 1
+    }
+    loop {
+        if k == 0 { break }
+        k = k - 1
+        _ = s26_f_byte(s26_tmp[k])
+    }
+    0
+
+fn s26_fmt_expr_rec(id: u32, depth: u64) cap(io) -> u64 =
+    if id == PCG_NONE or depth > 64 or u64(id) >= pcg_nd_cnt[0] {
+        s26_f_ovf[0] = 1
+        return 0
+    }
+    let op: u64 = pcg_node_op(id)
+    if op == PCG_OP_VAR {
+        _ = s26_f_byte(118)
+        return s26_f_u64(pcg_node_val(id))
+    }
+    if op == PCG_OP_CONST {
+        return s26_f_u64(pcg_node_val(id))
+    }
+    _ = s26_f_byte(40)
+    _ = s26_f_str(s26_op_name(op))
+    if pcg_is_unary_op(op) == 1 {
+        _ = s26_f_byte(32)
+        _ = s26_fmt_expr_rec(pcg_node_a(id), depth + 1)
+        return s26_f_byte(41)
+    }
+    if op == PCG_OP_ITE {
+        _ = s26_f_byte(32)
+        _ = s26_fmt_expr_rec(pcg_node_a(id), depth + 1)
+        _ = s26_f_byte(32)
+        _ = s26_fmt_expr_rec(pcg_node_b(id), depth + 1)
+        _ = s26_f_byte(32)
+        _ = s26_fmt_expr_rec(pcg_node_c(id), depth + 1)
+        return s26_f_byte(41)
+    }
+    _ = s26_f_byte(32)
+    _ = s26_fmt_expr_rec(pcg_node_a(id), depth + 1)
+    _ = s26_f_byte(32)
+    _ = s26_fmt_expr_rec(pcg_node_b(id), depth + 1)
+    s26_f_byte(41)
+
+fn s26_fmt_expr(id: u32, dst_ptr: u64, cap_b: u64) cap(io) -> u64 =
+    s26_f_dst[0] = dst_ptr
+    s26_f_cap[0] = cap_b
+    s26_f_pos[0] = 0
+    s26_f_ovf[0] = 0
+    _ = s26_fmt_expr_rec(id, 0)
+    if s26_f_ovf[0] != 0 { return 0 }
+    s26_f_pos[0]
+
+// ===========================================================================
+// 2. Preset Builders (backwards compatibility)
+// ===========================================================================
+
+fn s26_build_so_spec(preset_ptr: u64, preset_len: u64) cap(io) -> (u64, u32, u64) =
+    _ = pcg_reset()
+    let v0: u32 = pcg_mk_var(0)
+    let v1: u32 = pcg_mk_var(1)
+    let a: u32 = 0
+    let b: u32 = 0
+    if s26_eq_str(preset_ptr, preset_len, "mul3:w64") == 1 {
+        return (1, pcg_mk_bin(PCG_OP_MUL, v0, pcg_mk_const(3)), 64)
+    }
+    if s26_eq_str(preset_ptr, preset_len, "mul5:w64") == 1 {
+        return (1, pcg_mk_bin(PCG_OP_MUL, v0, pcg_mk_const(5)), 64)
+    }
+    if s26_eq_str(preset_ptr, preset_len, "mul9:w32") == 1 {
+        return (1, pcg_mk_bin(PCG_OP_MUL, v0, pcg_mk_const(9)), 32)
+    }
+    if s26_eq_str(preset_ptr, preset_len, "mul2:w64") == 1 {
+        return (1, pcg_mk_bin(PCG_OP_MUL, v0, pcg_mk_const(2)), 64)
+    }
+    if s26_eq_str(preset_ptr, preset_len, "mux_cancel:w64") == 1 {
+        a = pcg_mk_bin(PCG_OP_AND, v0, v1)
+        b = pcg_mk_bin(PCG_OP_AND, v0, pcg_mk_un(PCG_OP_NOT, v1))
+        return (1, pcg_mk_bin(PCG_OP_OR, a, b), 64)
+    }
+    if s26_eq_str(preset_ptr, preset_len, "demorgan:w64") == 1 {
+        return (1, pcg_mk_bin(PCG_OP_AND, pcg_mk_un(PCG_OP_NOT, v0), pcg_mk_un(PCG_OP_NOT, v1)), 64)
+    }
+    if s26_eq_str(preset_ptr, preset_len, "xor_cancel:w64") == 1 {
+        return (1, pcg_mk_bin(PCG_OP_XOR, pcg_mk_bin(PCG_OP_XOR, v0, v1), v1), 64)
+    }
+    if s26_eq_str(preset_ptr, preset_len, "self_sub:w64") == 1 {
+        return (1, pcg_mk_bin(PCG_OP_SUB, v0, v0), 64)
+    }
+    (0, 0, 0)
+
+// ===========================================================================
+// 3. Stdin Directive Parsers (`superopt -`, `ct -`, `synth -`)
+// ===========================================================================
+
+fn s26_has_eq(tp: u64, tl: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= tl { break }
+        if ptr_read_u8(tp + i) == 61 { return 1 }
+        i = i + 1
+    }
+    0
+
+fn s26_parse_so_stdin(in_ptr: u64, in_len: u64) cap(io) -> (u64, u32, u64) =
+    _ = pcg_reset()
+    _ = s26_p_init(in_ptr, in_len)
+    let has_w: u64 = 0
+    let w: u64 = 0
+    let saved_pos: u64 = 0
+    let wok: u64 = 0
+    let wv: u64 = 0
+    loop {
+        saved_pos = s26_skip_ws_cmt()
+        if saved_pos >= in_len {
+            s26_perr[0] = S26_ERR_EOF
+            return (0, 0, 0)
+        }
+        if ptr_read_u8(in_ptr + saved_pos) == 40 { break }
+        let (tp: u64, tl: u64) = s26_read_tok()
+        if s26_has_eq(tp, tl) == 0 {
+            s26_ppos[0] = saved_pos
+            break
+        }
+        if s26_starts_with(tp, tl, "w=") == 1 {
+            let (a: u64, b: u64) = s26_parse_u64(tp + 2, tl - 2)
+            wok = a; wv = b
+            if wok == 0 or pcg_valid_width(wv) == 0 {
+                s26_perr[0] = S26_ERR_INVALID_W
+                return (0, 0, 0)
+            }
+            w = wv
+            has_w = 1
+        } else {
+            s26_perr[0] = S26_ERR_UNKNOWN_DIR
+            return (0, 0, 0)
+        }
+    }
+    if has_w == 0 {
+        s26_perr[0] = S26_ERR_MISSING_W
+        return (0, 0, 0)
+    }
+    let expr: u32 = s26_parse_full_expr()
+    if expr == PCG_NONE { return (0, 0, 0) }
+    (1, expr, w)
+
+fn s26_parse_ct_stdin(in_ptr: u64, in_len: u64) cap(io) -> (u64, u32) =
+    _ = pcg_reset()
+    _ = s26_p_init(in_ptr, in_len)
+    let has_w: u64 = 0
+    let has_pub: u64 = 0
+    let has_sec: u64 = 0
+    let w: u64 = 0
+    let pmask: u64 = 0
+    let smask: u64 = 0
+    let saved_pos: u64 = 0
+    let ok: u64 = 0
+    let val: u64 = 0
+    loop {
+        saved_pos = s26_skip_ws_cmt()
+        if saved_pos >= in_len {
+            s26_perr[0] = S26_ERR_EOF
+            return (0, 0)
+        }
+        if ptr_read_u8(in_ptr + saved_pos) == 40 { break }
+        let (tp: u64, tl: u64) = s26_read_tok()
+        if s26_has_eq(tp, tl) == 0 {
+            s26_ppos[0] = saved_pos
+            break
+        }
+        if s26_starts_with(tp, tl, "w=") == 1 {
+            let (a: u64, b: u64) = s26_parse_u64(tp + 2, tl - 2)
+            ok = a; val = b
+            if ok == 0 or pcg_valid_width(val) == 0 {
+                s26_perr[0] = S26_ERR_INVALID_W
+                return (0, 0)
+            }
+            w = val; has_w = 1
+        } else if s26_starts_with(tp, tl, "pub=") == 1 {
+            let (a: u64, b: u64) = s26_parse_var_mask(tp + 4, tl - 4)
+            ok = a; val = b
+            if ok == 0 {
+                s26_perr[0] = S26_ERR_INVALID_MASK
+                return (0, 0)
+            }
+            pmask = val; has_pub = 1
+        } else if s26_starts_with(tp, tl, "sec=") == 1 {
+            let (a: u64, b: u64) = s26_parse_var_mask(tp + 4, tl - 4)
+            ok = a; val = b
+            if ok == 0 {
+                s26_perr[0] = S26_ERR_INVALID_MASK
+                return (0, 0)
+            }
+            smask = val; has_sec = 1
+        } else if s26_starts_with(tp, tl, "secret=") == 1 {
+            let (a: u64, b: u64) = s26_parse_var_mask(tp + 7, tl - 7)
+            ok = a; val = b
+            if ok == 0 {
+                s26_perr[0] = S26_ERR_INVALID_MASK
+                return (0, 0)
+            }
+            smask = val; has_sec = 1
+        } else {
+            s26_perr[0] = S26_ERR_UNKNOWN_DIR
+            return (0, 0)
+        }
+    }
+    if has_w == 0 { s26_perr[0] = S26_ERR_MISSING_W; return (0, 0) }
+    if has_pub == 0 { s26_perr[0] = S26_ERR_MISSING_PUB; return (0, 0) }
+    if has_sec == 0 { s26_perr[0] = S26_ERR_MISSING_SEC; return (0, 0) }
+    if (pmask & smask) != 0 { s26_perr[0] = S26_ERR_OVERLAP_MASK; return (0, 0) }
+    let expr: u32 = s26_parse_full_expr()
+    if expr == PCG_NONE { return (0, 0) }
+    s26_p_w[0] = w
+    s26_p_pm[0] = pmask
+    s26_p_sm[0] = smask
+    (1, expr)
+
+fn s26_parse_synth_stdin(in_ptr: u64, in_len: u64) cap(io) -> (u64, u32) =
+    _ = pcg_reset()
+    _ = s26_p_init(in_ptr, in_len)
+    let has_w: u64 = 0
+    let has_h: u64 = 0
+    let has_n: u64 = 0
+    let w: u64 = 0
+    let hvar: u64 = 0
+    let ninp: u64 = 0
+    let saved_pos: u64 = 0
+    let ok: u64 = 0
+    let val: u64 = 0
+    loop {
+        saved_pos = s26_skip_ws_cmt()
+        if saved_pos >= in_len {
+            s26_perr[0] = S26_ERR_EOF
+            return (0, 0)
+        }
+        if ptr_read_u8(in_ptr + saved_pos) == 40 { break }
+        let (tp: u64, tl: u64) = s26_read_tok()
+        if s26_has_eq(tp, tl) == 0 {
+            s26_ppos[0] = saved_pos
+            break
+        }
+        if s26_starts_with(tp, tl, "w=") == 1 {
+            let (a: u64, b: u64) = s26_parse_u64(tp + 2, tl - 2)
+            ok = a; val = b
+            if ok == 0 or pcg_valid_width(val) == 0 {
+                s26_perr[0] = S26_ERR_INVALID_W
+                return (0, 0)
+            }
+            w = val; has_w = 1
+        } else if s26_starts_with(tp, tl, "hole=") == 1 {
+            let (a: u64, b: u64) = s26_parse_var_idx(tp + 5, tl - 5)
+            ok = a; val = b
+            if ok == 0 {
+                s26_perr[0] = S26_ERR_INVALID_HOLE
+                return (0, 0)
+            }
+            hvar = val; has_h = 1
+        } else if s26_starts_with(tp, tl, "ninp=") == 1 {
+            let (a: u64, b: u64) = s26_parse_u64(tp + 5, tl - 5)
+            ok = a; val = b
+            if ok == 0 or val > 8 {
+                s26_perr[0] = S26_ERR_INVALID_NINP
+                return (0, 0)
+            }
+            ninp = val; has_n = 1
+        } else {
+            s26_perr[0] = S26_ERR_UNKNOWN_DIR
+            return (0, 0)
+        }
+    }
+    if has_w == 0 { s26_perr[0] = S26_ERR_MISSING_W; return (0, 0) }
+    if has_h == 0 { s26_perr[0] = S26_ERR_MISSING_HOLE; return (0, 0) }
+    if has_n == 0 { s26_perr[0] = S26_ERR_MISSING_NINP; return (0, 0) }
+    let expr: u32 = s26_parse_full_expr()
+    if expr == PCG_NONE { return (0, 0) }
+    s26_p_w[0] = w
+    s26_p_hv[0] = hvar
+    s26_p_ninp[0] = ninp
+    (1, expr)
+
+// ===========================================================================
+// 4. `.text`-Bound Minimal Honest `VTRC1\0\0\0` Builder
+// ===========================================================================
+
+fn s26_match_branch_len(tptr: u64, off: u64, tlen: u64) cap(io) -> u64 =
+    let b: u64 = u64(ptr_read_u8(tptr + off))
+    if b == 0xC3 { return 1 }
+    if b >= 0x70 and b <= 0x7F and off + 2 <= tlen { return 2 }
+    if b == 0xEB and off + 2 <= tlen { return 2 }
+    if (b == 0xE8 or b == 0xE9) and off + 5 <= tlen { return 5 }
+    if b == 0x0F and off + 6 <= tlen {
+        let b2: u64 = u64(ptr_read_u8(tptr + off + 1))
+        if b2 >= 0x80 and b2 <= 0x8F { return 6 }
+    }
+    0
+
+fn s26_scan_forks_linear(tptr: u64, tva: u64, tlen: u64, start_off: u64) cap(io) -> u64 =
+    let off: u64 = start_off
+    let cnt: u64 = 0
+    let ilen: u64 = 0
+    let blen: u64 = 0
+    let pc: u64 = 0
+    loop {
+        if off >= tlen or cnt >= S26_MAX_FORKS { break }
+        ilen = vcrt_x86_insn_len(tptr, off, tlen)
+        if ilen == 0 { break }
+        blen = s26_match_branch_len(tptr, off, tlen)
+        if blen > 0 {
+            pc = tva + off
+            if vcrt_is_x86_branch_at(tptr, tva, tlen, pc) == VCRT_OK {
+                s26_fork_pc[cnt] = pc
+                cnt = cnt + 1
+            }
+        }
+        off = off + ilen
+    }
+    cnt
+
+fn s26_build_vtrc1(elf_ptr: u64, elf_len: u64, tptr: u64, tva: u64, tlen: u64,
+                   src_sha: u64, txt_sha: u64) cap(io) -> u64 =
+    // Linear x86-64 instruction decode strictly from e_entry (never mid-instruction or ELF headers!)
+    let e_entry: u64 = if elf_len >= 32 { ptr_read_u64(elf_ptr + 24) } else { 0 }
+    let start_off: u64 = 0
+    if e_entry >= tva and e_entry - tva < tlen {
+        start_off = e_entry - tva
+    } else if tlen >= 4 and ptr_read_u8(tptr) == 0x7F and ptr_read_u8(tptr + 1) == 69
+        and ptr_read_u8(tptr + 2) == 76 and ptr_read_u8(tptr + 3) == 70 {
+        return 0
+    }
+    let n_forks: u64 = s26_scan_forks_linear(tptr, tva, tlen, start_off)
+
+    let n_exprs: u64 = 2
+    let n_nodes: u64 = 2 * n_forks + 1
+    let n_steps: u64 = n_forks + 1
+    let tot: u64 = VCRT_VTRC1_HDR_BYTES + n_exprs * VCRT_VTRC1_EXPR_BYTES + n_nodes * VCRT_VTRC1_NODE_BYTES
+    if tot > 4096 { return 0 }
+
+    let vp: u64 = ptr_of(s26_vtrc)
+    let i: u64 = 0
+    loop {
+        if i >= tot { break }
+        _ = ptr_write_u8(vp + i, 0)
+        i = i + 1
+    }
+    // Header (176 B)
+    i = 0
+    loop {
+        if i >= 8 { break }
+        _ = ptr_write_u8(vp + i, u64(VCRT_VTRC1_MAGIC[i]))
+        i = i + 1
+    }
+    _ = ptr_write_u32(vp + 8, VCRT_VTRC1_VER)
+    _ = ptr_write_u32(vp + 12, 0) // flags = 0 (no VINT1/VIND1 receipts)
+    _ = s26_copy_bytes(vp + 16, src_sha, 32)
+    _ = s26_copy_bytes(vp + 48, txt_sha, 32)
+    _ = ptr_write_u64(vp + 80, tva)
+    _ = ptr_write_u64(vp + 88, tlen)
+    _ = ptr_write_u32(vp + 144, n_exprs)
+    _ = ptr_write_u32(vp + 148, n_nodes)
+    _ = ptr_write_u64(vp + 152, n_steps)
+    _ = ptr_write_u64(vp + 160, VCRT_VTRC1_PREM_X86)
+    _ = ptr_write_u32(vp + 168, 0)
+    _ = ptr_write_u32(vp + 172, 0)
+
+    // Expr table: expr 0 = zero sentinel; expr 1 = Const(wd=1, val=1)
+    let expr_base: u64 = vp + VCRT_VTRC1_HDR_BYTES
+    let e1p: u64 = expr_base + VCRT_VTRC1_EXPR_BYTES
+    _ = ptr_write_u8(e1p, 1)      // k = 1 (const)
+    _ = ptr_write_u8(e1p + 1, 1)  // wd = 1
+    _ = ptr_write_u64(e1p + 16, 1)
+
+    // Node table: right-spine Fork tree over real .text branch PCs -> LeafOk leaves
+    let node_base: u64 = expr_base + n_exprs * VCRT_VTRC1_EXPR_BYTES
+    let np: u64 = 0
+    let lp: u64 = 0
+    let fpc: u64 = 0
+    i = 0
+    loop {
+        if i >= n_forks { break }
+        fpc = s26_fork_pc[i]
+        np = node_base + (2 * i) * VCRT_VTRC1_NODE_BYTES
+        _ = ptr_write_u8(np, 1)       // Fork
+        _ = ptr_write_u8(np + 1, 0)   // cc
+        _ = ptr_write_u8(np + 2, 8)   // wd
+        _ = ptr_write_u8(np + 3, 0)   // rule_id
+        _ = ptr_write_u32(np + 4, 1)  // lhs_id
+        _ = ptr_write_u32(np + 8, 1)  // rhs_id
+        _ = ptr_write_u32(np + 12, 2 * i + 1)
+        _ = ptr_write_u32(np + 16, 2 * i + 2)
+        _ = ptr_write_u32(np + 20, 0)
+        _ = ptr_write_u64(np + 24, fpc)
+        _ = ptr_write_u64(np + 32, 0)
+
+        lp = node_base + (2 * i + 1) * VCRT_VTRC1_NODE_BYTES
+        _ = ptr_write_u8(lp, 3)       // LeafOk
+        _ = ptr_write_u8(lp + 2, 8)
+        _ = ptr_write_u32(lp + 20, 1) // steps = 1
+        _ = ptr_write_u64(lp + 24, fpc)
+        _ = ptr_write_u64(lp + 32, VCRT_VTRC1_RET_OK_VA)
+        i = i + 1
+    }
+    let last_pc: u64 = if n_forks > 0 { s26_fork_pc[n_forks - 1] } else { tva + start_off }
+    lp = node_base + (2 * n_forks) * VCRT_VTRC1_NODE_BYTES
+    _ = ptr_write_u8(lp, 3)       // LeafOk
+    _ = ptr_write_u8(lp + 2, 8)
+    _ = ptr_write_u32(lp + 20, 1) // steps = 1
+    _ = ptr_write_u64(lp + 24, last_pc)
+    _ = ptr_write_u64(lp + 32, VCRT_VTRC1_RET_OK_VA)
+    tot
+
+// ===========================================================================
+// 5. CLI Subcommands
+// ===========================================================================
+
+fn s26_cmd_self_test() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 {
+        _ = s26_o_str("{\"self_test\":\"error\",\"reason\":\"mmap_failed\"}\n")
+        _ = s26_o_flush(2)
+        return 2
+    }
+    let ok_vcrt: u64 = if vcrt_self_test() == 0 { 1 } else { 0 }
+    let ok_pbv: u64 = if pbv_self_test() == 0 { 1 } else { 0 }
+    let ok_pcd: u64 = if pcd_self_test() == 0 { 1 } else { 0 }
+    let ok_pfk: u64 = if pfk_self_test() == 0 { 1 } else { 0 }
+    let ok_plp: u64 = if plp_self_test() == 0 { 1 } else { 0 }
+
+    // Live end-to-end unified check: CEGIS superopt -> RUP -> VCRT1 REWRITE -> vcrt_verify!
+    let (_sok: u64, spec_id: u32, w: u64) = s26_build_so_spec("mul3:w64", 8)
+    let r_so: u64 = pcg_superopt(spec_id, w, peg_tree_cost(spec_id), ptr_of(s26_out_id), s26_rup_a[0], S26_RUP_CAP)
+    let rlen_so: u64 = pcg_last_rup_len()
+    let vcrt_so_ok: u64 = 0
+    let ol: u64 = 0
+    let nl: u64 = 0
+    let s0: u32 = 0
+    let _s1: u32 = 0
+    if r_so == PCG_SO_IMPROVED and rlen_so > 0 {
+        ol = s26_fmt_expr(spec_id, ptr_of(s26_expr1), S26_EXPR_CAP)
+        nl = s26_fmt_expr(s26_out_id[0], ptr_of(s26_expr2), S26_EXPR_CAP)
+        if ol > 0 and nl > 0 {
+            _ = vcrt_sha256_bytes(ptr_of(s26_expr1), ol, ptr_of(s26_sha))
+            _ = vcrt_sha256_bytes(ptr_of(s26_expr2), nl, ptr_of(s26_sha2))
+            _ = s26_zero32(ptr_of(s26_zero_sha))
+            _ = vcrt_b_reset()
+            _ = vcrt_b_set_header(0, ptr_of(s26_sha), ptr_of(s26_zero_sha), 0, 0)
+            s0 = vcrt_b_add_section(VCRT_SEC_RUP, s26_rup_a[0], rlen_so)
+            _s1 = vcrt_b_add_rewrite(ptr_of(s26_expr1), ol, ptr_of(s26_expr2), nl, peg_tree_cost(spec_id), peg_tree_cost(s26_out_id[0]), w, u64(s0))
+            let (cp: u64, cl: u64) = vcrt_b_finalize()
+            if cp != 0 and cl > 0 {
+                let (vok: u64, _nok: u64, _vrc: u64) = vcrt_verify(cp, cl)
+                vcrt_so_ok = vok
+            }
+        }
+    }
+
+    // Live CEGIS hole synth check: x * c == x << 3 -> c == 8
+    _ = pcg_reset()
+    let x: u32 = pcg_mk_var(0)
+    let h: u32 = pcg_mk_var(1)
+    let eq_h: u32 = pcg_mk_bin(PCG_OP_EQ, pcg_mk_bin(PCG_OP_MUL, x, h), pcg_mk_bin(PCG_OP_SHL, x, pcg_mk_const(3)))
+    let r_sy: u64 = pcg_synth_const_hole(eq_h, 1, 1, 8, ptr_of(s26_out_hv), s26_rup_a[0], S26_RUP_CAP)
+    let ok_sy: u64 = if r_sy == PCG_SYNTH_OK and s26_out_hv[0] == 8 and pcg_last_rup_len() > 0 { 1 } else { 0 }
+
+    // Live CT check: masked mux proved constant-time
+    _ = pcg_reset()
+    let cm: u32 = pcg_mk_var(0)
+    let ca: u32 = pcg_mk_var(1)
+    let cb: u32 = pcg_mk_var(2)
+    let mux: u32 = pcg_mk_bin(PCG_OP_OR, pcg_mk_bin(PCG_OP_AND, cm, ca), pcg_mk_bin(PCG_OP_AND, pcg_mk_un(PCG_OP_NOT, cm), cb))
+    let r_ct: u64 = pcg_check_ct(mux, 7, 8, 8, ptr_of(s26_cex1), ptr_of(s26_cex2), s26_rup_a[0], S26_RUP_CAP)
+    let ok_ct: u64 = if r_ct == PCG_RES_PROVED and pcg_last_rup_len() > 0 { 1 } else { 0 }
+
+    let ok_peg: u64 = if peg_self_test() == 0 { 1 } else { 0 }
+    let ok_prv: u64 = if prv_self_test() == 0 { 1 } else { 0 }
+
+    let all_ok: u64 = if ok_vcrt == 1 and ok_pbv == 1 and ok_pcd == 1 and ok_pfk == 1 and ok_plp == 1 and vcrt_so_ok == 1 and ok_sy == 1 and ok_ct == 1 and ok_peg == 1 and ok_prv == 1 { 1 } else { 0 }
+    _ = s26_o_str("{\"self_test\":\"")
+    _ = s26_o_str(if all_ok == 1 { "ok" } else { "fail" })
+    _ = s26_o_str("\",\"vcrt1\":"); _ = s26_o_u64(ok_vcrt)
+    _ = s26_o_str(",\"bv\":"); _ = s26_o_u64(ok_pbv)
+    _ = s26_o_str(",\"cdcl_rup\":"); _ = s26_o_u64(ok_pcd)
+    _ = s26_o_str(",\"farkas\":"); _ = s26_o_u64(ok_pfk)
+    _ = s26_o_str(",\"loop_vind1\":"); _ = s26_o_u64(ok_plp)
+    _ = s26_o_str(",\"cegis_superopt_vcrt1\":"); _ = s26_o_u64(vcrt_so_ok)
+    _ = s26_o_str(",\"cegis_synth\":"); _ = s26_o_u64(ok_sy)
+    _ = s26_o_str(",\"cegis_ct\":"); _ = s26_o_u64(ok_ct)
+    _ = s26_o_str(",\"egraph\":"); _ = s26_o_u64(ok_peg)
+    _ = s26_o_str(",\"reversible\":"); _ = s26_o_u64(ok_prv)
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(if all_ok == 1 { 1 } else { 2 })
+    if all_ok == 1 { 0 } else { 1 }
+
+fn s26_cmd_verify_cert() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 { return 2 }
+    let l2: i64 = sys_argv_copy(2, s26_a2, 4095)
+    if l2 <= 0 {
+        _ = s26_o_str("{\"verdict\":\"error\",\"reason\":\"missing_cert_path\"}\n")
+        _ = s26_o_flush(2)
+        return 2
+    }
+    let (rok: u64, rlen: u64) = s26_read_file(ptr_of(s26_a2), s26_cert_a[0], S26_CERT_CAP)
+    if rok == 0 or rlen == 0 {
+        _ = s26_o_str("{\"verdict\":\"rejected\",\"reason\":\"cert_unreadable\"}\n")
+        _ = s26_o_flush(2)
+        return 2
+    }
+    let l3: i64 = sys_argv_copy(3, s26_a3, 4095)
+    let vok: u64 = 0
+    let nok: u64 = 0
+    let vrc: u64 = 0
+    let text_bound: u64 = 0
+    if l3 > 0 {
+        let (eok: u64, elen: u64) = s26_read_file(ptr_of(s26_a3), s26_elf_a[0], S26_ELF_CAP)
+        if eok == 0 or elen == 0 {
+            _ = s26_o_str("{\"verdict\":\"rejected\",\"reason\":\"elf_unreadable\"}\n")
+            _ = s26_o_flush(2)
+            return 2
+        }
+        let (tok: u64, tptr: u64, tva: u64, tlen: u64) = s26_find_elf_text(s26_elf_a[0], elen)
+        if tok == 0 {
+            _ = s26_o_str("{\"verdict\":\"rejected\",\"reason\":\"elf_no_text\"}\n")
+            _ = s26_o_flush(2)
+            return 2
+        }
+        text_bound = 1
+        let e_entry: u64 = if elen >= 32 { ptr_read_u64(s26_elf_a[0] + 24) } else { 0 }
+        let (a: u64, b: u64, c: u64) = vcrt_verify_with_text_entry(s26_cert_a[0], rlen, tptr, tva, tlen, e_entry)
+        vok = a; nok = b; vrc = c
+    } else {
+        let (a: u64, b: u64, c: u64) = vcrt_verify(s26_cert_a[0], rlen)
+        vok = a; nok = b; vrc = c
+    }
+    _ = s26_o_str("{\"verdict\":\"")
+    _ = s26_o_str(if vok == 1 { "verified" } else { "rejected" })
+    _ = s26_o_str("\",\"format\":\"VCRT1\",\"sections_ok\":"); _ = s26_o_u64(nok)
+    _ = s26_o_str(",\"text_bound\":"); _ = s26_o_str(if text_bound == 1 { "true" } else { "false" })
+    _ = s26_o_str(",\"reject_code\":"); _ = s26_o_u64(vrc)
+    if vok == 0 and vrc == VCRT_REJ_TEXT_REQUIRED {
+        _ = s26_o_str(",\"reason\":\"text_bound_requires_elf\"")
+        _ = s26_o_str(",\"hint\":\"pass <elf> as second argument: prove-cli verify-cert <vcert> <elf>\"")
+    } else if vok == 0 and vrc == VCRT_REJ_TEXT_META_MISMATCH {
+        _ = s26_o_str(",\"reason\":\"text_meta_mismatch\"")
+        _ = s26_o_str(",\"hint\":\"vcert binds to the pre-export certified ELF .text segment (not an ET_DYN .so wrapper)\"")
+    }
+    _ = s26_o_str(",\"bytes\":"); _ = s26_o_u64(rlen)
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(1)
+    if vok == 1 { 0 } else { 1 }
+
+fn s26_cmd_superopt() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 { return 2 }
+    let l2: i64 = sys_argv_copy(2, s26_a2, 255)
+    if l2 <= 0 { return s26_emit_err("missing_spec") }
+    let is_stdin: u64 = s26_eq_str(ptr_of(s26_a2), u64(l2), "-")
+    let bok: u64 = 0
+    let spec_id: u32 = 0
+    let w: u64 = 0
+    if is_stdin == 1 {
+        let (rok: u64, rlen_in: u64) = s26_read_stdin(ptr_of(s26_in_buf), S26_IN_CAP)
+        if rok == 0 { return s26_emit_err("stdin_read_failed") }
+        let (a: u64, b: u32, c: u64) = s26_parse_so_stdin(ptr_of(s26_in_buf), rlen_in)
+        bok = a; spec_id = b; w = c
+        if bok == 0 { return s26_emit_err(s26_err_reason(s26_perr[0])) }
+    } else {
+        let (a: u64, b: u32, c: u64) = s26_build_so_spec(ptr_of(s26_a2), u64(l2))
+        bok = a; spec_id = b; w = c
+        if bok == 0 { return s26_emit_err("unknown_preset") }
+    }
+    let old_c: u64 = peg_tree_cost(spec_id)
+    let old_len: u64 = s26_fmt_expr(spec_id, ptr_of(s26_expr1), S26_EXPR_CAP)
+    if old_len == 0 { return s26_emit_err("expr_fmt_failed") }
+    let r: u64 = pcg_superopt(spec_id, w, old_c, ptr_of(s26_out_id), s26_rup_a[0], S26_RUP_CAP)
+    let rlen: u64 = pcg_last_rup_len()
+    let res_id: u32 = if r == PCG_SO_IMPROVED { s26_out_id[0] } else { spec_id }
+    let new_c: u64 = if r == PCG_SO_IMPROVED { peg_tree_cost(res_id) } else { old_c }
+    let new_len: u64 = s26_fmt_expr(res_id, ptr_of(s26_expr2), S26_EXPR_CAP)
+    if new_len == 0 { return s26_emit_err("expr_fmt_failed") }
+    let vcrt_ok: u64 = 0
+    let cbytes: u64 = 0
+    let s0: u32 = 0
+    let s1: u32 = 0
+    if r == PCG_SO_IMPROVED and rlen > 0 {
+        _ = vcrt_sha256_bytes(ptr_of(s26_expr1), old_len, ptr_of(s26_sha))
+        _ = vcrt_sha256_bytes(ptr_of(s26_expr2), new_len, ptr_of(s26_sha2))
+        _ = s26_zero32(ptr_of(s26_zero_sha))
+        _ = vcrt_b_reset()
+        _ = vcrt_b_set_header(0, ptr_of(s26_sha), ptr_of(s26_zero_sha), 0, 0)
+        s0 = vcrt_b_add_section(VCRT_SEC_RUP, s26_rup_a[0], rlen)
+        s1 = vcrt_b_add_rewrite(ptr_of(s26_expr1), old_len, ptr_of(s26_expr2), new_len, old_c, new_c, w, u64(s0))
+        if s0 != VCRT_NONE and s1 != VCRT_NONE {
+            let (cp: u64, cl: u64) = vcrt_b_finalize()
+            if cp != 0 and cl > 0 {
+                let (vok: u64, _nok: u64, _vrc: u64) = vcrt_verify(cp, cl)
+                vcrt_ok = vok
+                cbytes = cl
+                _ = vcrt_sha256_bytes(cp, cl, ptr_of(s26_sha3))
+                if vok == 1 {
+                    if s26_maybe_write_out(cp, cl) == 0 { return s26_emit_err("write_failed") }
+                }
+            }
+        }
+    }
+    _ = s26_o_str("{\"verdict\":\"")
+    _ = s26_o_str(if r == PCG_SO_IMPROVED and vcrt_ok == 1 { "proved" } else if r == PCG_SO_KEPT { "kept" } else { "unknown" })
+    if is_stdin == 0 {
+        _ = s26_o_str("\",\"preset\":\""); _ = s26_o_bytes(ptr_of(s26_a2), u64(l2))
+    }
+    _ = s26_o_str("\",\"old_expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr1), old_len)
+    _ = s26_o_str("\",\"new_expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr2), new_len)
+    _ = s26_o_str("\",\"width\":"); _ = s26_o_u64(w)
+    _ = s26_o_str(",\"old_cost\":"); _ = s26_o_u64(old_c)
+    _ = s26_o_str(",\"new_cost\":"); _ = s26_o_u64(new_c)
+    _ = s26_o_str(",\"rup_bytes\":"); _ = s26_o_u64(rlen)
+    _ = s26_o_str(",\"vcrt_ok\":"); _ = s26_o_str(if vcrt_ok == 1 { "true" } else { "false" })
+    _ = s26_o_str(",\"vcrt_bytes\":"); _ = s26_o_u64(cbytes)
+    if vcrt_ok == 1 {
+        _ = s26_o_str(",\"vcrt_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha3)); _ = s26_o_str("\"")
+    }
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(1)
+    if r == PCG_SO_IMPROVED and vcrt_ok == 1 { 0 } else if r == PCG_SO_KEPT { 0 } else { 2 }
+
+fn s26_cmd_ct() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 { return 2 }
+    let l2: i64 = sys_argv_copy(2, s26_a2, 255)
+    if l2 <= 0 { return s26_emit_err("missing_spec") }
+    let is_stdin: u64 = s26_eq_str(ptr_of(s26_a2), u64(l2), "-")
+    let expr: u32 = 0
+    let pmask: u64 = 0
+    let smask: u64 = 0
+    let w: u64 = 16
+    let v0: u32 = 0
+    let v1: u32 = 0
+    let v2: u32 = 0
+    if is_stdin == 1 {
+        let (rok: u64, rlen_in: u64) = s26_read_stdin(ptr_of(s26_in_buf), S26_IN_CAP)
+        if rok == 0 { return s26_emit_err("stdin_read_failed") }
+        let (ok: u64, e: u32) = s26_parse_ct_stdin(ptr_of(s26_in_buf), rlen_in)
+        if ok == 0 { return s26_emit_err(s26_err_reason(s26_perr[0])) }
+        expr = e; pmask = s26_p_pm[0]; smask = s26_p_sm[0]; w = s26_p_w[0]
+    } else {
+        _ = pcg_reset()
+        v0 = pcg_mk_var(0)
+        v1 = pcg_mk_var(1)
+        v2 = pcg_mk_var(2)
+        if s26_eq_str(ptr_of(s26_a2), u64(l2), "masked_mux") == 1 {
+            expr = pcg_mk_bin(PCG_OP_OR, pcg_mk_bin(PCG_OP_AND, v0, v1), pcg_mk_bin(PCG_OP_AND, pcg_mk_un(PCG_OP_NOT, v0), v2))
+            pmask = 7; smask = 8; w = 16
+        } else if s26_eq_str(ptr_of(s26_a2), u64(l2), "dead_secret") == 1 {
+            expr = pcg_mk_bin(PCG_OP_ADD, pcg_mk_bin(PCG_OP_AND, v1, pcg_mk_const(0)), v0)
+            pmask = 1; smask = 2; w = 16
+        } else if s26_eq_str(ptr_of(s26_a2), u64(l2), "leak_lt") == 1 {
+            expr = pcg_mk_bin(PCG_OP_ULT, v1, v0)
+            pmask = 1; smask = 2; w = 16
+        } else if s26_eq_str(ptr_of(s26_a2), u64(l2), "leak_add") == 1 {
+            expr = pcg_mk_bin(PCG_OP_ADD, v1, v0)
+            pmask = 1; smask = 2; w = 16
+        } else {
+            return s26_emit_err("unknown_preset")
+        }
+    }
+    let elen: u64 = s26_fmt_expr(expr, ptr_of(s26_expr1), S26_EXPR_CAP)
+    if elen == 0 { return s26_emit_err("expr_fmt_failed") }
+    let r: u64 = pcg_check_ct(expr, pmask, smask, w, ptr_of(s26_cex1), ptr_of(s26_cex2), s26_rup_a[0], S26_RUP_CAP)
+    let rlen: u64 = pcg_last_rup_len()
+    let vcrt_ok: u64 = 0
+    let cbytes: u64 = 0
+    let s0: u32 = 0
+    if r == PCG_RES_PROVED and rlen > 0 {
+        _ = vcrt_sha256_bytes(ptr_of(s26_expr1), elen, ptr_of(s26_sha))
+        _ = s26_zero32(ptr_of(s26_zero_sha))
+        _ = vcrt_b_reset()
+        _ = vcrt_b_set_header(0, ptr_of(s26_sha), ptr_of(s26_zero_sha), 0, 0)
+        s0 = vcrt_b_add_section(VCRT_SEC_RUP, s26_rup_a[0], rlen)
+        if s0 != VCRT_NONE {
+            let (cp: u64, cl: u64) = vcrt_b_finalize()
+            if cp != 0 and cl > 0 {
+                let (vok: u64, _nok: u64, _vrc: u64) = vcrt_verify(cp, cl)
+                vcrt_ok = vok
+                cbytes = cl
+                _ = vcrt_sha256_bytes(cp, cl, ptr_of(s26_sha3))
+                if vok == 1 {
+                    if s26_maybe_write_out(cp, cl) == 0 { return s26_emit_err("write_failed") }
+                }
+            }
+        }
+    }
+    let p_idx: u64 = 0
+    let s_idx: u64 = 0
+    let found_p: u64 = 0
+    let found_s: u64 = 0
+    let vi: u64 = 0
+    let tlen: u64 = 0
+    if r == PCG_RES_DISPROVED {
+        vi = 0
+        loop {
+            if vi >= 8 { break }
+            if ((pmask >> vi) & 1) == 1 and found_p == 0 {
+                p_idx = vi; found_p = 1
+            }
+            if ((smask >> vi) & 1) == 1 and s26_cex1[vi] != s26_cex2[vi] and found_s == 0 {
+                s_idx = vi; found_s = 1
+            }
+            vi = vi + 1
+        }
+        if found_s == 0 {
+            vi = 0
+            loop {
+                if vi >= 8 { break }
+                if ((smask >> vi) & 1) == 1 { s_idx = vi; break }
+                vi = vi + 1
+            }
+        }
+        tlen = pcg_emit_test_fn("ct_leak", 7, w, 8, ptr_of(s26_cex1), pcg_eval(expr, ptr_of(s26_cex1), w), ptr_of(s26_test_b), 4096)
+    }
+    _ = s26_o_str("{\"verdict\":\"")
+    _ = s26_o_str(if r == PCG_RES_PROVED and vcrt_ok == 1 { "proved" } else if r == PCG_RES_DISPROVED { "disproved" } else { "unknown" })
+    if is_stdin == 0 {
+        _ = s26_o_str("\",\"preset\":\""); _ = s26_o_bytes(ptr_of(s26_a2), u64(l2))
+    }
+    _ = s26_o_str("\",\"expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr1), elen)
+    _ = s26_o_str("\",\"width\":"); _ = s26_o_u64(w)
+    _ = s26_o_str(",\"rup_bytes\":"); _ = s26_o_u64(rlen)
+    _ = s26_o_str(",\"vcrt_ok\":"); _ = s26_o_str(if vcrt_ok == 1 { "true" } else { "false" })
+    _ = s26_o_str(",\"vcrt_bytes\":"); _ = s26_o_u64(cbytes)
+    if vcrt_ok == 1 {
+        _ = s26_o_str(",\"vcrt_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha3)); _ = s26_o_str("\"")
+    }
+    if r == PCG_RES_DISPROVED {
+        _ = s26_o_str(",\"leak\":{\"pub\":"); _ = s26_o_u64(s26_cex1[p_idx])
+        _ = s26_o_str(",\"s1\":"); _ = s26_o_u64(s26_cex1[s_idx])
+        _ = s26_o_str(",\"s2\":"); _ = s26_o_u64(s26_cex2[s_idx])
+        _ = s26_o_var_map(pmask, ",\"pub_vals\":{")
+        _ = s26_o_str("}")
+        if tlen > 0 {
+            _ = s26_o_str(",\"test_snippet\":\"")
+            _ = s26_o_json_str(ptr_of(s26_test_b), tlen)
+            _ = s26_o_str("\"")
+        }
+    }
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(1)
+    if r == PCG_RES_PROVED and vcrt_ok == 1 { 0 } else if r == PCG_RES_DISPROVED { 1 } else { 2 }
+
+fn s26_cmd_synth() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 { return 2 }
+    let l2: i64 = sys_argv_copy(2, s26_a2, 255)
+    if l2 <= 0 { return s26_emit_err("missing_spec") }
+    let is_stdin: u64 = s26_eq_str(ptr_of(s26_a2), u64(l2), "-")
+    let spec: u32 = 0
+    let hvar: u64 = 1
+    let ninp: u64 = 1
+    let w: u64 = 8
+    let x: u32 = 0
+    let h: u32 = 0
+    if is_stdin == 1 {
+        let (rok: u64, rlen_in: u64) = s26_read_stdin(ptr_of(s26_in_buf), S26_IN_CAP)
+        if rok == 0 { return s26_emit_err("stdin_read_failed") }
+        let (ok: u64, e: u32) = s26_parse_synth_stdin(ptr_of(s26_in_buf), rlen_in)
+        if ok == 0 { return s26_emit_err(s26_err_reason(s26_perr[0])) }
+        spec = e; hvar = s26_p_hv[0]; ninp = s26_p_ninp[0]; w = s26_p_w[0]
+    } else {
+        _ = pcg_reset()
+        x = pcg_mk_var(0)
+        h = pcg_mk_var(1)
+        if s26_eq_str(ptr_of(s26_a2), u64(l2), "add_id") == 1 {
+            spec = pcg_mk_bin(PCG_OP_EQ, pcg_mk_bin(PCG_OP_ADD, x, h), x)
+        } else if s26_eq_str(ptr_of(s26_a2), u64(l2), "xor_inv") == 1 {
+            spec = pcg_mk_bin(PCG_OP_EQ, pcg_mk_bin(PCG_OP_XOR, x, h), pcg_mk_un(PCG_OP_NOT, x))
+        } else if s26_eq_str(ptr_of(s26_a2), u64(l2), "mul_shl3") == 1 {
+            spec = pcg_mk_bin(PCG_OP_EQ, pcg_mk_bin(PCG_OP_MUL, x, h), pcg_mk_bin(PCG_OP_SHL, x, pcg_mk_const(3)))
+        } else if s26_eq_str(ptr_of(s26_a2), u64(l2), "and_mask") == 1 {
+            spec = pcg_mk_bin(PCG_OP_EQ, pcg_mk_bin(PCG_OP_AND, x, h), pcg_mk_bin(PCG_OP_AND, x, pcg_mk_const(0x0F)))
+        } else if s26_eq_str(ptr_of(s26_a2), u64(l2), "impossible") == 1 {
+            spec = pcg_mk_bin(PCG_OP_EQ, pcg_mk_bin(PCG_OP_ADD, x, h), pcg_mk_bin(PCG_OP_MUL, x, pcg_mk_const(2)))
+        } else {
+            return s26_emit_err("unknown_preset")
+        }
+    }
+    let elen: u64 = s26_fmt_expr(spec, ptr_of(s26_expr1), S26_EXPR_CAP)
+    if elen == 0 { return s26_emit_err("expr_fmt_failed") }
+    let r: u64 = pcg_synth_const_hole(spec, hvar, ninp, w, ptr_of(s26_out_hv), s26_rup_a[0], S26_RUP_CAP)
+    let rlen: u64 = pcg_last_rup_len()
+    let vcrt_ok: u64 = 0
+    let cbytes: u64 = 0
+    let s0: u32 = 0
+    if (r == PCG_SYNTH_OK or r == PCG_SYNTH_UNSAT) and rlen > 0 {
+        _ = vcrt_sha256_bytes(ptr_of(s26_expr1), elen, ptr_of(s26_sha))
+        _ = s26_zero32(ptr_of(s26_zero_sha))
+        _ = vcrt_b_reset()
+        _ = vcrt_b_set_header(0, ptr_of(s26_sha), ptr_of(s26_zero_sha), 0, 0)
+        s0 = vcrt_b_add_section(VCRT_SEC_RUP, s26_rup_a[0], rlen)
+        if s0 != VCRT_NONE {
+            let (cp: u64, cl: u64) = vcrt_b_finalize()
+            if cp != 0 and cl > 0 {
+                let (vok: u64, _nok: u64, _vrc: u64) = vcrt_verify(cp, cl)
+                vcrt_ok = vok
+                cbytes = cl
+                _ = vcrt_sha256_bytes(cp, cl, ptr_of(s26_sha3))
+                if vok == 1 {
+                    if s26_maybe_write_out(cp, cl) == 0 { return s26_emit_err("write_failed") }
+                }
+            }
+        }
+    }
+    _ = s26_o_str("{\"verdict\":\"")
+    _ = s26_o_str(if r == PCG_SYNTH_OK and vcrt_ok == 1 { "proved" } else if r == PCG_SYNTH_UNSAT and vcrt_ok == 1 { "unsat" } else { "unknown" })
+    if is_stdin == 0 {
+        _ = s26_o_str("\",\"preset\":\""); _ = s26_o_bytes(ptr_of(s26_a2), u64(l2))
+    }
+    _ = s26_o_str("\",\"expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr1), elen)
+    _ = s26_o_str("\",\"width\":"); _ = s26_o_u64(w)
+    if r == PCG_SYNTH_OK {
+        _ = s26_o_str(",\"hole_value\":"); _ = s26_o_u64(s26_out_hv[0])
+        _ = s26_o_str(",\"hole_hex\":\""); _ = s26_o_hex_u64(s26_out_hv[0]); _ = s26_o_str("\"")
+    }
+    _ = s26_o_str(",\"rounds\":"); _ = s26_o_u64(pcg_stat_rounds())
+    _ = s26_o_str(",\"rup_bytes\":"); _ = s26_o_u64(rlen)
+    _ = s26_o_str(",\"vcrt_ok\":"); _ = s26_o_str(if vcrt_ok == 1 { "true" } else { "false" })
+    _ = s26_o_str(",\"vcrt_bytes\":"); _ = s26_o_u64(cbytes)
+    if vcrt_ok == 1 {
+        _ = s26_o_str(",\"vcrt_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha3)); _ = s26_o_str("\"")
+    }
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(1)
+    if (r == PCG_SYNTH_OK or r == PCG_SYNTH_UNSAT) and vcrt_ok == 1 { 0 } else { 2 }
+
+// ===========================================================================
+// 6. Real Per-Binary `emit-vcert <elf> <out.vcert> [--math P] [--rw-log P]`
+// ===========================================================================
+
+fn s26_rw_fail(reason: u64, lnum: u64) cap(io) -> i64 =
+    _ = s26_o_str("{\"verdict\":\"error\",\"reason\":\"")
+    _ = s26_o_str(reason)
+    _ = s26_o_str("\",\"rw_line\":"); _ = s26_o_u64(lnum)
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(2)
+    2
+
+fn s26_eq32(a: u64, b: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        if ptr_read_u8(a + i) != ptr_read_u8(b + i) { return 0 }
+        i = i + 1
+    }
+    1
+
+fn s26_rc_lookup(s1: u64, s2: u64, w: u64) cap(io) -> u32 =
+    let n: u64 = s26_rc_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if s26_rc_w[i] == w
+            and s26_eq32(ptr_of(s26_rc_sha1) + i * 32, s1) == 1
+            and s26_eq32(ptr_of(s26_rc_sha2) + i * 32, s2) == 1 {
+            return s26_rc_idx[i]
+        }
+        i = i + 1
+    }
+    VCRT_NONE
+
+fn s26_rc_store(s1: u64, s2: u64, w: u64, idx: u32) cap(io) -> u64 =
+    let n: u64 = s26_rc_cnt[0]
+    if n >= 128 { return 0 }
+    _ = s26_copy_bytes(ptr_of(s26_rc_sha1) + n * 32, s1, 32)
+    _ = s26_copy_bytes(ptr_of(s26_rc_sha2) + n * 32, s2, 32)
+    s26_rc_w[n] = w
+    s26_rc_idx[n] = idx
+    s26_rc_cnt[0] = n + 1
+    1
+
+fn s26_rw_prove_one(kp: u64, kl: u64, imm: u64, w: u64) cap(io) -> u64 =
+    if pcg_valid_width(w) == 0 { return 0 }
+    _ = pcg_reset()
+    let v0: u32 = pcg_mk_var(0)
+    let m: u64 = pcg_mask(w)
+    let imm_m: u64 = imm & m
+    let old_id: u32 = PCG_NONE
+    let new_id: u32 = PCG_NONE
+    if s26_eq_str(kp, kl, "mul") == 1 {
+        old_id = pcg_mk_bin(PCG_OP_MUL, v0, pcg_mk_const(imm_m))
+        new_id = pcg_try_mul_const(v0, imm_m, w)
+        if new_id == PCG_NONE { return 0 }
+    } else if s26_eq_str(kp, kl, "and0") == 1 {
+        old_id = pcg_mk_bin(PCG_OP_AND, v0, pcg_mk_const(0))
+        new_id = pcg_mk_const(0)
+    } else if s26_eq_str(kp, kl, "or0") == 1 {
+        old_id = pcg_mk_bin(PCG_OP_OR, v0, pcg_mk_const(0))
+        new_id = v0
+    } else if s26_eq_str(kp, kl, "xor0") == 1 {
+        old_id = pcg_mk_bin(PCG_OP_XOR, v0, pcg_mk_const(0))
+        new_id = v0
+    } else if s26_eq_str(kp, kl, "add0") == 1 {
+        old_id = pcg_mk_bin(PCG_OP_ADD, v0, pcg_mk_const(0))
+        new_id = v0
+    } else {
+        return 0
+    }
+    if old_id == PCG_NONE or new_id == PCG_NONE { return 0 }
+    let old_c: u64 = peg_tree_cost(old_id)
+    let new_c: u64 = peg_tree_cost(new_id)
+    if new_c >= old_c { return 0 }
+    let ol: u64 = s26_fmt_expr(old_id, ptr_of(s26_expr1), S26_EXPR_CAP)
+    let nl: u64 = s26_fmt_expr(new_id, ptr_of(s26_expr2), S26_EXPR_CAP)
+    if ol == 0 or nl == 0 { return 0 }
+    _ = vcrt_sha256_bytes(ptr_of(s26_expr1), ol, ptr_of(s26_sha))
+    _ = vcrt_sha256_bytes(ptr_of(s26_expr2), nl, ptr_of(s26_sha2))
+    let r_idx: u32 = s26_rc_lookup(ptr_of(s26_sha), ptr_of(s26_sha2), w)
+    if r_idx != VCRT_NONE {
+        // Already proved & emitted with strict 1-to-1 RUP<->REWRITE ownership
+        return 1
+    }
+    let vr: u64 = pcg_verify_equiv(old_id, new_id, w, 0, s26_rup_a[0], S26_RUP_CAP)
+    let rlen: u64 = pcg_last_rup_len()
+    if vr != PCG_RES_PROVED or rlen == 0 { return 0 }
+    r_idx = vcrt_b_add_section(VCRT_SEC_RUP, s26_rup_a[0], rlen)
+    if r_idx == VCRT_NONE { return 0 }
+    let rw_idx: u32 = vcrt_b_add_rewrite(ptr_of(s26_expr1), ol, ptr_of(s26_expr2), nl, old_c, new_c, w, u64(r_idx))
+    if rw_idx == VCRT_NONE { return 0 }
+    _ = s26_rc_store(ptr_of(s26_sha), ptr_of(s26_sha2), w, r_idx)
+    1
+
+fn s26_process_rw_log(buf_ptr: u64, buf_len: u64) cap(io) -> u64 =
+    s26_rw_cnt[0] = 0
+    s26_rw_lnum[0] = 0
+    s26_rc_cnt[0] = 0
+    let pos: u64 = 0
+    let lend: u64 = 0
+    let lnum: u64 = 0
+    let kp: u64 = 0
+    let kl: u64 = 0
+    let ip: u64 = 0
+    let il: u64 = 0
+    let vp: u64 = 0
+    let vl: u64 = 0
+    let wp: u64 = 0
+    let wl: u64 = 0
+    let iok: u64 = 0
+    let imm: u64 = 0
+    let vok: u64 = 0
+    let _va: u64 = 0
+    let wok: u64 = 0
+    let w: u64 = 0
+    let lpos: u64 = 0
+    let c: u64 = 0
+    loop {
+        if pos >= buf_len { break }
+        lnum = lnum + 1
+        s26_rw_lnum[0] = lnum
+        lend = pos
+        loop {
+            if lend >= buf_len or ptr_read_u8(buf_ptr + lend) == 10 { break }
+            lend = lend + 1
+        }
+        // Skip leading whitespace on this line
+        lpos = pos
+        loop {
+            if lpos >= lend { break }
+            c = u64(ptr_read_u8(buf_ptr + lpos))
+            if c == 32 or c == 9 or c == 13 { lpos = lpos + 1 } else { break }
+        }
+        // Skip empty / comment lines (#, ;, //)
+        if lpos < lend {
+            c = u64(ptr_read_u8(buf_ptr + lpos))
+            if c != 35 and c != 59 and (c != 47 or lpos + 1 >= lend or ptr_read_u8(buf_ptr + lpos + 1) != 47) {
+                _ = s26_p_init(buf_ptr + lpos, lend - lpos)
+                let (a0: u64, b0: u64) = s26_read_tok()
+                kp = a0; kl = b0
+                _ = s26_skip_ws_cmt()
+                let (a1: u64, b1: u64) = s26_read_tok()
+                ip = a1; il = b1
+                _ = s26_skip_ws_cmt()
+                let (a2: u64, b2: u64) = s26_read_tok()
+                vp = a2; vl = b2
+                _ = s26_skip_ws_cmt()
+                let (a3: u64, b3: u64) = s26_read_tok()
+                wp = a3; wl = b3
+                _ = s26_skip_ws_cmt()
+                if kl == 0 or il == 0 or vl == 0 or wl == 0 { return 0 }
+                if s26_ppos[0] != s26_plen[0] { return 0 }
+                let (p0: u64, v0: u64) = s26_parse_u64(ip, il)
+                iok = p0; imm = v0
+                let (p1: u64, v1: u64) = s26_parse_u64(vp, vl)
+                vok = p1; _va = v1
+                let (p2: u64, v2: u64) = s26_parse_u64(wp, wl)
+                wok = p2; w = v2
+                if iok == 0 or vok == 0 or wok == 0 { return 0 }
+                if s26_rw_prove_one(kp, kl, imm, w) == 0 { return 0 }
+                s26_rw_cnt[0] = s26_rw_cnt[0] + 1
+            }
+        }
+        pos = if lend < buf_len { lend + 1 } else { buf_len }
+    }
+    1
+
+fn s26_cmd_emit_vcert() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 { return 2 }
+    let l2: i64 = sys_argv_copy(2, s26_a2, 4095)
+    let l3: i64 = sys_argv_copy(3, s26_a3, 4095)
+    if l2 <= 0 or l3 <= 0 { return s26_emit_err("usage_emit_vcert") }
+
+    // Parse optional --math <path> and --rw-log <path>
+    let has_math: u64 = 0
+    let has_rw: u64 = 0
+    let ai: i64 = 4
+    let flen: i64 = 0
+    let vlen: i64 = 0
+    loop {
+        flen = sys_argv_copy(ai, s26_a4, 4095)
+        if flen <= 0 { break }
+        if flen == 6 and s26_eq_str(ptr_of(s26_a4), 6, "--math") == 1 {
+            vlen = sys_argv_copy(ai + 1, s26_math_p, 4095)
+            if vlen <= 0 { return s26_emit_err("missing_math_path") }
+            has_math = 1
+            ai = ai + 2
+        } else if flen == 8 and s26_eq_str(ptr_of(s26_a4), 8, "--rw-log") == 1 {
+            vlen = sys_argv_copy(ai + 1, s26_rw_p, 4095)
+            if vlen <= 0 { return s26_emit_err("missing_rw_log_path") }
+            has_rw = 1
+            ai = ai + 2
+        } else {
+            return s26_emit_err("unknown_flag")
+        }
+    }
+
+    let (eok: u64, elen: u64) = s26_read_file(ptr_of(s26_a2), s26_elf_a[0], S26_ELF_CAP)
+    if eok == 0 or elen == 0 { return s26_emit_err("elf_unreadable") }
+    let (tok: u64, tptr: u64, tva: u64, tlen: u64) = s26_find_elf_text(s26_elf_a[0], elen)
+    if tok == 0 { return s26_emit_err("elf_no_text") }
+
+    // Bind source_sha256 to --math file if given, else ELF bytes
+    if has_math == 1 {
+        if s26_sha256_file(ptr_of(s26_math_p), ptr_of(s26_sha3)) == 0 {
+            return s26_emit_err("math_unreadable")
+        }
+    } else {
+        _ = vcrt_sha256_bytes(s26_elf_a[0], elen, ptr_of(s26_sha3))
+    }
+    _ = vcrt_sha256_bytes(tptr, tlen, ptr_of(s26_sha4))
+
+    if vcrt_b_reset() == 0 { return s26_emit_err("vcrt_reset_failed") }
+    _ = vcrt_b_set_header(VCRT_FLAG_HAS_TEXT, ptr_of(s26_sha3), ptr_of(s26_sha4), tva, tlen)
+
+    // 1. Prove every logged rewrite from --rw-log (fail closed on any failure!)
+    s26_rw_cnt[0] = 0
+    let rw_rok: u64 = 0
+    let rw_len: u64 = 0
+    if has_rw == 1 {
+        let (a: u64, b: u64) = s26_read_file(ptr_of(s26_rw_p), ptr_of(s26_rw_in), S26_RW_CAP)
+        rw_rok = a; rw_len = b
+        if rw_rok == 0 { return s26_emit_err("rw_log_unreadable") }
+        if s26_process_rw_log(ptr_of(s26_rw_in), rw_len) == 0 {
+            return s26_rw_fail("rewrite_proof_failed", s26_rw_lnum[0])
+        }
+    }
+
+    // 2. Build & attach real .text-bound VTRC1 section (zero forged LeafInductive receipts!)
+    let vtrc_len: u64 = s26_build_vtrc1(s26_elf_a[0], elen, tptr, tva, tlen, ptr_of(s26_sha3), ptr_of(s26_sha4))
+    if vtrc_len == 0 { return s26_emit_err("vtrc1_build_failed") }
+    let vtrc_idx: u32 = vcrt_b_add_section(VCRT_SEC_VTRC1, ptr_of(s26_vtrc), vtrc_len)
+    if vtrc_idx == VCRT_NONE { return s26_emit_err("vtrc1_add_failed") }
+
+    // 3. Finalize & self-verify .text-bound VCRT1 envelope
+    let (cp: u64, cl: u64) = vcrt_b_finalize()
+    if cp == 0 or cl == 0 { return s26_emit_err("vcrt_finalize_failed") }
+    let e_entry: u64 = if elen >= 32 { ptr_read_u64(s26_elf_a[0] + 24) } else { 0 }
+    let (vok: u64, nok: u64, vrc: u64) = vcrt_verify_with_text_entry(cp, cl, tptr, tva, tlen, e_entry)
+    if vok != 1 {
+        _ = s26_o_str("{\"verdict\":\"error\",\"reason\":\"vcrt_self_verify_failed\",\"rc\":")
+        _ = s26_o_u64(vrc)
+        _ = s26_o_str("}\n")
+        _ = s26_o_flush(2)
+        return 2
+    }
+    if s26_write_file(ptr_of(s26_a3), cp, cl) == 0 {
+        return s26_emit_err("write_failed")
+    }
+    _ = vcrt_sha256_bytes(cp, cl, ptr_of(s26_sha))
+    _ = s26_o_str("{\"verdict\":\"emitted\",\"format\":\"VCRT1\",\"source_bound\":")
+    _ = s26_o_str(if has_math == 1 { "true" } else { "false" })
+    _ = s26_o_str(",\"text_bound\":true,\"rewrites_proved\":")
+    _ = s26_o_u64(s26_rw_cnt[0])
+    _ = s26_o_str(",\"has_vtrc1\":true,\"sections_ok\":")
+    _ = s26_o_u64(nok)
+    _ = s26_o_str(",\"vcrt_bytes\":"); _ = s26_o_u64(cl)
+    _ = s26_o_str(",\"vcrt_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha))
+    _ = s26_o_str("\",\"source_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha3))
+    _ = s26_o_str("\",\"text_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha4))
+    _ = s26_o_str("\"}\n")
+    _ = s26_o_flush(1)
+    0
+
+fn s26_cmd_testgen() cap(io) -> i64 =
+    let l2: i64 = sys_argv_copy(2, s26_a2, 255)
+    let l3: i64 = sys_argv_copy(3, s26_a3, 63)
+    let l4: i64 = sys_argv_copy(4, s26_a4, 63)
+    if l2 <= 0 or l3 <= 0 or l4 <= 0 {
+        _ = s26_o_str("Usage: prove-cli testgen <name> <width> <expected> <v0> [v1 ...]\n")
+        _ = s26_o_flush(2)
+        return 2
+    }
+    let (wok: u64, w: u64) = s26_parse_u64(ptr_of(s26_a3), u64(l3))
+    let (eok: u64, expv: u64) = s26_parse_u64(ptr_of(s26_a4), u64(l4))
+    if wok == 0 or eok == 0 { return 2 }
+    let nv: u64 = 0
+    let al: i64 = 0
+    let okv: u64 = 0
+    let vv: u64 = 0
+    loop {
+        if nv >= 8 { break }
+        al = sys_argv_copy(5 + i64(nv), s26_a5, 63)
+        if al <= 0 { break }
+        let (a: u64, b: u64) = s26_parse_u64(ptr_of(s26_a5), u64(al))
+        okv = a; vv = b
+        if okv == 0 { return 2 }
+        s26_tvals[nv] = vv
+        nv = nv + 1
+    }
+    let tlen: u64 = pcg_emit_test_fn(ptr_of(s26_a2), u64(l2), w, nv, ptr_of(s26_tvals), expv, ptr_of(s26_test_b), 4096)
+    if tlen == 0 { return 2 }
+    _ = sys_write_buf(1, s26_test_b, 0, u32(tlen))
+    0
+
+// Stage 27: `prove-cli egraph - [--out <path>]`
+fn s26_cmd_egraph() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 { return 2 }
+    let l2: i64 = sys_argv_copy(2, s26_a2, 255)
+    if l2 <= 0 or s26_eq_str(ptr_of(s26_a2), u64(l2), "-") == 0 {
+        return s26_emit_err("expected_stdin_dash")
+    }
+    let (rok: u64, rlen_in: u64) = s26_read_stdin(ptr_of(s26_in_buf), S26_IN_CAP)
+    if rok == 0 { return s26_emit_err("stdin_read_failed") }
+    let (bok: u64, spec_id: u32, w: u64) = s26_parse_so_stdin(ptr_of(s26_in_buf), rlen_in)
+    if bok == 0 { return s26_emit_err(s26_err_reason(s26_perr[0])) }
+    let old_c: u64 = peg_tree_cost(spec_id)
+    let old_len: u64 = s26_fmt_expr(spec_id, ptr_of(s26_expr1), S26_EXPR_CAP)
+    if old_len == 0 { return s26_emit_err("expr_fmt_failed") }
+    let r: u64 = peg_optimize(spec_id, w, 8, ptr_of(s26_out_id), s26_rup_a[0], S26_RUP_CAP)
+    let rlen: u64 = peg_last_rup_len()
+    let res_id: u32 = if r == PEG_IMPROVED { s26_out_id[0] } else { spec_id }
+    let new_c: u64 = if r == PEG_IMPROVED { peg_tree_cost(res_id) } else { old_c }
+    let new_len: u64 = s26_fmt_expr(res_id, ptr_of(s26_expr2), S26_EXPR_CAP)
+    if new_len == 0 { return s26_emit_err("expr_fmt_failed") }
+    let vcrt_ok: u64 = 0
+    let cbytes: u64 = 0
+    let s0: u32 = 0
+    let s1: u32 = 0
+    if r == PEG_IMPROVED and rlen > 0 {
+        _ = vcrt_sha256_bytes(ptr_of(s26_expr1), old_len, ptr_of(s26_sha))
+        _ = vcrt_sha256_bytes(ptr_of(s26_expr2), new_len, ptr_of(s26_sha2))
+        _ = s26_zero32(ptr_of(s26_zero_sha))
+        _ = vcrt_b_reset()
+        _ = vcrt_b_set_header(0, ptr_of(s26_sha), ptr_of(s26_zero_sha), 0, 0)
+        s0 = vcrt_b_add_section(VCRT_SEC_RUP, s26_rup_a[0], rlen)
+        s1 = vcrt_b_add_rewrite(ptr_of(s26_expr1), old_len, ptr_of(s26_expr2), new_len, old_c, new_c, w, u64(s0))
+        if s0 != VCRT_NONE and s1 != VCRT_NONE {
+            let (cp: u64, cl: u64) = vcrt_b_finalize()
+            if cp != 0 and cl > 0 {
+                let (vok: u64, _nok: u64, _vrc: u64) = vcrt_verify(cp, cl)
+                vcrt_ok = vok
+                cbytes = cl
+                _ = vcrt_sha256_bytes(cp, cl, ptr_of(s26_sha3))
+                if vok == 1 {
+                    if s26_maybe_write_out(cp, cl) == 0 { return s26_emit_err("write_failed") }
+                }
+            }
+        }
+    }
+    _ = s26_o_str("{\"verdict\":\"")
+    _ = s26_o_str(if r == PEG_IMPROVED and vcrt_ok == 1 { "proved" } else if r == PEG_KEPT { "kept" } else { "unknown" })
+    _ = s26_o_str("\",\"old_expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr1), old_len)
+    _ = s26_o_str("\",\"new_expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr2), new_len)
+    _ = s26_o_str("\",\"width\":"); _ = s26_o_u64(w)
+    _ = s26_o_str(",\"old_cost\":"); _ = s26_o_u64(old_c)
+    _ = s26_o_str(",\"new_cost\":"); _ = s26_o_u64(new_c)
+    _ = s26_o_str(",\"eclasses\":"); _ = s26_o_u64(peg_stat_eclasses())
+    _ = s26_o_str(",\"enodes\":"); _ = s26_o_u64(peg_stat_enodes())
+    _ = s26_o_str(",\"iters\":"); _ = s26_o_u64(peg_stat_iters())
+    _ = s26_o_str(",\"unions\":"); _ = s26_o_u64(peg_stat_unions())
+    _ = s26_o_str(",\"rup_bytes\":"); _ = s26_o_u64(rlen)
+    _ = s26_o_str(",\"vcrt_ok\":"); _ = s26_o_str(if vcrt_ok == 1 { "true" } else { "false" })
+    _ = s26_o_str(",\"vcrt_bytes\":"); _ = s26_o_u64(cbytes)
+    if vcrt_ok == 1 {
+        _ = s26_o_str(",\"vcrt_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha3)); _ = s26_o_str("\"")
+    }
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(1)
+    if r == PEG_IMPROVED and vcrt_ok == 1 { 0 } else if r == PEG_KEPT { 0 } else { 2 }
+
+fn s26_parse_rev_var(tp: u64, tl: u64) cap(io) -> (u64, u64) =
+    if tl < 2 or ptr_read_u8(tp) != 118 { return (0, 0) }
+    let (ok: u64, v: u64) = s26_parse_u64(tp + 1, tl - 1)
+    if ok == 0 or v > 7 { return (0, 0) }
+    (1, v)
+
+fn s26_prv_err_reason(code: u64) cap(io) -> u64 =
+    if code == PRV_ERR_INVALID_INPUT { return "invalid_input" }
+    if code == PRV_ERR_VARS { return "disallowed_var" }
+    if code == PRV_ERR_CONST_RANGE { return "const_out_of_range" }
+    if code == PRV_ERR_LOWER_OVF { return "lower_overflow" }
+    if code == PRV_ERR_ASSERT { return "assert_failed" }
+    if code == PRV_ERR_SOLVER { return "solver_unknown_or_timeout" }
+    if code == PRV_ERR_RUP { return "missing_rup" }
+    if code == PRV_ERR_CEX { return "cex_confirm_failed" }
+    if code == PRV_ERR_RESET { return "solver_reset_failed" }
+    "unknown"
+
+fn s26_o_pub_vals(pmask: u64) cap(io) -> u64 =
+    let first: u64 = 1
+    let i: u64 = 0
+    _ = s26_o_str(",\"pub\":{")
+    loop {
+        if i >= 8 { break }
+        if ((pmask >> i) & 1) == 1 {
+            if first == 0 { _ = s26_o_byte(44) }
+            _ = s26_o_str("\"v"); _ = s26_o_u64(i)
+            _ = s26_o_str("\":"); _ = s26_o_u64(s26_cex1[i])
+            first = 0
+        }
+        i = i + 1
+    }
+    _ = s26_o_byte(125)
+    0
+
+// Stage 27: `prove-cli reversible - [--out <path>]`
+// Input: `w=<8|16|32|64> rev=v<k> [pub=<mask|v1,...>] <expr>`
+fn s26_cmd_reversible() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 { return 2 }
+    let l2: i64 = sys_argv_copy(2, s26_a2, 255)
+    if l2 <= 0 or s26_eq_str(ptr_of(s26_a2), u64(l2), "-") == 0 {
+        return s26_emit_err("expected_stdin_dash")
+    }
+    let (rok: u64, rlen_in: u64) = s26_read_stdin(ptr_of(s26_in_buf), S26_IN_CAP)
+    if rok == 0 { return s26_emit_err("stdin_read_failed") }
+    _ = pcg_reset()
+    _ = s26_p_init(ptr_of(s26_in_buf), rlen_in)
+    let has_w: u64 = 0
+    let w: u64 = 0
+    let rev_v: u64 = 0
+    let pmask: u64 = 0
+    let ok: u64 = 0
+    let val: u64 = 0
+    loop {
+        _ = s26_skip_ws_cmt()
+        let saved: u64 = s26_ppos[0]
+        if saved >= rlen_in { return s26_emit_err("unexpected_eof") }
+        if ptr_read_u8(ptr_of(s26_in_buf) + saved) == 40 { break }
+        let (tp: u64, tl: u64) = s26_read_tok()
+        if s26_has_eq(tp, tl) == 0 { s26_ppos[0] = saved; break }
+        if s26_starts_with(tp, tl, "w=") == 1 {
+            let (a: u64, b: u64) = s26_parse_u64(tp + 2, tl - 2)
+            ok = a; val = b
+            if ok == 0 or pcg_valid_width(val) == 0 { return s26_emit_err("invalid_width") }
+            w = val; has_w = 1
+        } else if s26_starts_with(tp, tl, "rev=") == 1 {
+            let (a: u64, b: u64) = s26_parse_rev_var(tp + 4, tl - 4)
+            if a == 0 { return s26_emit_err("invalid_rev_var") }
+            rev_v = b
+        } else if s26_starts_with(tp, tl, "pub=") == 1 {
+            let (a: u64, b: u64) = s26_parse_var_mask(tp + 4, tl - 4)
+            if a == 0 { return s26_emit_err("invalid_pub_mask") }
+            pmask = b
+        } else {
+            return s26_emit_err("unknown_directive")
+        }
+    }
+    if has_w == 0 { return s26_emit_err("missing_width") }
+    let expr: u32 = s26_parse_full_expr()
+    if expr == PCG_NONE { return s26_emit_err(s26_err_reason(s26_perr[0])) }
+    let elen: u64 = s26_fmt_expr(expr, ptr_of(s26_expr1), S26_EXPR_CAP)
+    if elen == 0 { return s26_emit_err("expr_fmt_failed") }
+    let r: u64 = prv_check_injective(expr, rev_v, pmask, w, ptr_of(s26_cex1), ptr_of(s26_cex2), s26_rup_a[0], S26_RUP_CAP)
+    let rlen: u64 = prv_last_rup_len()
+    let vcrt_ok: u64 = 0
+    let cbytes: u64 = 0
+    let s0: u32 = 0
+    if r == PRV_PROVED and rlen > 0 {
+        _ = vcrt_sha256_bytes(ptr_of(s26_expr1), elen, ptr_of(s26_sha))
+        _ = s26_zero32(ptr_of(s26_zero_sha))
+        _ = vcrt_b_reset()
+        _ = vcrt_b_set_header(0, ptr_of(s26_sha), ptr_of(s26_zero_sha), 0, 0)
+        s0 = vcrt_b_add_section(VCRT_SEC_RUP, s26_rup_a[0], rlen)
+        if s0 != VCRT_NONE {
+            let (cp: u64, cl: u64) = vcrt_b_finalize()
+            if cp != 0 and cl > 0 {
+                let (vok: u64, _nok: u64, _vrc: u64) = vcrt_verify(cp, cl)
+                vcrt_ok = vok; cbytes = cl
+                _ = vcrt_sha256_bytes(cp, cl, ptr_of(s26_sha3))
+                if vok == 1 {
+                    if s26_maybe_write_out(cp, cl) == 0 { return s26_emit_err("write_failed") }
+                }
+            }
+        }
+    }
+    let is_unk_r: u64 = if r == PRV_PROVED and vcrt_ok == 1 { 0 } else if r == PRV_DISPROVED { 0 } else { 1 }
+    _ = s26_o_str("{\"verdict\":\"")
+    _ = s26_o_str(if r == PRV_PROVED and vcrt_ok == 1 { "proved" } else if r == PRV_DISPROVED { "disproved" } else { "unknown" })
+    if is_unk_r == 1 {
+        _ = s26_o_str("\",\"reason\":\"")
+        _ = s26_o_str(if r == PRV_PROVED and rlen > 0 and vcrt_ok == 0 { "vcrt_verify_failed" } else if r == PRV_PROVED and rlen == 0 { "missing_rup" } else { s26_prv_err_reason(prv_last_err_code()) })
+    }
+    _ = s26_o_str("\",\"expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr1), elen)
+    _ = s26_o_str("\",\"width\":"); _ = s26_o_u64(w)
+    _ = s26_o_str(",\"rup_bytes\":"); _ = s26_o_u64(rlen)
+    _ = s26_o_str(",\"vcrt_ok\":"); _ = s26_o_str(if vcrt_ok == 1 { "true" } else { "false" })
+    _ = s26_o_str(",\"vcrt_bytes\":"); _ = s26_o_u64(cbytes)
+    if vcrt_ok == 1 {
+        _ = s26_o_str(",\"vcrt_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha3)); _ = s26_o_str("\"")
+    }
+    if r == PRV_DISPROVED {
+        _ = s26_o_str(",\"collision\":{\"x1\":"); _ = s26_o_u64(s26_cex1[rev_v])
+        _ = s26_o_str(",\"x2\":"); _ = s26_o_u64(s26_cex2[rev_v])
+        _ = s26_o_str(",\"y\":"); _ = s26_o_u64(pcg_eval(expr, ptr_of(s26_cex1), w))
+        if pmask != 0 { _ = s26_o_pub_vals(pmask) }
+        _ = s26_o_str("}")
+    }
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(1)
+    if r == PRV_PROVED and vcrt_ok == 1 { 0 } else if r == PRV_DISPROVED { 1 } else { 2 }
+
+// Stage 27: `prove-cli verify-inverse - [--out <path>]`
+// Input: `w=<8|16|32|64> rev=v<k> gin=v<j> [pub=<mask|v1,...>] <f_expr> <g_expr>`
+fn s26_cmd_verify_inverse() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 { return 2 }
+    let l2: i64 = sys_argv_copy(2, s26_a2, 255)
+    if l2 <= 0 or s26_eq_str(ptr_of(s26_a2), u64(l2), "-") == 0 {
+        return s26_emit_err("expected_stdin_dash")
+    }
+    let (rok: u64, rlen_in: u64) = s26_read_stdin(ptr_of(s26_in_buf), S26_IN_CAP)
+    if rok == 0 { return s26_emit_err("stdin_read_failed") }
+    _ = pcg_reset()
+    _ = s26_p_init(ptr_of(s26_in_buf), rlen_in)
+    let has_w: u64 = 0
+    let w: u64 = 0
+    let rev_v: u64 = 0
+    let gin_v: u64 = 0
+    let pmask: u64 = 0
+    let ok: u64 = 0
+    let val: u64 = 0
+    loop {
+        _ = s26_skip_ws_cmt()
+        let saved: u64 = s26_ppos[0]
+        if saved >= rlen_in { return s26_emit_err("unexpected_eof") }
+        if ptr_read_u8(ptr_of(s26_in_buf) + saved) == 40 { break }
+        let (tp: u64, tl: u64) = s26_read_tok()
+        if s26_has_eq(tp, tl) == 0 { s26_ppos[0] = saved; break }
+        if s26_starts_with(tp, tl, "w=") == 1 {
+            let (a: u64, b: u64) = s26_parse_u64(tp + 2, tl - 2)
+            ok = a; val = b
+            if ok == 0 or pcg_valid_width(val) == 0 { return s26_emit_err("invalid_width") }
+            w = val; has_w = 1
+        } else if s26_starts_with(tp, tl, "rev=") == 1 {
+            let (a: u64, b: u64) = s26_parse_rev_var(tp + 4, tl - 4)
+            if a == 0 { return s26_emit_err("invalid_rev_var") }
+            rev_v = b
+        } else if s26_starts_with(tp, tl, "gin=") == 1 {
+            let (a: u64, b: u64) = s26_parse_rev_var(tp + 4, tl - 4)
+            if a == 0 { return s26_emit_err("invalid_gin_var") }
+            gin_v = b
+        } else if s26_starts_with(tp, tl, "pub=") == 1 {
+            let (a: u64, b: u64) = s26_parse_var_mask(tp + 4, tl - 4)
+            if a == 0 { return s26_emit_err("invalid_pub_mask") }
+            pmask = b
+        } else {
+            return s26_emit_err("unknown_directive")
+        }
+    }
+    if has_w == 0 { return s26_emit_err("missing_width") }
+    let f_id: u32 = s26_parse_expr(0)
+    if f_id == PCG_NONE { return s26_emit_err(s26_err_reason(s26_perr[0])) }
+    let g_id: u32 = s26_parse_full_expr()
+    if g_id == PCG_NONE { return s26_emit_err(s26_err_reason(s26_perr[0])) }
+    let flen: u64 = s26_fmt_expr(f_id, ptr_of(s26_expr1), S26_EXPR_CAP)
+    let glen: u64 = s26_fmt_expr(g_id, ptr_of(s26_expr2), S26_EXPR_CAP)
+    let r: u64 = prv_verify_inverse(f_id, g_id, rev_v, gin_v, pmask, w, ptr_of(s26_cex1), s26_rup_a[0], S26_RUP_CAP)
+    let rlen: u64 = prv_last_rup_len()
+    let vcrt_ok: u64 = 0
+    let cbytes: u64 = 0
+    let s0: u32 = 0
+    if r == PRV_PROVED and rlen > 0 {
+        _ = vcrt_sha256_bytes(ptr_of(s26_expr1), flen, ptr_of(s26_sha))
+        _ = s26_zero32(ptr_of(s26_zero_sha))
+        _ = vcrt_b_reset()
+        _ = vcrt_b_set_header(0, ptr_of(s26_sha), ptr_of(s26_zero_sha), 0, 0)
+        s0 = vcrt_b_add_section(VCRT_SEC_RUP, s26_rup_a[0], rlen)
+        if s0 != VCRT_NONE {
+            let (cp: u64, cl: u64) = vcrt_b_finalize()
+            if cp != 0 and cl > 0 {
+                let (vok: u64, _nok: u64, _vrc: u64) = vcrt_verify(cp, cl)
+                vcrt_ok = vok; cbytes = cl
+                _ = vcrt_sha256_bytes(cp, cl, ptr_of(s26_sha3))
+                if vok == 1 {
+                    if s26_maybe_write_out(cp, cl) == 0 { return s26_emit_err("write_failed") }
+                }
+            }
+        }
+    }
+    let is_unk_vi: u64 = if r == PRV_PROVED and vcrt_ok == 1 { 0 } else if r == PRV_DISPROVED { 0 } else { 1 }
+    _ = s26_o_str("{\"verdict\":\"")
+    _ = s26_o_str(if r == PRV_PROVED and vcrt_ok == 1 { "proved" } else if r == PRV_DISPROVED { "disproved" } else { "unknown" })
+    if is_unk_vi == 1 {
+        _ = s26_o_str("\",\"reason\":\"")
+        _ = s26_o_str(if r == PRV_PROVED and rlen > 0 and vcrt_ok == 0 { "vcrt_verify_failed" } else if r == PRV_PROVED and rlen == 0 { "missing_rup" } else { s26_prv_err_reason(prv_last_err_code()) })
+    }
+    _ = s26_o_str("\",\"f_expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr1), flen)
+    _ = s26_o_str("\",\"g_expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr2), glen)
+    _ = s26_o_str("\",\"width\":"); _ = s26_o_u64(w)
+    _ = s26_o_str(",\"rup_bytes\":"); _ = s26_o_u64(rlen)
+    _ = s26_o_str(",\"vcrt_ok\":"); _ = s26_o_str(if vcrt_ok == 1 { "true" } else { "false" })
+    _ = s26_o_str(",\"vcrt_bytes\":"); _ = s26_o_u64(cbytes)
+    if vcrt_ok == 1 {
+        _ = s26_o_str(",\"vcrt_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha3)); _ = s26_o_str("\"")
+    }
+    if r == PRV_DISPROVED {
+        _ = s26_o_str(",\"mismatch_x\":"); _ = s26_o_u64(s26_cex1[rev_v])
+        if pmask != 0 { _ = s26_o_pub_vals(pmask) }
+    }
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(1)
+    if r == PRV_PROVED and vcrt_ok == 1 { 0 } else if r == PRV_DISPROVED { 1 } else { 2 }
+
+fn s26_o_var_map(mask: u64, hdr: u64) cap(io) -> u64 =
+    let first: u64 = 1
+    let i: u64 = 0
+    _ = s26_o_str(hdr)
+    loop {
+        if i >= 8 { break }
+        if ((mask >> i) & 1) == 1 {
+            if first == 0 { _ = s26_o_byte(44) }
+            _ = s26_o_str("\"v"); _ = s26_o_u64(i)
+            _ = s26_o_str("\":"); _ = s26_o_u64(s26_cex1[i])
+            first = 0
+        }
+        i = i + 1
+    }
+    _ = s26_o_byte(125)
+    0
+
+// Honest `reason` for a non-proved/non-disproved `eq` verdict.
+fn s26_eq_unknown_reason(r: u64, rlen: u64, vcrt_built: u64) cap(io) -> u64 =
+    if r == PCG_RES_PROVED and rlen == 0 { return "missing_rup" }
+    if r == PCG_RES_PROVED and vcrt_built == 0 { return "vcrt_build_failed" }
+    if r == PCG_RES_PROVED { return "vcrt_verify_failed" }
+    let why: u64 = pcg_last_why_code()
+    if why == PCG_WHY_RUP_CAP { return "rup_cap_exceeded" }
+    if why == PCG_WHY_PROOF_LOG_OVF { return "proof_log_overflow" }
+    if why == PCG_WHY_RUP_CHECK { return "rup_check_failed" }
+    if why == PCG_WHY_RUP_EXPORT { return "rup_export_failed" }
+    if why == PCG_WHY_SOLVER_CAPACITY { return "solver_capacity_exceeded" }
+    if why == PCG_WHY_MODEL_CHECK or why == PCG_WHY_CEX_CHECK { return "witness_check_failed" }
+    if why == PCG_WHY_ENCODE { return "encode_failed" }
+    "solver_unknown_or_timeout"
+
+// `prove-cli eq - [--out <path>]`
+// Input: `w=<8|16|32|64> <expr_a> [==] <expr_b>`
+fn s26_cmd_eq() cap(io) -> i64 =
+    if s26_ensure_bufs() == 0 { return 2 }
+    let l2: i64 = sys_argv_copy(2, s26_a2, 255)
+    if l2 <= 0 or s26_eq_str(ptr_of(s26_a2), u64(l2), "-") == 0 {
+        return s26_emit_err("expected_stdin_dash")
+    }
+    let (rok: u64, rlen_in: u64) = s26_read_stdin(ptr_of(s26_in_buf), S26_IN_CAP)
+    if rok == 0 { return s26_emit_err("stdin_read_failed") }
+    _ = pcg_reset()
+    _ = s26_p_init(ptr_of(s26_in_buf), rlen_in)
+    let has_w: u64 = 0
+    let w: u64 = 0
+    loop {
+        _ = s26_skip_ws_cmt()
+        let saved: u64 = s26_ppos[0]
+        if saved >= rlen_in { return s26_emit_err("unexpected_eof") }
+        if ptr_read_u8(ptr_of(s26_in_buf) + saved) == 40 { break }
+        let (tp: u64, tl: u64) = s26_read_tok()
+        if s26_has_eq(tp, tl) == 0 { s26_ppos[0] = saved; break }
+        if s26_starts_with(tp, tl, "w=") == 1 {
+            let (a: u64, b: u64) = s26_parse_u64(tp + 2, tl - 2)
+            if a == 0 or pcg_valid_width(b) == 0 { return s26_emit_err("invalid_width") }
+            w = b; has_w = 1
+        } else {
+            return s26_emit_err("unknown_directive")
+        }
+    }
+    if has_w == 0 { return s26_emit_err("missing_width") }
+    let a_id: u32 = s26_parse_expr(0)
+    if a_id == PCG_NONE { return s26_emit_err(s26_err_reason(s26_perr[0])) }
+    let sep_pos: u64 = s26_skip_ws_cmt()
+    if sep_pos + 1 < rlen_in
+        and ptr_read_u8(ptr_of(s26_in_buf) + sep_pos) == 61
+        and ptr_read_u8(ptr_of(s26_in_buf) + sep_pos + 1) == 61
+        and (sep_pos + 2 >= rlen_in or ptr_read_u8(ptr_of(s26_in_buf) + sep_pos + 2) != 61)
+    {
+        s26_ppos[0] = sep_pos + 2
+    }
+    let b_id: u32 = s26_parse_full_expr()
+    if b_id == PCG_NONE { return s26_emit_err(s26_err_reason(s26_perr[0])) }
+    let alen: u64 = s26_fmt_expr(a_id, ptr_of(s26_expr1), S26_EXPR_CAP)
+    let blen: u64 = s26_fmt_expr(b_id, ptr_of(s26_expr2), S26_EXPR_CAP)
+    if alen == 0 or blen == 0 { return s26_emit_err("expr_fmt_failed") }
+    let r: u64 = pcg_verify_equiv(a_id, b_id, w, ptr_of(s26_cex1), s26_rup_a[0], S26_RUP_CAP)
+    let rlen: u64 = pcg_last_rup_len()
+    let vcrt_ok: u64 = 0
+    let cbytes: u64 = 0
+    let vcrt_built: u64 = 0
+    if r == PCG_RES_PROVED and rlen > 0 {
+        let sep_b: [u8; 1]
+        sep_b[0] = 0
+        _ = vcrt_sha256_init()
+        _ = vcrt_sha256_update_ptr(ptr_of(s26_expr1), alen)
+        _ = vcrt_sha256_update_ptr(ptr_of(sep_b), 1)
+        _ = vcrt_sha256_update_ptr(ptr_of(s26_expr2), blen)
+        _ = vcrt_sha256_final()
+        _ = s26_copy_bytes(ptr_of(s26_sha), ptr_of(vcrt_sha_out), 32)
+        _ = s26_zero32(ptr_of(s26_zero_sha))
+        _ = vcrt_b_reset()
+        _ = vcrt_b_set_header(0, ptr_of(s26_sha), ptr_of(s26_zero_sha), 0, 0)
+        let s0: u32 = vcrt_b_add_section(VCRT_SEC_RUP, s26_rup_a[0], rlen)
+        if s0 != VCRT_NONE {
+            let (cp: u64, cl: u64) = vcrt_b_finalize()
+            if cp != 0 and cl > 0 {
+                vcrt_built = 1
+                let (vok: u64, _nok: u64, _vrc: u64) = vcrt_verify(cp, cl)
+                vcrt_ok = vok; cbytes = cl
+                _ = vcrt_sha256_bytes(cp, cl, ptr_of(s26_sha3))
+                if vok == 1 {
+                    if s26_maybe_write_out(cp, cl) == 0 { return s26_emit_err("write_failed") }
+                }
+            }
+        }
+    }
+    let is_unk: u64 = if r == PCG_RES_PROVED and vcrt_ok == 1 { 0 } else if r == PCG_RES_DISPROVED { 0 } else { 1 }
+    _ = s26_o_str("{\"verdict\":\"")
+    _ = s26_o_str(if r == PCG_RES_PROVED and vcrt_ok == 1 { "proved" } else if r == PCG_RES_DISPROVED { "disproved" } else { "unknown" })
+    if is_unk == 1 {
+        _ = s26_o_str("\",\"reason\":\"")
+        _ = s26_o_str(s26_eq_unknown_reason(r, rlen, vcrt_built))
+    }
+    _ = s26_o_str("\",\"a_expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr1), alen)
+    _ = s26_o_str("\",\"b_expr\":\""); _ = s26_o_json_str(ptr_of(s26_expr2), blen)
+    _ = s26_o_str("\",\"width\":"); _ = s26_o_u64(w)
+    _ = s26_o_str(",\"rup_bytes\":"); _ = s26_o_u64(rlen)
+    if r == PCG_RES_UNKNOWN and pcg_last_why_code() == PCG_WHY_RUP_CAP {
+        _ = s26_o_str(",\"rup_bytes_needed\":"); _ = s26_o_u64(pcg_last_rup_need())
+        _ = s26_o_str(",\"rup_cap\":"); _ = s26_o_u64(S26_RUP_CAP)
+    }
+    _ = s26_o_str(",\"vcrt_ok\":"); _ = s26_o_str(if vcrt_ok == 1 { "true" } else { "false" })
+    _ = s26_o_str(",\"vcrt_bytes\":"); _ = s26_o_u64(cbytes)
+    if vcrt_ok == 1 {
+        _ = s26_o_str(",\"vcrt_sha256\":\""); _ = s26_o_hex32(ptr_of(s26_sha3)); _ = s26_o_str("\"")
+    }
+    if r == PCG_RES_DISPROVED {
+        let vmask: u64 = pcg_var_mask(a_id) | pcg_var_mask(b_id)
+        _ = s26_o_var_map(vmask, ",\"cex\":{")
+        _ = s26_o_str(",\"a_val\":"); _ = s26_o_u64(pcg_eval(a_id, ptr_of(s26_cex1), w))
+        _ = s26_o_str(",\"b_val\":"); _ = s26_o_u64(pcg_eval(b_id, ptr_of(s26_cex1), w))
+    }
+    _ = s26_o_str("}\n")
+    _ = s26_o_flush(1)
+    if r == PCG_RES_PROVED and vcrt_ok == 1 { 0 } else if r == PCG_RES_DISPROVED { 1 } else { 2 }
+
+fn s26_cmd_help() cap(io) -> i64 =
+    _ = s26_o_str("Usage: prove-cli <subcommand> [args...]\n")
+    _ = s26_o_str("Subcommands:\n")
+    _ = s26_o_str("  --help, -h                                     Show this help\n")
+    _ = s26_o_str("  --self-test                                    Run built-in verifier/solver self-tests\n")
+    _ = s26_o_str("  verify-cert <vcert> [elf]                      Verify a VCRT1 certificate\n")
+    _ = s26_o_str("  emit-vcert <elf> <out.vcert> [--math P] [--rw-log P]\n")
+    _ = s26_o_str("  superopt <-|preset> [--out <path>]             CEGIS BV superoptimizer\n")
+    _ = s26_o_str("  egraph - [--out <path>]                        Equality-saturation BV optimizer\n")
+    _ = s26_o_str("  eq - [--out <path>]                            BV equivalence checker\n")
+    _ = s26_o_str("  reversible - [--out <path>]                    Injectivity checker\n")
+    _ = s26_o_str("  verify-inverse - [--out <path>]                Bijective inverse checker\n")
+    _ = s26_o_str("  ct <-|preset> [--out <path>]                   Constant-time equivalence checker\n")
+    _ = s26_o_str("  synth <-|preset> [--out <path>]                CEGIS constant-hole synthesizer\n")
+    _ = s26_o_str("  testgen <name> <width> <expected> <v0> [...]   Emit counterexample test snippet\n")
+    _ = s26_o_str("  math -                                         Default math verification on stdin\n")
+    _ = s26_o_str("Stdin format (superopt/egraph/reversible/verify-inverse/ct/synth):\n")
+    _ = s26_o_str("  Header 'w=<8|16|32|64>' (not width=32) followed by S-exprs using decimal\n")
+    _ = s26_o_str("  or 0x hex literals (decimal-only on older pre-Stage 36 builds),\n")
+    _ = s26_o_str("  e.g. w=64 (mul v0 3)  or  w=32 (xor v0 0x55)\n")
+    _ = s26_o_str("  Ops: add sub mul and or xor not neg shl lshr ashr eq ne ult ule slt sle ite\n")
+    _ = s26_o_str("  (not SMT-LIB2 bvxor, etc.).\n")
+    _ = s26_o_str("  Shift counts in shl/lshr/ashr are masked by (w - 1) (x86-64 semantics),\n")
+    _ = s26_o_str("  not unmasked SMT-LIB2 / Velvet checked shifts.\n")
+    _ = s26_o_str("  For `synth -`: pass headers `w=<8|16|32|64> hole=<vK> ninp=<0..8>` before the S-expr,\n")
+    _ = s26_o_str("  e.g. w=8 hole=v1 ninp=1 (eq (mul v0 v1) (shl v0 3))\n")
+    _ = s26_o_flush(1)
+    0
+
+// Returns: -1 if argv[1] is NOT a Stage 26 command (caller runs normal `math -`),
+//          else process exit code >= 0.
+fn s26_maybe_dispatch() cap(io) -> i64 =
+    let l1: i64 = sys_argv_copy(1, s26_a1, 255)
+    if l1 < 0 { return -1 }
+    if l1 == 0 { return s26_emit_err("unknown_subcommand") }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "math") == 1 or s26_eq_str(ptr_of(s26_a1), u64(l1), "-j1") == 1 or s26_eq_str(ptr_of(s26_a1), u64(l1), "-") == 1 { return -1 }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "--help") == 1 or s26_eq_str(ptr_of(s26_a1), u64(l1), "-h") == 1 { return s26_cmd_help() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "--self-test") == 1 { return s26_cmd_self_test() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "verify-cert") == 1 { return s26_cmd_verify_cert() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "superopt") == 1 { return s26_cmd_superopt() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "egraph") == 1 { return s26_cmd_egraph() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "eq") == 1 { return s26_cmd_eq() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "reversible") == 1 { return s26_cmd_reversible() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "verify-inverse") == 1 { return s26_cmd_verify_inverse() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "ct") == 1 { return s26_cmd_ct() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "synth") == 1 { return s26_cmd_synth() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "emit-vcert") == 1 { return s26_cmd_emit_vcert() }
+    if s26_eq_str(ptr_of(s26_a1), u64(l1), "testgen") == 1 { return s26_cmd_testgen() }
+    s26_emit_err("unknown_subcommand")

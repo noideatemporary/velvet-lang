@@ -1,0 +1,1933 @@
+// ===========================================================================
+// vstd_http_lib.vlv — Reusable Zero-Alloc HTTP/1.1 Library (Freestanding)
+// ---------------------------------------------------------------------------
+// Fixes PP-100 (missing shared HTTP/1.1 framing, header lookup, keep-alive,
+// and chunked transfer-encoding library).
+//
+// Properties:
+//   - 100% pure Velvet (.vlv), ZERO `include` dependencies (freestanding!)
+//   - ZERO `fn main()`, ZERO global mutable `state`, ZERO heap allocation
+//   - Prefix: `vh1_` / `Vh1` / `VH1_`
+//   - Wall-1 pure bounds, framing, smuggling, keep-alive & chunk sub-module
+//     with universal `law`s and anti-vacuity `witness`es
+//   - RFC 7230 request-line & response-line parsers
+//   - Strict smuggling guards (CL+TE, conflicting/malformed CL, bad/dup TE,
+//     bare LF/CR, obs-fold, duplicate Host, invalid name/value bytes,
+//     header count/byte overflow)
+//   - Case-insensitive header lookup (Content-Length, Connection, Host,
+//     Transfer-Encoding, X-VGit-*, generic exact & prefix lookup)
+//   - HTTP/1.0 & HTTP/1.1 keep-alive detection
+//   - Chunked Transfer-Encoding encoder (chunk, end, all, trailers) &
+//     decoder (step, buffered, in-place zero-copy, strict trailers)
+//
+// Verify strictly via:
+//   ./build/velvetc --check --allow-cap --no-cache apps/vweb/vstd_http_lib.vlv
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Domain Constants (literal values — no const-to-const references)
+// ---------------------------------------------------------------------------
+
+// Limits / DoS caps
+const VH1_MAX_REQ_LINE:       u64 = 8192
+const VH1_MAX_STATUS_LINE:    u64 = 4096
+const VH1_MAX_URI_LEN:        u64 = 4096
+const VH1_MAX_HDR_BYTES:      u64 = 65536
+const VH1_MAX_HDR_COUNT:      u64 = 128
+const VH1_MAX_HDR_NAME:       u64 = 256
+const VH1_MAX_HDR_VAL:        u64 = 8192
+const VH1_MAX_CL:             u64 = 0x40000000 // 1 GiB
+const VH1_MAX_CHUNK_SIZE:     u64 = 0x10000000 // 256 MiB
+const VH1_MAX_BODY_CAP:       u64 = 0x40000000 // 1 GiB
+const VH1_MAX_CHUNK_HEX:      u64 = 16
+const VH1_MAX_CHUNKS:         u64 = 1048576
+
+// Status / Error codes
+const VH1_OK:                 u64 = 0
+const VH1_INCOMPLETE:         u64 = 1
+const VH1_ERR_BAD_REQUEST:    u64 = 400
+const VH1_ERR_PAYLOAD_LARGE:  u64 = 413
+const VH1_ERR_URI_TOO_LONG:   u64 = 414
+const VH1_ERR_HDR_TOO_LARGE:  u64 = 431
+const VH1_ERR_VERSION_UNSUP:  u64 = 505
+
+const VH1_ERR_SMUGGLE_CL_TE:    u64 = 4001
+const VH1_ERR_SMUGGLE_DUP_CL:   u64 = 4002
+const VH1_ERR_SMUGGLE_BAD_CL:   u64 = 4003
+const VH1_ERR_SMUGGLE_BAD_TE:   u64 = 4004
+const VH1_ERR_SMUGGLE_BARE_LF:  u64 = 4005
+const VH1_ERR_SMUGGLE_BARE_CR:  u64 = 4006
+const VH1_ERR_SMUGGLE_OBS_FOLD: u64 = 4007
+const VH1_ERR_HDR_OVERFLOW:     u64 = 4008
+const VH1_ERR_MISSING_HOST:     u64 = 4009
+const VH1_ERR_BAD_HDR_NAME:     u64 = 4010
+const VH1_ERR_BAD_HDR_VAL:      u64 = 4011
+const VH1_ERR_BAD_METHOD:       u64 = 4012
+const VH1_ERR_BAD_TARGET:       u64 = 4013
+const VH1_ERR_BAD_VERSION:      u64 = 4014
+const VH1_ERR_BAD_STATUS:       u64 = 4015
+const VH1_ERR_CHUNK_BAD_HEX:    u64 = 4020
+const VH1_ERR_CHUNK_OVERFLOW:   u64 = 4021
+const VH1_ERR_CHUNK_BAD_CRLF:   u64 = 4022
+const VH1_ERR_CHUNK_OUT_FULL:   u64 = 4023
+const VH1_ERR_CHUNK_BAD_EXT:    u64 = 4024
+const VH1_ERR_CHUNK_BAD_TRL:    u64 = 4025
+const VH1_ERR_DUP_HOST:         u64 = 4026
+const VH1_ERR_NULL_PTR:         u64 = 4027
+
+// Framing modes
+const VH1_FRAME_NONE:         u64 = 0
+const VH1_FRAME_CL:           u64 = 1
+const VH1_FRAME_CHUNKED:      u64 = 2
+const VH1_FRAME_CLOSE:        u64 = 3
+const VH1_FRAME_REJECT:       u64 = 4
+
+// HTTP versions
+const VH1_VER_UNKNOWN:        u64 = 0
+const VH1_VER_10:             u64 = 10
+const VH1_VER_11:             u64 = 11
+
+// HTTP methods
+const VH1_M_UNKNOWN:          u64 = 0
+const VH1_M_GET:              u64 = 1
+const VH1_M_HEAD:             u64 = 2
+const VH1_M_POST:             u64 = 3
+const VH1_M_PUT:              u64 = 4
+const VH1_M_DELETE:           u64 = 5
+const VH1_M_OPTIONS:          u64 = 6
+const VH1_M_PATCH:            u64 = 7
+const VH1_M_CONNECT:          u64 = 8
+const VH1_M_TRACE:            u64 = 9
+
+// Connection header token flags
+const VH1_CONN_NONE:          u64 = 0
+const VH1_CONN_KEEP_ALIVE:    u64 = 1
+const VH1_CONN_CLOSE:         u64 = 2
+const VH1_CONN_UPGRADE:       u64 = 4
+
+// Request descriptor flags (VH1_RF_FLAGS)
+const VH1_FLAG_HAS_QUERY:        u64 = 1
+const VH1_FLAG_DUP_CL_IDENTICAL: u64 = 2
+
+// Header table slot stride (4 u64s per header: name_off, name_len, val_off, val_len)
+const VH1_HDR_STRIDE:         u64 = 4
+
+// Request descriptor field offsets (caller passes `[u64; 24]`)
+const VH1_REQ_FIELDS:         u64 = 24
+const VH1_RF_STATUS:          u64 = 0
+const VH1_RF_METHOD_ID:       u64 = 1
+const VH1_RF_METHOD_OFF:      u64 = 2
+const VH1_RF_METHOD_LEN:      u64 = 3
+const VH1_RF_TARGET_OFF:      u64 = 4
+const VH1_RF_TARGET_LEN:      u64 = 5
+const VH1_RF_PATH_OFF:        u64 = 6
+const VH1_RF_PATH_LEN:        u64 = 7
+const VH1_RF_QUERY_OFF:       u64 = 8
+const VH1_RF_QUERY_LEN:       u64 = 9
+const VH1_RF_VERSION:         u64 = 10
+const VH1_RF_HDR_START:       u64 = 11
+const VH1_RF_HDR_END:         u64 = 12
+const VH1_RF_HDR_COUNT:       u64 = 13
+const VH1_RF_FRAME_MODE:      u64 = 14
+const VH1_RF_CONTENT_LEN:     u64 = 15
+const VH1_RF_HAS_HOST:        u64 = 16
+const VH1_RF_HAS_CL:          u64 = 17
+const VH1_RF_HAS_TE:          u64 = 18
+const VH1_RF_KEEP_ALIVE:      u64 = 19
+const VH1_RF_CONN_FLAGS:      u64 = 20
+const VH1_RF_BODY_OFF:        u64 = 21
+const VH1_RF_TOTAL_LEN:       u64 = 22
+const VH1_RF_FLAGS:           u64 = 23
+
+// Response descriptor field offsets (caller passes `[u64; 16]`)
+const VH1_RESP_FIELDS:        u64 = 16
+const VH1_RS_STATUS:          u64 = 0
+const VH1_RS_VERSION:         u64 = 1
+const VH1_RS_CODE:            u64 = 2
+const VH1_RS_REASON_OFF:      u64 = 3
+const VH1_RS_REASON_LEN:      u64 = 4
+const VH1_RS_HDR_START:       u64 = 5
+const VH1_RS_HDR_END:         u64 = 6
+const VH1_RS_HDR_COUNT:       u64 = 7
+const VH1_RS_FRAME_MODE:      u64 = 8
+const VH1_RS_CONTENT_LEN:     u64 = 9
+const VH1_RS_HAS_CL:          u64 = 10
+const VH1_RS_HAS_TE:          u64 = 11
+const VH1_RS_KEEP_ALIVE:      u64 = 12
+const VH1_RS_CONN_FLAGS:      u64 = 13
+const VH1_RS_BODY_OFF:        u64 = 14
+const VH1_RS_TOTAL_LEN:       u64 = 15
+
+// Header parser meta output offsets (caller passes `[u64; 8]`)
+const VH1_HM_HDR_END:         u64 = 0
+const VH1_HM_HDR_COUNT:       u64 = 1
+const VH1_HM_FRAME_MODE:      u64 = 2
+const VH1_HM_CONTENT_LEN:     u64 = 3
+const VH1_HM_HAS_HOST:        u64 = 4
+const VH1_HM_HAS_CL:          u64 = 5
+const VH1_HM_HAS_TE:          u64 = 6
+const VH1_HM_CONN_FLAGS:      u64 = 7
+const VH1_HM_DUP_CL_BIT:      u64 = 256 // packed into VH1_HM_CONN_FLAGS
+
+// Chunk decoder output offsets (caller passes `[u64; 4]`)
+const VH1_CH_STATUS:          u64 = 0
+const VH1_CH_CONSUMED:        u64 = 1 // step: data_off
+const VH1_CH_WRITTEN:         u64 = 2 // step: data_len
+const VH1_CH_CHUNKS:          u64 = 3 // step: next_off
+
+// ===========================================================================
+// 1. WALL-1 PURE BOUNDS, FRAMING & SMUGGLING SUB-MODULE
+//    (NO cap(io), NO ptr_*, NO loop, uniform u64 signatures)
+// ===========================================================================
+
+fn vh1_is_ctl(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 1
+=
+    if b <= 31 or b == 127 { 1 } else { 0 }
+
+fn vh1_is_ows(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 1
+=
+    if b == 32 or b == 9 { 1 } else { 0 }
+
+fn vh1_is_digit(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 1
+=
+    if b >= 48 and b <= 57 { 1 } else { 0 }
+
+fn vh1_is_alpha(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 1
+=
+    if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) { 1 } else { 0 }
+
+fn vh1_is_hex(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 1
+=
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102) { 1 } else { 0 }
+
+// Returns 0..=15 for ASCII hex digits, or 16 for non-hex.
+fn vh1_hex_val(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 16
+=
+    if b >= 48 and b <= 57 {
+        b - 48
+    } else if b >= 65 and b <= 70 {
+        b - 55
+    } else if b >= 97 and b <= 102 {
+        b - 87
+    } else {
+        16
+    }
+
+fn vh1_hex_digit_lower(n: u64 in 0..=15) with Inline -> u64
+    ensures result >= 48 and result <= 102
+=
+    if n < 10 { 48 + n } else { 87 + n }
+
+fn vh1_ascii_lower(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 255
+=
+    if b >= 65 and b <= 90 { b + 32 } else { b }
+
+// RFC 7230 §3.2.6 `tchar` (valid HTTP method and header field-name byte).
+// Strictly excludes CTLs, SP, HTAB, ':', '/', and all delimiters.
+fn vh1_is_tchar(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 1
+    ensures b > 31 or result == 0
+    ensures b < 127 or result == 0
+    ensures b != 32 or result == 0
+    ensures b != 58 or result == 0
+=
+    if b >= 48 and b <= 57 {
+        1
+    } else if b >= 65 and b <= 90 {
+        1
+    } else if b >= 97 and b <= 122 {
+        1
+    } else if b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126 {
+        1
+    } else {
+        0
+    }
+
+// RFC 7230 §3.2 field-value byte: HTAB (9), SP (32), VCHAR (33..=126), obs-text (128..=255).
+// Strictly rejects NUL (0), LF (10), CR (13), DEL (127), and all other CTLs.
+fn vh1_is_hdr_val_byte(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 1
+    ensures b != 0 or result == 0
+    ensures b != 10 or result == 0
+    ensures b != 13 or result == 0
+    ensures b != 127 or result == 0
+=
+    if b == 9 or (b >= 32 and b <= 126) or b >= 128 { 1 } else { 0 }
+
+// Request-target byte: strictly printable visible ASCII (33..=126).
+// Rejects NUL, CTL, SP, HTAB, DEL, and raw non-ASCII bytes.
+fn vh1_is_target_byte(b: u64 in 0..=255) with Inline -> u64
+    ensures result <= 1
+    ensures b <= 32 implies result == 0
+    ensures b >= 127 implies result == 0
+=
+    if b >= 33 and b <= 126 { 1 } else { 0 }
+
+// Overflow-safe decimal Content-Length accumulator step.
+fn vh1_cl_step_ok(
+    cur_val: u64 in 0..=0x40000000,
+    b: u64 in 0..=255,
+    max_len: u64 in 0..=0x40000000
+) with Inline -> u64
+    ensures result <= 1
+=
+    if b < 48 or b > 57 {
+        0
+    } else {
+        let d: u64 = b - 48
+        if cur_val > max_len / 10 {
+            0
+        } else {
+            let nv: u64 = cur_val * 10 + d
+            if nv <= max_len { 1 } else { 0 }
+        }
+    }
+
+fn vh1_cl_step_val(
+    cur_val: u64 in 0..=0x40000000,
+    b: u64 in 0..=255,
+    max_len: u64 in 0..=0x40000000
+) with Inline -> u64
+    requires b >= 48 and b <= 57
+    requires cur_val <= max_len / 10
+    requires cur_val * 10 + (b - 48) <= max_len
+    ensures result <= max_len
+=
+    cur_val * 10 + (b - 48)
+
+// Overflow-safe hexadecimal chunk-size accumulator step.
+fn vh1_hex_step_ok(
+    cur_val: u64 in 0..=0x40000000,
+    b: u64 in 0..=255,
+    max_chunk: u64 in 0..=0x40000000
+) with Inline -> u64
+    ensures result <= 1
+=
+    let d: u64 = vh1_hex_val(b)
+    if d >= 16 {
+        0
+    } else if cur_val > (max_chunk >> 4) {
+        0
+    } else {
+        let nv: u64 = (cur_val << 4) | d
+        if nv <= max_chunk { 1 } else { 0 }
+    }
+
+// Overflow-safe chunk total addition guard.
+fn vh1_chunk_add_ok(
+    total: u64 in 0..=0x40000000,
+    chunk_sz: u64 in 0..=0x40000000,
+    max_total: u64 in 0..=0x40000000
+) with Inline -> u64
+    ensures result <= 1
+=
+    if chunk_sz > max_total {
+        0
+    } else if total > max_total - chunk_sz {
+        0
+    } else {
+        1
+    }
+
+// Header count and byte budget guard.
+fn vh1_hdr_bounds_ok(
+    hdr_bytes: u64 in 0..=1048576,
+    max_hdr_bytes: u64 in 1..=65536,
+    hdr_count: u64 in 0..=4096,
+    max_hdr_count: u64 in 1..=128
+) with Inline -> u64
+    ensures result <= 1
+=
+    if hdr_bytes <= max_hdr_bytes and hdr_count <= max_hdr_count { 1 } else { 0 }
+
+// Pure framing & request-smuggling classifier (Wall-1).
+// Returns VH1_FRAME_NONE / VH1_FRAME_CL / VH1_FRAME_CHUNKED / VH1_FRAME_REJECT.
+// Strictly rejects:
+//   - Bare LF, bare CR, or obs-fold
+//   - Both Transfer-Encoding and Content-Length present (CL.TE / TE.CL)
+//   - Conflicting duplicate Content-Length
+//   - Malformed Content-Length
+//   - Non-canonical Transfer-Encoding (anything other than single "chunked")
+//   - Identical duplicate CL when `strict_dup_cl == 1`
+fn vh1_framing_classify(
+    has_te: u64 in 0..=1,
+    te_valid_chunked: u64 in 0..=1,
+    has_cl: u64 in 0..=1,
+    cl_valid: u64 in 0..=1,
+    cl_conflict: u64 in 0..=1,
+    cl_dup_same: u64 in 0..=1,
+    strict_dup_cl: u64 in 0..=1,
+    line_err: u64 in 0..=1
+) with Inline -> u64
+    ensures result <= VH1_FRAME_REJECT
+=
+    if line_err == 1 {
+        VH1_FRAME_REJECT
+    } else if has_te == 1 and has_cl == 1 {
+        VH1_FRAME_REJECT
+    } else if has_cl == 1 and (cl_valid == 0 or cl_conflict == 1) {
+        VH1_FRAME_REJECT
+    } else if has_cl == 1 and cl_dup_same == 1 and strict_dup_cl == 1 {
+        VH1_FRAME_REJECT
+    } else if has_te == 1 and te_valid_chunked == 0 {
+        VH1_FRAME_REJECT
+    } else if has_te == 1 {
+        VH1_FRAME_CHUNKED
+    } else if has_cl == 1 {
+        VH1_FRAME_CL
+    } else {
+        VH1_FRAME_NONE
+    }
+
+// Keep-alive decision rule (RFC 7230 §6.3).
+//   - `Connection: close` ALWAYS disables keep-alive.
+//   - `HTTP/1.1` defaults to keep-alive (1).
+//   - `HTTP/1.0` defaults to close (0), unless `Connection: keep-alive` is set.
+//   - Any other version -> close (0).
+fn vh1_keep_alive_rule(
+    version: u64 in 0..=99,
+    conn_keep_alive: u64 in 0..=1,
+    conn_close: u64 in 0..=1
+) with Inline -> u64
+    ensures result <= 1
+    ensures conn_close == 0 or result == 0
+=
+    if conn_close == 1 {
+        0
+    } else if version == VH1_VER_11 {
+        1
+    } else if version == VH1_VER_10 and conn_keep_alive == 1 {
+        1
+    } else {
+        0
+    }
+
+// Valid HTTP status code (RFC 7230 §3.1.2: 3 digits, 100..=599).
+fn vh1_resp_status_valid(code: u64 in 0..=999) with Inline -> u64
+    ensures result <= 1
+=
+    if code >= 100 and code <= 599 { 1 } else { 0 }
+
+// RFC 7230 §3.3.3: 1xx, 204, and 304 responses MUST NOT include a message body.
+fn vh1_resp_body_allowed(code: u64 in 100..=599) with Inline -> u64
+    ensures result <= 1
+=
+    if (code >= 100 and code <= 199) or code == 204 or code == 304 { 0 } else { 1 }
+
+// Wall-1 Laws & Anti-Vacuity Witnesses
+
+modifier Vh1ByteLaws() {
+    law tchar_blocks_ctl_sp_colon():
+        vh1_is_tchar(0) == 0 and
+        vh1_is_tchar(10) == 0 and
+        vh1_is_tchar(13) == 0 and
+        vh1_is_tchar(32) == 0 and
+        vh1_is_tchar(58) == 0 and
+        vh1_is_tchar(127) == 0
+
+    law hdr_val_blocks_crlf_nul():
+        vh1_is_hdr_val_byte(0) == 0 and
+        vh1_is_hdr_val_byte(10) == 0 and
+        vh1_is_hdr_val_byte(13) == 0 and
+        vh1_is_hdr_val_byte(127) == 0
+
+    law target_blocks_sp_ctl_high(b: u64 in 0..=255):
+        (b > 32 and b < 127) or vh1_is_target_byte(b) == 0
+
+    law lower_idempotent(b: u64 in 0..=255):
+        vh1_ascii_lower(vh1_ascii_lower(b)) == vh1_ascii_lower(b)
+
+    law hex_roundtrip(n: u64 in 0..=15):
+        vh1_hex_val(vh1_hex_digit_lower(n)) == n
+
+    witness can_tchar_ok(b: u64 in 0..=255):
+        proceed(b) == 1
+
+    witness can_tchar_reject(b: u64 in 0..=255):
+        proceed(b) == 0
+}
+
+modifier Vh1FramingLaws() {
+    law cl_and_te_always_rejected(
+        te_ok: u64 in 0..=1,
+        cl_ok: u64 in 0..=1,
+        cl_cf: u64 in 0..=1,
+        cl_ds: u64 in 0..=1,
+        strict_c: u64 in 0..=1,
+        lerr: u64 in 0..=1
+    ):
+        vh1_framing_classify(1, te_ok, 1, cl_ok, cl_cf, cl_ds, strict_c, lerr) == VH1_FRAME_REJECT
+
+    law conflicting_cl_always_rejected(
+        has_te: u64 in 0..=1,
+        te_ok: u64 in 0..=1,
+        cl_ok: u64 in 0..=1,
+        cl_ds: u64 in 0..=1,
+        strict_c: u64 in 0..=1,
+        lerr: u64 in 0..=1
+    ):
+        vh1_framing_classify(has_te, te_ok, 1, cl_ok, 1, cl_ds, strict_c, lerr) == VH1_FRAME_REJECT
+
+    law bad_line_always_rejected(
+        has_te: u64 in 0..=1,
+        te_ok: u64 in 0..=1,
+        has_cl: u64 in 0..=1,
+        cl_ok: u64 in 0..=1,
+        cl_cf: u64 in 0..=1,
+        cl_ds: u64 in 0..=1,
+        strict_c: u64 in 0..=1
+    ):
+        vh1_framing_classify(has_te, te_ok, has_cl, cl_ok, cl_cf, cl_ds, strict_c, 1) == VH1_FRAME_REJECT
+
+    law bad_te_always_rejected(
+        has_cl: u64 in 0..=1,
+        cl_ok: u64 in 0..=1,
+        cl_cf: u64 in 0..=1,
+        cl_ds: u64 in 0..=1,
+        strict_c: u64 in 0..=1,
+        lerr: u64 in 0..=1
+    ):
+        vh1_framing_classify(1, 0, has_cl, cl_ok, cl_cf, cl_ds, strict_c, lerr) == VH1_FRAME_REJECT
+
+    law dup_cl_strict_rejected(
+        has_te: u64 in 0..=1,
+        te_ok: u64 in 0..=1,
+        cl_ok: u64 in 0..=1,
+        cl_cf: u64 in 0..=1,
+        lerr: u64 in 0..=1
+    ):
+        vh1_framing_classify(has_te, te_ok, 1, cl_ok, cl_cf, 1, 1, lerr) == VH1_FRAME_REJECT
+
+    law hdr_overflow_rejected(max_b: u64 in 1..=65536, max_c: u64 in 1..=128):
+        vh1_hdr_bounds_ok(max_b + 1, max_b, 0, max_c) == 0 and
+        vh1_hdr_bounds_ok(0, max_b, max_c + 1, max_c) == 0
+
+    law close_overrides_keep_alive(ver: u64 in 0..=99, ka: u64 in 0..=1):
+        vh1_keep_alive_rule(ver, ka, 1) == 0
+
+    law http11_default_keep_alive():
+        vh1_keep_alive_rule(VH1_VER_11, 0, 0) == 1
+
+    law http10_default_close():
+        vh1_keep_alive_rule(VH1_VER_10, 0, 0) == 0 and
+        vh1_keep_alive_rule(VH1_VER_10, 1, 0) == 1
+
+    witness can_frame_cl(has_te: u64 in 0..=1, has_cl: u64 in 0..=1, lerr: u64 in 0..=1):
+        proceed(has_te, has_cl, lerr) == VH1_FRAME_CL
+
+    witness can_frame_chunked(has_te: u64 in 0..=1, has_cl: u64 in 0..=1, lerr: u64 in 0..=1):
+        proceed(has_te, has_cl, lerr) == VH1_FRAME_CHUNKED
+
+    witness can_frame_reject(has_te: u64 in 0..=1, has_cl: u64 in 0..=1, lerr: u64 in 0..=1):
+        proceed(has_te, has_cl, lerr) == VH1_FRAME_REJECT
+}
+
+modifier Vh1ChunkLaws() {
+    law chunk_add_overflow_blocked(total: u64 in 1..=0x40000000, max_t: u64 in 0..=0x40000000):
+        total <= max_t or vh1_chunk_add_ok(total, 0, max_t) == 0
+
+    law cl_step_rejects_non_digit(cur: u64 in 0..=1000, max_l: u64 in 0..=100000):
+        vh1_cl_step_ok(cur, 65, max_l) == 0 and
+        vh1_cl_step_ok(cur, 32, max_l) == 0 and
+        vh1_cl_step_ok(cur, 45, max_l) == 0
+
+    law hex_step_rejects_non_hex(cur: u64 in 0..=1000, max_c: u64 in 0..=100000):
+        vh1_hex_step_ok(cur, 71, max_c) == 0 and
+        vh1_hex_step_ok(cur, 103, max_c) == 0 and
+        vh1_hex_step_ok(cur, 32, max_c) == 0
+
+    law bodyless_statuses():
+        vh1_resp_body_allowed(100) == 0 and
+        vh1_resp_body_allowed(101) == 0 and
+        vh1_resp_body_allowed(204) == 0 and
+        vh1_resp_body_allowed(304) == 0 and
+        vh1_resp_body_allowed(200) == 1
+
+    witness can_chunk_ok(total: u64 in 0..=1000, sz: u64 in 0..=1000):
+        proceed(total, sz) == 1
+
+    witness can_chunk_full(total: u64 in 0..=1000, sz: u64 in 0..=1000):
+        proceed(total, sz) == 0
+}
+
+// Wall-1 verification entrypoints
+fn vh1_check_bytes(b: u64 in 0..=255) with Vh1ByteLaws -> u64
+    ensures result <= 1
+=
+    vh1_is_tchar(b)
+
+fn vh1_check_framing(has_te: u64 in 0..=1, has_cl: u64 in 0..=1, lerr: u64 in 0..=1) with Vh1FramingLaws -> u64
+    ensures result <= VH1_FRAME_REJECT
+=
+    vh1_framing_classify(has_te, 1, has_cl, 1, 0, 0, 0, lerr)
+
+fn vh1_check_chunks(total: u64 in 0..=1000, sz: u64 in 0..=1000) with Vh1ChunkLaws -> u64
+    ensures result <= 1
+=
+    vh1_chunk_add_ok(total, sz, 1000)
+
+// ===========================================================================
+// 2. ZERO-ALLOC BUFFER & ASCII HELPERS (cap(io))
+// ===========================================================================
+
+fn vh1_copy_bytes(dst: u64, dst_off: u64, src: u64, src_off: u64, n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + dst_off + i, ptr_read_u8(src + src_off + i))
+        i = i + 1
+    }
+    n
+
+fn vh1_eq_exact_slice(buf: u64, off: u64, len: u64, pat: slice[u8]) cap(io) -> u64 =
+    if len != pat.len { return 0 }
+    let pp: u64 = ptr_of(pat)
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        if ptr_read_u8(buf + off + i) != ptr_read_u8(pp + i) { return 0 }
+        i = i + 1
+    }
+    1
+
+fn vh1_eq_ci_slice(buf: u64, off: u64, len: u64, pat: slice[u8]) cap(io) -> u64 =
+    if len != pat.len { return 0 }
+    let pp: u64 = ptr_of(pat)
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let a: u64 = vh1_ascii_lower(u64(ptr_read_u8(buf + off + i)))
+        let b: u64 = vh1_ascii_lower(u64(ptr_read_u8(pp + i)))
+        if a != b { return 0 }
+        i = i + 1
+    }
+    1
+
+fn vh1_starts_with_ci_slice(buf: u64, off: u64, len: u64, prefix: slice[u8]) cap(io) -> u64 =
+    if len < prefix.len { return 0 }
+    let pp: u64 = ptr_of(prefix)
+    let plen: u64 = prefix.len
+    let i: u64 = 0
+    loop {
+        if i >= plen { break }
+        let a: u64 = vh1_ascii_lower(u64(ptr_read_u8(buf + off + i)))
+        let b: u64 = vh1_ascii_lower(u64(ptr_read_u8(pp + i)))
+        if a != b { return 0 }
+        i = i + 1
+    }
+    1
+
+fn vh1_eq_ci_buf(a_buf: u64, a_off: u64, a_len: u64, b_buf: u64, b_off: u64, b_len: u64) cap(io) -> u64 =
+    if a_len != b_len { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= a_len { break }
+        let a: u64 = vh1_ascii_lower(u64(ptr_read_u8(a_buf + a_off + i)))
+        let b: u64 = vh1_ascii_lower(u64(ptr_read_u8(b_buf + b_off + i)))
+        if a != b { return 0 }
+        i = i + 1
+    }
+    1
+
+// Trim leading and trailing OWS (SP / HTAB). Returns (new_off, new_len).
+fn vh1_trim_ows(buf: u64, off: u64, len: u64) cap(io) -> (u64, u64) =
+    let s: u64 = off
+    let e: u64 = off + len
+    loop {
+        if s >= e { break }
+        let b: u64 = u64(ptr_read_u8(buf + s))
+        if b != 32 and b != 9 { break }
+        s = s + 1
+    }
+    loop {
+        if e <= s { break }
+        let b: u64 = u64(ptr_read_u8(buf + e - 1))
+        if b != 32 and b != 9 { break }
+        e = e - 1
+    }
+    (s, e - s)
+
+// Strict unsigned decimal parse (rejects empty, non-digits, overflow).
+// Returns (ok, value).
+fn vh1_parse_u64_dec(buf: u64, off: u64, len: u64, max_val: u64) cap(io) -> (u64, u64) =
+    if len == 0 { return (0, 0) }
+    let cap_v: u64 = if max_val > VH1_MAX_CL { VH1_MAX_CL } else { max_val }
+    let val: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let b: u64 = u64(ptr_read_u8(buf + off + i))
+        if b < 48 or b > 57 { return (0, 0) }
+        let d: u64 = b - 48
+        if val > cap_v / 10 { return (0, 0) }
+        let nv: u64 = val * 10 + d
+        if nv > cap_v { return (0, 0) }
+        val = nv
+        i = i + 1
+    }
+    (1, val)
+
+// Strict unsigned hex parse (rejects empty, non-hex, overflow).
+// Returns (ok, value).
+fn vh1_parse_hex_u64(buf: u64, off: u64, len: u64, max_val: u64) cap(io) -> (u64, u64) =
+    if len == 0 or len > VH1_MAX_CHUNK_HEX { return (0, 0) }
+    let val: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let b: u64 = u64(ptr_read_u8(buf + off + i))
+        let d: u64 = vh1_hex_val(b)
+        if d >= 16 { return (0, 0) }
+        if val > (max_val >> 4) { return (0, 0) }
+        let nv: u64 = (val << 4) | d
+        if nv > max_val { return (0, 0) }
+        val = nv
+        i = i + 1
+    }
+    (1, val)
+
+// Append raw slice to caller buffer. Returns (ok, new_off).
+fn vh1_write_slice(dst: u64, dst_off: u64, dst_cap: u64, s: slice[u8]) cap(io) -> (u64, u64) =
+    let n: u64 = s.len
+    if dst_off > dst_cap or n > dst_cap - dst_off { return (0, dst_off) }
+    let sp: u64 = ptr_of(s)
+    _ = vh1_copy_bytes(dst, dst_off, sp, 0, n)
+    (1, dst_off + n)
+
+// Append single byte to caller buffer. Returns (ok, new_off).
+fn vh1_write_byte(dst: u64, dst_off: u64, dst_cap: u64, b: u64) cap(io) -> (u64, u64) =
+    if dst_off >= dst_cap { return (0, dst_off) }
+    _ = ptr_write_u8(dst + dst_off, b & 255)
+    (1, dst_off + 1)
+
+// Append lowercase minimal hexadecimal u64 (no leading zeros except "0").
+// Returns (ok, new_off).
+fn vh1_write_hex_u64(dst: u64, dst_off: u64, dst_cap: u64, val: u64) cap(io) -> (u64, u64) =
+    let tmp: [u8; 16]
+    let tp: u64 = ptr_of(tmp)
+    if val == 0 {
+        return vh1_write_byte(dst, dst_off, dst_cap, 48)
+    }
+    let v: u64 = val
+    let n: u64 = 0
+    loop {
+        if v == 0 { break }
+        let d: u64 = v & 15
+        _ = ptr_write_u8(tp + n, vh1_hex_digit_lower(d))
+        v = v >> 4
+        n = n + 1
+    }
+    if dst_off > dst_cap or n > dst_cap - dst_off { return (0, dst_off) }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + dst_off + i, ptr_read_u8(tp + n - 1 - i))
+        i = i + 1
+    }
+    (1, dst_off + n)
+
+// Append unsigned decimal u64. Returns (ok, new_off).
+fn vh1_write_dec_u64(dst: u64, dst_off: u64, dst_cap: u64, val: u64) cap(io) -> (u64, u64) =
+    let tmp: [u8; 20]
+    let tp: u64 = ptr_of(tmp)
+    if val == 0 {
+        return vh1_write_byte(dst, dst_off, dst_cap, 48)
+    }
+    let v: u64 = val
+    let n: u64 = 0
+    loop {
+        if v == 0 { break }
+        let d: u64 = v % 10
+        _ = ptr_write_u8(tp + n, 48 + d)
+        v = v / 10
+        n = n + 1
+    }
+    if dst_off > dst_cap or n > dst_cap - dst_off { return (0, dst_off) }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + dst_off + i, ptr_read_u8(tp + n - 1 - i))
+        i = i + 1
+    }
+    (1, dst_off + n)
+
+// Zero a u64 descriptor array of `count` slots.
+fn vh1_zero_u64(p: u64, count: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        _ = ptr_write_u64(p + i * 8, 0)
+        i = i + 1
+    }
+    0
+
+// Scan for end-of-line CRLF starting at `start` up to `limit` (exclusive).
+// Rejects bare LF and bare CR immediately.
+// Returns (status, line_end_before_crlf, next_off_after_crlf).
+fn vh1_find_crlf_strict(buf: u64, start: u64, limit: u64) cap(io) -> (u64, u64, u64) =
+    let i: u64 = start
+    loop {
+        if i >= limit { return (VH1_INCOMPLETE, 0, 0) }
+        let b: u64 = u64(ptr_read_u8(buf + i))
+        if b == 10 {
+            return (VH1_ERR_SMUGGLE_BARE_LF, 0, 0)
+        }
+        if b == 13 {
+            if i + 1 >= limit { return (VH1_INCOMPLETE, 0, 0) }
+            let b1: u64 = u64(ptr_read_u8(buf + i + 1))
+            if b1 == 10 {
+                return (VH1_OK, i, i + 2)
+            }
+            return (VH1_ERR_SMUGGLE_BARE_CR, 0, 0)
+        }
+        i = i + 1
+    }
+    (VH1_INCOMPLETE, 0, 0)
+
+// ===========================================================================
+// 3. RFC 7230 REQUEST-LINE & RESPONSE-LINE PARSERS
+// ===========================================================================
+
+fn vh1_method_id(buf: u64, off: u64, len: u64) cap(io) -> u64 =
+    if vh1_eq_exact_slice(buf, off, len, "GET") == 1 { return VH1_M_GET }
+    if vh1_eq_exact_slice(buf, off, len, "HEAD") == 1 { return VH1_M_HEAD }
+    if vh1_eq_exact_slice(buf, off, len, "POST") == 1 { return VH1_M_POST }
+    if vh1_eq_exact_slice(buf, off, len, "PUT") == 1 { return VH1_M_PUT }
+    if vh1_eq_exact_slice(buf, off, len, "DELETE") == 1 { return VH1_M_DELETE }
+    if vh1_eq_exact_slice(buf, off, len, "OPTIONS") == 1 { return VH1_M_OPTIONS }
+    if vh1_eq_exact_slice(buf, off, len, "PATCH") == 1 { return VH1_M_PATCH }
+    if vh1_eq_exact_slice(buf, off, len, "CONNECT") == 1 { return VH1_M_CONNECT }
+    if vh1_eq_exact_slice(buf, off, len, "TRACE") == 1 { return VH1_M_TRACE }
+    VH1_M_UNKNOWN
+
+// Parse exact "HTTP/d.d". Returns (status, version_id).
+// HTTP/1.0 -> (VH1_OK, 10), HTTP/1.1 -> (VH1_OK, 11),
+// other HTTP/d.d -> (VH1_ERR_VERSION_UNSUP, 0), malformed -> (VH1_ERR_BAD_VERSION, 0).
+fn vh1_parse_http_version(buf: u64, off: u64, len: u64) cap(io) -> (u64, u64) =
+    if len != 8 { return (VH1_ERR_BAD_VERSION, VH1_VER_UNKNOWN) }
+    if ptr_read_u8(buf + off) != 72 or
+       ptr_read_u8(buf + off + 1) != 84 or
+       ptr_read_u8(buf + off + 2) != 84 or
+       ptr_read_u8(buf + off + 3) != 80 or
+       ptr_read_u8(buf + off + 4) != 47 or
+       ptr_read_u8(buf + off + 6) != 46 {
+        return (VH1_ERR_BAD_VERSION, VH1_VER_UNKNOWN)
+    }
+    let maj: u64 = u64(ptr_read_u8(buf + off + 5))
+    let min: u64 = u64(ptr_read_u8(buf + off + 7))
+    if maj < 48 or maj > 57 or min < 48 or min > 57 {
+        return (VH1_ERR_BAD_VERSION, VH1_VER_UNKNOWN)
+    }
+    if maj == 49 and min == 49 {
+        return (VH1_OK, VH1_VER_11)
+    }
+    if maj == 49 and min == 48 {
+        return (VH1_OK, VH1_VER_10)
+    }
+    (VH1_ERR_VERSION_UNSUP, VH1_VER_UNKNOWN)
+
+// Parse RFC 7230 request-line starting at `start` within `[start, len)`.
+// Writes method/target/path/query/version/hdr_start fields into `req_out[0..23]`.
+fn vh1_parse_request_line(buf: u64, start: u64, len: u64, req_out: u64) cap(io) -> u64 =
+    if buf == 0 or req_out == 0 { return VH1_ERR_NULL_PTR }
+    if start >= len { return VH1_INCOMPLETE }
+    let max_end: u64 = if len - start > VH1_MAX_REQ_LINE + 2 {
+        start + VH1_MAX_REQ_LINE + 2
+    } else {
+        len
+    }
+    let (lst, line_end, next_off) = vh1_find_crlf_strict(buf, start, max_end)
+    if lst == VH1_INCOMPLETE {
+        if len - start > VH1_MAX_REQ_LINE + 2 {
+            return VH1_ERR_URI_TOO_LONG
+        }
+        return VH1_INCOMPLETE
+    }
+    if lst != VH1_OK { return lst }
+    let line_len: u64 = line_end - start
+    if line_len == 0 { return VH1_ERR_BAD_REQUEST }
+    if line_len > VH1_MAX_REQ_LINE { return VH1_ERR_URI_TOO_LONG }
+
+    // First single SP after method
+    let sp1: u64 = start
+    let found_sp1: u64 = 0
+    loop {
+        if sp1 >= line_end { break }
+        if ptr_read_u8(buf + sp1) == 32 {
+            found_sp1 = 1
+            break
+        }
+        sp1 = sp1 + 1
+    }
+    if found_sp1 == 0 or sp1 == start { return VH1_ERR_BAD_METHOD }
+
+    // Validate method is non-empty tchar*
+    let m_len: u64 = sp1 - start
+    let i: u64 = 0
+    loop {
+        if i >= m_len { break }
+        if vh1_is_tchar(u64(ptr_read_u8(buf + start + i))) == 0 {
+            return VH1_ERR_BAD_METHOD
+        }
+        i = i + 1
+    }
+
+    // Second single SP after request-target
+    let t_start: u64 = sp1 + 1
+    if t_start >= line_end { return VH1_ERR_BAD_TARGET }
+    let sp2: u64 = t_start
+    let found_sp2: u64 = 0
+    loop {
+        if sp2 >= line_end { break }
+        if ptr_read_u8(buf + sp2) == 32 {
+            found_sp2 = 1
+            break
+        }
+        sp2 = sp2 + 1
+    }
+    if found_sp2 == 0 or sp2 == t_start { return VH1_ERR_BAD_TARGET }
+
+    let t_len: u64 = sp2 - t_start
+    if t_len > VH1_MAX_URI_LEN { return VH1_ERR_URI_TOO_LONG }
+
+    // Validate target bytes (strictly VCHAR 33..=126) & locate first '?'
+    let q_pos: u64 = 0
+    let has_q: u64 = 0
+    let ti: u64 = 0
+    loop {
+        if ti >= t_len { break }
+        let b: u64 = u64(ptr_read_u8(buf + t_start + ti))
+        if vh1_is_target_byte(b) == 0 { return VH1_ERR_BAD_TARGET }
+        if has_q == 0 and b == 63 {
+            has_q = 1
+            q_pos = ti
+        }
+        ti = ti + 1
+    }
+
+    // Validate HTTP version (no trailing SP or garbage after version)
+    let v_start: u64 = sp2 + 1
+    let v_len: u64 = line_end - v_start
+    let (vst, ver) = vh1_parse_http_version(buf, v_start, v_len)
+    if vst != VH1_OK { return vst }
+
+    let path_len: u64 = if has_q == 1 { q_pos } else { t_len }
+    let q_off: u64 = if has_q == 1 { t_start + q_pos + 1 } else { 0 }
+    let q_len: u64 = if has_q == 1 { t_len - q_pos - 1 } else { 0 }
+    let flags: u64 = if has_q == 1 { VH1_FLAG_HAS_QUERY } else { 0 }
+
+    _ = ptr_write_u64(req_out + VH1_RF_STATUS * 8, VH1_OK)
+    _ = ptr_write_u64(req_out + VH1_RF_METHOD_ID * 8, vh1_method_id(buf, start, m_len))
+    _ = ptr_write_u64(req_out + VH1_RF_METHOD_OFF * 8, start)
+    _ = ptr_write_u64(req_out + VH1_RF_METHOD_LEN * 8, m_len)
+    _ = ptr_write_u64(req_out + VH1_RF_TARGET_OFF * 8, t_start)
+    _ = ptr_write_u64(req_out + VH1_RF_TARGET_LEN * 8, t_len)
+    _ = ptr_write_u64(req_out + VH1_RF_PATH_OFF * 8, t_start)
+    _ = ptr_write_u64(req_out + VH1_RF_PATH_LEN * 8, path_len)
+    _ = ptr_write_u64(req_out + VH1_RF_QUERY_OFF * 8, q_off)
+    _ = ptr_write_u64(req_out + VH1_RF_QUERY_LEN * 8, q_len)
+    _ = ptr_write_u64(req_out + VH1_RF_VERSION * 8, ver)
+    _ = ptr_write_u64(req_out + VH1_RF_HDR_START * 8, next_off)
+    _ = ptr_write_u64(req_out + VH1_RF_FLAGS * 8, flags)
+    VH1_OK
+
+// Parse RFC 7230 status-line starting at `start` within `[start, len)`.
+// Format: HTTP-version SP status-code SP reason-phrase CRLF
+// Writes version/code/reason/hdr_start into `resp_out[0..15]`.
+fn vh1_parse_status_line(buf: u64, start: u64, len: u64, resp_out: u64) cap(io) -> u64 =
+    if buf == 0 or resp_out == 0 { return VH1_ERR_NULL_PTR }
+    if start >= len { return VH1_INCOMPLETE }
+    let max_end: u64 = if len - start > VH1_MAX_STATUS_LINE + 2 {
+        start + VH1_MAX_STATUS_LINE + 2
+    } else {
+        len
+    }
+    let (lst, line_end, next_off) = vh1_find_crlf_strict(buf, start, max_end)
+    if lst == VH1_INCOMPLETE {
+        if len - start > VH1_MAX_STATUS_LINE + 2 {
+            return VH1_ERR_HDR_OVERFLOW
+        }
+        return VH1_INCOMPLETE
+    }
+    if lst != VH1_OK { return lst }
+    let line_len: u64 = line_end - start
+    // Minimum valid status-line: "HTTP/1.1 200" (12 B) or "HTTP/1.1 200 " (13 B)
+    if line_len < 12 { return VH1_ERR_BAD_STATUS }
+    if line_len > VH1_MAX_STATUS_LINE { return VH1_ERR_HDR_OVERFLOW }
+
+    // HTTP-version (8 bytes) + SP
+    let (vst, ver) = vh1_parse_http_version(buf, start, 8)
+    if vst != VH1_OK { return vst }
+    if ptr_read_u8(buf + start + 8) != 32 { return VH1_ERR_BAD_STATUS }
+
+    // 3-digit status code (100..=599)
+    let d0: u64 = u64(ptr_read_u8(buf + start + 9))
+    let d1: u64 = u64(ptr_read_u8(buf + start + 10))
+    let d2: u64 = u64(ptr_read_u8(buf + start + 11))
+    if d0 < 48 or d0 > 57 or d1 < 48 or d1 > 57 or d2 < 48 or d2 > 57 {
+        return VH1_ERR_BAD_STATUS
+    }
+    let code: u64 = (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)
+    if vh1_resp_status_valid(code) == 0 { return VH1_ERR_BAD_STATUS }
+
+    // Optional SP + reason-phrase (RFC 7230 §3.1.2 requires SP; tolerate bare 12-byte line only if exact end)
+    let r_off: u64 = 0
+    let r_len: u64 = 0
+    if line_len > 12 {
+        if ptr_read_u8(buf + start + 12) != 32 { return VH1_ERR_BAD_STATUS }
+        r_off = start + 13
+        r_len = line_end - r_off
+        let ri: u64 = 0
+        loop {
+            if ri >= r_len { break }
+            if vh1_is_hdr_val_byte(u64(ptr_read_u8(buf + r_off + ri))) == 0 {
+                return VH1_ERR_BAD_HDR_VAL
+            }
+            ri = ri + 1
+        }
+    }
+
+    _ = ptr_write_u64(resp_out + VH1_RS_STATUS * 8, VH1_OK)
+    _ = ptr_write_u64(resp_out + VH1_RS_VERSION * 8, ver)
+    _ = ptr_write_u64(resp_out + VH1_RS_CODE * 8, code)
+    _ = ptr_write_u64(resp_out + VH1_RS_REASON_OFF * 8, r_off)
+    _ = ptr_write_u64(resp_out + VH1_RS_REASON_LEN * 8, r_len)
+    _ = ptr_write_u64(resp_out + VH1_RS_HDR_START * 8, next_off)
+    VH1_OK
+
+// ===========================================================================
+// 4. HEADER PARSER, SMUGGLING GUARDS & CASE-INSENSITIVE LOOKUP
+// ===========================================================================
+
+// Parse a Connection header value into VH1_CONN_* bit flags (comma-separated).
+fn vh1_parse_conn_tokens(buf: u64, off: u64, len: u64) cap(io) -> u64 =
+    let flags: u64 = 0
+    let pos: u64 = off
+    let end: u64 = off + len
+    loop {
+        if pos >= end { break }
+        // Find next comma
+        let comma: u64 = pos
+        loop {
+            if comma >= end { break }
+            if ptr_read_u8(buf + comma) == 44 { break }
+            comma = comma + 1
+        }
+        let (tok_off, tok_len) = vh1_trim_ows(buf, pos, comma - pos)
+        if tok_len > 0 {
+            if vh1_eq_ci_slice(buf, tok_off, tok_len, "keep-alive") == 1 {
+                flags = flags | VH1_CONN_KEEP_ALIVE
+            } else if vh1_eq_ci_slice(buf, tok_off, tok_len, "close") == 1 {
+                flags = flags | VH1_CONN_CLOSE
+            } else if vh1_eq_ci_slice(buf, tok_off, tok_len, "upgrade") == 1 {
+                flags = flags | VH1_CONN_UPGRADE
+            }
+        }
+        if comma >= end { break }
+        pos = comma + 1
+    }
+    flags
+
+// Parse a Content-Length value (handles comma-separated identical duplicates).
+// Returns (status, cl_val, saw_dup_same).
+fn vh1_parse_cl_value(buf: u64, off: u64, len: u64, max_cl: u64) cap(io) -> (u64, u64, u64) =
+    if len == 0 { return (VH1_ERR_SMUGGLE_BAD_CL, 0, 0) }
+    let saw_any: u64 = 0
+    let saw_dup: u64 = 0
+    let val: u64 = 0
+    let pos: u64 = off
+    let end: u64 = off + len
+    loop {
+        if pos > end { break }
+        let comma: u64 = pos
+        loop {
+            if comma >= end { break }
+            if ptr_read_u8(buf + comma) == 44 { break }
+            comma = comma + 1
+        }
+        let (tok_off, tok_len) = vh1_trim_ows(buf, pos, comma - pos)
+        if tok_len == 0 { return (VH1_ERR_SMUGGLE_BAD_CL, 0, 0) }
+        let (ok, v) = vh1_parse_u64_dec(buf, tok_off, tok_len, max_cl)
+        if ok == 0 { return (VH1_ERR_SMUGGLE_BAD_CL, 0, 0) }
+        if saw_any == 0 {
+            saw_any = 1
+            val = v
+        } else if v != val {
+            return (VH1_ERR_SMUGGLE_DUP_CL, 0, 0)
+        } else {
+            saw_dup = 1
+        }
+        if comma >= end { break }
+        pos = comma + 1
+    }
+    if saw_any == 0 { return (VH1_ERR_SMUGGLE_BAD_CL, 0, 0) }
+    (VH1_OK, val, saw_dup)
+
+// Validate a single header line (name: value).
+// Returns (status, name_len, val_off, val_len).
+fn vh1_parse_header_line(buf: u64, start: u64, line_end: u64) cap(io) -> (u64, u64, u64, u64) =
+    if start >= line_end { return (VH1_ERR_BAD_HDR_NAME, 0, 0, 0) }
+    let first_b: u64 = u64(ptr_read_u8(buf + start))
+    if first_b == 32 or first_b == 9 {
+        return (VH1_ERR_SMUGGLE_OBS_FOLD, 0, 0, 0)
+    }
+
+    // Locate ':' while validating every name byte is RFC 7230 tchar
+    // (automatically rejects whitespace before ':', CTLs, empty name).
+    let colon: u64 = start
+    let found: u64 = 0
+    loop {
+        if colon >= line_end { break }
+        let b: u64 = u64(ptr_read_u8(buf + colon))
+        if b == 58 {
+            found = 1
+            break
+        }
+        if vh1_is_tchar(b) == 0 {
+            return (VH1_ERR_BAD_HDR_NAME, 0, 0, 0)
+        }
+        colon = colon + 1
+    }
+    if found == 0 or colon == start { return (VH1_ERR_BAD_HDR_NAME, 0, 0, 0) }
+    let name_len: u64 = colon - start
+    if name_len > VH1_MAX_HDR_NAME { return (VH1_ERR_HDR_OVERFLOW, 0, 0, 0) }
+
+    // Validate all field-value bytes before trimming OWS
+    let raw_val_off: u64 = colon + 1
+    let raw_val_len: u64 = line_end - raw_val_off
+    if raw_val_len > VH1_MAX_HDR_VAL { return (VH1_ERR_HDR_OVERFLOW, 0, 0, 0) }
+    let vi: u64 = 0
+    loop {
+        if vi >= raw_val_len { break }
+        if vh1_is_hdr_val_byte(u64(ptr_read_u8(buf + raw_val_off + vi))) == 0 {
+            return (VH1_ERR_BAD_HDR_VAL, 0, 0, 0)
+        }
+        vi = vi + 1
+    }
+    let (val_off, val_len) = vh1_trim_ows(buf, raw_val_off, raw_val_len)
+    (VH1_OK, name_len, val_off, val_len)
+
+// Parse all headers from `hdr_start` until empty CRLF line.
+// Stores parsed slots in `hdrs_out` (4 u64s/header) up to `hdr_cap`.
+// Writes summary metadata into `meta_out[0..7]`.
+fn vh1_parse_headers(
+    buf: u64,
+    hdr_start: u64,
+    len: u64,
+    hdrs_out: u64,
+    hdr_cap: u64,
+    max_hdr_bytes: u64,
+    max_cl: u64,
+    strict_dup_cl: u64,
+    meta_out: u64
+) cap(io) -> u64 =
+    if buf == 0 or meta_out == 0 { return VH1_ERR_NULL_PTR }
+    let eff_hdr_cap: u64 = if hdr_cap > VH1_MAX_HDR_COUNT { VH1_MAX_HDR_COUNT } else { hdr_cap }
+    let eff_max_bytes: u64 = if max_hdr_bytes == 0 or max_hdr_bytes > VH1_MAX_HDR_BYTES {
+        VH1_MAX_HDR_BYTES
+    } else {
+        max_hdr_bytes
+    }
+    let eff_max_cl: u64 = if max_cl == 0 or max_cl > VH1_MAX_CL { VH1_MAX_CL } else { max_cl }
+
+    let pos: u64 = hdr_start
+    let count: u64 = 0
+    let has_host: u64 = 0
+    let has_cl: u64 = 0
+    let cl_val: u64 = 0
+    let cl_dup_same: u64 = 0
+    let has_te: u64 = 0
+    let te_valid_chunked: u64 = 0
+    let conn_flags: u64 = 0
+
+    loop {
+        if pos >= len { return VH1_INCOMPLETE }
+        if pos - hdr_start > eff_max_bytes { return VH1_ERR_HDR_OVERFLOW }
+
+        let scan_limit: u64 = if len - hdr_start > eff_max_bytes + 2 {
+            hdr_start + eff_max_bytes + 2
+        } else {
+            len
+        }
+        let (lst, line_end, next_pos) = vh1_find_crlf_strict(buf, pos, scan_limit)
+        if lst == VH1_INCOMPLETE {
+            if len - hdr_start > eff_max_bytes + 2 {
+                return VH1_ERR_HDR_OVERFLOW
+            }
+            return VH1_INCOMPLETE
+        }
+        if lst != VH1_OK { return lst }
+        if next_pos - hdr_start > eff_max_bytes + 2 { return VH1_ERR_HDR_OVERFLOW }
+
+        // Blank line terminates header block
+        if line_end == pos {
+            let fm: u64 = vh1_framing_classify(
+                has_te,
+                te_valid_chunked,
+                has_cl,
+                1,
+                0,
+                cl_dup_same,
+                if strict_dup_cl != 0 { 1 } else { 0 },
+                0
+            )
+            if fm == VH1_FRAME_REJECT {
+                if has_te == 1 and has_cl == 1 { return VH1_ERR_SMUGGLE_CL_TE }
+                if has_cl == 1 and cl_dup_same == 1 and strict_dup_cl != 0 {
+                    return VH1_ERR_SMUGGLE_DUP_CL
+                }
+                if has_te == 1 and te_valid_chunked == 0 { return VH1_ERR_SMUGGLE_BAD_TE }
+                return VH1_ERR_BAD_REQUEST
+            }
+            let packed_conn: u64 = if cl_dup_same == 1 {
+                conn_flags | VH1_HM_DUP_CL_BIT
+            } else {
+                conn_flags
+            }
+            _ = ptr_write_u64(meta_out + VH1_HM_HDR_END * 8, next_pos)
+            _ = ptr_write_u64(meta_out + VH1_HM_HDR_COUNT * 8, count)
+            _ = ptr_write_u64(meta_out + VH1_HM_FRAME_MODE * 8, fm)
+            _ = ptr_write_u64(meta_out + VH1_HM_CONTENT_LEN * 8, cl_val)
+            _ = ptr_write_u64(meta_out + VH1_HM_HAS_HOST * 8, has_host)
+            _ = ptr_write_u64(meta_out + VH1_HM_HAS_CL * 8, has_cl)
+            _ = ptr_write_u64(meta_out + VH1_HM_HAS_TE * 8, has_te)
+            _ = ptr_write_u64(meta_out + VH1_HM_CONN_FLAGS * 8, packed_conn)
+            return VH1_OK
+        }
+
+        if count >= eff_hdr_cap { return VH1_ERR_HDR_OVERFLOW }
+
+        let (hst, name_len, val_off, val_len) = vh1_parse_header_line(buf, pos, line_end)
+        if hst != VH1_OK { return hst }
+
+        // Save header slot if caller provided a table
+        if hdrs_out != 0 {
+            let slot: u64 = hdrs_out + count * VH1_HDR_STRIDE * 8
+            _ = ptr_write_u64(slot + 0, pos)
+            _ = ptr_write_u64(slot + 8, name_len)
+            _ = ptr_write_u64(slot + 16, val_off)
+            _ = ptr_write_u64(slot + 24, val_len)
+        }
+
+        // Security-sensitive header checks (case-insensitive)
+        if vh1_eq_ci_slice(buf, pos, name_len, "content-length") == 1 {
+            let (cst, cv, cdup) = vh1_parse_cl_value(buf, val_off, val_len, eff_max_cl)
+            if cst != VH1_OK { return cst }
+            if has_cl == 1 {
+                if cv != cl_val { return VH1_ERR_SMUGGLE_DUP_CL }
+                cl_dup_same = 1
+                if strict_dup_cl != 0 { return VH1_ERR_SMUGGLE_DUP_CL }
+            } else {
+                has_cl = 1
+                cl_val = cv
+            }
+            if cdup == 1 {
+                cl_dup_same = 1
+                if strict_dup_cl != 0 { return VH1_ERR_SMUGGLE_DUP_CL }
+            }
+        } else if vh1_eq_ci_slice(buf, pos, name_len, "transfer-encoding") == 1 {
+            if has_te == 1 { return VH1_ERR_SMUGGLE_BAD_TE }
+            has_te = 1
+            if vh1_eq_ci_slice(buf, val_off, val_len, "chunked") == 1 {
+                te_valid_chunked = 1
+            } else {
+                return VH1_ERR_SMUGGLE_BAD_TE
+            }
+        } else if vh1_eq_ci_slice(buf, pos, name_len, "host") == 1 {
+            if has_host == 1 { return VH1_ERR_DUP_HOST }
+            if val_len == 0 { return VH1_ERR_MISSING_HOST }
+            has_host = 1
+        } else if vh1_eq_ci_slice(buf, pos, name_len, "connection") == 1 {
+            conn_flags = conn_flags | vh1_parse_conn_tokens(buf, val_off, val_len)
+        }
+
+        count = count + 1
+        pos = next_pos
+    }
+    VH1_INCOMPLETE
+
+// Header slot accessor: returns (name_off, name_len, val_off, val_len).
+fn vh1_hdr_get_slot(hdrs: u64, idx: u64) cap(io) -> (u64, u64, u64, u64) =
+    let slot: u64 = hdrs + idx * VH1_HDR_STRIDE * 8
+    (
+        ptr_read_u64(slot + 0),
+        ptr_read_u64(slot + 8),
+        ptr_read_u64(slot + 16),
+        ptr_read_u64(slot + 24)
+    )
+
+// Find first header matching `name` (case-insensitive).
+// Returns (found, val_off, val_len).
+fn vh1_hdr_find_ci(buf: u64, hdrs: u64, hdr_count: u64, name: slice[u8]) cap(io) -> (u64, u64, u64) =
+    if buf == 0 or hdrs == 0 { return (0, 0, 0) }
+    let i: u64 = 0
+    loop {
+        if i >= hdr_count { break }
+        let (no, nl, vo, vl) = vh1_hdr_get_slot(hdrs, i)
+        if vh1_eq_ci_slice(buf, no, nl, name) == 1 {
+            return (1, vo, vl)
+        }
+        i = i + 1
+    }
+    (0, 0, 0)
+
+// Find next header matching `name` (case-insensitive) starting at `start_idx`.
+// Returns (found, match_idx, val_off, val_len).
+fn vh1_hdr_find_next_ci(
+    buf: u64,
+    hdrs: u64,
+    hdr_count: u64,
+    start_idx: u64,
+    name: slice[u8]
+) cap(io) -> (u64, u64, u64, u64) =
+    if buf == 0 or hdrs == 0 { return (0, 0, 0, 0) }
+    let i: u64 = start_idx
+    loop {
+        if i >= hdr_count { break }
+        let (no, nl, vo, vl) = vh1_hdr_get_slot(hdrs, i)
+        if vh1_eq_ci_slice(buf, no, nl, name) == 1 {
+            return (1, i, vo, vl)
+        }
+        i = i + 1
+    }
+    (0, 0, 0, 0)
+
+// Find next header whose name starts with `prefix` (case-insensitive), starting at `start_idx`.
+// Ideal for iterating `X-VGit-*` headers without allocation!
+// Returns (found, match_idx, val_off, val_len).
+fn vh1_hdr_find_prefix_ci(
+    buf: u64,
+    hdrs: u64,
+    hdr_count: u64,
+    start_idx: u64,
+    prefix: slice[u8]
+) cap(io) -> (u64, u64, u64, u64) =
+    if buf == 0 or hdrs == 0 { return (0, 0, 0, 0) }
+    let i: u64 = start_idx
+    loop {
+        if i >= hdr_count { break }
+        let (no, nl, vo, vl) = vh1_hdr_get_slot(hdrs, i)
+        if vh1_starts_with_ci_slice(buf, no, nl, prefix) == 1 {
+            return (1, i, vo, vl)
+        }
+        i = i + 1
+    }
+    (0, 0, 0, 0)
+
+// Convenience case-insensitive header lookups
+fn vh1_hdr_content_length(buf: u64, hdrs: u64, hdr_count: u64) cap(io) -> (u64, u64, u64) =
+    vh1_hdr_find_ci(buf, hdrs, hdr_count, "Content-Length")
+
+fn vh1_hdr_connection(buf: u64, hdrs: u64, hdr_count: u64) cap(io) -> (u64, u64, u64) =
+    vh1_hdr_find_ci(buf, hdrs, hdr_count, "Connection")
+
+fn vh1_hdr_host(buf: u64, hdrs: u64, hdr_count: u64) cap(io) -> (u64, u64, u64) =
+    vh1_hdr_find_ci(buf, hdrs, hdr_count, "Host")
+
+fn vh1_hdr_transfer_encoding(buf: u64, hdrs: u64, hdr_count: u64) cap(io) -> (u64, u64, u64) =
+    vh1_hdr_find_ci(buf, hdrs, hdr_count, "Transfer-Encoding")
+
+fn vh1_hdr_xvgit_next(buf: u64, hdrs: u64, hdr_count: u64, start_idx: u64) cap(io) -> (u64, u64, u64, u64) =
+    vh1_hdr_find_prefix_ci(buf, hdrs, hdr_count, start_idx, "X-VGit-")
+
+// Scan all Connection headers in the table and return combined VH1_CONN_* flags.
+fn vh1_hdr_conn_flags(buf: u64, hdrs: u64, hdr_count: u64) cap(io) -> u64 =
+    let flags: u64 = 0
+    let idx: u64 = 0
+    loop {
+        let (found, midx, vo, vl) = vh1_hdr_find_next_ci(buf, hdrs, hdr_count, idx, "Connection")
+        if found == 0 { break }
+        flags = flags | vh1_parse_conn_tokens(buf, vo, vl)
+        idx = midx + 1
+    }
+    flags
+
+// ===========================================================================
+// 5. KEEP-ALIVE DETECTION & FULL REQUEST / RESPONSE PARSERS
+// ===========================================================================
+
+fn vh1_is_keep_alive(version: u64, conn_flags: u64) -> u64 =
+    let ka: u64 = if (conn_flags & VH1_CONN_KEEP_ALIVE) != 0 { 1 } else { 0 }
+    let cl: u64 = if (conn_flags & VH1_CONN_CLOSE) != 0 { 1 } else { 0 }
+    let v: u64 = if version > 99 { 0 } else { version }
+    vh1_keep_alive_rule(v, ka, cl)
+
+// Full HTTP/1.x request parser (configurable limits & strictness).
+fn vh1_parse_request_ex(
+    buf: u64,
+    len: u64,
+    hdrs_out: u64,
+    hdr_cap: u64,
+    max_hdr_bytes: u64,
+    max_cl: u64,
+    strict_dup_cl: u64,
+    req_out: u64
+) cap(io) -> u64 =
+    if buf == 0 or req_out == 0 { return VH1_ERR_NULL_PTR }
+    _ = vh1_zero_u64(req_out, VH1_REQ_FIELDS)
+
+    let rst: u64 = vh1_parse_request_line(buf, 0, len, req_out)
+    if rst != VH1_OK {
+        _ = ptr_write_u64(req_out + VH1_RF_STATUS * 8, rst)
+        return rst
+    }
+
+    let hdr_start: u64 = ptr_read_u64(req_out + VH1_RF_HDR_START * 8)
+    let ver: u64 = ptr_read_u64(req_out + VH1_RF_VERSION * 8)
+
+    let meta: [u64; 8]
+    let mp: u64 = ptr_of(meta)
+    let hst: u64 = vh1_parse_headers(
+        buf, hdr_start, len, hdrs_out, hdr_cap,
+        max_hdr_bytes, max_cl, strict_dup_cl, mp
+    )
+    if hst != VH1_OK {
+        _ = ptr_write_u64(req_out + VH1_RF_STATUS * 8, hst)
+        return hst
+    }
+
+    let hdr_end: u64 = ptr_read_u64(mp + VH1_HM_HDR_END * 8)
+    let hdr_count: u64 = ptr_read_u64(mp + VH1_HM_HDR_COUNT * 8)
+    let fm: u64 = ptr_read_u64(mp + VH1_HM_FRAME_MODE * 8)
+    let cl_val: u64 = ptr_read_u64(mp + VH1_HM_CONTENT_LEN * 8)
+    let has_host: u64 = ptr_read_u64(mp + VH1_HM_HAS_HOST * 8)
+    let has_cl: u64 = ptr_read_u64(mp + VH1_HM_HAS_CL * 8)
+    let has_te: u64 = ptr_read_u64(mp + VH1_HM_HAS_TE * 8)
+    let packed_conn: u64 = ptr_read_u64(mp + VH1_HM_CONN_FLAGS * 8)
+    let conn_flags: u64 = packed_conn & 255
+    let dup_cl_bit: u64 = if (packed_conn & VH1_HM_DUP_CL_BIT) != 0 {
+        VH1_FLAG_DUP_CL_IDENTICAL
+    } else {
+        0
+    }
+
+    // RFC 7230 §5.4: HTTP/1.1 requests MUST include a single Host header.
+    if ver == VH1_VER_11 and has_host == 0 {
+        _ = ptr_write_u64(req_out + VH1_RF_STATUS * 8, VH1_ERR_MISSING_HOST)
+        return VH1_ERR_MISSING_HOST
+    }
+
+    let ka: u64 = vh1_is_keep_alive(ver, conn_flags)
+    let cur_flags: u64 = ptr_read_u64(req_out + VH1_RF_FLAGS * 8) | dup_cl_bit
+    let total_len: u64 = if fm == VH1_FRAME_CL {
+        hdr_end + cl_val
+    } else {
+        hdr_end
+    }
+
+    _ = ptr_write_u64(req_out + VH1_RF_STATUS * 8, VH1_OK)
+    _ = ptr_write_u64(req_out + VH1_RF_HDR_END * 8, hdr_end)
+    _ = ptr_write_u64(req_out + VH1_RF_HDR_COUNT * 8, hdr_count)
+    _ = ptr_write_u64(req_out + VH1_RF_FRAME_MODE * 8, fm)
+    _ = ptr_write_u64(req_out + VH1_RF_CONTENT_LEN * 8, cl_val)
+    _ = ptr_write_u64(req_out + VH1_RF_HAS_HOST * 8, has_host)
+    _ = ptr_write_u64(req_out + VH1_RF_HAS_CL * 8, has_cl)
+    _ = ptr_write_u64(req_out + VH1_RF_HAS_TE * 8, has_te)
+    _ = ptr_write_u64(req_out + VH1_RF_KEEP_ALIVE * 8, ka)
+    _ = ptr_write_u64(req_out + VH1_RF_CONN_FLAGS * 8, conn_flags)
+    _ = ptr_write_u64(req_out + VH1_RF_BODY_OFF * 8, hdr_end)
+    _ = ptr_write_u64(req_out + VH1_RF_TOTAL_LEN * 8, total_len)
+    _ = ptr_write_u64(req_out + VH1_RF_FLAGS * 8, cur_flags)
+    VH1_OK
+
+// Standard HTTP/1.x request parser (rejects CL+TE, conflicting dup CL, header overflow).
+fn vh1_parse_request(
+    buf: u64,
+    len: u64,
+    hdrs_out: u64,
+    hdr_cap: u64,
+    req_out: u64
+) cap(io) -> u64 =
+    vh1_parse_request_ex(buf, len, hdrs_out, hdr_cap, VH1_MAX_HDR_BYTES, VH1_MAX_CL, 0, req_out)
+
+// Full HTTP/1.x response parser (handles 1xx/204/304 bodyless & close-delimited).
+fn vh1_parse_response_ex(
+    buf: u64,
+    len: u64,
+    hdrs_out: u64,
+    hdr_cap: u64,
+    max_hdr_bytes: u64,
+    max_cl: u64,
+    strict_dup_cl: u64,
+    resp_out: u64
+) cap(io) -> u64 =
+    if buf == 0 or resp_out == 0 { return VH1_ERR_NULL_PTR }
+    _ = vh1_zero_u64(resp_out, VH1_RESP_FIELDS)
+
+    let sst: u64 = vh1_parse_status_line(buf, 0, len, resp_out)
+    if sst != VH1_OK {
+        _ = ptr_write_u64(resp_out + VH1_RS_STATUS * 8, sst)
+        return sst
+    }
+
+    let hdr_start: u64 = ptr_read_u64(resp_out + VH1_RS_HDR_START * 8)
+    let ver: u64 = ptr_read_u64(resp_out + VH1_RS_VERSION * 8)
+    let code: u64 = ptr_read_u64(resp_out + VH1_RS_CODE * 8)
+
+    let meta: [u64; 8]
+    let mp: u64 = ptr_of(meta)
+    let hst: u64 = vh1_parse_headers(
+        buf, hdr_start, len, hdrs_out, hdr_cap,
+        max_hdr_bytes, max_cl, strict_dup_cl, mp
+    )
+    if hst != VH1_OK {
+        _ = ptr_write_u64(resp_out + VH1_RS_STATUS * 8, hst)
+        return hst
+    }
+
+    let hdr_end: u64 = ptr_read_u64(mp + VH1_HM_HDR_END * 8)
+    let hdr_count: u64 = ptr_read_u64(mp + VH1_HM_HDR_COUNT * 8)
+    let fm: u64 = ptr_read_u64(mp + VH1_HM_FRAME_MODE * 8)
+    let cl_val: u64 = ptr_read_u64(mp + VH1_HM_CONTENT_LEN * 8)
+    let has_cl: u64 = ptr_read_u64(mp + VH1_HM_HAS_CL * 8)
+    let has_te: u64 = ptr_read_u64(mp + VH1_HM_HAS_TE * 8)
+    let conn_flags: u64 = ptr_read_u64(mp + VH1_HM_CONN_FLAGS * 8) & 255
+
+    let body_allowed: u64 = if code >= 100 and code <= 599 {
+        vh1_resp_body_allowed(code)
+    } else {
+        0
+    }
+    let eff_fm: u64 = if body_allowed == 0 {
+        VH1_FRAME_NONE
+    } else if fm == VH1_FRAME_NONE {
+        VH1_FRAME_CLOSE
+    } else {
+        fm
+    }
+    let ka: u64 = if eff_fm == VH1_FRAME_CLOSE {
+        0
+    } else {
+        vh1_is_keep_alive(ver, conn_flags)
+    }
+    let total_len: u64 = if eff_fm == VH1_FRAME_CL {
+        hdr_end + cl_val
+    } else {
+        hdr_end
+    }
+
+    _ = ptr_write_u64(resp_out + VH1_RS_STATUS * 8, VH1_OK)
+    _ = ptr_write_u64(resp_out + VH1_RS_HDR_END * 8, hdr_end)
+    _ = ptr_write_u64(resp_out + VH1_RS_HDR_COUNT * 8, hdr_count)
+    _ = ptr_write_u64(resp_out + VH1_RS_FRAME_MODE * 8, eff_fm)
+    _ = ptr_write_u64(resp_out + VH1_RS_CONTENT_LEN * 8, cl_val)
+    _ = ptr_write_u64(resp_out + VH1_RS_HAS_CL * 8, has_cl)
+    _ = ptr_write_u64(resp_out + VH1_RS_HAS_TE * 8, has_te)
+    _ = ptr_write_u64(resp_out + VH1_RS_KEEP_ALIVE * 8, ka)
+    _ = ptr_write_u64(resp_out + VH1_RS_CONN_FLAGS * 8, conn_flags)
+    _ = ptr_write_u64(resp_out + VH1_RS_BODY_OFF * 8, hdr_end)
+    _ = ptr_write_u64(resp_out + VH1_RS_TOTAL_LEN * 8, total_len)
+    VH1_OK
+
+fn vh1_parse_response(
+    buf: u64,
+    len: u64,
+    hdrs_out: u64,
+    hdr_cap: u64,
+    resp_out: u64
+) cap(io) -> u64 =
+    vh1_parse_response_ex(buf, len, hdrs_out, hdr_cap, VH1_MAX_HDR_BYTES, VH1_MAX_CL, 0, resp_out)
+
+// ===========================================================================
+// 6. CHUNKED TRANSFER-ENCODING ENCODER & DECODER (RFC 7230 §4.1)
+// ===========================================================================
+
+// Encode one non-empty chunk: "<hex>\r\n<data>\r\n".
+// For zero-length payload, returns (1, dst_off) without emitting terminator.
+// Returns (ok, new_off).
+fn vh1_chunk_encode_chunk(
+    dst: u64,
+    dst_off: u64,
+    dst_cap: u64,
+    data: u64,
+    data_off: u64,
+    data_len: u64
+) cap(io) -> (u64, u64) =
+    if data_len == 0 { return (1, dst_off) }
+    if dst == 0 or data == 0 { return (0, dst_off) }
+    let (ok1, o1) = vh1_write_hex_u64(dst, dst_off, dst_cap, data_len)
+    if ok1 == 0 { return (0, dst_off) }
+    let (ok2, o2) = vh1_write_slice(dst, o1, dst_cap, "\r\n")
+    if ok2 == 0 { return (0, dst_off) }
+    if o2 > dst_cap or data_len > dst_cap - o2 { return (0, dst_off) }
+    _ = vh1_copy_bytes(dst, o2, data, data_off, data_len)
+    let o3: u64 = o2 + data_len
+    let (ok4, o4) = vh1_write_slice(dst, o3, dst_cap, "\r\n")
+    if ok4 == 0 { return (0, dst_off) }
+    (1, o4)
+
+// Encode terminating empty chunk with no trailers: "0\r\n\r\n".
+fn vh1_chunk_encode_end(dst: u64, dst_off: u64, dst_cap: u64) cap(io) -> (u64, u64) =
+    vh1_write_slice(dst, dst_off, dst_cap, "0\r\n\r\n")
+
+// Encode start of trailer section after payload chunks: "0\r\n".
+fn vh1_chunk_encode_trailer_start(dst: u64, dst_off: u64, dst_cap: u64) cap(io) -> (u64, u64) =
+    vh1_write_slice(dst, dst_off, dst_cap, "0\r\n")
+
+// Encode one trailer header "<name>: <val>\r\n" (validates name/value bytes).
+fn vh1_chunk_encode_trailer_hdr(
+    dst: u64,
+    dst_off: u64,
+    dst_cap: u64,
+    name: slice[u8],
+    val: u64,
+    val_off: u64,
+    val_len: u64
+) cap(io) -> (u64, u64) =
+    if name.len == 0 or name.len > VH1_MAX_HDR_NAME { return (0, dst_off) }
+    let np: u64 = ptr_of(name)
+    let ni: u64 = 0
+    loop {
+        if ni >= name.len { break }
+        if vh1_is_tchar(u64(ptr_read_u8(np + ni))) == 0 { return (0, dst_off) }
+        ni = ni + 1
+    }
+    let vi: u64 = 0
+    loop {
+        if vi >= val_len { break }
+        if vh1_is_hdr_val_byte(u64(ptr_read_u8(val + val_off + vi))) == 0 { return (0, dst_off) }
+        vi = vi + 1
+    }
+    let (ok1, o1) = vh1_write_slice(dst, dst_off, dst_cap, name)
+    if ok1 == 0 { return (0, dst_off) }
+    let (ok2, o2) = vh1_write_slice(dst, o1, dst_cap, ": ")
+    if ok2 == 0 { return (0, dst_off) }
+    if o2 > dst_cap or val_len > dst_cap - o2 { return (0, dst_off) }
+    _ = vh1_copy_bytes(dst, o2, val, val_off, val_len)
+    let (ok3, o3) = vh1_write_slice(dst, o2 + val_len, dst_cap, "\r\n")
+    if ok3 == 0 { return (0, dst_off) }
+    (1, o3)
+
+// Terminate trailer section: "\r\n".
+fn vh1_chunk_encode_trailer_end(dst: u64, dst_off: u64, dst_cap: u64) cap(io) -> (u64, u64) =
+    vh1_write_slice(dst, dst_off, dst_cap, "\r\n")
+
+// Encode an entire payload into chunks of at most `max_chunk_size` bytes + "0\r\n\r\n".
+// If `max_chunk_size == 0`, emits a single chunk containing the whole payload.
+// Returns (ok, new_off).
+fn vh1_chunk_encode_all(
+    dst: u64,
+    dst_off: u64,
+    dst_cap: u64,
+    src: u64,
+    src_off: u64,
+    src_len: u64,
+    max_chunk_size: u64
+) cap(io) -> (u64, u64) =
+    if dst == 0 { return (0, dst_off) }
+    let cur: u64 = dst_off
+    let pos: u64 = 0
+    let step: u64 = if max_chunk_size == 0 { src_len } else { max_chunk_size }
+    if src_len > 0 {
+        if src == 0 { return (0, dst_off) }
+        loop {
+            if pos >= src_len { break }
+            let rem: u64 = src_len - pos
+            let take: u64 = if rem < step { rem } else { step }
+            let (okc, nc) = vh1_chunk_encode_chunk(dst, cur, dst_cap, src, src_off + pos, take)
+            if okc == 0 { return (0, dst_off) }
+            cur = nc
+            pos = pos + take
+        }
+    }
+    let (oke, ne) = vh1_chunk_encode_end(dst, cur, dst_cap)
+    if oke == 0 { return (0, dst_off) }
+    (1, ne)
+
+// Strictly validate and skip chunked trailer section until blank CRLF line.
+// Rejects forbidden smuggling headers (Content-Length, Transfer-Encoding, Host)
+// inside trailers as well as bare LF/CR/obs-fold/invalid bytes.
+// Returns (status, next_off_after_final_crlf).
+fn vh1_chunk_skip_trailers(src: u64, start: u64, src_len: u64) cap(io) -> (u64, u64) =
+    let pos: u64 = start
+    let tcount: u64 = 0
+    loop {
+        if pos >= src_len { return (VH1_INCOMPLETE, 0) }
+        if pos - start > VH1_MAX_HDR_BYTES { return (VH1_ERR_HDR_OVERFLOW, 0) }
+        let (lst, line_end, next_pos) = vh1_find_crlf_strict(src, pos, src_len)
+        if lst != VH1_OK { return (lst, 0) }
+        if line_end == pos {
+            return (VH1_OK, next_pos)
+        }
+        if tcount >= VH1_MAX_HDR_COUNT { return (VH1_ERR_HDR_OVERFLOW, 0) }
+        let (hst, name_len, _vo, _vl) = vh1_parse_header_line(src, pos, line_end)
+        if hst != VH1_OK { return (VH1_ERR_CHUNK_BAD_TRL, 0) }
+        if vh1_eq_ci_slice(src, pos, name_len, "content-length") == 1 or
+           vh1_eq_ci_slice(src, pos, name_len, "transfer-encoding") == 1 or
+           vh1_eq_ci_slice(src, pos, name_len, "host") == 1 {
+            return (VH1_ERR_CHUNK_BAD_TRL, 0)
+        }
+        tcount = tcount + 1
+        pos = next_pos
+    }
+    (VH1_INCOMPLETE, 0)
+
+// Decode a single chunk starting at `src_off` within `[src_off, src_len)`.
+// Writes `(status, data_off, data_len, next_off)` into `out_4`.
+// On final `0` chunk: `status == VH1_OK`, `data_len == 0`, `next_off` points right after
+// the final CRLF (including any validated trailers).
+fn vh1_chunked_decode_step(
+    src: u64,
+    src_off: u64,
+    src_len: u64,
+    max_chunk_size: u64,
+    out_4: u64
+) cap(io) -> u64 =
+    if src == 0 or out_4 == 0 { return VH1_ERR_NULL_PTR }
+    let eff_max: u64 = if max_chunk_size == 0 or max_chunk_size > VH1_MAX_CHUNK_SIZE {
+        VH1_MAX_CHUNK_SIZE
+    } else {
+        max_chunk_size
+    }
+    if src_off >= src_len {
+        _ = ptr_write_u64(out_4 + 0, VH1_INCOMPLETE)
+        return VH1_INCOMPLETE
+    }
+    let (lst, line_end, hdr_end) = vh1_find_crlf_strict(src, src_off, src_len)
+    if lst != VH1_OK {
+        _ = ptr_write_u64(out_4 + 0, lst)
+        return lst
+    }
+    if line_end == src_off {
+        _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_BAD_HEX)
+        return VH1_ERR_CHUNK_BAD_HEX
+    }
+
+    // Split chunk-size hex digits from optional ";chunk-ext"
+    let semi: u64 = src_off
+    let has_semi: u64 = 0
+    loop {
+        if semi >= line_end { break }
+        if ptr_read_u8(src + semi) == 59 {
+            has_semi = 1
+            break
+        }
+        semi = semi + 1
+    }
+    let hex_len: u64 = semi - src_off
+    if hex_len == 0 or hex_len > VH1_MAX_CHUNK_HEX {
+        _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_BAD_HEX)
+        return VH1_ERR_CHUNK_BAD_HEX
+    }
+    let chunk_sz: u64 = 0
+    let hi: u64 = 0
+    loop {
+        if hi >= hex_len { break }
+        let b: u64 = u64(ptr_read_u8(src + src_off + hi))
+        let d: u64 = vh1_hex_val(b)
+        if d >= 16 {
+            _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_BAD_HEX)
+            return VH1_ERR_CHUNK_BAD_HEX
+        }
+        if chunk_sz > (eff_max >> 4) {
+            _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_OVERFLOW)
+            return VH1_ERR_CHUNK_OVERFLOW
+        }
+        let nv: u64 = (chunk_sz << 4) | d
+        if nv > eff_max {
+            _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_OVERFLOW)
+            return VH1_ERR_CHUNK_OVERFLOW
+        }
+        chunk_sz = nv
+        hi = hi + 1
+    }
+
+    // Validate chunk extension bytes (no CTL/DEL/CR/LF)
+    if has_semi == 1 {
+        let ei: u64 = semi + 1
+        loop {
+            if ei >= line_end { break }
+            if vh1_is_hdr_val_byte(u64(ptr_read_u8(src + ei))) == 0 {
+                _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_BAD_EXT)
+                return VH1_ERR_CHUNK_BAD_EXT
+            }
+            ei = ei + 1
+        }
+    }
+
+    // Final terminating chunk ("0[;ext]\r\n[trailers]\r\n")
+    if chunk_sz == 0 {
+        let (tst, end_off) = vh1_chunk_skip_trailers(src, hdr_end, src_len)
+        if tst != VH1_OK {
+            _ = ptr_write_u64(out_4 + 0, tst)
+            return tst
+        }
+        _ = ptr_write_u64(out_4 + 0, VH1_OK)
+        _ = ptr_write_u64(out_4 + 8, hdr_end)
+        _ = ptr_write_u64(out_4 + 16, 0)
+        _ = ptr_write_u64(out_4 + 24, end_off)
+        return VH1_OK
+    }
+
+    // Data chunk: must have chunk_sz bytes + trailing "\r\n"
+    if hdr_end > src_len or src_len - hdr_end < chunk_sz {
+        _ = ptr_write_u64(out_4 + 0, VH1_INCOMPLETE)
+        return VH1_INCOMPLETE
+    }
+    let after_data: u64 = hdr_end + chunk_sz
+    if src_len - after_data < 2 {
+        _ = ptr_write_u64(out_4 + 0, VH1_INCOMPLETE)
+        return VH1_INCOMPLETE
+    }
+    if ptr_read_u8(src + after_data) != 13 or ptr_read_u8(src + after_data + 1) != 10 {
+        _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_BAD_CRLF)
+        return VH1_ERR_CHUNK_BAD_CRLF
+    }
+
+    _ = ptr_write_u64(out_4 + 0, VH1_OK)
+    _ = ptr_write_u64(out_4 + 8, hdr_end)
+    _ = ptr_write_u64(out_4 + 16, chunk_sz)
+    _ = ptr_write_u64(out_4 + 24, after_data + 2)
+    VH1_OK
+
+// Decode an entire chunked transfer-encoded stream into `dst`.
+// Writes `(status, bytes_consumed, bytes_written, chunk_count)` into `out_4`.
+fn vh1_chunked_decode(
+    src: u64,
+    src_off: u64,
+    src_len: u64,
+    dst: u64,
+    dst_off: u64,
+    dst_cap: u64,
+    max_total: u64,
+    out_4: u64
+) cap(io) -> u64 =
+    if src == 0 or dst == 0 or out_4 == 0 { return VH1_ERR_NULL_PTR }
+    let eff_max: u64 = if max_total == 0 or max_total > VH1_MAX_BODY_CAP {
+        VH1_MAX_BODY_CAP
+    } else {
+        max_total
+    }
+    let step: [u64; 4]
+    let sp: u64 = ptr_of(step)
+    let pos: u64 = src_off
+    let written: u64 = 0
+    let chunks: u64 = 0
+
+    loop {
+        if chunks >= VH1_MAX_CHUNKS {
+            _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_OVERFLOW)
+            return VH1_ERR_CHUNK_OVERFLOW
+        }
+        let st: u64 = vh1_chunked_decode_step(src, pos, src_len, eff_max, sp)
+        if st != VH1_OK {
+            _ = ptr_write_u64(out_4 + 0, st)
+            _ = ptr_write_u64(out_4 + 8, pos - src_off)
+            _ = ptr_write_u64(out_4 + 16, written)
+            _ = ptr_write_u64(out_4 + 24, chunks)
+            return st
+        }
+        let data_off: u64 = ptr_read_u64(sp + 8)
+        let data_len: u64 = ptr_read_u64(sp + 16)
+        let next_off: u64 = ptr_read_u64(sp + 24)
+        if data_len == 0 {
+            _ = ptr_write_u64(out_4 + 0, VH1_OK)
+            _ = ptr_write_u64(out_4 + 8, next_off - src_off)
+            _ = ptr_write_u64(out_4 + 16, written)
+            _ = ptr_write_u64(out_4 + 24, chunks)
+            return VH1_OK
+        }
+        if data_len > eff_max or written > eff_max - data_len {
+            _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_OVERFLOW)
+            return VH1_ERR_CHUNK_OVERFLOW
+        }
+        if dst_off + written > dst_cap or data_len > dst_cap - (dst_off + written) {
+            _ = ptr_write_u64(out_4 + 0, VH1_ERR_CHUNK_OUT_FULL)
+            return VH1_ERR_CHUNK_OUT_FULL
+        }
+        _ = vh1_copy_bytes(dst, dst_off + written, src, data_off, data_len)
+        written = written + data_len
+        chunks = chunks + 1
+        pos = next_off
+    }
+    VH1_INCOMPLETE
+
+// Zero-copy in-place chunked decoder (overwrites `buf[body_off..]` since
+// decoded payload is strictly shorter than wire chunked encoding).
+// Writes `(status, bytes_consumed, bytes_written, chunk_count)` into `out_4`.
+fn vh1_chunked_decode_inplace(
+    buf: u64,
+    body_off: u64,
+    buf_len: u64,
+    max_total: u64,
+    out_4: u64
+) cap(io) -> u64 =
+    vh1_chunked_decode(buf, body_off, buf_len, buf, body_off, buf_len, max_total, out_4)
+
+// ===========================================================================
+// 7. MINIMAL ZERO-ALLOC HTTP/1.1 MESSAGE FORMATTERS
+// ===========================================================================
+
+// Format a clean HTTP/1.1 response with Content-Length & Connection header.
+// Returns (ok, total_len).
+fn vh1_fmt_response_cl(
+    dst: u64,
+    dst_cap: u64,
+    code: u64,
+    reason: slice[u8],
+    keep_alive: u64,
+    ctype: slice[u8],
+    body: u64,
+    body_off: u64,
+    body_len: u64
+) cap(io) -> (u64, u64) =
+    let (ok1, o1) = vh1_write_slice(dst, 0, dst_cap, "HTTP/1.1 ")
+    if ok1 == 0 { return (0, 0) }
+    let (ok2, o2) = vh1_write_dec_u64(dst, o1, dst_cap, code)
+    if ok2 == 0 { return (0, 0) }
+    let (ok3, o3) = vh1_write_byte(dst, o2, dst_cap, 32)
+    if ok3 == 0 { return (0, 0) }
+    let (ok4, o4) = vh1_write_slice(dst, o3, dst_cap, reason)
+    if ok4 == 0 { return (0, 0) }
+    let (ok5, o5) = vh1_write_slice(dst, o4, dst_cap, "\r\nContent-Type: ")
+    if ok5 == 0 { return (0, 0) }
+    let (ok6, o6) = vh1_write_slice(dst, o5, dst_cap, ctype)
+    if ok6 == 0 { return (0, 0) }
+    let (ok7, o7) = vh1_write_slice(dst, o6, dst_cap, "\r\nContent-Length: ")
+    if ok7 == 0 { return (0, 0) }
+    let (ok8, o8) = vh1_write_dec_u64(dst, o7, dst_cap, body_len)
+    if ok8 == 0 { return (0, 0) }
+    let conn_hdr: slice[u8] = if keep_alive != 0 {
+        "\r\nConnection: keep-alive\r\n\r\n"
+    } else {
+        "\r\nConnection: close\r\n\r\n"
+    }
+    let (ok9, o9) = vh1_write_slice(dst, o8, dst_cap, conn_hdr)
+    if ok9 == 0 { return (0, 0) }
+    if body_len > 0 {
+        if body == 0 or o9 > dst_cap or body_len > dst_cap - o9 { return (0, 0) }
+        _ = vh1_copy_bytes(dst, o9, body, body_off, body_len)
+        return (1, o9 + body_len)
+    }
+    (1, o9)
+
+// Format a clean HTTP/1.1 GET request with Host & Connection header.
+// Returns (ok, total_len).
+fn vh1_fmt_request_get(
+    dst: u64,
+    dst_cap: u64,
+    path: slice[u8],
+    host: slice[u8],
+    keep_alive: u64
+) cap(io) -> (u64, u64) =
+    let (ok1, o1) = vh1_write_slice(dst, 0, dst_cap, "GET ")
+    if ok1 == 0 { return (0, 0) }
+    let (ok2, o2) = vh1_write_slice(dst, o1, dst_cap, path)
+    if ok2 == 0 { return (0, 0) }
+    let (ok3, o3) = vh1_write_slice(dst, o2, dst_cap, " HTTP/1.1\r\nHost: ")
+    if ok3 == 0 { return (0, 0) }
+    let (ok4, o4) = vh1_write_slice(dst, o3, dst_cap, host)
+    if ok4 == 0 { return (0, 0) }
+    let conn_hdr: slice[u8] = if keep_alive != 0 {
+        "\r\nConnection: keep-alive\r\n\r\n"
+    } else {
+        "\r\nConnection: close\r\n\r\n"
+    }
+    vh1_write_slice(dst, o4, dst_cap, conn_hdr)

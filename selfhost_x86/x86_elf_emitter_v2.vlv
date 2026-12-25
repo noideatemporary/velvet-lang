@@ -1,0 +1,802 @@
+// ===========================================================================
+// Self-Hosted Native x86_64 Multi-Function + .rodata + .bss + AVX2 Compiler
+// (`x86_elf_emitter_v2.vlv`) — written in Velvet (.vlv)
+// ===========================================================================
+// Zero Python, zero C, zero libc, zero dynamic linker at emit time.
+//
+// Binary Module IR Input (`VIR2` inside `ir_in[0..8192]`):
+//   Header (16 bytes):
+//     [0..4]   : magic "VIR2" (0x56, 0x49, 0x52, 0x32)
+//     [4..6]   : n_funcs    : u16 (1..32)
+//     [6..8]   : entry_fn   : u16 (< n_funcs)
+//     [8..10]  : rodata_len : u16 (0..2048)
+//     [10..12] : bss_pages  : u16 (1..16 -> 4 KB .. 64 KB zero-init .bss)
+//     [12..14] : n_insns    : u16 (1..512, each 8 bytes: [op, dst, src, imm8, imm32_le])
+//     [14..16] : flags      : u16 (bit 0: parse argv[1] decimal into rdi in _start)
+//   Payload:
+//     [16 .. 16 + rodata_len]                 : immutable .rodata bytes
+//     [16 + rodata_len .. + n_insns * 8]      : 8-byte VIR2 instructions
+//
+// Supported Opcodes:
+//   Core ALU / Control / Syscall:
+//      1 = OP_MOV_IMM32    : mov r32, imm32 (zero-extends to r64; rax..r15)
+//      2 = OP_MOV_RR       : mov dst, src
+//      3 = OP_ADD_RR       : add dst, src
+//      4 = OP_SUB_RR       : sub dst, src
+//      5 = OP_IMUL_RR      : imul dst, src
+//      6 = OP_XOR_RR       : xor dst, src
+//      7 = OP_AND_RR       : and dst, src
+//      8 = OP_OR_RR        : or dst, src
+//      9 = OP_SHL_IMM      : shl dst, imm8
+//     10 = OP_SHR_IMM      : shr dst, imm8
+//     11 = OP_POPCNT_RR    : popcnt dst, src
+//     12 = OP_CMP_RR       : cmp dst, src
+//     13 = OP_JNE_REL8     : jne rel8
+//     14 = OP_JL_REL8      : jl rel8
+//     15 = OP_JMP_REL8     : jmp rel8
+//     16 = OP_SYSCALL      : syscall (0F 05)
+//     17 = OP_RET          : ret (C3)
+//     18 = OP_EXIT_REG     : mov edi, eax; mov eax, 231; syscall
+//     20 = OP_EXIT_IMM     : mov edi, imm32; mov eax, 231; syscall
+//     21 = OP_ADD_IMM32    : add dst, imm32
+//     22 = OP_JE_REL8      : je rel8
+//     23 = OP_JG_REL8      : jg rel8
+//     24 = OP_JGE_REL8     : jge rel8
+//     25 = OP_JLE_REL8     : jle rel8
+//   Multi-Function / Stack Frame / .bss / .rodata / 256-bit AVX2 SIMD:
+//     30 = OP_FUNC_DEF     : align 16, record fn_offsets[dst], push rbp; mov rbp, rsp [; sub rsp, imm32]
+//     31 = OP_FUNC_RET     : leave; ret (C9 C3)
+//     32 = OP_CALL_FN      : call rel32 (E8 00000000) + Pass-2 rel32 linker record
+//     33 = OP_LOAD_LOCAL   : mov dst, [rbp - imm8]
+//     34 = OP_STORE_LOCAL  : mov [rbp - imm8], src
+//     35 = OP_LEA_BSS      : lea r12, [rip + rel32] + Pass-2 .bss fixup record
+//     36 = OP_LEA_RODATA   : lea dst, [rip + rel32] + Pass-2 .rodata fixup record
+//     37 = OP_MEM_LOAD64   : mov dst, [r12 + imm32]
+//     38 = OP_MEM_STORE64  : mov [r12 + imm32], src
+//     39 = OP_AVX2_SUM4    : 256-bit AVX2 horizontal u64x4 sum of [r12 + imm32] -> rax
+//     40 = OP_AVX2_FINDB32 : 256-bit AVX2 32-byte search of [rsi] for byte edi -> mask in eax
+
+// Immutable machine-code & ELF64 section templates (emitted into compiler's own .rodata)
+const EXIT_REG_TPL: [u8; 9] = [0x89, 0xC7, 0xB8, 0xE7, 0, 0, 0, 0x0F, 0x05]
+const EXIT_IMM_TPL: [u8; 12] = [0xBF, 0, 0, 0, 0, 0xB8, 0xE7, 0, 0, 0, 0x0F, 0x05]
+
+// OP_AVX2_SUM4 (37B):
+//   vmovdqu ymm0, [r12+imm32]; vextracti128 xmm1, ymm0, 1; vpaddq xmm0, xmm0, xmm1;
+//   vpsrldq xmm1, xmm0, 8; vpaddq xmm0, xmm0, xmm1; vmovq rax, xmm0; vzeroupper
+const AVX2_SUM4_TPL: [u8; 37] = [
+    0xC4, 0xC1, 0x7E, 0x6F, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00,
+    0xC4, 0xE3, 0x7D, 0x39, 0xC1, 0x01,
+    0xC5, 0xF9, 0xD4, 0xC1,
+    0xC5, 0xF1, 0x73, 0xD8, 0x08,
+    0xC5, 0xF9, 0xD4, 0xC1,
+    0xC4, 0xE1, 0xF9, 0x7E, 0xC0,
+    0xC5, 0xF8, 0x77
+]
+
+// OP_AVX2_FINDB32 (24B):
+//   vmovd xmm0, edi; vpbroadcastb ymm0, xmm0; vmovdqu ymm1, [rsi];
+//   vpcmpeqb ymm0, ymm0, ymm1; vpmovmskb eax, ymm0; vzeroupper
+const AVX2_FINDB32_TPL: [u8; 24] = [
+    0xC5, 0xF9, 0x6E, 0xC7,
+    0xC4, 0xE2, 0x7D, 0x78, 0xC0,
+    0xC5, 0xFE, 0x6F, 0x0E,
+    0xC5, 0xFD, 0x74, 0xC1,
+    0xC5, 0xFD, 0xD7, 0xC0,
+    0xC5, 0xF8, 0x77
+]
+
+// `_start` stub WITH unsigned decimal `argv[1]` parser -> rdi (96 bytes; call rel32 at +69)
+const START_ARGV_TPL: [u8; 96] = [
+    0x31, 0xFF, 0x48, 0x8B, 0x04, 0x24, 0x48, 0x83, 0xF8, 0x02, 0x0F, 0x8C, 0x30, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x74, 0x24, 0x10, 0x48, 0x85, 0xF6, 0x0F, 0x84, 0x22, 0x00, 0x00, 0x00, 0x48, 0x0F,
+    0xB6, 0x06, 0x48, 0x83, 0xE8, 0x30, 0x48, 0x83, 0xF8, 0x09, 0x0F, 0x87, 0x10, 0x00, 0x00, 0x00,
+    0x48, 0x6B, 0xFF, 0x0A, 0x48, 0x01, 0xC7, 0x48, 0x83, 0xC6, 0x01, 0xE9, 0xDE, 0xFF, 0xFF, 0xFF,
+    0x48, 0x83, 0xE4, 0xF0, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC7, 0xB8, 0xE7, 0x00, 0x00,
+    0x00, 0x0F, 0x05, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+]
+
+// `_start` stub WITHOUT argv[1] parser (96 bytes; call rel32 at +7)
+const START_NOARG_TPL: [u8; 96] = [
+    0x31, 0xFF, 0x48, 0x83, 0xE4, 0xF0, 0xE8, 0x55, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC7, 0xB8, 0xE7,
+    0x00, 0x00, 0x00, 0x0F, 0x05, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+]
+
+// `.shstrtab` (32 bytes): "\0.text\0.rodata\0.bss\0.shstrtab\0\0\0"
+const SHSTRTAB_TPL: [u8; 32] = [
+    0x00, 0x2E, 0x74, 0x65, 0x78, 0x74, 0x00,
+    0x2E, 0x72, 0x6F, 0x64, 0x61, 0x74, 0x61, 0x00,
+    0x2E, 0x62, 0x73, 0x73, 0x00,
+    0x2E, 0x73, 0x68, 0x73, 0x74, 0x72, 0x74, 0x61, 0x62, 0x00, 0x00, 0x00
+]
+
+include "std/linux.vlv"
+
+state ir_in:          [u8; 8192]
+state code_out:       [u8; 6144]
+state elf_out:        [u8; 10240]
+
+// Parsed VIR2 header fields:
+//   [0]=magic_ok, [1]=n_funcs, [2]=entry_fn, [3]=rodata_len,
+//   [4]=bss_pages, [5]=n_insns, [6]=flags, [7]=insns_off
+state hdr:            [u32; 8]
+
+// Exact instruction layout & multi-function symbol + relocation tables
+state insn_pos:       [u32; 512]
+state fn_offsets:     [u32; 32]
+state call_patch_pos: [u32; 64]
+state call_patch_fn:  [u32; 64]
+state ro_patch_pos:   [u32; 64]
+state ro_patch_off:   [u32; 64]
+state bss_patch_pos:  [u32; 64]
+state bss_patch_off:  [u32; 64]
+// [0]=n_calls, [1]=n_ro, [2]=n_bss, [3]=code_len
+state patch_counts:   [u32; 4]
+
+// ---------------------------------------------------------------------------
+// 1. Pass 0: VIR2 Binary Module Header Parser
+// ---------------------------------------------------------------------------
+
+fn parse_hdr(ir_len: u32 in 0..=8192) -> u32
+    ensures result <= 1
+=
+    fn_offsets.fill(0, 32, 0)
+    patch_counts[0] = 0
+    patch_counts[1] = 0
+    patch_counts[2] = 0
+    patch_counts[3] = 0
+
+    let hb: [u8; 16]
+    hb.copy_from(0, ir_in, 0, 16)
+    let ok: u32 =
+        if ir_len >= 16 and hb[0] == 0x56 and hb[1] == 0x49 and hb[2] == 0x52 and hb[3] == 0x32
+        { 1 } else { 0 }
+    if ok == 1 {
+        let raw_nf: u32.wrap = u32(hb[4]) | (u32(hb[5]) << 8)
+        let raw_ef: u32.wrap = u32(hb[6]) | (u32(hb[7]) << 8)
+        let raw_ro: u32.wrap = u32(hb[8]) | (u32(hb[9]) << 8)
+        let raw_bp: u32.wrap = u32(hb[10]) | (u32(hb[11]) << 8)
+        let raw_ni: u32.wrap = u32(hb[12]) | (u32(hb[13]) << 8)
+        let raw_fl: u32.wrap = u32(hb[14]) | (u32(hb[15]) << 8)
+
+        let nf: u32 = if raw_nf < 1 { 1 } else if raw_nf > 32 { 32 } else { raw_nf }
+        let ef: u32 = if raw_ef < nf { raw_ef } else { 0 }
+        let ro: u32 = if raw_ro > 2048 { 2048 } else { raw_ro }
+        let bp: u32 = if raw_bp < 1 { 1 } else if raw_bp > 16 { 16 } else { raw_bp }
+        let ioff: u32.wrap = 16 + ro
+        let diff: u32.wrap = if ir_len > ioff { ir_len - ioff } else { 0 }
+        let avail_ins: u32 = diff >> 3
+        let ni_cap: u32 = if raw_ni > 512 { 512 } else { raw_ni }
+        let ni: u32 = if ni_cap > avail_ins { avail_ins } else { ni_cap }
+
+        hdr[0] = 1
+        hdr[1] = nf
+        hdr[2] = ef
+        hdr[3] = ro
+        hdr[4] = bp
+        hdr[5] = ni
+        hdr[6] = raw_fl
+        hdr[7] = ioff
+    } else {
+        hdr[0] = 0
+        hdr[1] = 1
+        hdr[2] = 0
+        hdr[3] = 0
+        hdr[4] = 1
+        hdr[5] = 0
+        hdr[6] = 0
+        hdr[7] = 16
+    }
+    ok
+
+// ---------------------------------------------------------------------------
+// 2. Pass 1: Modular Layout, Symbol/Reloc Collection & x86_64/AVX2 Codegen
+// ---------------------------------------------------------------------------
+
+// Pass 1A0: Pre-fill `code_out` with NOPs (0x90) for 16-byte function alignment
+fn code_nop_fill() -> u32
+    ensures result == 5632
+=
+    code_out.fill(0, 5632, 0x90)
+    5632
+
+// Pass 1A: Exact SWAR instruction sizing + 16-byte function alignment
+fn compile_v2(n_insns: u32 in 0..=512, insns_off: u32 in 16..=2064) -> u32
+    ensures result <= 5632
+=
+    let ins: [u8; 8]
+    // 4-bit nibble SWAR LUTs for base instruction byte lengths (opcodes 0..38)
+    let lut0: u64 = 0x2223544333433350
+    let lut1: u64 = 0x24000022227C0912
+    let lut2: u64 = 0x0000000008877445
+
+    for i in 0..n_insns max 512 with (pos: u32.wrap = 0) {
+        let off: u32.wrap = insns_off + (i << 3)
+        ins.copy_from(0, ir_in, off, 8)
+        let opc: u8 = ins[0]
+        let dst: u8 = ins[1]
+        let has_imm: u32.wrap = u32(ins[4]) | u32(ins[5]) | u32(ins[6]) | u32(ins[7])
+
+        if pos <= 5568 {
+            let rem16: u32.wrap = pos & 15
+            if opc == 30 and rem16 != 0 {
+                pos = pos + (16 - rem16)
+            }
+            insn_pos[i] = pos
+
+            let base: u32.wrap =
+                if opc < 16 { u32((lut0 >> u64(u32(opc) << 2)) & 15)
+                } else if opc < 32 { u32((lut1 >> u64(u32(opc - 16) << 2)) & 15)
+                } else if opc < 39 { u32((lut2 >> u64(u32(opc - 32) << 2)) & 15)
+                } else if opc == 39 { 37
+                } else if opc == 40 { 24
+                } else { 0 }
+            let extra: u32.wrap =
+                if opc == 1 { u32((dst >> 3) & 1)
+                } else if opc == 30 and has_imm != 0 { 7
+                } else { 0 }
+            pos = pos + base + extra
+        } else {
+            insn_pos[i] = 5632
+        }
+    }
+    let final_len: u32 = if pos <= 5632 { pos } else { 5632 }
+    patch_counts[3] = final_len
+    final_len
+
+// Pass 1B: Collect function entry offsets (`OP_FUNC_DEF`)
+fn collect_fns(n_insns: u32 in 0..=512, insns_off: u32 in 16..=2064) -> u32
+    ensures result == n_insns
+=
+    let ins: [u8; 8]
+    for i in 0..n_insns max 512 {
+        let off: u32.wrap = insns_off + (i << 3)
+        ins.copy_from(0, ir_in, off, 8)
+        let p: u32 = insn_pos[i]
+        if ins[0] == 30 and p <= 5584 {
+            fn_offsets[u32(ins[1] & 31)] = p
+        }
+    }
+    n_insns
+
+// Pass 1C: Collect `CALL rel32` relocation sites (`OP_CALL_FN`)
+fn collect_calls(n_insns: u32 in 0..=512, insns_off: u32 in 16..=2064) -> u32
+    ensures result <= 64
+=
+    let ins: [u8; 8]
+    for i in 0..n_insns max 512 with (nc: u32.wrap = 0) {
+        let off: u32.wrap = insns_off + (i << 3)
+        ins.copy_from(0, ir_in, off, 8)
+        let p: u32 = insn_pos[i]
+        if ins[0] == 32 and p <= 5584 and nc < 64 {
+            call_patch_pos[nc] = p + 1
+            call_patch_fn[nc] = u32(ins[1] & 31)
+            nc = nc + 1
+        }
+    }
+    let fc: u32 = if nc <= 64 { nc } else { 64 }
+    patch_counts[0] = fc
+    fc
+
+// Pass 1D: Collect RIP-relative `.rodata` relocation sites (`OP_LEA_RODATA`)
+fn collect_ro_refs(n_insns: u32 in 0..=512, insns_off: u32 in 16..=2064) -> u32
+    ensures result <= 64
+=
+    let ins: [u8; 8]
+    for i in 0..n_insns max 512 with (nr: u32.wrap = 0) {
+        let off: u32.wrap = insns_off + (i << 3)
+        ins.copy_from(0, ir_in, off, 8)
+        let p: u32 = insn_pos[i]
+        if ins[0] == 36 and p <= 5584 and nr < 64 {
+            let imm32: u32.wrap = u32(ins[4]) | (u32(ins[5]) << 8) | (u32(ins[6]) << 16) | (u32(ins[7]) << 24)
+            ro_patch_pos[nr] = p + 3
+            ro_patch_off[nr] = imm32
+            nr = nr + 1
+        }
+    }
+    let fr: u32 = if nr <= 64 { nr } else { 64 }
+    patch_counts[1] = fr
+    fr
+
+// Pass 1E: Collect RIP-relative `.bss` relocation sites (`OP_LEA_BSS`)
+fn collect_bss_refs(n_insns: u32 in 0..=512, insns_off: u32 in 16..=2064) -> u32
+    ensures result <= 64
+=
+    let ins: [u8; 8]
+    for i in 0..n_insns max 512 with (nb: u32.wrap = 0) {
+        let off: u32.wrap = insns_off + (i << 3)
+        ins.copy_from(0, ir_in, off, 8)
+        let p: u32 = insn_pos[i]
+        if ins[0] == 35 and p <= 5584 and nb < 64 {
+            let imm32: u32.wrap = u32(ins[4]) | (u32(ins[5]) << 8) | (u32(ins[6]) << 16) | (u32(ins[7]) << 24)
+            bss_patch_pos[nb] = p + 3
+            bss_patch_off[nb] = imm32
+            nb = nb + 1
+        }
+    }
+    let fb: u32 = if nb <= 64 { nb } else { 64 }
+    patch_counts[2] = fb
+    fb
+
+// Pass 1F: Emit Core ALU / MOV / IMUL / SHIFT / POPCNT / CMP / ADD_IMM32 opcodes
+fn emit_alu_ops(n_insns: u32 in 0..=512, insns_off: u32 in 16..=2064) -> u32
+    ensures result == n_insns
+=
+    let ins: [u8; 8]
+    let tmp: [u8; 8]
+    let alu_lut: u64 = 0x2131002901890009
+    for i in 0..n_insns max 512 {
+        let off: u32.wrap = insns_off + (i << 3)
+        ins.copy_from(0, ir_in, off, 8)
+        let opc: u8 = ins[0]
+        let p: u32 = insn_pos[i]
+        if p <= 5584 {
+            let dst: u8 = ins[1]
+            let src: u8 = ins[2]
+            let imm8: u8 = ins[3]
+            let b0: u8 = ins[4]; let b1: u8 = ins[5]; let b2: u8 = ins[6]; let b3: u8 = ins[7]
+            let alu_b: u8 =
+                if opc == 12 { 0x39
+                } else if opc >= 2 and opc <= 8 { u8((alu_lut >> u64((opc & 7) << 3)) & 255)
+                } else { 0 }
+            let rex_sd: u8 = 0x48 | (((src >> 3) & 1) << 2) | ((dst >> 3) & 1)
+            let modrm_sd: u8 = 0xC0 | ((src & 7) << 3) | (dst & 7)
+            let rex_ds: u8 = 0x48 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1)
+            let modrm_ds: u8 = 0xC0 | ((dst & 7) << 3) | (src & 7)
+            let rex_d: u8 = 0x48 | ((dst >> 3) & 1)
+
+            let n: u32 = 0
+            if alu_b != 0 {
+                tmp[0] = rex_sd; tmp[1] = alu_b; tmp[2] = modrm_sd; n = 3
+            } else if opc == 1 {
+                let mop: u8 = 0xB8 | (dst & 7)
+                if (dst & 8) != 0 {
+                    tmp[0] = 0x41; tmp[1] = mop; tmp[2] = b0; tmp[3] = b1; tmp[4] = b2; tmp[5] = b3; n = 6
+                } else {
+                    tmp[0] = mop; tmp[1] = b0; tmp[2] = b1; tmp[3] = b2; tmp[4] = b3; n = 5
+                }
+            } else if opc == 5 {
+                tmp[0] = rex_ds; tmp[1] = 0x0F; tmp[2] = 0xAF; tmp[3] = modrm_ds; n = 4
+            } else if opc == 9 or opc == 10 {
+                let sbit: u8 = if opc == 10 { 8 } else { 0 }
+                tmp[0] = rex_d; tmp[1] = 0xC1; tmp[2] = (0xE0 | sbit) | (dst & 7); tmp[3] = imm8; n = 4
+            } else if opc == 11 {
+                tmp[0] = 0xF3; tmp[1] = rex_ds; tmp[2] = 0x0F; tmp[3] = 0xB8; tmp[4] = modrm_ds; n = 5
+            } else if opc == 21 {
+                tmp[0] = rex_d; tmp[1] = 0x81; tmp[2] = 0xC0 | (dst & 7)
+                tmp[3] = b0; tmp[4] = b1; tmp[5] = b2; tmp[6] = b3; n = 7
+            }
+            if n > 0 {
+                code_out.copy_from(p, tmp, 0, n)
+            }
+        }
+    }
+    n_insns
+
+// Pass 1G: Emit Control Flow / Syscall / Return / Exit opcodes
+fn emit_ctrl_ops(n_insns: u32 in 0..=512, insns_off: u32 in 16..=2064) -> u32
+    ensures result == n_insns
+=
+    let ins: [u8; 8]
+    let tmp: [u8; 16]
+    let jcc_lut: u32 = 0x0FEB7C75
+    let jcc2_lut: u32 = 0x7E7D7F74
+    for i in 0..n_insns max 512 {
+        let off: u32.wrap = insns_off + (i << 3)
+        ins.copy_from(0, ir_in, off, 8)
+        let opc: u8 = ins[0]
+        let p: u32 = insn_pos[i]
+        if p <= 5584 {
+            let imm8: u8 = ins[3]
+            let n: u32 = 0
+            if opc >= 13 and opc <= 16 {
+                let sh: u32.wrap = u32((opc - 13) << 3)
+                tmp[0] = u8((jcc_lut >> sh) & 255)
+                tmp[1] = if opc == 16 { 0x05 } else { imm8 }
+                n = 2
+            } else if opc >= 22 and opc <= 25 {
+                let sh2: u32.wrap = u32((opc - 22) << 3)
+                tmp[0] = u8((jcc2_lut >> sh2) & 255)
+                tmp[1] = imm8
+                n = 2
+            } else if opc == 17 or opc == 31 {
+                tmp[0] = if opc == 31 { 0xC9 } else { 0xC3 }
+                tmp[1] = 0xC3
+                n = if opc == 31 { 2 } else { 1 }
+            } else if opc == 18 {
+                tmp.copy_from(0, EXIT_REG_TPL, 0, 9)
+                n = 9
+            } else if opc == 20 {
+                tmp.copy_from(0, EXIT_IMM_TPL, 0, 12)
+                tmp[1] = ins[4]; tmp[2] = ins[5]; tmp[3] = ins[6]; tmp[4] = ins[7]
+                n = 12
+            }
+            if n > 0 {
+                code_out.copy_from(p, tmp, 0, n)
+            }
+        }
+    }
+    n_insns
+
+// Pass 1H: Emit Multi-Function Frame, `CALL rel32`, Local Slot, `.bss`/`.rodata` LEA & Mem64 ops
+fn emit_fn_mem_ops(n_insns: u32 in 0..=512, insns_off: u32 in 16..=2064) -> u32
+    ensures result == n_insns
+=
+    let ins: [u8; 8]
+    let tmp: [u8; 16]
+    for i in 0..n_insns max 512 {
+        let off: u32.wrap = insns_off + (i << 3)
+        ins.copy_from(0, ir_in, off, 8)
+        let opc: u8 = ins[0]
+        let p: u32 = insn_pos[i]
+        if opc >= 30 and opc <= 38 and p <= 5584 {
+            let dst: u8 = ins[1]
+            let src: u8 = ins[2]
+            let imm8: u8 = ins[3]
+            let b0: u8 = ins[4]; let b1: u8 = ins[5]; let b2: u8 = ins[6]; let b3: u8 = ins[7]
+            let has_imm: u32.wrap = u32(b0) | u32(b1) | u32(b2) | u32(b3)
+            let n: u32 = 0
+            if opc == 30 {
+                tmp[0] = 0x55; tmp[1] = 0x48; tmp[2] = 0x89; tmp[3] = 0xE5
+                tmp[4] = 0x48; tmp[5] = 0x81; tmp[6] = 0xEC
+                tmp[7] = b0; tmp[8] = b1; tmp[9] = b2; tmp[10] = b3
+                n = if has_imm != 0 { 11 } else { 4 }
+            } else if opc == 32 {
+                tmp[0] = 0xE8; tmp[1] = 0; tmp[2] = 0; tmp[3] = 0; tmp[4] = 0
+                n = 5
+            } else if opc == 33 or opc == 34 {
+                let lr: u8 = if opc == 33 { dst } else { src }
+                let neg8: u32.wrap = 256 - u32(imm8)
+                tmp[0] = 0x48 | (((lr >> 3) & 1) << 2)
+                tmp[1] = if opc == 33 { 0x8B } else { 0x89 }
+                tmp[2] = 0x45 | ((lr & 7) << 3)
+                tmp[3] = u8(neg8 & 255)
+                n = 4
+            } else if opc == 35 or opc == 36 {
+                let lr: u8 = if opc == 35 { 12 } else { dst }
+                tmp[0] = 0x48 | (((lr >> 3) & 1) << 2)
+                tmp[1] = 0x8D; tmp[2] = 0x05 | ((lr & 7) << 3)
+                tmp[3] = 0; tmp[4] = 0; tmp[5] = 0; tmp[6] = 0
+                n = 7
+            } else if opc == 37 or opc == 38 {
+                let mr: u8 = if opc == 37 { dst } else { src }
+                tmp[0] = 0x49 | (((mr >> 3) & 1) << 2)
+                tmp[1] = if opc == 37 { 0x8B } else { 0x89 }
+                tmp[2] = 0x84 | ((mr & 7) << 3); tmp[3] = 0x24
+                tmp[4] = b0; tmp[5] = b1; tmp[6] = b2; tmp[7] = b3
+                n = 8
+            }
+            if n > 0 {
+                code_out.copy_from(p, tmp, 0, n)
+            }
+        }
+    }
+    n_insns
+
+// Pass 1I: Emit 256-bit AVX2 SIMD ops (`OP_AVX2_SUM4`, `OP_AVX2_FINDB32`)
+fn emit_avx2_ops(n_insns: u32 in 0..=512, insns_off: u32 in 16..=2064) -> u32
+    ensures result == n_insns
+=
+    let ins: [u8; 8]
+    let tmp: [u8; 40]
+    for i in 0..n_insns max 512 {
+        let off: u32.wrap = insns_off + (i << 3)
+        ins.copy_from(0, ir_in, off, 8)
+        let opc: u8 = ins[0]
+        let p: u32 = insn_pos[i]
+        if p <= 5584 {
+            if opc == 39 {
+                tmp.copy_from(0, AVX2_SUM4_TPL, 0, 37)
+                tmp[6] = ins[4]; tmp[7] = ins[5]; tmp[8] = ins[6]; tmp[9] = ins[7]
+                code_out.copy_from(p, tmp, 0, 37)
+            } else if opc == 40 {
+                code_out.copy_from(p, AVX2_FINDB32_TPL, 0, 24)
+            }
+        }
+    }
+    n_insns
+
+// ---------------------------------------------------------------------------
+// 3. Pass 2A: 3-PHDR + 5-SHDR Static Linux ELF64 Packer (`ET_EXEC`)
+// ---------------------------------------------------------------------------
+// Layout inside `elf_out[0..10240]`:
+//   [0..64)               : ELF64 Header (e_entry=0x400100, phnum=3, shnum=5)
+//   [64..232)             : 3 Program Headers:
+//                             0: PT_LOAD RX  (p_offset=0, p_vaddr=0x400000, p_filesz=p_memsz=seg0_end)
+//                             1: PT_LOAD RW  (p_offset=0, p_vaddr=0x402000, p_filesz=0, p_memsz=bss_pages*4096)
+//                             2: PT_GNU_STACK RW (non-executable stack)
+//   [232..256)            : 24B zero pad
+//   [256..352)            : 96B `_start` stub (optional argv[1] decimal parser + call entry_fn + exit_group)
+//   [352..352+code_len)   : Compiled multi-function `.text`
+//   [rodata_off..seg0_end): `.rodata` (inside PT_LOAD RX; seg0_end <= 8032 < 0x2000!)
+//   [seg0_end..+32)       : `.shstrtab`
+//   [shoff..+320)         : 5 Section Headers (NULL, .text, .rodata, .bss, .shstrtab)
+
+fn elf_zero_v2() -> u32
+    ensures result == 8448
+=
+    elf_out.fill(0, 8448, 0)
+    8448
+
+fn pack_start_v2(entry_fn: u32 in 0..=31, flags: u32) -> u32
+    ensures result == 96
+=
+    let raw_ef_off: u32 = fn_offsets[entry_fn]
+    let ef_off: u32 = if raw_ef_off <= 5632 { raw_ef_off } else { 0 }
+    if (flags & 1) != 0 {
+        elf_out.copy_from(256, START_ARGV_TPL, 0, 96)
+        let erel: u32.wrap = 23 + ef_off
+        elf_out[325] = u8(erel & 255)
+        elf_out[326] = u8((erel >> 8) & 255)
+    } else {
+        elf_out.copy_from(256, START_NOARG_TPL, 0, 96)
+        let erel: u32.wrap = 85 + ef_off
+        elf_out[263] = u8(erel & 255)
+        elf_out[264] = u8((erel >> 8) & 255)
+    }
+    96
+
+fn pack_elf64_v2(
+    code_len: u32 in 0..=5632,
+    rodata_len: u32 in 0..=2048,
+    bss_pages: u32 in 1..=16
+) -> u32
+    ensures result == 704 + code_len + rodata_len and result >= 704 and result <= 8384
+=
+    let rodata_off: u32.wrap = 352 + code_len
+    let seg0_end: u32.wrap = rodata_off + rodata_len
+    let shoff: u32.wrap = seg0_end + 32
+    let total: u32.wrap = shoff + 320
+
+    // ELF64 Header (64 bytes)
+    elf_out[0] = 0x7F; elf_out[1] = 0x45; elf_out[2] = 0x4C; elf_out[3] = 0x46
+    elf_out[4] = 2; elf_out[5] = 1; elf_out[6] = 1
+    elf_out[16] = 2; elf_out[18] = 62; elf_out[20] = 1
+    elf_out[25] = 1; elf_out[26] = 0x40
+    elf_out[32] = 64
+    elf_out[40] = u8(shoff & 255); elf_out[41] = u8((shoff >> 8) & 255)
+    elf_out[52] = 64; elf_out[54] = 56; elf_out[56] = 3
+    elf_out[58] = 64; elf_out[60] = 5; elf_out[62] = 4
+
+    // PHDR 0: PT_LOAD RX (0x400000, p_filesz = p_memsz = seg0_end)
+    let s0_lo: u8 = u8(seg0_end & 255)
+    let s0_hi: u8 = u8((seg0_end >> 8) & 255)
+    elf_out[64] = 1; elf_out[68] = 5
+    elf_out[82] = 0x40; elf_out[90] = 0x40
+    elf_out[96] = s0_lo; elf_out[97] = s0_hi
+    elf_out[104] = s0_lo; elf_out[105] = s0_hi
+    elf_out[113] = 0x10
+
+    // PHDR 1: PT_LOAD RW .bss (p_offset=0, p_vaddr=0x402000, p_filesz=0, p_memsz=bss_pages*4096)
+    elf_out[120] = 1; elf_out[124] = 6
+    elf_out[137] = 0x20; elf_out[138] = 0x40
+    elf_out[145] = 0x20; elf_out[146] = 0x40
+    elf_out[161] = u8((bss_pages & 15) << 4)
+    elf_out[162] = u8(bss_pages >> 4)
+    elf_out[169] = 0x10
+
+    // PHDR 2: PT_GNU_STACK RW (non-executable stack)
+    elf_out[176] = 0x51; elf_out[177] = 0xE5; elf_out[178] = 0x74; elf_out[179] = 0x64
+    elf_out[180] = 6; elf_out[224] = 16
+
+    // AVX2 `vmovdqu` copies of `.text`, `.rodata`, `.shstrtab`
+    elf_out.copy_from(352, code_out, 0, code_len)
+    elf_out.copy_from(rodata_off, ir_in, 16, rodata_len)
+    elf_out.copy_from(seg0_end, SHSTRTAB_TPL, 0, 32)
+    total
+
+fn pack_shdrs_v2(
+    code_len: u32 in 0..=5632,
+    rodata_len: u32 in 0..=2048,
+    bss_pages: u32 in 1..=16
+) -> u32
+    ensures result == 704 + code_len + rodata_len
+=
+    let shb: [u8; 320]
+    let rodata_off: u32.wrap = 352 + code_len
+    let seg0_end: u32.wrap = rodata_off + rodata_len
+    let shoff: u32.wrap = seg0_end + 32
+    let tsz: u32.wrap = 96 + code_len
+
+    // SHDR 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    shb[64] = 1; shb[68] = 1; shb[72] = 6
+    shb[81] = 1; shb[82] = 0x40; shb[89] = 1
+    shb[96] = u8(tsz & 255); shb[97] = u8((tsz >> 8) & 255)
+    shb[112] = 16
+
+    // SHDR 2: .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+    shb[128] = 7; shb[132] = 1; shb[136] = 2
+    let ro_lo: u8 = u8(rodata_off & 255)
+    let ro_hi: u8 = u8((rodata_off >> 8) & 255)
+    shb[144] = ro_lo; shb[145] = ro_hi; shb[146] = 0x40
+    shb[152] = ro_lo; shb[153] = ro_hi
+    shb[160] = u8(rodata_len & 255); shb[161] = u8((rodata_len >> 8) & 255)
+    shb[176] = 1
+
+    // SHDR 3: .bss (SHT_NOBITS=8, SHF_ALLOC|SHF_WRITE=3)
+    shb[192] = 15; shb[196] = 8; shb[200] = 3
+    shb[209] = 0x20; shb[210] = 0x40
+    shb[225] = u8((bss_pages & 15) << 4)
+    shb[226] = u8(bss_pages >> 4)
+    shb[240] = 64
+
+    // SHDR 4: .shstrtab (SHT_STRTAB=3)
+    shb[256] = 20; shb[260] = 3
+    shb[280] = u8(seg0_end & 255); shb[281] = u8((seg0_end >> 8) & 255)
+    shb[288] = 32; shb[304] = 1
+
+    elf_out.copy_from(shoff, shb, 0, 320)
+    shoff + 320
+
+// ---------------------------------------------------------------------------
+// 4. Pass 2B: Automatic `CALL rel32` + `.rodata` + `.bss` Linker
+// ---------------------------------------------------------------------------
+
+fn patch_calls() -> u32
+    ensures result <= 64
+=
+    let w4: [u8; 4]
+    let raw_nc: u32 = patch_counts[0]
+    let nc: u32 = if raw_nc <= 64 { raw_nc } else { 64 }
+    for k in 0..nc max 64 {
+        let p: u32 = call_patch_pos[k]
+        let fid: u32 = call_patch_fn[k] & 31
+        if p <= 5628 {
+            let target: u32.wrap = fn_offsets[fid]
+            let next_ip: u32.wrap = p + 4
+            let rel: u32.wrap = target - next_ip
+            w4[0] = u8(rel & 255)
+            w4[1] = u8((rel >> 8) & 255)
+            w4[2] = u8((rel >> 16) & 255)
+            w4[3] = u8((rel >> 24) & 255)
+            elf_out.copy_from(352 + p, w4, 0, 4)
+        }
+    }
+    nc
+
+fn patch_rodata(code_len: u32 in 0..=5632) -> u32
+    ensures result <= 64
+=
+    let w4: [u8; 4]
+    let rodata_off: u32.wrap = 352 + code_len
+    let raw_nr: u32 = patch_counts[1]
+    let nr: u32 = if raw_nr <= 64 { raw_nr } else { 64 }
+    for k in 0..nr max 64 {
+        let p: u32 = ro_patch_pos[k]
+        let roff: u32.wrap = ro_patch_off[k]
+        if p <= 5628 {
+            let target: u32.wrap = rodata_off + roff
+            let next_ip: u32.wrap = 352 + p + 4
+            let rel: u32.wrap = target - next_ip
+            w4[0] = u8(rel & 255)
+            w4[1] = u8((rel >> 8) & 255)
+            w4[2] = u8((rel >> 16) & 255)
+            w4[3] = u8((rel >> 24) & 255)
+            elf_out.copy_from(352 + p, w4, 0, 4)
+        }
+    }
+    nr
+
+fn patch_bss() -> u32
+    ensures result <= 64
+=
+    let w4: [u8; 4]
+    let raw_nb: u32 = patch_counts[2]
+    let nb: u32 = if raw_nb <= 64 { raw_nb } else { 64 }
+    for k in 0..nb max 64 {
+        let p: u32 = bss_patch_pos[k]
+        let boff: u32.wrap = bss_patch_off[k]
+        if p <= 5628 {
+            // `.bss` sits at fixed page-aligned vaddr 0x402000 (offset +8192 from 0x400000)
+            let target: u32.wrap = 8192 + boff
+            let next_ip: u32.wrap = 352 + p + 4
+            let rel: u32.wrap = target - next_ip
+            w4[0] = u8(rel & 255)
+            w4[1] = u8((rel >> 8) & 255)
+            w4[2] = u8((rel >> 16) & 255)
+            w4[3] = u8((rel >> 24) & 255)
+            elf_out.copy_from(352 + p, w4, 0, 4)
+        }
+    }
+    nb
+
+// ---------------------------------------------------------------------------
+// 5. Laws: CONDITIONAL on unchecked `ensures` (read before trusting)
+// ---------------------------------------------------------------------------
+// `velvetc --check --allow-cap` reports every law below as proved, but only RELATIVE to the
+// callees' `ensures`. Every function above writes `state` arrays; Wall 1 cannot lower state
+// stores, so under `--allow-cap` the frontend emits NO obligation for those `ensures` and still
+// uses them as call summaries here (`velvetc --axioms` receipt: `proved_defs: 0`). A false
+// `ensures` therefore yields a "proved" law (repro: a fn with `ensures result == 99` that stores
+// to state and returns 3 -> `law put(n) == 99` proved, binary returns 3). What IS checked:
+// each law is arithmetically consistent with the callee contracts (a mutated law is disproved).
+// State/array stores are neither proved nor runtime-checked; every store index in this file is
+// kept in range by an explicit guard. The evidence that the contracts hold is the runtime
+// suite `test_selfhost_x86.py`.
+
+law elf_v2_overflow(code_len: u32 in 0..=5632, rodata_len: u32 in 0..=2048, bss_pages: u32 in 1..=16):
+    not (pack_elf64_v2(code_len, rodata_len, bss_pages) > 8384)
+
+law elf_v2_size_exact(code_len: u32 in 0..=5632, rodata_len: u32 in 0..=2048, bss_pages: u32 in 1..=16):
+    pack_elf64_v2(code_len, rodata_len, bss_pages) == 704 + code_len + rodata_len
+    and pack_elf64_v2(code_len, rodata_len, bss_pages) <= 8384
+
+law hdr_v2_invalid_rc(ir_len: u32 in 0..=8192):
+    not (parse_hdr(ir_len) > 1)
+
+law patch_calls_bounded():
+    patch_calls() <= 64
+
+// ---------------------------------------------------------------------------
+// 6. Capability-Gated Standalone Compiler CLI (`cap(io)`: needs `velvetc --allow-cap`)
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    let rlen: u32 = 0
+    loop {
+        if rlen >= 8192 {
+            break
+        }
+        let rem: u32 = 8192 - rlen
+        let nread: i64 = sys_read_buf(0, ir_in, rlen, rem)
+        if nread <= 0 {
+            break
+        }
+        let n_u32: u32 = if nread > i64(rem) { rem } else { u32(nread) }
+        rlen = rlen + n_u32
+    }
+
+    let ok: u32 = parse_hdr(rlen)
+    let rc: i64 = 1
+    if ok != 0 {
+        let entry_fn: u32 = hdr[2] & 31
+        let ro_raw: u32 = hdr[3]
+        let rodata_len: u32 = if ro_raw <= 2048 { ro_raw } else { 2048 }
+        let bp_raw: u32 = hdr[4]
+        let bss_pages: u32 = if bp_raw < 1 { 1 } else if bp_raw > 16 { 16 } else { bp_raw }
+        let ni_raw: u32 = hdr[5]
+        let n_insns: u32 = if ni_raw <= 512 { ni_raw } else { 512 }
+        let flags: u32 = hdr[6]
+        let ioff_raw: u32 = hdr[7]
+        let insns_off: u32 = if ioff_raw < 16 { 16 } else if ioff_raw > 2064 { 2064 } else { ioff_raw }
+
+        // Pass 1: Layout + Symbol/Relocation Collection + Multi-Function/AVX2 Codegen
+        let _nf: u32 = code_nop_fill()
+        let clen: u32 = compile_v2(n_insns, insns_off)
+        let _cf: u32 = collect_fns(n_insns, insns_off)
+        let _cc: u32 = collect_calls(n_insns, insns_off)
+        let _cr: u32 = collect_ro_refs(n_insns, insns_off)
+        let _cb: u32 = collect_bss_refs(n_insns, insns_off)
+        let _e1: u32 = emit_alu_ops(n_insns, insns_off)
+        let _e2: u32 = emit_ctrl_ops(n_insns, insns_off)
+        let _e3: u32 = emit_fn_mem_ops(n_insns, insns_off)
+        let _e4: u32 = emit_avx2_ops(n_insns, insns_off)
+
+        // Pass 2: Static 3-PHDR + 5-SHDR ELF64 Assembly + Automatic Rel32/RIP Linker
+        let _z: u32 = elf_zero_v2()
+        let _st: u32 = pack_start_v2(entry_fn, flags)
+        let elf_len: u32 = pack_elf64_v2(clen, rodata_len, bss_pages)
+        let _sh: u32 = pack_shdrs_v2(clen, rodata_len, bss_pages)
+        let _p1: u32 = patch_calls()
+        let _p2: u32 = patch_rodata(clen)
+        let _p3: u32 = patch_bss()
+
+        let woff: u32 = 0
+        loop {
+            if woff >= elf_len {
+                break
+            }
+            let wrem: u32 = elf_len - woff
+            let nw: i64 = sys_write_buf(1, elf_out, woff, wrem)
+            if nw <= 0 {
+                break
+            }
+            let nw_u32: u32 = if nw > i64(wrem) { wrem } else { u32(nw) }
+            woff = woff + nw_u32
+        }
+        rc = 0
+    }
+    rc

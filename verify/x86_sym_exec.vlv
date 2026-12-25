@@ -1,0 +1,1050 @@
+// ===========================================================================
+// Velvet Product: Concrete-First Path-Sensitive Symbolic x86_64 Engine
+// (`velvet/verify/x86_sym_exec.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Goes BEYOND bottom-up merged-PC abstract interpretation:
+//   - Every register, XMM lane, flag, and memory byte carries `(concrete, sym_id)`
+//     where `sym_id == 0` means EXACT KNOWN CONCRETE CONSTANT.
+//   - 100% concrete phases (e.g. `evm_reset`: ~437k insns, bytecode analysis,
+//     constant code-hash Keccak, dispatch table copy) execute at full concrete
+//     speed with zero abstraction loss (~35 ms).
+//   - Universal inputs (`res_is_univ == 1`) seed exact byte-level `SymByte`
+//     nodes in a demand-paged shadow arena guarded by a 4 KiB dirty-page table.
+//   - ZERO SILENT TAINT LOSS INVARIANT: every step resets `se_step_taint = 0`
+//     and `se_step_handled = 0`. Any read of `sym_id != 0` sets `se_step_taint = 1`.
+//     If an instruction with `se_step_taint == 1` did not explicitly propagate
+//     symbolic semantics (`se_step_handled == 1`), execution halts immediately
+//     with a typed Focus diagnostic (`sym_unhandled_op`) naming exact `rip`,
+//     ELF symbol + offset, function `code_sha256`, and opcode!
+// ===========================================================================
+
+// Symbolic Expression DAG node (64 bytes per node in `se_node_arena`, max 262144 nodes)
+struct SeNode {
+    kind: u64,   // 0=concrete, 1=SymByte, 2=Const, 3=Extract, 4=Concat, 5=Add, 6=Sub,
+                 // 7=AddCarry, 8=SubBorrow, 9=And, 10=Or, 11=Xor, 12=Shl, 13=Shr,
+                 // 14=UDivConst, 15=Mul, 16=Eq, 17=Ult, 18=Not, 19=Ite,
+                 // 20=KeccakWord, 21=MapRead, 22=Sext, 23=Sar, 24=Bswap, 25=CarryAdd,
+                 // 26=Slt (signed <), 27=AddOvf, 28=SubOvf
+    bw:   u64,   // bit width (1, 8, 16, 32, 64)
+    a:    u64,   // operand 0 (or res_idx for SymByte, val for Const, hash_id for Keccak)
+    b:    u64,   // operand 1 (or byte_off for SymByte, lo_bit for Extract, lo_bits for Concat)
+    c:    u64,   // operand 2 (or cin/bin for CarryAdd/SubBorrow, else-branch for Ite)
+    d:    u64,   // aux / constant value shadow
+    hval: u64,   // structural hash for fast equality / CSE
+    pad:  u64
+}
+
+// Shadow arenas & dirty-page maps (demand-paged anonymous mmaps)
+state se_node_arena:   [u64; 4]    // 16 MiB = 262,144 SeNode entries
+state vmem_sym_arena:  [u64; 4]    // 128 MiB = 33,554,432 * u32 byte tags (0 = concrete)
+state vstack_sym_arena:[u64; 4]    // 32 MiB  = 8,388,608  * u32 byte tags (0 = concrete)
+state se_dirty_vmem:   [u8; 8192]  // 1 byte per 4 KiB page of vmem_arena
+state se_dirty_stk:    [u8; 2048]  // 1 byte per 4 KiB page of vstack_arena
+
+// Shadow register, XMM, and flag symbolic tags (0 = exact concrete!)
+state se_gpr:    [u64; 16]
+state se_xmm_lo: [u64; 16]
+state se_xmm_hi: [u64; 16]
+state se_fl:     [u64; 8]          // [0]=zf, [1]=cf, [2]=sf, [3]=of, [4]=pf
+
+// Engine config & live step tracking
+// se_cfg:
+//   [0] = sym_exec_active (0=pure concrete x86_exec_claim, 1=hybrid concrete+symbolic)
+//   [1] = focus_mode (1=emit rich Focus JSON report)
+//   [2] = trace_calls (1=record symbolic calls encountered)
+state se_cfg: [u64; 8]
+
+// se_m:
+//   [0] = next_node (starts at 1; 0 reserved for concrete)
+//   [1] = sym_mem_active (1 if any byte in memory has non-zero sym tag)
+//   [2] = stop_kind:
+//           0=none, 1=sym_branch, 2=sym_ptr, 3=sym_unhandled_op,
+//           4=sym_indirect_tgt, 5=sym_div, 6=sym_call_hook, 7=node_limit
+//   [3] = stop_rip
+//   [4] = stop_op (opcode or cc)
+//   [5] = stop_expr (SeNode id)
+//   [6] = stop_aux (secondary info: cc / target VA / width)
+//   [7] = first_sym_step (0 until first tainted instruction)
+//   [8] = sym_steps (count of instructions touching any sym tag)
+//   [9] = step_taint (reset to 0 at start of each ex_step_one)
+//   [10]= step_handled (set to 1 when instruction propagates symbolic tags)
+//   [11]= last_rd_sym (sym ID returned by most recent ex_mem_read/ex_get_reg/ex_read_rm)
+//   [12]= last_rd_sym_hi (high 64-bit sym ID returned by ex_read_xmm_rm)
+//   [13]= addr_sym (sym ID of ModRM effective address computed by ex_parse_modrm)
+//   [14]= last_alu_sym (sym ID produced by ex_do_alu / ex_do_shift)
+//   [15]= cur_steps (mirrored step counter for first_sym_step)
+state se_m: [u64; 16]
+
+// Symbolicated function info buffer (for Focus diagnostics & code_sha256 pinning)
+state se_sym_name:   [u8; 256]
+state se_sym_sha256: [u8; 32]
+// se_sym_info: [0]=found, [1]=func_va, [2]=func_sz, [3]=name_len, [4]=obj_idx, [5]=sym_idx
+state se_sym_info:   [u64; 8]
+
+fn se_init_arenas() cap(io) -> u64 =
+    if se_node_arena[0] == 0 {
+        let p: u64 = sys_mmap_anon_rw(16777216) // 16 MiB
+        if p == 0 { return 0 }
+        se_node_arena[0] = p; se_node_arena[1] = 16777216
+    }
+    if vmem_sym_arena[0] == 0 {
+        let p2: u64 = sys_mmap_anon_rw(134217728) // 128 MiB virtual (demand-paged!)
+        if p2 == 0 { return 0 }
+        vmem_sym_arena[0] = p2; vmem_sym_arena[1] = 134217728
+    }
+    if vstack_sym_arena[0] == 0 {
+        let p3: u64 = sys_mmap_anon_rw(33554432) // 32 MiB virtual (demand-paged!)
+        if p3 == 0 { return 0 }
+        vstack_sym_arena[0] = p3; vstack_sym_arena[1] = 33554432
+    }
+    1
+
+// Fast reset: clear ONLY dirty 4 KiB shadow pages (< 10 us!)
+fn se_reset_state() cap(io) -> u64 =
+    if se_init_arenas() == 0 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= 8192 { break }
+        if se_dirty_vmem[i] != 0 {
+            let _z: u64 = mmap_fill(vmem_sym_arena, i * 16384, 0, 16384)
+            se_dirty_vmem[i] = 0
+        }
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 2048 { break }
+        if se_dirty_stk[j] != 0 {
+            let _z: u64 = mmap_fill(vstack_sym_arena, j * 16384, 0, 16384)
+            se_dirty_stk[j] = 0
+        }
+        j = j + 1
+    }
+    let r: u64 = 0
+    loop {
+        if r >= 16 { break }
+        se_gpr[r] = 0; se_xmm_lo[r] = 0; se_xmm_hi[r] = 0
+        r = r + 1
+    }
+    let f: u64 = 0
+    loop { if f >= 8 { break }; se_fl[f] = 0; f = f + 1 }
+    let m: u64 = 0
+    loop { if m >= 16 { break }; se_m[m] = 0; m = m + 1 }
+    se_m[0] = 1
+    1
+
+fn se_stop(kind: u64, rip: u64, op_code: u64, expr: u64, aux: u64) cap(io) -> u64 =
+    if se_m[2] == 0 {
+        se_m[2] = kind
+        se_m[3] = rip
+        se_m[4] = op_code
+        se_m[5] = expr
+        se_m[6] = aux
+    }
+    ex_m[0] = 6 // Symbolic engine stop!
+    ex_m[1] = rip
+    ex_m[3] = op_code
+    0
+
+// ---------------------------------------------------------------------------
+// Symbolic Expression DAG Constructors + Algebraic Simplifier
+// ---------------------------------------------------------------------------
+
+fn se_mask_bits(bw: u64) -> u64 =
+    if bw == 1 { 1 }
+    else if bw == 8 { 255 }
+    else if bw == 16 { 65535 }
+    else if bw == 32 { 4294967295 }
+    else { 18446744073709551615 }
+
+fn se_alloc(kind: u64, bw: u64, a: u64, b: u64, c: u64, d: u64) cap(io) -> u64 =
+    let id: u64 = se_m[0]
+    if id >= 262140 {
+        let _st: u64 = se_stop(7, ex_d[0], kind, 0, id)
+        return 0
+    }
+    se_m[0] = id + 1
+    let h: u64 = ((kind * 1000003) ^ (bw * 65537) ^ (a * 1315423911) ^ (b * 2654435761) ^ (c * 97531))
+    SeNode.set(se_node_arena, id, kind, kind)
+    SeNode.set(se_node_arena, id, bw, bw)
+    SeNode.set(se_node_arena, id, a, a)
+    SeNode.set(se_node_arena, id, b, b)
+    SeNode.set(se_node_arena, id, c, c)
+    SeNode.set(se_node_arena, id, d, d)
+    SeNode.set(se_node_arena, id, hval, h)
+    SeNode.set(se_node_arena, id, pad, 0)
+    id
+
+fn se_const(val: u64, bw: u64) cap(io) -> u64 =
+    se_alloc(2, bw, val & se_mask_bits(bw), 0, 0, 0)
+
+fn se_is_const(id: u64) cap(io) -> (u64, u64) =
+    if id == 0 { return (0, 0) }
+    if SeNode.get(se_node_arena, id, kind) == 2 {
+        return (1, SeNode.get(se_node_arena, id, a))
+    }
+    return (0, 0)
+
+// Exact recursive structural equality of two symbolic nodes (zext-invariant, byte-packing invariant!)
+fn se_nodes_eq_d(x_in: u64, y_in: u64, depth: u64) cap(io) -> u64 =
+    let x: u64 = se_strip_zext(x_in)
+    let y: u64 = se_strip_zext(y_in)
+    if x == y { return 1 }
+    if x == 0 or y == 0 or depth >= 16 { return 0 }
+    let kx: u64 = SeNode.get(se_node_arena, x, kind)
+    let ky: u64 = SeNode.get(se_node_arena, y, kind)
+    // Multi-byte Concat equality: compare byte-by-byte so any byte packing of the same bytes matches!
+    if kx == 4 and ky == 4 {
+        let bwx: u64 = SeNode.get(se_node_arena, x, bw)
+        let bwy: u64 = SeNode.get(se_node_arena, y, bw)
+        if bwx == bwy and (bwx & 7) == 0 and bwx <= 64 {
+            let nb: u64 = bwx / 8
+            let i: u64 = 0
+            loop {
+                if i >= nb { break }
+                let (sx, vx) = se_mk_extract(x, i * 8, 8)
+                let (sy, vy) = se_mk_extract(y, i * 8, 8)
+                if sx == 0 and sy == 0 {
+                    if vx != vy { return 0 }
+                } else if sx == 0 or sy == 0 {
+                    return 0
+                } else {
+                    if se_nodes_eq_d(sx, sy, depth + 1) == 0 { return 0 }
+                }
+                i = i + 1
+            }
+            return 1
+        }
+    }
+    if kx != ky { return 0 }
+    let ax: u64 = SeNode.get(se_node_arena, x, a); let ay: u64 = SeNode.get(se_node_arena, y, a)
+    let bx: u64 = SeNode.get(se_node_arena, x, b); let by: u64 = SeNode.get(se_node_arena, y, b)
+    let cx: u64 = SeNode.get(se_node_arena, x, c); let cy: u64 = SeNode.get(se_node_arena, y, c)
+    if kx == 1 or kx == 2 or kx == 20 {
+        return if ax == ay and bx == by { 1 } else { 0 }
+    }
+    if kx == 3 or kx == 12 or kx == 13 or kx == 22 or kx == 23 or kx == 24 {
+        return if bx == by and se_nodes_eq_d(ax, ay, depth + 1) == 1 { 1 } else { 0 }
+    }
+    if kx == 18 {
+        return se_nodes_eq_d(ax, ay, depth + 1)
+    }
+    // Commutative ops
+    if kx == 5 or kx == 9 or kx == 10 or kx == 11 or kx == 15 or kx == 16 or kx == 31 or kx == 29 or kx == 30 {
+        if se_nodes_eq_d(ax, ay, depth + 1) == 1 and se_nodes_eq_d(bx, by, depth + 1) == 1 { return 1 }
+        if se_nodes_eq_d(ax, by, depth + 1) == 1 and se_nodes_eq_d(bx, ay, depth + 1) == 1 { return 1 }
+        return 0
+    }
+    if se_nodes_eq_d(ax, ay, depth + 1) == 1 and se_nodes_eq_d(bx, by, depth + 1) == 1 {
+        if cx == cy { return 1 }
+        return se_nodes_eq_d(cx, cy, depth + 1)
+    }
+    0
+
+fn se_nodes_eq(x: u64, y: u64) cap(io) -> u64 =
+    se_nodes_eq_d(x, y, 0)
+
+// Wrap a `(concrete_val, sym_id)` pair into a non-zero `SeNode` (allocating Const if sym_id == 0)
+fn se_ensure(val: u64, sym: u64, bw: u64) cap(io) -> u64 =
+    if sym != 0 { sym } else { se_const(val, bw) }
+
+fn se_mk_sym_byte(ri: u64, off: u64) cap(io) -> u64 =
+    se_alloc(1, 8, ri, off, 0, 0)
+
+// Extract `bw` bits starting at `lo_bit` from `x` (`0` = concrete -> returns `(0, extracted_const)`)
+fn se_mk_extract(x: u64, lo_bit: u64, bw: u64) cap(io) -> (u64, u64) =
+    if x == 0 { return (0, 0) }
+    let (ic, cv) = se_is_const(x)
+    if ic == 1 {
+        let v: u64 = if lo_bit < 64 { ((cv >> lo_bit) & se_mask_bits(bw)) } else { 0 }
+        return (0, v)
+    }
+    let xbw: u64 = SeNode.get(se_node_arena, x, bw)
+    if lo_bit == 0 and bw == xbw { return (x, 0) }
+    if lo_bit >= xbw { return (0, 0) }
+    let kx: u64 = SeNode.get(se_node_arena, x, kind)
+    // Extract from Concat(hi, lo, lo_bits):
+    if kx == 4 {
+        let hi: u64 = SeNode.get(se_node_arena, x, a)
+        let lo: u64 = SeNode.get(se_node_arena, x, b)
+        let lbits: u64 = SeNode.get(se_node_arena, x, c)
+        if lo_bit + bw <= lbits { return se_mk_extract(lo, lo_bit, bw) }
+        if lo_bit >= lbits { return se_mk_extract(hi, lo_bit - lbits, bw) }
+    }
+    // Extract from Extract(inner, inner_lo, inner_bw):
+    if kx == 3 {
+        let inner: u64 = SeNode.get(se_node_arena, x, a)
+        let ilo: u64 = SeNode.get(se_node_arena, x, b)
+        if lo_bit + bw <= xbw { return se_mk_extract(inner, ilo + lo_bit, bw) }
+    }
+    // Extract from Bswap(inner, bbw):
+    if kx == 24 and (lo_bit & 7) == 0 and bw == 8 {
+        let inner: u64 = SeNode.get(se_node_arena, x, a)
+        let nb: u64 = xbw / 8
+        let bi: u64 = lo_bit / 8
+        if bi < nb {
+            return se_mk_extract(inner, (nb - 1 - bi) * 8, 8)
+        }
+    }
+    return (se_alloc(3, bw, x, lo_bit, 0, 0), 0)
+
+// Concatenate `(hi << lo_bits) | lo` where `lo` has `lo_bits` and `hi` has `hi_bits`
+fn se_mk_concat(hi_v: u64, hi_s: u64, hi_bits: u64, lo_v: u64, lo_s: u64, lo_bits: u64) cap(io) -> (u64, u64) =
+    let tot: u64 = hi_bits + lo_bits
+    let hv: u64 = hi_v & se_mask_bits(hi_bits)
+    let lv: u64 = lo_v & se_mask_bits(lo_bits)
+    if hi_s == 0 and lo_s == 0 {
+        return (0, lv | (hv << lo_bits))
+    }
+    // Zero-extension fast path: hi is concrete 0!
+    if hi_s == 0 and hv == 0 {
+        if SeNode.get(se_node_arena, lo_s, bw) == lo_bits {
+            return (se_alloc(4, tot, se_const(0, hi_bits), lo_s, lo_bits, 0), lv)
+        }
+    }
+    let hn: u64 = se_ensure(hv, hi_s, hi_bits)
+    let ln: u64 = se_ensure(lv, lo_s, lo_bits)
+    // Collapse Concat(Extract(x, k+lo_bits, hi_bits), Extract(x, k, lo_bits)) -> Extract(x, k, tot)!
+    if SeNode.get(se_node_arena, hn, kind) == 3 and SeNode.get(se_node_arena, ln, kind) == 3 {
+        let hx: u64 = SeNode.get(se_node_arena, hn, a)
+        let lx: u64 = SeNode.get(se_node_arena, ln, a)
+        let hlo: u64 = SeNode.get(se_node_arena, hn, b)
+        let llo: u64 = SeNode.get(se_node_arena, ln, b)
+        if hx == lx and hlo == llo + lo_bits {
+            return se_mk_extract(hx, llo, tot)
+        }
+    }
+    return (se_alloc(4, tot, hn, ln, lo_bits, 0), lv | (hv << lo_bits))
+
+// Zero-extend `(val, sym)` from `from_bw` to `to_bw`
+fn se_mk_zext(v: u64, s: u64, from_bw: u64, to_bw: u64) cap(io) -> (u64, u64) =
+    if s == 0 { return (0, v & se_mask_bits(from_bw)) }
+    if from_bw >= to_bw { return se_mk_extract(s, 0, to_bw) }
+    se_mk_concat(0, 0, to_bw - from_bw, v, s, from_bw)
+
+fn se_mk_sext(v: u64, s: u64, from_bw: u64, to_bw: u64) cap(io) -> (u64, u64) =
+    if s == 0 {
+        let sx: u64 =
+            if from_bw == 8 { x86_sign_ext8(v) }
+            else if from_bw == 16 { x86_sign_ext16(v) }
+            else if from_bw == 32 { x86_sign_ext32(v) }
+            else { v }
+        return (0, sx & se_mask_bits(to_bw))
+    }
+    if from_bw >= to_bw { return se_mk_extract(s, 0, to_bw) }
+    return (se_alloc(22, to_bw, s, from_bw, 0, 0), 0)
+
+fn se_mk_bswap(v: u64, s: u64, bw: u64) cap(io) -> (u64, u64) =
+    if s == 0 {
+        let o: u64 = if bw == 64 { bswap_u64(v) } else { u64(bswap_u32(u32(v & 4294967295))) }
+        return (0, o)
+    }
+    if SeNode.get(se_node_arena, s, kind) == 24 and SeNode.get(se_node_arena, s, bw) == bw {
+        return (SeNode.get(se_node_arena, s, a), 0)
+    }
+    return (se_alloc(24, bw, s, 0, 0, 0), 0)
+
+// Exact modular `bw`-bit binary symbolic op (returns `(sym_id, concrete_val)` where `sym_id == 0` iff simplified to constant!)
+fn se_mk_bin(kind: u64, av: u64, asy: u64, bv: u64, bsy: u64, bw: u64) cap(io) -> (u64, u64) =
+    let m: u64 = se_mask_bits(bw)
+    let a0: u64 = av & m
+    let b0: u64 = bv & m
+    if asy == 0 and bsy == 0 {
+        let r: u64 =
+            if kind == 5 { ((a0 + b0) & m) }
+            else if kind == 6 { ((a0 - b0) & m) }
+            else if kind == 9 { (a0 & b0) }
+            else if kind == 10 { (a0 | b0) }
+            else if kind == 11 { (a0 ^ b0) }
+            else if kind == 15 { ((a0 * b0) & m) }
+            else if kind == 16 { (if a0 == b0 { 1 } else { 0 }) }
+            else if kind == 17 { (if a0 < b0 { 1 } else { 0 }) }
+            else { 0 }
+        return (0, r)
+    }
+    // Algebraic identities that collapse symbolic -> simpler or concrete!
+    if kind == 5 {
+        // Add
+        if asy == 0 and a0 == 0 { return (bsy, b0) }
+        if bsy == 0 and b0 == 0 { return (asy, a0) }
+    } else if kind == 6 {
+        // Sub
+        if bsy == 0 and b0 == 0 { return (asy, a0) }
+        if asy != 0 and bsy != 0 and se_nodes_eq(asy, bsy) == 1 { return (0, 0) }
+    } else if kind == 9 {
+        // And
+        if (asy == 0 and a0 == 0) or (bsy == 0 and b0 == 0) { return (0, 0) }
+        if asy == 0 and a0 == m { return (bsy, b0) }
+        if bsy == 0 and b0 == m { return (asy, a0) }
+        if asy != 0 and bsy != 0 and se_nodes_eq(asy, bsy) == 1 { return (asy, a0) }
+    } else if kind == 10 {
+        // Or
+        if asy == 0 and a0 == 0 { return (bsy, b0) }
+        if bsy == 0 and b0 == 0 { return (asy, a0) }
+        if (asy == 0 and a0 == m) or (bsy == 0 and b0 == m) { return (0, m) }
+        if asy != 0 and bsy != 0 and se_nodes_eq(asy, bsy) == 1 { return (asy, a0) }
+    } else if kind == 11 {
+        // Xor
+        if asy == 0 and a0 == 0 { return (bsy, b0) }
+        if bsy == 0 and b0 == 0 { return (asy, a0) }
+        if asy != 0 and bsy != 0 and se_nodes_eq(asy, bsy) == 1 { return (0, 0) }
+    } else if kind == 15 {
+        // Mul
+        if (asy == 0 and a0 == 0) or (bsy == 0 and b0 == 0) { return (0, 0) }
+        if asy == 0 and a0 == 1 { return (bsy, b0) }
+        if bsy == 0 and b0 == 1 { return (asy, a0) }
+    } else if kind == 16 {
+        // Eq
+        if asy != 0 and bsy != 0 and se_nodes_eq(asy, bsy) == 1 { return (0, 1) }
+    } else if kind == 17 {
+        // Ult
+        if bsy == 0 and b0 == 0 { return (0, 0) } // nothing <u 0!
+        if asy != 0 and bsy != 0 and se_nodes_eq(asy, bsy) == 1 { return (0, 0) }
+    }
+    let an: u64 = se_ensure(a0, asy, bw)
+    let bn: u64 = se_ensure(b0, bsy, bw)
+    let obw: u64 = if kind == 16 or kind == 17 or kind == 26 { 1 } else { bw }
+    return (se_alloc(kind, obw, an, bn, 0, 0), 0)
+
+fn se_mk_not1(v: u64, s: u64) cap(io) -> (u64, u64) =
+    if s == 0 { return (0, 1 - (v & 1)) }
+    if SeNode.get(se_node_arena, s, kind) == 18 and SeNode.get(se_node_arena, s, bw) == 1 {
+        return (SeNode.get(se_node_arena, s, a), 0)
+    }
+    return (se_alloc(18, 1, s, 0, 0, 0), 0)
+
+// Symbolic shift with concrete shift count `c` (`kind`: 12=Shl, 13=Shr, 23=Sar, 32=Rol, 33=Ror)
+fn se_mk_shift_c(kind: u64, v: u64, s: u64, c: u64, bw: u64) cap(io) -> (u64, u64) =
+    if s == 0 { return (0, v) }
+    if c == 0 { return (s, v) }
+    if kind == 13 and c >= bw { return (0, 0) }
+    if kind == 12 and c >= bw { return (0, 0) }
+    return (se_alloc(kind, bw, s, c, 0, 0), v)
+
+// Symbolic 128-bit unsigned mul high 64 bits (kind 31 = MulHi)
+fn se_mk_mul_hi(av: u64, asy: u64, bv: u64, bsy: u64) cap(io) -> (u64, u64) =
+    if asy == 0 and bsy == 0 { return (0, mul_hi_u64(av, bv)) }
+    if (asy == 0 and av == 0) or (bsy == 0 and bv == 0) { return (0, 0) }
+    if (asy == 0 and av == 1) or (bsy == 0 and bv == 1) { return (0, 0) }
+    let an: u64 = se_ensure(av, asy, 64)
+    let bn: u64 = se_ensure(bv, bsy, 64)
+    return (se_alloc(31, 64, an, bn, 0, 0), mul_hi_u64(av, bv))
+
+// Symbolic 128-bit XMM lane helpers (each XMM half is `(val64, sym64)`!)
+fn se_xmm_get_u8_s(lo: u64, hi: u64, slo: u64, shi: u64, idx: u64) cap(io) -> (u64, u64) =
+    let i: u64 = idx & 15
+    let sh: u64 = (i & 7) * 8
+    let cv: u64 = if i < 8 { ((lo >> sh) & 255) } else { ((hi >> sh) & 255) }
+    let hs: u64 = if i < 8 { slo } else { shi }
+    if hs == 0 { return (0, cv) }
+    let (es, ev) = se_mk_extract(hs, sh, 8)
+    return (es, if es == 0 { ev } else { cv })
+
+// Pack 8 byte `(sym, val)` pairs into a 64-bit `(sym64, val64)` (used for SSE byte shuffles/compares)
+fn se_xmm_pcmpeqb_half(a: u64, asy: u64, b: u64, bsy: u64) cap(io) -> (u64, u64) =
+    let (folded, fval) = se_pcmpeqb_try_fold(a, asy, b, bsy)
+    if folded == 1 { return (0, fval) }
+    // Emit kind 34 = Pcmpeqb64(a, b) (exact 8-byte lane-wise eq mask!)
+    let an: u64 = se_ensure(a, asy, 64)
+    let bn: u64 = se_ensure(b, bsy, 64)
+    return (se_alloc(34, 64, an, bn, 0, 0), 0)
+
+// Symbolic PMOVMSKB(lo, hi) -> kind 35 = Pmovmskb(slo, shi)
+fn se_xmm_pmovmskb_s(lo: u64, hi: u64, slo: u64, shi: u64) cap(io) -> (u64, u64) =
+    let cv: u64 = ex_xmm_pmovmskb(lo, hi)
+    if slo == 0 and shi == 0 { return (0, cv) }
+    let ln: u64 = se_ensure(lo, slo, 64)
+    let hn: u64 = se_ensure(hi, shi, 64)
+    return (se_alloc(35, 32, ln, hn, 0, 0), cv)
+
+// Symbolic XMM broadcast/shuffle: kind 36 = Punpcklbw / Pshuflw / Pshufd / Pshufb / Palignr
+fn se_xmm_op_half(kind: u64, av: u64, asy: u64, bv: u64, bsy: u64, imm: u64, cv: u64) cap(io) -> (u64, u64) =
+    if asy == 0 and bsy == 0 { return (0, cv) }
+    return (se_alloc(kind, 64, se_ensure(av, asy, 64), se_ensure(bv, bsy, 64), imm, 0), cv)
+
+// ---------------------------------------------------------------------------
+// Shadow Memory Read/Write (Dirty-Page Guarded -> Zero Concrete Overhead!)
+// ---------------------------------------------------------------------------
+
+fn se_seed_univ_memory() cap(io) -> u64 =
+    let nr: u64 = lnk_m[4]
+    let ri: u64 = 0
+    loop {
+        if ri >= nr or ri >= 32 { break }
+        if res_is_univ[ri] == 1 {
+            let beg: u64 = res_beg_va[ri]
+            let end: u64 = res_end_va[ri]
+            let sz: u64 = end - beg
+            let voff: u64 = beg - 4194304
+            let k: u64 = 0
+            loop {
+                if k >= sz { break }
+                let id: u64 = se_mk_sym_byte(ri, k)
+                let boff: u64 = voff + k
+                let _s: u64 = mmap_store_u32(vmem_sym_arena, boff * 4, id)
+                se_dirty_vmem[boff >> 12] = 1
+                k = k + 1
+            }
+            se_m[1] = 1
+        }
+        ri = ri + 1
+    }
+    1
+
+// Read 1-byte shadow sym tag (0 = concrete!)
+fn se_mem_r8_sym(addr: u64) cap(io) -> u64 =
+    if se_m[1] == 0 { return 0 }
+    if addr >= 4194304 and addr < 37748736 {
+        let o: u64 = addr - 4194304
+        if se_dirty_vmem[o >> 12] == 0 { return 0 }
+        return mmap_load_u32(vmem_sym_arena, o * 4)
+    }
+    if addr >= 123145293922304 and addr < 123145302310912 {
+        let o: u64 = addr - 123145293922304
+        if se_dirty_stk[o >> 12] == 0 { return 0 }
+        return mmap_load_u32(vstack_sym_arena, o * 4)
+    }
+    0
+
+// Write 1-byte shadow sym tag (`sym == 0` clears tag if page was dirty!)
+fn se_mem_w8_sym(addr: u64, sym: u64) cap(io) -> u64 =
+    if sym == 0 and se_m[1] == 0 { return 1 }
+    if addr >= 4194304 and addr < 37748736 {
+        let o: u64 = addr - 4194304
+        let pg: u64 = o >> 12
+        if sym == 0 and se_dirty_vmem[pg] == 0 { return 1 }
+        if sym != 0 { se_dirty_vmem[pg] = 1; se_m[1] = 1 }
+        return mmap_store_u32(vmem_sym_arena, o * 4, sym)
+    }
+    if addr >= 123145293922304 and addr < 123145302310912 {
+        let o: u64 = addr - 123145293922304
+        let pg: u64 = o >> 12
+        if sym == 0 and se_dirty_stk[pg] == 0 { return 1 }
+        if sym != 0 { se_dirty_stk[pg] = 1; se_m[1] = 1 }
+        return mmap_store_u32(vstack_sym_arena, o * 4, sym)
+    }
+    1
+
+// Assemble `w`-byte symbolic tag from `w` contiguous shadow bytes (returns 0 if ALL bytes concrete!)
+fn se_mem_read_sym(addr: u64, w: u64, cval: u64) cap(io) -> u64 =
+    if se_m[1] == 0 { return 0 }
+    if w == 1 {
+        let s0: u64 = se_mem_r8_sym(addr)
+        if s0 != 0 { se_m[9] = 1 }
+        return s0
+    }
+    // Fast scan: if all `w` bytes have tag == 0, return 0 with zero allocations!
+    let any: u64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= w { break }
+        if se_mem_r8_sym(addr + k) != 0 { any = 1; break }
+        k = k + 1
+    }
+    if any == 0 { return 0 }
+    se_m[9] = 1
+    // Assemble little-endian `Concat` from byte 0 .. w-1
+    let acc_v: u64 = cval & 255
+    let acc_s: u64 = se_mem_r8_sym(addr)
+    let bits: u64 = 8
+    let i: u64 = 1
+    loop {
+        if i >= w { break }
+        let bv: u64 = (cval >> (i * 8)) & 255
+        let bs: u64 = se_mem_r8_sym(addr + i)
+        let (ns, nv) = se_mk_concat(bv, bs, 8, acc_v, acc_s, bits)
+        acc_s = ns; acc_v = nv; bits = bits + 8
+        i = i + 1
+    }
+    acc_s
+
+// Scatter `w`-byte symbolic value into `w` contiguous shadow bytes
+fn se_mem_write_sym(addr: u64, w: u64, sym: u64) cap(io) -> u64 =
+    if sym == 0 and se_m[1] == 0 { return 1 }
+    if sym == 0 {
+        let i: u64 = 0
+        loop {
+            if i >= w { break }
+            let _z: u64 = se_mem_w8_sym(addr + i, 0)
+            i = i + 1
+        }
+        return 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= w { break }
+        let (bs, _bv) = se_mk_extract(sym, i * 8, 8)
+        let _w: u64 = se_mem_w8_sym(addr + i, bs)
+        i = i + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// Shadow Register Read / Write (Exact x86_64 Partial-Register Semantics!)
+// ---------------------------------------------------------------------------
+
+fn se_get_reg_sym(r: u64, w: u64, has_rex: u64) cap(io) -> u64 =
+    if w == 1 and has_rex == 0 and r >= 4 and r <= 7 {
+        let s: u64 = se_gpr[r - 4]
+        if s == 0 { return 0 }
+        let (es, _ev) = se_mk_extract(s, 8, 8)
+        if es != 0 { se_m[9] = 1 }
+        return es
+    }
+    let s: u64 = se_gpr[r & 15]
+    if s == 0 { return 0 }
+    let (es, _ev) = se_mk_extract(s, 0, w * 8)
+    if es != 0 { se_m[9] = 1 }
+    es
+
+fn se_set_reg_sym(r: u64, w: u64, has_rex: u64, sym: u64, cval: u64) cap(io) -> u64 =
+    if w == 8 {
+        se_gpr[r & 15] = sym
+        return 1
+    }
+    if w == 4 {
+        // 32-bit write ALWAYS zero-extends upper 32 bits!
+        if sym == 0 { se_gpr[r & 15] = 0; return 1 }
+        let (zs, _zv) = se_mk_zext(cval, sym, 32, 64)
+        se_gpr[r & 15] = zs
+        return 1
+    }
+    if w == 2 {
+        let ri: u64 = r & 15
+        let old_s: u64 = se_gpr[ri]
+        if old_s == 0 and sym == 0 { return 1 }
+        let (hi_s, _hv) = if old_s != 0 { se_mk_extract(old_s, 16, 48) } else { (0, 0) }
+        let (ns, _nv) = se_mk_concat(ex_gpr[ri] >> 16, hi_s, 48, cval, sym, 16)
+        se_gpr[ri] = ns
+        return 1
+    }
+    if has_rex == 0 and r >= 4 and r <= 7 {
+        let ri: u64 = r - 4
+        let old_s: u64 = se_gpr[ri]
+        if old_s == 0 and sym == 0 { return 1 }
+        let (hi_s, _hv) = if old_s != 0 { se_mk_extract(old_s, 16, 48) } else { (0, 0) }
+        let (lo_s, _lv) = if old_s != 0 { se_mk_extract(old_s, 0, 8) } else { (0, 0) }
+        let (mid_s, mid_v) = se_mk_concat(cval, sym, 8, ex_gpr[ri] & 255, lo_s, 8)
+        let (ns, _nv) = se_mk_concat(ex_gpr[ri] >> 16, hi_s, 48, mid_v, mid_s, 16)
+        se_gpr[ri] = ns
+        return 1
+    }
+    let ri: u64 = r & 15
+    let old_s: u64 = se_gpr[ri]
+    if old_s == 0 and sym == 0 { return 1 }
+    let (hi_s, _hv) = if old_s != 0 { se_mk_extract(old_s, 8, 56) } else { (0, 0) }
+    let (ns, _nv) = se_mk_concat(ex_gpr[ri] >> 8, hi_s, 56, cval, sym, 8)
+    se_gpr[ri] = ns
+    1
+
+// ---------------------------------------------------------------------------
+// Symbolic ALU, Flags & Condition Evaluation
+// ---------------------------------------------------------------------------
+
+fn se_clear_flags() cap(io) -> u64 =
+    se_fl[0] = 0; se_fl[1] = 0; se_fl[2] = 0; se_fl[3] = 0; se_fl[4] = 0
+    1
+
+fn se_set_flags_add(av: u64, asy: u64, bv: u64, bsy: u64, cin_v: u64, cin_s: u64, w: u64) cap(io) -> (u64, u64) =
+    if asy == 0 and bsy == 0 and cin_s == 0 {
+        let _cf: u64 = se_clear_flags()
+        return (0, 0)
+    }
+    let bw: u64 = w * 8
+    // Sum = a + b + cin
+    let (s1, v1) = se_mk_bin(5, av, asy, bv, bsy, bw)
+    let (res_s, res_v) =
+        if cin_s == 0 and cin_v == 0 { (s1, v1) }
+        else { se_mk_bin(5, v1, s1, cin_v, cin_s, bw) }
+    // ZF = (res == 0)
+    let (zf_s, _zv) = se_mk_bin(16, res_v, res_s, 0, 0, bw)
+    se_fl[0] = zf_s
+    // CF = AddCarry(a, b, cin) — exact collapse when adding 0 with cin==0 -> CF = 0!
+    if cin_s == 0 and cin_v == 0 and ((asy == 0 and (av & se_mask_bits(bw)) == 0) or (bsy == 0 and (bv & se_mask_bits(bw)) == 0)) {
+        se_fl[1] = 0
+        ex_fl[1] = 0
+    } else {
+        let an: u64 = se_ensure(av, asy, bw)
+        let bn: u64 = se_ensure(bv, bsy, bw)
+        let cn: u64 = se_ensure(cin_v, cin_s, 1)
+        se_fl[1] = se_alloc(7, 1, an, bn, cn, bw)
+    }
+    // SF = top bit of res
+    let (sf_s, _sv) = se_mk_extract(res_s, bw - 1, 1)
+    se_fl[2] = sf_s
+    // OF = AddOvf
+    se_fl[3] = se_alloc(27, 1, se_ensure(av, asy, bw), se_ensure(bv, bsy, bw), se_ensure(cin_v, cin_s, 1), bw)
+    se_fl[4] = 0
+    return (res_s, res_v)
+
+fn se_set_flags_sub(av: u64, asy: u64, bv: u64, bsy: u64, bin_v: u64, bin_s: u64, w: u64) cap(io) -> (u64, u64) =
+    if asy == 0 and bsy == 0 and bin_s == 0 {
+        let _cf: u64 = se_clear_flags()
+        return (0, 0)
+    }
+    let bw: u64 = w * 8
+    let (d1, v1) = se_mk_bin(6, av, asy, bv, bsy, bw)
+    let (res_s, res_v) =
+        if bin_s == 0 and bin_v == 0 { (d1, v1) }
+        else { se_mk_bin(6, v1, d1, bin_v, bin_s, bw) }
+    // ZF = (a == b) when bin==0 (cleanest canonical form for CMP/SUB!)
+    if bin_s == 0 and bin_v == 0 {
+        let (zf_s, zv) = se_mk_bin(16, av, asy, bv, bsy, bw)
+        se_fl[0] = zf_s
+        if zf_s == 0 { ex_fl[0] = zv }
+        let (cf_s, cv) = se_mk_bin(17, av, asy, bv, bsy, bw)
+        se_fl[1] = cf_s
+        if cf_s == 0 { ex_fl[1] = cv }
+    } else {
+        let (zf_s, zv) = se_mk_bin(16, res_v, res_s, 0, 0, bw)
+        se_fl[0] = zf_s
+        if zf_s == 0 { ex_fl[0] = zv }
+        se_fl[1] = se_alloc(8, 1, se_ensure(av, asy, bw), se_ensure(bv, bsy, bw), se_ensure(bin_v, bin_s, 1), bw)
+    }
+    let (sf_s, _sv) = se_mk_extract(res_s, bw - 1, 1)
+    se_fl[2] = sf_s
+    se_fl[3] = se_alloc(28, 1, se_ensure(av, asy, bw), se_ensure(bv, bsy, bw), se_ensure(bin_v, bin_s, 1), bw)
+    se_fl[4] = 0
+    return (res_s, res_v)
+
+fn se_set_flags_logic(rv: u64, rsy: u64, w: u64) cap(io) -> u64 =
+    if rsy == 0 {
+        let _cf: u64 = se_clear_flags()
+        return 0
+    }
+    let bw: u64 = w * 8
+    let (zf_s, zv) = se_mk_bin(16, rv, rsy, 0, 0, bw)
+    se_fl[0] = zf_s
+    if zf_s == 0 { ex_fl[0] = zv }
+    se_fl[1] = 0; ex_fl[1] = 0
+    let (sf_s, _sv) = se_mk_extract(rsy, bw - 1, 1)
+    se_fl[2] = sf_s
+    se_fl[3] = 0; ex_fl[3] = 0
+    se_fl[4] = 0
+    rsy
+
+// Evaluate symbolic condition code (returns `0` if concrete, else 1-bit SeNode ID!)
+fn se_eval_cc_sym(cc: u64) cap(io) -> u64 =
+    let c: u64 = cc & 15
+    let zfs: u64 = se_fl[0]; let cfs: u64 = se_fl[1]
+    let sfs: u64 = se_fl[2]; let ofs: u64 = se_fl[3]
+    if c == 4 { return zfs } // JE / JZ
+    if c == 5 {
+        if zfs == 0 { return 0 }
+        let (ns, _nv) = se_mk_not1(ex_fl[0], zfs)
+        return ns
+    }
+    if c == 2 { return cfs } // JB / JC
+    if c == 3 {
+        if cfs == 0 { return 0 }
+        let (ns, _nv) = se_mk_not1(ex_fl[1], cfs)
+        return ns
+    }
+    if c == 6 {
+        // JBE: CF | ZF
+        if cfs == 0 and zfs == 0 { return 0 }
+        let (os, _ov) = se_mk_bin(10, ex_fl[1], cfs, ex_fl[0], zfs, 1)
+        return os
+    }
+    if c == 7 {
+        // JA: !(CF | ZF)
+        if cfs == 0 and zfs == 0 { return 0 }
+        let (os, ov) = se_mk_bin(10, ex_fl[1], cfs, ex_fl[0], zfs, 1)
+        let (ns, _nv) = se_mk_not1(ov, os)
+        return ns
+    }
+    if c == 8 { return sfs }
+    if c == 9 {
+        if sfs == 0 { return 0 }
+        let (ns, _nv) = se_mk_not1(ex_fl[2], sfs)
+        return ns
+    }
+    if c == 0 { return ofs }
+    if c == 1 {
+        if ofs == 0 { return 0 }
+        let (ns, _nv) = se_mk_not1(ex_fl[3], ofs)
+        return ns
+    }
+    if c == 12 {
+        // JL: SF != OF
+        if sfs == 0 and ofs == 0 { return 0 }
+        let (xs, _xv) = se_mk_bin(11, ex_fl[2], sfs, ex_fl[3], ofs, 1)
+        return xs
+    }
+    if c == 13 {
+        // JGE: SF == OF
+        if sfs == 0 and ofs == 0 { return 0 }
+        let (es, _ev) = se_mk_bin(16, ex_fl[2], sfs, ex_fl[3], ofs, 1)
+        return es
+    }
+    if c == 14 {
+        // JLE: ZF | (SF != OF)
+        if zfs == 0 and sfs == 0 and ofs == 0 { return 0 }
+        let (xs, xv) = se_mk_bin(11, ex_fl[2], sfs, ex_fl[3], ofs, 1)
+        let (os, _ov) = se_mk_bin(10, ex_fl[0], zfs, xv, xs, 1)
+        return os
+    }
+    if c == 15 {
+        // JG: !ZF & (SF == OF)
+        if zfs == 0 and sfs == 0 and ofs == 0 { return 0 }
+        let (xs, xv) = se_mk_bin(11, ex_fl[2], sfs, ex_fl[3], ofs, 1)
+        let (os, ov) = se_mk_bin(10, ex_fl[0], zfs, xv, xs, 1)
+        let (ns, _nv) = se_mk_not1(ov, os)
+        return ns
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Symbolicated ELF Function Lookup + Exact `code_sha256` (Zero Name Tables!)
+// ---------------------------------------------------------------------------
+
+// Find the closest symbol containing `va` across all linked objects in `elf_reloc.vlv`,
+// copy its name into `se_sym_name`, and compute its FIPS 180-4 SHA-256 into `se_sym_sha256`!
+fn se_lookup_sym_at_va(va: u64) cap(io) -> u64 =
+    se_sym_info[0] = 0; se_sym_info[1] = 0; se_sym_info[2] = 0; se_sym_info[3] = 0
+    let best_oi: u64 = 999
+    let best_si: u64 = 0
+    let best_va: u64 = 0
+    let best_sz: u64 = 0
+    let nobj: u64 = lnk_m[3]
+    let oi: u64 = 0
+    loop {
+        if oi >= nobj { break }
+        let b: u64 = lnk_bind_obj(oi)
+        let scnt: u64 = obj_sym_cnt[oi]
+        let soff: u64 = obj_sym_off[oi]
+        let sbase: u64 = obj_sym_base[oi]
+        let si: u64 = 1
+        loop {
+            if si >= scnt { break }
+            let se: u64 = soff + si * 24
+            let info: u64 = obj_u8(b, se + 4)
+            let st_type: u64 = info & 15
+            let st_shndx: u64 = obj_u16(b, se + 6)
+            if (st_type == 2 or st_type == 0) and st_shndx != 0 and st_shndx < 65280 {
+                let sva: u64 = mmap_load_u64(sym_va_arena, (sbase + si) * 8)
+                let ssz: u64 = obj_u64(b, se + 16)
+                let noff: u64 = obj_u32(b, se)
+                if noff != 0 and sva != 0 and va >= sva {
+                    let hit: u64 =
+                        if ssz > 0 { (if va < sva + ssz { 1 } else { 0 }) }
+                        else { (if va >= sva and sva >= best_va and va - sva < 65536 { 1 } else { 0 }) }
+                    if hit == 1 and (best_oi == 999 or sva >= best_va) {
+                        best_oi = oi; best_si = si; best_va = sva; best_sz = ssz
+                    }
+                }
+            }
+            si = si + 1
+        }
+        oi = oi + 1
+    }
+    if best_oi == 999 { return 0 }
+    let b: u64 = lnk_bind_obj(best_oi)
+    let se: u64 = obj_sym_off[best_oi] + best_si * 24
+    let noff: u64 = obj_u32(b, se)
+    let st_off: u64 = obj_str_off[best_oi] + noff
+    let k: u64 = 0
+    loop {
+        if k >= 250 { break }
+        let ch: u64 = obj_u8(b, st_off + k)
+        if ch == 0 { break }
+        // Escape JSON quotes/backslashes safely
+        se_sym_name[k] = if ch == 34 or ch == 92 { 95 } else { u8(ch) }
+        k = k + 1
+    }
+    se_sym_name[k] = 0
+    se_sym_info[0] = 1
+    se_sym_info[1] = best_va
+    se_sym_info[2] = best_sz
+    se_sym_info[3] = k
+    se_sym_info[4] = best_oi
+    se_sym_info[5] = best_si
+    // Compute exact FIPS 180-4 SHA-256 of the function's code bytes in `vmem_arena`!
+    if best_sz > 0 and best_va >= 4194304 and best_va + best_sz <= 37748736 {
+        let _sh: u64 = sha256_hash_mmap(vmem_arena, best_va - 4194304, best_sz)
+        let di: u64 = 0
+        loop {
+            if di >= 32 { break }
+            se_sym_sha256[di] = sha_out[di]
+            di = di + 1
+        }
+    }
+    1
+
+// Pretty-print a `SeNode` (bounded depth 3) into `out_arena` for Focus diagnostics
+fn se_emit_expr(id: u64, depth: u64) cap(io) -> u64 =
+    if id == 0 {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "concrete")
+        return 1
+    }
+    if depth >= 4 {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "#")
+        return out_u64(id)
+    }
+    let k: u64 = SeNode.get(se_node_arena, id, kind)
+    let bw: u64 = SeNode.get(se_node_arena, id, bw)
+    let a: u64 = SeNode.get(se_node_arena, id, a)
+    let b: u64 = SeNode.get(se_node_arena, id, b)
+    let c: u64 = SeNode.get(se_node_arena, id, c)
+    if k == 1 {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "in[")
+        let _o: u64 = out_u64(b)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "]")
+        return 1
+    } else if k == 2 {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "0x")
+        return elf_emit_hex_u64(a)
+    } else if k == 3 {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "ext(")
+        let _0: u64 = se_emit_expr(a, depth + 1)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",")
+        let _1: u64 = out_u64(b)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ":")
+        let _2: u64 = out_u64(bw)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ")")
+        return 1
+    } else if k == 4 {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "cat(")
+        let _0: u64 = se_emit_expr(a, depth + 1)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",")
+        let _1: u64 = se_emit_expr(b, depth + 1)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ")")
+        return 1
+    } else if k == 16 {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "eq(")
+        let _0: u64 = se_emit_expr(a, depth + 1)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",")
+        let _1: u64 = se_emit_expr(b, depth + 1)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ")")
+        return 1
+    } else if k == 18 {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "not(")
+        let _0: u64 = se_emit_expr(a, depth + 1)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ")")
+        return 1
+    } else if k == 5 or k == 6 or k == 9 or k == 10 or k == 11 or k == 17 {
+        if k == 5 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "add(") }
+        else if k == 6 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "sub(") }
+        else if k == 9 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "and(") }
+        else if k == 10 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "or(") }
+        else if k == 11 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "xor(") }
+        else { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "ult(") }
+        let _0: u64 = se_emit_expr(a, depth + 1)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",")
+        let _1: u64 = se_emit_expr(b, depth + 1)
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ")")
+        return 1
+    }
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "op")
+    let _k: u64 = out_u64(k)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "(")
+    let _0: u64 = se_emit_expr(a, depth + 1)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",")
+    let _1: u64 = se_emit_expr(b, depth + 1)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ")")
+    1
+
+// Emit rich Focus JSON report to stdout
+fn se_emit_focus_json(wall_ms: u64) cap(io) -> u64 =
+    let stop_va: u64 = if se_m[3] != 0 { se_m[3] } else { ex_m[1] }
+    // If halted at FAIL_STUB_VA (0x400000), resolve the CALLER on top of stack!
+    let sym_va: u64 =
+        if stop_va == lnk_m[6] and ex_gpr[4] >= 123145293922304 and ex_gpr[4] + 8 <= 123145302310912
+        { mmap_load_u64(vstack_arena, ex_gpr[4] - 123145293922304) }
+        else { stop_va }
+    let _lk: u64 = se_lookup_sym_at_va(sym_va)
+    qm[10] = 0
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "{\"focus\":true,\"stop_reason\":\"")
+    let sk: u64 = se_m[2]
+    if sk == 1 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "sym_branch") }
+    else if sk == 2 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "sym_ptr") }
+    else if sk == 3 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "sym_unhandled_op") }
+    else if sk == 4 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "sym_indirect_tgt") }
+    else if sk == 5 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "sym_div") }
+    else if sk == 6 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "sym_call_hook") }
+    else if sk == 7 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "node_limit") }
+    else if ex_m[0] == 1 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "clean_return") }
+    else if ex_m[0] == 2 { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "test_failure") }
+    else { qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "other_halt") }
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"steps\":")
+    let _s: u64 = out_u64(ex_m[2])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"first_sym_step\":")
+    let _fs: u64 = out_u64(se_m[7])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"sym_steps\":")
+    let _ss: u64 = out_u64(se_m[8])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"sym_nodes\":")
+    let _sn: u64 = out_u64(se_m[0])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"wall_ms\":")
+    let _wm: u64 = out_u64(wall_ms)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"rip\":\"0x")
+    let _rp: u64 = elf_emit_hex_u64(stop_va)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"op\":\"0x")
+    let _op: u64 = elf_emit_hex_u64(se_m[4])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"aux\":\"0x")
+    let _ax: u64 = elf_emit_hex_u64(se_m[6])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"func\":\"")
+    if se_sym_info[0] == 1 {
+        let ni: u64 = 0
+        loop {
+            if ni >= se_sym_info[3] { break }
+            let _c: u64 = out_byte(u64(se_sym_name[ni]))
+            ni = ni + 1
+        }
+    } else {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "<unknown>")
+    }
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"func_off\":\"0x")
+    let foff: u64 = if se_sym_info[0] == 1 and sym_va >= se_sym_info[1] { (sym_va - se_sym_info[1]) } else { 0 }
+    let _fo: u64 = elf_emit_hex_u64(foff)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"last_fork_rip\":\"0x")
+    let _lfr: u64 = elf_emit_hex_u64(se_fm[14])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"last_fork_expr\":\"")
+    let _lfe: u64 = se_emit_expr(se_fm[15], 0)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"func_size\":")
+    let _fz: u64 = out_u64(se_sym_info[2])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"func_sha256\":\"")
+    let di: u64 = 0
+    loop {
+        if di >= 32 { break }
+        let b: u64 = u64(se_sym_sha256[di])
+        let hi: u64 = (b >> 4) & 15; let lo: u64 = b & 15
+        let _h0: u64 = out_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+        let _h1: u64 = out_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+        di = di + 1
+    }
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"paths_proved\":")
+    let _pp: u64 = out_u64(se_fm[4])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"paths_pruned\":")
+    let _pr: u64 = out_u64(se_fm[5])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"forks\":")
+    let _fk: u64 = out_u64(se_fm[6])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"merges\":")
+    let _mg: u64 = out_u64(se_fm[7])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"kraft_ok\":")
+    let _ko: u64 = out_u64(if se_fm[9] == 4294967296 { 1 } else { 0 })
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"p1_sites\":")
+    let _p1s: u64 = out_u64(p12_m[0])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"p1_events\":")
+    let _p1e: u64 = out_u64(p12_m[1])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"p2_sites\":")
+    let _p2s: u64 = out_u64(p12_m[2])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"p2_events\":")
+    let _p2e: u64 = out_u64(p12_m[3])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"expr\":\"")
+    let _ex: u64 = se_emit_expr(se_m[5], 0)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\"}\n")
+    write_arena_to_stdout(out_arena, qm[10])
+
+// Focus runner: seed concrete shadow + exact universal `SymByte`s and run concrete-first hybrid engine!
+fn se_run_focus(max_steps: u64) cap(io) -> u64 =
+    if se_reset_state() == 0 { return 0 }
+    if se_fork_reset() == 0 { return 0 }
+    if p12_reset() == 0 { return 0 }
+    se_fm[11] = 1 // enable sound path forking + pure-call return merging!
+    // Seed concrete shadow with non-zero pattern (v = 1, c = 0x01...01) so concrete fallback values are valid
+    let _fp: u64 = sc_fill_univ_probe(1)
+    let _su: u64 = se_seed_univ_memory()
+    se_cfg[0] = 1
+    let r: u64 = ex_run_linked_claim(max_steps)
+    se_cfg[0] = 0
+    r

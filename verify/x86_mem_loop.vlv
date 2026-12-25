@@ -1,0 +1,980 @@
+// ===========================================================================
+// Velvet Phase 3C + 4B: Region Memory Model, Symbolic Pointer/Buffer Contracts,
+// Automatic Loop Widening/Narrowing & Concrete x86_64 Machine-State Trace Refuter
+// (`velvet/prover/prover_x86_mem_loop.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// Bit-Level IEEE-754 Helpers for Concrete x86 SSE Replay
+// ---------------------------------------------------------------------------
+// The pre-Stage-14A compiler exposed `f32_add`/`f64_add`/.../`f32_cmp`/`f64_cmp`
+// builtins on raw `u64` bit patterns. Since Stage 14A `f32`/`f64` are first-class,
+// so these are rebuilt on native SSE arithmetic:
+//   - `f64(u64)` / `u64(f64)` reinterpret bits (no numeric conversion);
+//   - `u32(f32)` reinterprets bits, but `f32(u32)` converts numerically, so
+//     raw f32 bits are loaded through a 4-byte scratch slot instead.
+// `*_cmp` returns 0 = unordered (NaN), 1 = lt, 2 = eq, 3 = gt.
+state vf_f32_scratch: [f32; 2]
+
+fn f32b_of(b: u64) cap(io) -> f32 =
+    ptr_write_u32(ptr_of(vf_f32_scratch), b & 4294967295)
+    vf_f32_scratch[0]
+
+fn f32b_bits(x: f32) -> u64 = u64(u32(x))
+
+fn f32b_add(a: u64, b: u64) cap(io) -> u64 =
+    let x: f32 = f32b_of(a)
+    let y: f32 = f32b_of(b)
+    f32b_bits(x + y)
+
+fn f32b_sub(a: u64, b: u64) cap(io) -> u64 =
+    let x: f32 = f32b_of(a)
+    let y: f32 = f32b_of(b)
+    f32b_bits(x - y)
+
+fn f32b_mul(a: u64, b: u64) cap(io) -> u64 =
+    let x: f32 = f32b_of(a)
+    let y: f32 = f32b_of(b)
+    f32b_bits(x * y)
+
+fn f32b_div(a: u64, b: u64) cap(io) -> u64 =
+    let x: f32 = f32b_of(a)
+    let y: f32 = f32b_of(b)
+    f32b_bits(x / y)
+
+fn f32b_sqrt(a: u64) cap(io) -> u64 = f32b_bits(f32_sqrt(f32b_of(a)))
+
+fn f32b_cmp(a: u64, b: u64) cap(io) -> u64 =
+    let x: f32 = f32b_of(a)
+    let y: f32 = f32b_of(b)
+    if x < y { 1 } else if x == y { 2 } else if x > y { 3 } else { 0 }
+
+fn f64b_add(a: u64, b: u64) cap(io) -> u64 = u64(f64(a) + f64(b))
+fn f64b_sub(a: u64, b: u64) cap(io) -> u64 = u64(f64(a) - f64(b))
+fn f64b_mul(a: u64, b: u64) cap(io) -> u64 = u64(f64(a) * f64(b))
+fn f64b_div(a: u64, b: u64) cap(io) -> u64 = u64(f64(a) / f64(b))
+fn f64b_sqrt(a: u64) cap(io) -> u64 = u64(f64_sqrt(f64(a)))
+
+fn f64b_cmp(a: u64, b: u64) cap(io) -> u64 =
+    let x: f64 = f64(a)
+    let y: f64 = f64(b)
+    if x < y { 1 } else if x == y { 2 } else if x > y { 3 } else { 0 }
+
+// Phase 4B: Symbolic Pointer / Slice Contracts (`--ptr rdi:len=rsi` / `--ptr rdi:size=64`)
+//   Canonical non-null disjoint buffer bases: BUF_BASE(k) = 0x10000000 + k * 0x10000000
+//   ptr_c[0] = n_contracts (max 4)
+state ptr_c:       [u64; 4]
+state ptr_gpr:     [u64; 4]   // x86 GPR index (7=rdi, 6=rsi, 2=rdx, 1=rcx, 8=r8, 9=r9)
+state ptr_abi_var: [u64; 4]   // ABI var slot 0..5 for base register
+state ptr_is_var:  [u64; 4]   // 1 = bound is ABI var `ptr_len_var`, 0 = constant `ptr_const_sz`
+state ptr_len_var: [u64; 4]   // ABI var slot 0..5 for length register
+state ptr_const_sz:[u64; 4]   // constant buffer byte size
+
+fn ptr_buf_base(k: u64) -> u64
+    ensures result >= 268435456
+=
+    268435456 + (k & 3) * 268435456
+
+law ptr_buf_base_never_null(k: u64):
+    not (ptr_buf_base(k) < 4096)
+
+// Apply active `--ptr` contracts to entry frame 0 (`lf_gpr` + `q_assumes`)
+fn lf_apply_ptr_contracts() cap(io) -> u64 =
+    let n: u64 = ptr_c[0]
+    let k: u64 = 0
+    loop {
+        if k >= n or k >= 4 { break }
+        let base_va: u64 = ptr_buf_base(k)
+        let r: u64 = ptr_gpr[k]
+        if r < 16 {
+            lf_gpr[r] = lf_cint(base_va, TyKind.U64)
+        }
+        if ptr_is_var[k] == 1 and qm[3] < 64 {
+            let lv: u64 = ptr_len_var[k]
+            let lnd: u64 = expr_alloc(OpKind.Var, TyKind.U64, 0, lv, 0, 0, 0, 0)
+            q_assumes[qm[3]] = lf_bin(OpKind.Le, TyKind.U64, lnd, lf_cint(1048576, TyKind.U64))
+            qm[3] = qm[3] + 1
+        }
+        k = k + 1
+    }
+    1
+
+// Check if `addr_nd` contains canonical `base_va` as an additive base term
+fn lf_expr_has_base(nd: u64, base_va: u64) cap(io) -> u64 =
+    let cur: u64 = nd
+    let steps: u64 = 0
+    loop {
+        if cur == 0 or steps >= 16 { break }
+        steps = steps + 1
+        let opk: u64 = ExprNode.get(expr_arena, cur, op)
+        if opk == OpKind.ConstInt {
+            let cv: u64 = ExprNode.get(expr_arena, cur, val)
+            return if cv >= base_va - 65536 and cv < base_va + 134217728 { 1 } else { 0 }
+        } else if opk == OpKind.Add or opk == OpKind.Sub {
+            let la: u64 = ExprNode.get(expr_arena, cur, a)
+            let lb: u64 = ExprNode.get(expr_arena, cur, b)
+            if ExprNode.get(expr_arena, la, op) == OpKind.ConstInt and ExprNode.get(expr_arena, la, val) == base_va { return 1 }
+            if ExprNode.get(expr_arena, lb, op) == OpKind.ConstInt and ExprNode.get(expr_arena, lb, val) == base_va { return 1 }
+            cur = la
+        } else {
+            break
+        }
+    }
+    0
+
+// If `addr_nd` targets a contracted symbolic buffer `k`, emit exact bounds VC
+// `base_va <= addr and addr + w <= base_va + len_k` and return 1!
+fn lf_check_ptr_bounds(f: u64, va: u64, addr_nd: u64, w: u64) cap(io) -> u64 =
+    let n: u64 = ptr_c[0]
+    let k: u64 = 0
+    loop {
+        if k >= n or k >= 4 { break }
+        let bva: u64 = ptr_buf_base(k)
+        if lf_expr_has_base(addr_nd, bva) == 1 {
+            let b_nd: u64 = lf_cint(bva, TyKind.U64)
+            let len_nd: u64 =
+                if ptr_is_var[k] == 1
+                { expr_alloc(OpKind.Var, TyKind.U64, 0, ptr_len_var[k], 0, 0, 0, 0) }
+                else { lf_cint(ptr_const_sz[k], TyKind.U64) }
+            let end_nd: u64 = lf_bin(OpKind.Add, TyKind.U64, b_nd, len_nd)
+            let acc_end: u64 = lf_bin(OpKind.Add, TyKind.U64, addr_nd, lf_cint(w, TyKind.U64))
+            let ge_lo: u64 = lf_bin(OpKind.Ge, TyKind.U64, addr_nd, b_nd)
+            let le_hi: u64 = lf_bin(OpKind.Le, TyKind.U64, acc_end, end_nd)
+            let in_bounds: u64 = lf_bin(OpKind.BAnd, TyKind.Bool, ge_lo, le_hi)
+            let _vc: u64 = lf_emit_vc(f, va, VcKind.BufOob, in_bounds)
+            return 1
+        }
+        k = k + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Verified Widening & Narrowing Operators (Stage 8D/8E Modifiers!)
+// ---------------------------------------------------------------------------
+
+modifier SoundWidenLo() {
+    law preserves_old(old_lo: u64, new_lo: u64):
+        proceed(old_lo, new_lo) <= old_lo
+    law preserves_new(old_lo: u64, new_lo: u64):
+        proceed(old_lo, new_lo) <= new_lo
+    witness widens_to_zero(old_lo: u64, new_lo: u64):
+        proceed(old_lo, new_lo) == 0
+    witness keeps_positive(old_lo: u64, new_lo: u64):
+        proceed(old_lo, new_lo) >= 1
+}
+
+modifier SoundWidenHi() {
+    law preserves_old(old_hi: u64, new_hi: u64, thresh: u64):
+        proceed(old_hi, new_hi, thresh) >= old_hi
+    law preserves_new(old_hi: u64, new_hi: u64, thresh: u64):
+        proceed(old_hi, new_hi, thresh) >= new_hi
+    witness keeps_threshold(old_hi: u64, new_hi: u64, thresh: u64):
+        proceed(old_hi, new_hi, thresh) == thresh
+    witness widens_to_top(old_hi: u64, new_hi: u64, thresh: u64):
+        proceed(old_hi, new_hi, thresh) == 18446744073709551615
+}
+
+fn x86_widen_lo(old_lo: u64, new_lo: u64) with SoundWidenLo -> u64 =
+    if new_lo < old_lo { 0 } else { old_lo }
+
+fn x86_widen_hi(old_hi: u64, new_hi: u64, thresh: u64) with SoundWidenHi -> u64 =
+    if new_hi <= old_hi { old_hi }
+    else if new_hi <= thresh { thresh }
+    else { 18446744073709551615 }
+
+// Region-based Memory-SSA Store (global .data/.bss + contracted heap/struct buffers + univ/stack)
+//   region 0 = ELF writable .data/.bss globals; regions 1..4 = contracted `--ptr` buffers;
+//   region 5 = FS/GS TLS; region 6 = universal symbolic inputs; region 7 = extended stack slots
+state mssa_reg:  [u64; 64]
+state mssa_off:  [u64; 64]
+state mssa_val:  [u64; 64]
+state mssa_cnt:  [u64; 2]
+
+fn mssa_reset() cap(io) -> u64 =
+    mssa_cnt[0] = 0
+    1
+
+// Invalidate mutable heap/global regions (0..4) while preserving immutable universal inputs (6) & TLS (5)
+fn mssa_invalidate_mutable() cap(io) -> u64 =
+    let n: u64 = mssa_cnt[0]
+    let w: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n or i >= 64 { break }
+        if mssa_reg[i] >= 5 {
+            mssa_reg[w] = mssa_reg[i]
+            mssa_off[w] = mssa_off[i]
+            mssa_val[w] = mssa_val[i]
+            w = w + 1
+        }
+        i = i + 1
+    }
+    mssa_cnt[0] = w
+    1
+
+fn mssa_invalidate_region(reg_id: u64) cap(io) -> u64 =
+    let n: u64 = mssa_cnt[0]
+    let w: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n or i >= 64 { break }
+        if mssa_reg[i] != reg_id {
+            mssa_reg[w] = mssa_reg[i]
+            mssa_off[w] = mssa_off[i]
+            mssa_val[w] = mssa_val[i]
+            w = w + 1
+        }
+        i = i + 1
+    }
+    mssa_cnt[0] = w
+    1
+
+fn mssa_store(reg_id: u64, off: u64, val_nd: u64) cap(io) -> u64 =
+    let n: u64 = mssa_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= n or i >= 64 { break }
+        if mssa_reg[i] == reg_id and mssa_off[i] == off {
+            mssa_val[i] = val_nd
+            return 1
+        }
+        i = i + 1
+    }
+    if n < 64 {
+        mssa_reg[n] = reg_id
+        mssa_off[n] = off
+        mssa_val[n] = val_nd
+        mssa_cnt[0] = n + 1
+        1
+    } else { 0 }
+
+fn mssa_load(reg_id: u64, off: u64) cap(io) -> u64 =
+    let n: u64 = mssa_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= n or i >= 64 { break }
+        if mssa_reg[i] == reg_id and mssa_off[i] == off {
+            return mssa_val[i]
+        }
+        i = i + 1
+    }
+    0
+
+// Classify concrete address into contracted ptr region `1..4` (returns `0` if none)
+fn mssa_classify_ptr_addr(addr: u64) cap(io) -> (u64, u64) =
+    let n: u64 = ptr_c[0]
+    let k: u64 = 0
+    loop {
+        if k >= n or k >= 4 { break }
+        let bva: u64 = ptr_buf_base(k)
+        if addr >= bva and addr < bva + 134217728 {
+            return (k + 1, addr - bva)
+        }
+        k = k + 1
+    }
+    return (0, 0)
+
+// Find contracted ptr region `1..4` matching symbolic `addr_nd` (returns `0` if none)
+fn mssa_find_ptr_region(addr_nd: u64) cap(io) -> u64 =
+    let n: u64 = ptr_c[0]
+    let k: u64 = 0
+    loop {
+        if k >= n or k >= 4 { break }
+        if lf_expr_has_base(addr_nd, ptr_buf_base(k)) == 1 { return k + 1 }
+        k = k + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 2. Automatic Relational Loop Header Widening + Howell Induction Inference
+// ---------------------------------------------------------------------------
+
+// Abstract interval & relational state for loop fixpoint (16 GPRs)
+state lp_lo:       [u64; 16]
+state lp_hi:       [u64; 16]
+state lp_mod:      [u8; 16]
+state lp_step:     [u64; 16]  // constant per-iteration increment (+1, +4, +8...) if monotonic
+state lp_only_inc: [u8; 16]   // 1 if every modification in loop is pure +imm / inc
+state lp_rel_lim:  [u64; 16]  // loop-invariant bound GPR (0..15, 99=none) from `cmp r, r_lim`
+state lp_rel_str:  [u8; 16]   // 1 if bottom-tested strict `<` back-edge, 0 if `<=`
+state lp_has_mwr:  [u64; 2]   // [0] = 1 if loop body contains any memory store (`dk == Mem`)
+
+// Scan loop blocks [hdr_blk .. back_blk] to find cmp-imm thresholds, relational
+// `cmp r, r_lim` bounds, modified GPRs, and induction-variable steps!
+fn lp_scan_header(hdr_blk: u64, back_blk: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        lp_mod[i] = 0
+        lp_step[i] = 0
+        lp_only_inc[i] = 1
+        lp_rel_lim[i] = 99
+        lp_rel_str[i] = 0
+        i = i + 1
+    }
+    let thresh: u64 = 0
+    lp_has_mwr[0] = 0
+    let b: u64 = hdr_blk
+    let bend: u64 = if back_blk < cfg_m[0] { back_blk } else { hdr_blk }
+    loop {
+        if b > bend or b >= cfg_m[0] { break }
+        let ist: u64 = CfgBlock.get(cfg_blk_arena, b, insn_start)
+        let ic: u64 = CfgBlock.get(cfg_blk_arena, b, insn_count)
+        let top: u64 = CfgBlock.get(cfg_blk_arena, b, term_op)
+        let tcc: u64 = CfgBlock.get(cfg_blk_arena, b, term_cc) & 15
+        let ts1: u64 = CfgBlock.get(cfg_blk_arena, b, succ1)
+        let is_bt_strict: u64 =
+            if b == bend and top == X86Op.Jcc and ts1 == hdr_blk and (tcc == 2 or tcc == 5 or tcc == 12)
+            { 1 } else { 0 }
+        let k: u64 = 0
+        loop {
+            if k >= ic { break }
+            let sl: u64 = ist + k
+            let opk: u64 = X86Insn.get(dec_arena, sl, op)
+            let dk: u64 = X86Insn.get(dec_arena, sl, dst_kind)
+            let dr: u64 = X86Insn.get(dec_arena, sl, dst_reg)
+            let sk: u64 = X86Insn.get(dec_arena, sl, src_kind)
+            let sr: u64 = X86Insn.get(dec_arena, sl, src_reg)
+            if opk == X86Op.Cmp and sk == X86Kind.Imm {
+                let iv: u64 = X86Insn.get(dec_arena, sl, imm)
+                if iv > thresh and iv < 1048576 { thresh = iv }
+            } else if opk == X86Op.Cmp and dk == X86Kind.Reg and sk == X86Kind.Reg and dr < 16 and sr < 16 {
+                lp_rel_lim[dr] = sr
+                lp_rel_str[dr] = u8(is_bt_strict)
+            }
+            if dk == X86Kind.Mem and opk != X86Op.Cmp and opk != X86Op.Test {
+                lp_has_mwr[0] = 1
+            }
+            if dk == X86Kind.Reg and dr < 16 {
+                if opk == X86Op.Inc {
+                    lp_mod[dr] = 1
+                    lp_step[dr] = lp_step[dr] + 1
+                } else if opk == X86Op.Add and sk == X86Kind.Imm {
+                    lp_mod[dr] = 1
+                    let iv: u64 = X86Insn.get(dec_arena, sl, imm)
+                    if iv > 0 and iv <= 64 {
+                        lp_step[dr] = lp_step[dr] + iv
+                    } else {
+                        lp_only_inc[dr] = 0
+                    }
+                } else if opk == X86Op.Sub or opk == X86Op.Dec
+                   or opk == X86Op.Mov or opk == X86Op.Xor or opk == X86Op.Imul or opk == X86Op.Shl
+                   or opk == X86Op.Shr or opk == X86Op.Sar or opk == X86Op.And or opk == X86Op.Or
+                   or opk == X86Op.Add or opk == X86Op.Lea or opk == X86Op.Movzx or opk == X86Op.Movsx
+                   or opk == X86Op.Movsxd or opk == X86Op.Cmovcc or opk == X86Op.Setcc {
+                    lp_mod[dr] = 1
+                    lp_only_inc[dr] = 0
+                }
+            }
+            k = k + 1
+        }
+        b = b + 1
+    }
+    thresh
+
+// Widen modified registers at loop header `blk` into fresh constrained symbolic vars
+// so loop-body and post-loop safety VCs are verified over ALL loop iterations!
+fn lf_widen_loop_header(frm: u64, blk: u64) cap(io) -> u64 =
+    let back_b: u64 = CfgBlock.get(cfg_blk_arena, blk, back_src)
+    let thresh: u64 = lp_scan_header(blk, back_b)
+
+    // Seed entry interval from pre-header symbolic state (constants get exact [c, c])
+    let r: u64 = 0
+    loop {
+        if r >= 16 { break }
+        let (is_c, cv) = lf_try_const(lf_gpr[frm * 16 + r])
+        if is_c == 1 {
+            lp_lo[r] = cv
+            lp_hi[r] = cv
+        } else {
+            lp_lo[r] = 0
+            lp_hi[r] = 18446744073709551615
+        }
+        r = r + 1
+    }
+
+    // Iterate widening over modified registers (at most 4 rounds -> guaranteed fixpoint)
+    let rd: u64 = 0
+    loop {
+        if rd >= 4 { break }
+        let changed: u64 = 0
+        let b: u64 = blk
+        let bend: u64 = if back_b < cfg_m[0] { back_b } else { blk }
+        loop {
+            if b > bend or b >= cfg_m[0] { break }
+            let ist: u64 = CfgBlock.get(cfg_blk_arena, b, insn_start)
+            let ic: u64 = CfgBlock.get(cfg_blk_arena, b, insn_count)
+            let k: u64 = 0
+            loop {
+                if k >= ic { break }
+                let sl: u64 = ist + k
+                let opk: u64 = X86Insn.get(dec_arena, sl, op)
+                let dk: u64 = X86Insn.get(dec_arena, sl, dst_kind)
+                let dr: u64 = X86Insn.get(dec_arena, sl, dst_reg)
+                let sk: u64 = X86Insn.get(dec_arena, sl, src_kind)
+                if dk == X86Kind.Reg and dr < 16 and dr != 4 and dr != 5 {
+                    let old_lo: u64 = lp_lo[dr]
+                    let old_hi: u64 = lp_hi[dr]
+                    let nlo: u64 = old_lo
+                    let nhi: u64 = old_hi
+                    if opk == X86Op.Inc {
+                        nhi = if old_hi < 18446744073709551615 { old_hi + 1 } else { old_hi }
+                    } else if opk == X86Op.Dec {
+                        nlo = if old_lo > 0 { old_lo - 1 } else { 0 }
+                    } else if opk == X86Op.Add and sk == X86Kind.Imm {
+                        let iv: u64 = X86Insn.get(dec_arena, sl, imm)
+                        if iv <= 1048576 {
+                            nhi = if old_hi <= 18446744073709551615 - iv { old_hi + iv } else { 18446744073709551615 }
+                        } else {
+                            nlo = 0; nhi = 18446744073709551615
+                        }
+                    } else if opk == X86Op.Sub and sk == X86Kind.Imm {
+                        let iv: u64 = X86Insn.get(dec_arena, sl, imm)
+                        nlo = if iv <= old_lo { old_lo - iv } else { 0 }
+                    } else if lp_mod[dr] == 1 {
+                        nlo = 0; nhi = 18446744073709551615
+                    }
+                    let wlo: u64 = x86_widen_lo(old_lo, nlo)
+                    let whi: u64 = x86_widen_hi(old_hi, nhi, thresh)
+                    if wlo != old_lo or whi != old_hi {
+                        lp_lo[dr] = wlo
+                        lp_hi[dr] = whi
+                        changed = 1
+                    }
+                }
+                k = k + 1
+            }
+            b = b + 1
+        }
+        if changed == 0 { break }
+        rd = rd + 1
+    }
+
+    // Materialize widened inductive registers as constrained symbolic variables in `expr_arena`
+    let entry_pc: u64 = lf_fl[frm * 6 + 5]
+    let has_entry_guard: u64 =
+        if entry_pc != 0 and ExprNode.get(expr_arena, entry_pc, op) != OpKind.ConstBool { 1 } else { 0 }
+    let r2: u64 = 0
+    loop {
+        if r2 >= 16 { break }
+        if lp_mod[r2] == 1 and r2 != 4 and r2 != 5 {
+            let nv: u64 = qm[1]
+            if nv < 30 {
+                let old_nd: u64 = lf_gpr[frm * 16 + r2]
+                let (was_c, old_cv) = lf_try_const(old_nd)
+                let ptr_reg: u64 = 0
+                if was_c == 1 {
+                    let (pr, _po) = mssa_classify_ptr_addr(old_cv)
+                    ptr_reg = pr
+                }
+                VarSlot.set(var_arena, nv, name_off, 0)
+                VarSlot.set(var_arena, nv, name_len, 3)
+                VarSlot.set(var_arena, nv, ty, TyKind.U64)
+                VarSlot.set(var_arena, nv, is_param, 1)
+                VarSlot.set(var_arena, nv, let_expr, 0)
+                qm[1] = nv + 1; qm[2] = nv + 1
+                let vnd: u64 = expr_alloc(OpKind.Var, TyKind.U64, 0, nv, 0, 0, 0, 0)
+                // Pointer-cursor induction: if `r2` starts inside a contracted buffer and only
+                // advances monotonically (`+1/+4/+8`), materialize `r2 = base_va + offset_var`!
+                let cur_nd: u64 =
+                    if ptr_reg > 0 and lp_only_inc[r2] == 1 and lp_step[r2] > 0
+                    { lf_bin(OpKind.Add, TyKind.U64, lf_cint(old_cv, TyKind.U64), vnd) }
+                    else { vnd }
+                lf_gpr[frm * 16 + r2] = cur_nd
+                if ptr_reg > 0 and lp_only_inc[r2] == 1 and lp_step[r2] > 0 {
+                    // Bound offset var to sane buffer span (`vnd <= 1048576`)
+                    if qm[3] < 64 {
+                        q_assumes[qm[3]] = lf_bin(OpKind.Le, TyKind.U64, vnd, lf_cint(1048576, TyKind.U64))
+                        qm[3] = qm[3] + 1
+                    }
+                } else {
+                    // Add widened bounds `lp_lo <= v <= lp_hi` to `q_assumes`
+                    if lp_lo[r2] > 0 and qm[3] < 64 {
+                        q_assumes[qm[3]] = lf_bin(OpKind.Ge, TyKind.U64, vnd, lf_cint(lp_lo[r2], TyKind.U64))
+                        qm[3] = qm[3] + 1
+                    }
+                    if lp_hi[r2] < 18446744073709551615 and qm[3] < 64 {
+                        q_assumes[qm[3]] = lf_bin(OpKind.Le, TyKind.U64, vnd, lf_cint(lp_hi[r2], TyKind.U64))
+                        qm[3] = qm[3] + 1
+                    }
+                }
+                // Relational loop invariant: if `r2` advances monotonically and is compared against
+                // a loop-invariant bound `r_lim`, emit `cur_nd < lim_nd` (for guarded bottom-tested
+                // +1 loops) or `cur_nd <= lim_nd` into `q_assumes`!
+                let rlim: u64 = lp_rel_lim[r2]
+                if rlim < 16 and lp_mod[rlim] == 0 and lp_only_inc[r2] == 1 and lp_step[r2] > 0 and qm[3] < 64 {
+                    let lim_nd: u64 = lf_gpr[frm * 16 + rlim]
+                    if lim_nd != 0 {
+                        let use_strict: u64 =
+                            if lp_rel_str[r2] == 1 and has_entry_guard == 1 and lp_step[r2] == 1
+                            { 1 } else { 0 }
+                        let cmp_op: u64 = if use_strict == 1 { OpKind.Lt } else { OpKind.Le }
+                        q_assumes[qm[3]] = lf_bin(cmp_op, TyKind.U64, cur_nd, lim_nd)
+                        qm[3] = qm[3] + 1
+                    }
+                }
+            }
+        }
+        r2 = r2 + 1
+    }
+    // Soundly invalidate cached global/heap Memory-SSA slots across loop headers
+    // (and if loop writes memory, e.g. -O0 spilled loop counters/pointers, invalidate stack slots too!)
+    if lp_has_mwr[0] == 1 {
+        lf_scnt[frm] = 0
+        let _ms7: u64 = mssa_invalidate_region(7)
+    }
+    let _mr: u64 = mssa_invalidate_mutable()
+    1
+
+// ---------------------------------------------------------------------------
+// 3. Concrete x86_64 Machine-State Trace Refuter (Independent Witness Replay!)
+// ---------------------------------------------------------------------------
+// Executes decoded x86_64 instructions concretely on `wit_val[0..7]` to confirm
+// that a DISPROVED counterexample genuinely triggers the exact hardware fault!
+
+state conc_gpr:   [u64; 16]
+state conc_xmm:   [u64; 8]
+state conc_stack: [u64; 8192]   // 64 KB concrete stack (indexed by (STACK_BASE - addr) / 8)
+// conc_fl: [0]=zf, [1]=cf, [2]=sf, [3]=of, [4]=pf (unordered for f64)
+state conc_fl:    [u64; 8]
+// conc_m:
+//   [0] = fault_confirmed (1 if concrete x86 execution hit a real fault!)
+//   [1] = fault_va
+//   [2] = fault_kind (VcKind)
+//   [3] = steps_executed
+//   [4] = return_rax
+//   [5] = halted_cleanly (1 if Ret reached with no fault;
+//         2 if stopped at a `call` whose callee is not simulated -> NOT a confirmation)
+state conc_m:     [u64; 8]
+
+fn conc_eval_cc(cc: u64) cap(io) -> u64 =
+    let c: u64 = cc & 15
+    let zf: u64 = conc_fl[0]
+    let cf: u64 = conc_fl[1]
+    let sf: u64 = conc_fl[2]
+    let of: u64 = conc_fl[3]
+    if c == 0 { of }
+    else if c == 1 { (1 - of) }
+    else if c == 2 { cf }
+    else if c == 3 { (1 - cf) }
+    else if c == 4 { zf }
+    else if c == 5 { (1 - zf) }
+    else if c == 6 { (if cf == 1 or zf == 1 { 1 } else { 0 }) }
+    else if c == 7 { (if cf == 0 and zf == 0 { 1 } else { 0 }) }
+    else if c == 8 { sf }
+    else if c == 9 { (1 - sf) }
+    else if c == 10 { conc_fl[4] }
+    else if c == 11 { (1 - conc_fl[4]) }
+    else if c == 12 { (if sf != of { 1 } else { 0 }) }
+    else if c == 13 { (if sf == of { 1 } else { 0 }) }
+    else if c == 14 { (if zf == 1 or sf != of { 1 } else { 0 }) }
+    else { (if zf == 0 and sf == of { 1 } else { 0 }) }
+
+fn conc_set_cmp_flags(a_in: u64, b_in: u64, w: u64) cap(io) -> u64 =
+    let mask: u64 = if w == 1 { 255 } else if w == 2 { 65535 } else if w == 4 { 4294967295 } else { 18446744073709551615 }
+    let sbit: u64 = if w == 1 { 128 } else if w == 2 { 32768 } else if w == 4 { 2147483648 } else { 9223372036854775808 }
+    let a: u64 = a_in & mask
+    let b: u64 = b_in & mask
+    let r: u64 = (a - b) & mask
+    conc_fl[0] = if r == 0 { 1 } else { 0 }
+    conc_fl[1] = if a < b { 1 } else { 0 }
+    conc_fl[2] = if (r & sbit) != 0 { 1 } else { 0 }
+    let sa: u64 = if (a & sbit) != 0 { 1 } else { 0 }
+    let sb: u64 = if (b & sbit) != 0 { 1 } else { 0 }
+    let sr: u64 = conc_fl[2]
+    conc_fl[3] = if sa != sb and sr != sa { 1 } else { 0 }
+    conc_fl[4] = 0
+    1
+
+fn conc_set_logic_flags(res_in: u64, w: u64) cap(io) -> u64 =
+    let mask: u64 = if w == 1 { 255 } else if w == 2 { 65535 } else if w == 4 { 4294967295 } else { 18446744073709551615 }
+    let sbit: u64 = if w == 1 { 128 } else if w == 2 { 32768 } else if w == 4 { 2147483648 } else { 9223372036854775808 }
+    let r: u64 = res_in & mask
+    conc_fl[0] = if r == 0 { 1 } else { 0 }
+    conc_fl[1] = 0
+    conc_fl[2] = if (r & sbit) != 0 { 1 } else { 0 }
+    conc_fl[3] = 0
+    conc_fl[4] = 0
+    1
+
+fn conc_mem_addr() cap(io) -> u64 =
+    let mb: u64 = dec_cur[10]
+    let mi: u64 = dec_cur[11]
+    let ms: u64 = dec_cur[12]
+    let md: u64 = dec_cur[13]
+    if mb == 16 { return dec_cur[0] + dec_cur[1] + md }
+    if mb == 18 { return 105553116266496 + md }
+    let base: u64 = if mb < 16 { conc_gpr[mb] } else { 0 }
+    let idx: u64 = if mi < 16 { conc_gpr[mi] * ms } else { 0 }
+    base + idx + md
+
+fn conc_check_ptr_buf(va: u64, addr: u64, w: u64) cap(io) -> u64 =
+    let n: u64 = ptr_c[0]
+    let k: u64 = 0
+    loop {
+        if k >= n or k >= 4 { break }
+        let bva: u64 = ptr_buf_base(k)
+        // Check if addr falls in region k's 256MB window [bva - 65536, bva + 134217728)
+        if addr >= bva - 65536 and addr < bva + 134217728 {
+            let blen: u64 = if ptr_is_var[k] == 1 { wit_val[ptr_len_var[k]] } else { ptr_const_sz[k] }
+            if addr < bva or addr + w > bva + blen {
+                conc_m[0] = 1; conc_m[1] = va; conc_m[2] = VcKind.BufOob
+            }
+            return 1
+        }
+        k = k + 1
+    }
+    0
+
+fn conc_read_mem(va: u64, addr: u64, w: u64) cap(io) -> u64 =
+    if addr >= 105553116266496 and addr < 105553116332032 {
+        return 6510615555426900570
+    }
+    if x86_stack_addr_ok(addr) == 1 {
+        let off: u64 = (123145302310912 - addr) >> 3
+        if off < 8192 { return conc_stack[off] }
+        return 0
+    }
+    if conc_check_ptr_buf(va, addr, w) == 1 { return 0 }
+    if elf_vaddr_is_ro(addr) == 1 {
+        if w == 1 { return elf_read_va_u8(addr) }
+        if w == 4 { return elf_read_va_u32(addr) }
+        return elf_read_va_u64(addr)
+    }
+    if addr < 4096 {
+        conc_m[0] = 1; conc_m[1] = va; conc_m[2] = VcKind.NullDeref
+    }
+    0
+
+fn conc_write_mem(va: u64, addr: u64, val: u64) cap(io) -> u64 =
+    if x86_stack_addr_ok(addr) == 1 {
+        let off: u64 = (123145302310912 - addr) >> 3
+        if off < 8192 { conc_stack[off] = val }
+        return 1
+    }
+    if conc_check_ptr_buf(va, addr, 8) == 1 { return 1 }
+    if addr < 4096 {
+        conc_m[0] = 1; conc_m[1] = va; conc_m[2] = VcKind.NullDeref
+    }
+    1
+
+// Read dst (is_src=0) or src (is_src=1) operand directly from `dec_cur` (3 params only!)
+fn conc_read_op(is_src: u64, is_xmm: u64, w: u64) cap(io) -> u64 =
+    let kind: u64 = if is_src == 1 { dec_cur[7] } else { dec_cur[5] }
+    let reg: u64 = if is_src == 1 { dec_cur[8] } else { dec_cur[6] }
+    let mask: u64 = if w == 1 { 255 } else if w == 2 { 65535 } else if w == 4 { 4294967295 } else { 18446744073709551615 }
+    if kind == X86Kind.Reg { conc_gpr[reg & 15] & mask }
+    else if kind == X86Kind.Xmm { conc_xmm[reg & 7] }
+    else if kind == X86Kind.Imm { dec_cur[9] & mask }
+    else if kind == X86Kind.Mem {
+        let addr: u64 = conc_mem_addr()
+        conc_read_mem(dec_cur[0], addr, w) & (if is_xmm == 1 { 18446744073709551615 } else { mask })
+    } else { 0 }
+
+// Write dst operand directly using `dec_cur` (3 params only!)
+fn conc_write_op(is_xmm: u64, w: u64, val: u64) cap(io) -> u64 =
+    let kind: u64 = dec_cur[5]
+    let reg: u64 = dec_cur[6]
+    if kind == X86Kind.Reg {
+        let r: u64 = reg & 15
+        if w == 4 { conc_gpr[r] = val & 4294967295 }
+        else if w == 2 { conc_gpr[r] = (conc_gpr[r] & 18446744073709486080) | (val & 65535) }
+        else if w == 1 { conc_gpr[r] = (conc_gpr[r] & 18446744073709551360) | (val & 255) }
+        else { conc_gpr[r] = val }
+        1
+    } else if kind == X86Kind.Xmm {
+        conc_xmm[reg & 7] = val
+        1
+    } else if kind == X86Kind.Mem {
+        let addr: u64 = conc_mem_addr()
+        conc_write_mem(dec_cur[0], addr, val)
+    } else { 0 }
+
+// Independently replay decoded x86_64 machine code from `entry_va` on `wit_val[0..7]`!
+fn x86_concrete_replay(entry_va: u64) cap(io) -> u64 =
+    conc_m[0] = 0; conc_m[1] = 0; conc_m[2] = 0; conc_m[3] = 0; conc_m[4] = 0; conc_m[5] = 0
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        conc_gpr[i] = 0
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 8 { break }
+        conc_xmm[j] = 0
+        conc_fl[j] = 0
+        j = j + 1
+    }
+    // Load counterexample witness into System V AMD64 ABI registers!
+    conc_gpr[7] = wit_val[0] // rdi
+    conc_gpr[6] = wit_val[1] // rsi
+    conc_gpr[2] = wit_val[2] // rdx
+    conc_gpr[1] = wit_val[3] // rcx
+    conc_gpr[8] = wit_val[4] // r8
+    conc_gpr[9] = wit_val[5] // r9
+    conc_xmm[0] = wit_val[6] // xmm0
+    conc_xmm[1] = wit_val[7] // xmm1
+    conc_gpr[4] = 123145302310912 // rsp = STACK_BASE
+    conc_gpr[5] = 123145302310912 // rbp = STACK_BASE
+    // Install contracted pointer canonical bases in concrete replay too!
+    let pk: u64 = 0
+    loop {
+        if pk >= ptr_c[0] or pk >= 4 { break }
+        if ptr_gpr[pk] < 16 { conc_gpr[ptr_gpr[pk]] = ptr_buf_base(pk) }
+        pk = pk + 1
+    }
+
+    let rip: u64 = entry_va
+    let steps: u64 = 0
+    loop {
+        if steps >= 4096 or conc_m[0] != 0 { break }
+        let fo: u64 = elf_vaddr_to_off(rip)
+        let av: u64 = elf_vaddr_avail(rip)
+        if fo >= elf_m[1] or av == 0 { break }
+        let ilen: u64 = x86_decode_at(rip, fo, av)
+        if ilen == 0 { break }
+        steps = steps + 1
+        conc_m[3] = steps
+
+        let opk: u64 = dec_cur[2]
+        let cc: u64 = dec_cur[3]
+        let w: u64 = dec_cur[4]
+        let dk: u64 = dec_cur[5]; let dr: u64 = dec_cur[6]
+        let sk: u64 = dec_cur[7]
+        let imm: u64 = dec_cur[9]
+        let next_rip: u64 = rip + ilen
+
+        if opk == X86Op.Nop or opk == X86Op.Endbr64 or opk == X86Op.Cdq or opk == X86Op.Cqo {
+            rip = next_rip
+        } else if opk == X86Op.Cdqe {
+            conc_gpr[0] = x86_sign_ext32(conc_gpr[0])
+            rip = next_rip
+        } else if opk == X86Op.Call {
+            // The callee is not simulated. Continuing with an invented `rax` (the old
+            // `rax = 0` clobber) let a symbolic witness that only exists because the
+            // lifter abstracted this call's return be reported as "concrete_confirmed".
+            // Stop here unconfirmed instead.
+            conc_m[5] = 2
+            break
+        } else if opk == X86Op.Ret {
+            conc_m[4] = conc_gpr[0]
+            conc_m[5] = 1
+            break
+        } else if opk == X86Op.Ud2 or opk == X86Op.Int3 {
+            conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.TrapReachable
+            break
+        } else if opk == X86Op.Jmp {
+            if dk == X86Kind.Rel { rip = imm } else { break }
+        } else if opk == X86Op.Jcc {
+            if conc_eval_cc(cc) == 1 and dk == X86Kind.Rel { rip = imm } else { rip = next_rip }
+        } else if opk == X86Op.Mov or opk == X86Op.Movzx or opk == X86Op.Movsx or opk == X86Op.Movsxd {
+            let sv: u64 = conc_read_op(1, 0, w)
+            let out_v: u64 =
+                if opk == X86Op.Movsx and w == 1 { x86_sign_ext8(sv) }
+                else if opk == X86Op.Movsx and w == 2 { x86_sign_ext16(sv) }
+                else if opk == X86Op.Movsxd { x86_sign_ext32(sv) }
+                else { sv }
+            let _wr: u64 = conc_write_op(0, if opk == X86Op.Mov { w } else { 8 }, out_v)
+            rip = next_rip
+        } else if opk == X86Op.Lea {
+            let addr: u64 = conc_mem_addr()
+            let _wr: u64 = conc_write_op(0, w, addr)
+            rip = next_rip
+        } else if opk == X86Op.Push {
+            let sv: u64 = conc_read_op(0, 0, 8)
+            conc_gpr[4] = conc_gpr[4] - 8
+            let _wm: u64 = conc_write_mem(rip, conc_gpr[4], sv)
+            rip = next_rip
+        } else if opk == X86Op.Pop {
+            let pv: u64 = conc_read_mem(rip, conc_gpr[4], 8)
+            conc_gpr[4] = conc_gpr[4] + 8
+            let _wr: u64 = conc_write_op(0, 8, pv)
+            rip = next_rip
+        } else if opk == X86Op.Leave {
+            conc_gpr[4] = conc_gpr[5]
+            conc_gpr[5] = conc_read_mem(rip, conc_gpr[4], 8)
+            conc_gpr[4] = conc_gpr[4] + 8
+            rip = next_rip
+        } else if opk == X86Op.Add or opk == X86Op.Sub or opk == X86Op.And or opk == X86Op.Or or opk == X86Op.Xor {
+            let a: u64 = conc_read_op(0, 0, w)
+            let b: u64 = conc_read_op(1, 0, w)
+            let r: u64 =
+                if opk == X86Op.Add { (a + b) }
+                else if opk == X86Op.Sub { (a - b) }
+                else if opk == X86Op.And { (a & b) }
+                else if opk == X86Op.Or { (a | b) }
+                else { (a ^ b) }
+            let _wr: u64 = conc_write_op(0, w, r)
+            if opk == X86Op.Sub { let _fl: u64 = conc_set_cmp_flags(a, b, w) }
+            else { let _fl: u64 = conc_set_logic_flags(r, w) }
+            if dk == X86Kind.Reg and dr == 4 and x86_stack_addr_ok(conc_gpr[4]) == 0 {
+                conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.StackOob
+            }
+            rip = next_rip
+        } else if opk == X86Op.Cmp {
+            let a: u64 = conc_read_op(0, 0, w)
+            let b: u64 = conc_read_op(1, 0, w)
+            let _fl: u64 = conc_set_cmp_flags(a, b, w)
+            rip = next_rip
+        } else if opk == X86Op.Test {
+            let a: u64 = conc_read_op(0, 0, w)
+            let b: u64 = conc_read_op(1, 0, w)
+            let _fl: u64 = conc_set_logic_flags(a & b, w)
+            rip = next_rip
+        } else if opk == X86Op.Inc or opk == X86Op.Dec {
+            let a: u64 = conc_read_op(0, 0, w)
+            let r: u64 = if opk == X86Op.Inc { (a + 1) } else { (a - 1) }
+            let _wr: u64 = conc_write_op(0, w, r)
+            let _fl: u64 = conc_set_logic_flags(r, w)
+            rip = next_rip
+        } else if opk == X86Op.Neg {
+            let a: u64 = conc_read_op(0, 0, w)
+            let _wr: u64 = conc_write_op(0, w, 0 - a)
+            rip = next_rip
+        } else if opk == X86Op.Not {
+            let a: u64 = conc_read_op(0, 0, w)
+            let _wr: u64 = conc_write_op(0, w, a ^ 18446744073709551615)
+            rip = next_rip
+        } else if opk == X86Op.Imul or opk == X86Op.Mul {
+            if opk == X86Op.Imul and cc == 1 {
+                let sv: u64 = conc_read_op(1, 0, w)
+                let _wr: u64 = conc_write_op(0, w, sv * imm)
+            } else if sk != X86Kind.None {
+                let a: u64 = conc_read_op(0, 0, w)
+                let b: u64 = conc_read_op(1, 0, w)
+                let _wr: u64 = conc_write_op(0, w, a * b)
+            } else {
+                let b: u64 = conc_read_op(0, 0, w)
+                conc_gpr[0] = conc_gpr[0] * b
+            }
+            rip = next_rip
+        } else if opk == X86Op.Div or opk == X86Op.Idiv {
+            let dv: u64 = conc_read_op(0, 0, w)
+            if dv == 0 {
+                conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.DivZero
+                break
+            }
+            let mask: u64 = if w == 4 { 4294967295 } else { 18446744073709551615 }
+            let num: u64 = conc_gpr[0] & mask
+            if opk == X86Op.Idiv {
+                let imin: u64 = if w == 4 { 2147483648 } else { 9223372036854775808 }
+                if num == imin and dv == mask {
+                    conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.IdivOverflow
+                    break
+                }
+                let sn: i64 = if w == 4 { i64(x86_sign_ext32(num)) } else { i64(num) }
+                let sd: i64 = if w == 4 { i64(x86_sign_ext32(dv)) } else { i64(dv) }
+                let q: u64 = u64(sn / sd) & mask
+                let rem: u64 = u64(sn % sd) & mask
+                conc_gpr[0] = q; conc_gpr[2] = rem
+            } else {
+                conc_gpr[0] = (num / dv) & mask
+                conc_gpr[2] = (num % dv) & mask
+            }
+            rip = next_rip
+        } else if opk == X86Op.Shl or opk == X86Op.Shr or opk == X86Op.Sar {
+            let a: u64 = conc_read_op(0, 0, w)
+            let amt: u64 = conc_read_op(1, 0, 1)
+            if amt >= w * 8 {
+                conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.ShiftUb
+                break
+            }
+            let r: u64 = if opk == X86Op.Shl { (a << amt) } else { (a >> amt) }
+            let _wr: u64 = conc_write_op(0, w, r)
+            rip = next_rip
+        } else if opk == X86Op.Setcc {
+            let _wr: u64 = conc_write_op(0, 1, conc_eval_cc(cc))
+            rip = next_rip
+        } else if opk == X86Op.Cmovcc {
+            if conc_eval_cc(cc) == 1 {
+                let sv: u64 = conc_read_op(1, 0, w)
+                let _wr: u64 = conc_write_op(0, w, sv)
+            }
+            rip = next_rip
+        } else if opk == X86Op.Movsd or opk == X86Op.Movaps or opk == X86Op.Movq {
+            let s_xmm: u64 = if sk == X86Kind.Xmm { 1 } else { 0 }
+            let d_xmm: u64 = if dk == X86Kind.Xmm { 1 } else { 0 }
+            let sv: u64 = conc_read_op(1, s_xmm, 8)
+            let _wr: u64 = conc_write_op(d_xmm, 8, sv)
+            rip = next_rip
+        } else if opk == X86Op.Addsd or opk == X86Op.Subsd or opk == X86Op.Mulsd or opk == X86Op.Divsd {
+            let a: u64 = conc_read_op(0, 1, w)
+            let b: u64 = conc_read_op(1, 1, w)
+            if w == 4 {
+                let a32: u64 = a & 4294967295
+                let b32: u64 = b & 4294967295
+                if opk == X86Op.Divsd and (b32 & 2147483647) == 0 {
+                    conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.F64DivZero
+                    break
+                }
+                let r32: u64 =
+                    if opk == X86Op.Addsd { f32b_add(a32, b32) }
+                    else if opk == X86Op.Subsd { f32b_sub(a32, b32) }
+                    else if opk == X86Op.Mulsd { f32b_mul(a32, b32) }
+                    else { f32b_div(a32, b32) }
+                if ((r32 >> 23) & 255) == 255 {
+                    conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.F64NonFinite
+                    break
+                }
+                let _wr: u64 = conc_write_op(1, 8, r32)
+            } else {
+                if opk == X86Op.Divsd and (b & 9223372036854775807) == 0 {
+                    conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.F64DivZero
+                    break
+                }
+                let r: u64 =
+                    if opk == X86Op.Addsd { f64b_add(a, b) }
+                    else if opk == X86Op.Subsd { f64b_sub(a, b) }
+                    else if opk == X86Op.Mulsd { f64b_mul(a, b) }
+                    else { f64b_div(a, b) }
+                if f64_is_finite_bits(r) == 0 {
+                    conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.F64NonFinite
+                    break
+                }
+                let _wr: u64 = conc_write_op(1, 8, r)
+            }
+            rip = next_rip
+        } else if opk == X86Op.Sqrtsd {
+            let a: u64 = conc_read_op(1, 1, w)
+            if w == 4 {
+                let a32: u64 = a & 4294967295
+                if (((a32 >> 23) & 255) == 255 and (a32 & 8388607) != 0) or (((a32 >> 31) & 1) == 1 and (a32 & 2147483647) != 0) {
+                    conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.F64SqrtNeg
+                    break
+                }
+                let _wr: u64 = conc_write_op(1, 8, f32b_sqrt(a32))
+            } else {
+                if f64_is_nan_bits(a) == 1 or (((a >> 63) & 1) == 1 and (a & 9223372036854775807) != 0) {
+                    conc_m[0] = 1; conc_m[1] = rip; conc_m[2] = VcKind.F64SqrtNeg
+                    break
+                }
+                let _wr: u64 = conc_write_op(1, 8, f64b_sqrt(a))
+            }
+            rip = next_rip
+        } else if opk == X86Op.Ucomisd {
+            let a: u64 = conc_read_op(0, 1, w)
+            let b: u64 = conc_read_op(1, 1, w)
+            let cmp: u64 = if w == 4 { f32b_cmp(a & 4294967295, b & 4294967295) } else { f64b_cmp(a, b) }
+            if cmp == 0 {
+                conc_fl[0] = 1; conc_fl[1] = 1; conc_fl[4] = 1
+            } else {
+                conc_fl[0] = if cmp == 2 { 1 } else { 0 }
+                conc_fl[1] = if cmp == 1 { 1 } else { 0 }
+                conc_fl[4] = 0
+            }
+            rip = next_rip
+        } else if opk == X86Op.Xorpd {
+            let a: u64 = conc_read_op(0, 1, 8)
+            let b: u64 = conc_read_op(1, 1, 8)
+            conc_xmm[dr & 7] = a ^ b
+            rip = next_rip
+        } else if opk == X86Op.Andpd {
+            let a: u64 = conc_read_op(0, 1, 8)
+            conc_xmm[dr & 7] = a & 9223372036854775807
+            rip = next_rip
+        } else {
+            break
+        }
+    }
+    conc_m[0]

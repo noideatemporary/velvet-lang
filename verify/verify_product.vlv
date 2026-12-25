@@ -1,0 +1,620 @@
+// ===========================================================================
+// Velvet Phase 3D + 4B + 4D: Interprocedural Call-Graph Summaries, Symbolic
+// Pointer Contracts, Lock-Free Parallel ELF Verification & JSON/SARIF CLI
+// (`velvet/prover/prover_x86_product.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+
+// Interprocedural Function Summary stored in `sum_arena` (64 bytes each)
+struct FnSummary {
+    vaddr: u64,
+    verdict: u64,
+    ret_has_bounds: u64,
+    ret_lo: u64,
+    ret_hi: u64,
+    n_vcs: u64,
+    n_blocks: u64,
+    n_loops: u64
+}
+
+state sum_arena: [u64; 4]
+state sum_m:     [u64; 8]   // [0]=n_summaries, [1]=n_proved, [2]=n_disproved, [3]=n_unknown, [4]=total_vcs, [5]=total_insns
+
+fn sum_init_arena() cap(io) -> u64 =
+    if sum_arena[0] == 0 {
+        let p: u64 = sys_mmap_anon_rw(131072) // up to 2048 function summaries
+        sum_arena[0] = p; sum_arena[1] = 131072
+        if p != 0 { 1 } else { 0 }
+    } else {
+        1
+    }
+
+fn sum_find_by_va(va: u64) cap(io) -> u64 =
+    let n: u64 = sum_m[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if FnSummary.get(sum_arena, i, vaddr) == va { return i }
+        i = i + 1
+    }
+    9999
+
+fn sum_record(va: u64, verdict: u64, has_b: u64, rlo: u64, rhi: u64, nvcs: u64, nblk: u64, nlp: u64) cap(io) -> u64 =
+    let idx: u64 = sum_find_by_va(va)
+    let slot: u64 = if idx < 2048 { idx } else { sum_m[0] }
+    if slot >= 2048 { return 0 }
+    if idx >= 2048 { sum_m[0] = slot + 1 }
+    FnSummary.set(sum_arena, slot, vaddr, va)
+    FnSummary.set(sum_arena, slot, verdict, verdict)
+    FnSummary.set(sum_arena, slot, ret_has_bounds, has_b)
+    FnSummary.set(sum_arena, slot, ret_lo, rlo)
+    FnSummary.set(sum_arena, slot, ret_hi, rhi)
+    FnSummary.set(sum_arena, slot, n_vcs, nvcs)
+    FnSummary.set(sum_arena, slot, n_blocks, nblk)
+    FnSummary.set(sum_arena, slot, n_loops, nlp)
+    1
+
+// Hook called from `lf_lift_insn` on `X86Op.Call`:
+// Applies bottom-up proved callee return-value bounds if available!
+// Uses exact ConstInt for constant returns & reuses one shared var for unconstrained calls
+// to keep DBM dimension small (30x speedup on call-heavy functions!).
+fn lf_apply_call_summary(f: u64, slot: u64) cap(io) -> u64 =
+    let dk: u64 = X86Insn.get(dec_arena, slot, dst_kind)
+    let tgt: u64 = X86Insn.get(dec_arena, slot, imm)
+    let has_b: u64 = 0
+    let rlo: u64 = 0
+    let rhi: u64 = 18446744073709551615
+    if dk == X86Kind.Rel {
+        let sidx: u64 = sum_find_by_va(tgt)
+        if sidx < 2048 {
+            lf_m[7] = lf_m[7] + 1
+            has_b = FnSummary.get(sum_arena, sidx, ret_has_bounds)
+            if has_b == 1 {
+                rlo = FnSummary.get(sum_arena, sidx, ret_lo)
+                rhi = FnSummary.get(sum_arena, sidx, ret_hi)
+            }
+        }
+    }
+    // Fast path 1: exact constant return summary!
+    if has_b == 1 and rlo == rhi {
+        lf_gpr[f * 16] = lf_cint(rlo, TyKind.U64)
+        return 1
+    }
+    // Fast path 2: bounded non-constant return summary (e.g. [1, 16]) -> constrained Var (cap at 16 vars)
+    if has_b == 1 and qm[1] < 16 {
+        let nv: u64 = qm[1]
+        VarSlot.set(var_arena, nv, name_off, 0)
+        VarSlot.set(var_arena, nv, name_len, 3)
+        VarSlot.set(var_arena, nv, ty, TyKind.U64)
+        VarSlot.set(var_arena, nv, is_param, 1)
+        VarSlot.set(var_arena, nv, let_expr, 0)
+        qm[1] = nv + 1; qm[2] = nv + 1
+        let ret_nd: u64 = expr_alloc(OpKind.Var, TyKind.U64, 0, nv, 0, 0, 0, 0)
+        lf_gpr[f * 16] = ret_nd
+        if rlo > 0 and qm[3] < 64 {
+            q_assumes[qm[3]] = lf_bin(OpKind.Ge, TyKind.U64, ret_nd, lf_cint(rlo, TyKind.U64))
+            qm[3] = qm[3] + 1
+        }
+        if rhi < 18446744073709551615 and qm[3] < 64 {
+            q_assumes[qm[3]] = lf_bin(OpKind.Le, TyKind.U64, ret_nd, lf_cint(rhi, TyKind.U64))
+            qm[3] = qm[3] + 1
+        }
+        return 1
+    }
+    // Unconstrained call: reuse single slot 8 (no DBM variable explosion across 40+ calls!)
+    if qm[1] <= 8 {
+        VarSlot.set(var_arena, 8, name_off, 0)
+        VarSlot.set(var_arena, 8, name_len, 3)
+        VarSlot.set(var_arena, 8, ty, TyKind.U64)
+        VarSlot.set(var_arena, 8, is_param, 1)
+        VarSlot.set(var_arena, 8, let_expr, 0)
+        qm[1] = 9; qm[2] = 9
+    }
+    lf_gpr[f * 16] = expr_alloc(OpKind.Var, TyKind.U64, 0, 8, 0, 0, 0, 0)
+    1
+
+// Compute sound return-value interval `[rlo, rhi]` of a proved function for caller summaries
+fn sum_extract_ret_bounds() cap(io) -> (u64, u64, u64) =
+    if lf_m[5] == 0 or lf_m[3] == 0 { return (0, 0, 18446744073709551615) }
+    let _in: u64 = env_init_frame(0, qm[1])
+    let (rlo, rhi, rovf, rsp) = abs_eval_expr(0, lf_m[3])
+    if rovf == 0 and rsp == 0 and (rlo > 0 or rhi < 18446744073709551615) {
+        return (1, rlo, rhi)
+    } else {
+        return (0, 0, 18446744073709551615)
+    }
+
+// ---------------------------------------------------------------------------
+// Verify One ELF64 Function Symbol End-to-End (CFG -> Lift -> Solve -> Replay -> TCB Seal)
+// ---------------------------------------------------------------------------
+
+fn elf_verify_symbol(si: u64, record_sum: u64) cap(io) -> u64 =
+    let va: u64 = ElfSym.get(elf_sym_arena, si, vaddr)
+    let fsz: u64 = ElfSym.get(elf_sym_arena, si, size)
+    let nb: u64 = cfg_build_function(va, fsz)
+    if nb == 0 { return VerdictKind.Unknown }
+    sum_m[5] = sum_m[5] + cfg_m[1]
+
+    let _lf: u64 = lf_lift_current_cfg()
+    let _sv: u64 = solve_current_query()
+    let sealed: CheckedVerdict = tcb_seal_elf_verdict(lf_m[2], qm[5])
+    let v: u64 = CheckedVerdict.raw(sealed)
+
+    // Independent concrete x86_64 machine-code replay on any DISPROVED counterexample!
+    conc_m[0] = 0; conc_m[1] = 0; conc_m[2] = 0; conc_m[3] = 0
+    if v == VerdictKind.Disproved and qm[15] == 1 {
+        let _cr: u64 = x86_concrete_replay(va)
+        // Callee returns are lifted as over-approximations (summary range or fresh var),
+        // so a witness reached only past an unsimulated `call` may be spurious (e.g. a
+        // caller of `ty_bits` "disproved" with a return value `ty_bits` never produces).
+        // Without a concrete fault before that call, the counterexample is unconfirmed:
+        // downgrade to Unknown (never upgrades anything to Proved).
+        if conc_m[0] == 0 and conc_m[5] == 2 { v = VerdictKind.Unknown }
+    }
+
+    // Record interprocedural summary during Pass 1 (frozen read-only during Pass 2 for -j1 == -j8 determinism!)
+    if record_sum == 1 {
+        let has_b: u64 = 0
+        let rlo: u64 = 0
+        let rhi: u64 = 18446744073709551615
+        if v == VerdictKind.Proved {
+            let (hb, lo, hi) = sum_extract_ret_bounds()
+            has_b = hb; rlo = lo; rhi = hi
+        }
+        let _sr: u64 = sum_record(va, v, has_b, rlo, rhi, lf_m[0], cfg_m[0], cfg_m[5])
+    }
+    sum_m[4] = sum_m[4] + lf_m[0]
+    if v == VerdictKind.Proved { sum_m[1] = sum_m[1] + 1 }
+    else if v == VerdictKind.Disproved { sum_m[2] = sum_m[2] + 1 }
+    else { sum_m[3] = sum_m[3] + 1 }
+    v
+
+// ---------------------------------------------------------------------------
+// Zero-Boilerplate JSON & SARIF 2.1.0 Formatters (Stage 8G `mmap_write_lit`!)
+// ---------------------------------------------------------------------------
+
+fn out_vc_kind_name(k: u64) cap(io) -> u64 =
+    let n: u64 =
+        if k == VcKind.DivZero { mmap_write_lit(out_arena, qm[10], "div_by_zero") }
+        else if k == VcKind.IdivOverflow { mmap_write_lit(out_arena, qm[10], "idiv_overflow") }
+        else if k == VcKind.ShiftUb { mmap_write_lit(out_arena, qm[10], "shift_ub") }
+        else if k == VcKind.F64DivZero { mmap_write_lit(out_arena, qm[10], "f64_div0") }
+        else if k == VcKind.F64SqrtNeg { mmap_write_lit(out_arena, qm[10], "f64_sqrt_neg") }
+        else if k == VcKind.F64NonFinite { mmap_write_lit(out_arena, qm[10], "f64_nan") }
+        else if k == VcKind.TrapReachable { mmap_write_lit(out_arena, qm[10], "trap_reach") }
+        else if k == VcKind.NullDeref { mmap_write_lit(out_arena, qm[10], "null_deref") }
+        else if k == VcKind.StackOob { mmap_write_lit(out_arena, qm[10], "stack_oob") }
+        else if k == VcKind.BufOob { mmap_write_lit(out_arena, qm[10], "buf_oob") }
+        else { mmap_write_lit(out_arena, qm[10], "safe") }
+    qm[10] = qm[10] + n
+    n
+
+fn out_elf_fn_json(si: u64, v: u64) cap(io) -> u64 =
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "{\"fn\":\"")
+    let _nm: u64 = elf_emit_sym_name(si)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"vaddr\":\"0x")
+    let _va: u64 = elf_emit_hex_u64(ElfSym.get(elf_sym_arena, si, vaddr))
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"status\":\"")
+    let vn: u64 =
+        if v == VerdictKind.Proved { mmap_write_lit(out_arena, qm[10], "proved") }
+        else if v == VerdictKind.Disproved { mmap_write_lit(out_arena, qm[10], "disproved") }
+        else { mmap_write_lit(out_arena, qm[10], "unknown") }
+    qm[10] = qm[10] + vn
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"blocks\":")
+    let _nb: u64 = out_u64(cfg_m[0])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"insns\":")
+    let _ni: u64 = out_u64(cfg_m[1])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"vcs\":")
+    let _nv: u64 = out_u64(lf_m[0])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"loops\":")
+    let _nl: u64 = out_u64(cfg_m[5])
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"summaries\":")
+    let _ns: u64 = out_u64(lf_m[7])
+
+    if v == VerdictKind.Disproved and qm[15] == 1 {
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], ",\"witness\":{")
+        let k: u64 = 0
+        loop {
+            if k >= 8 { break }
+            if k > 0 { let _cm: u64 = out_byte(44) }
+            let _q1: u64 = out_byte(34)
+            let noff: u64 = VarSlot.get(var_arena, k, name_off)
+            let nlen: u64 = VarSlot.get(var_arena, k, name_len)
+            let _pn: u64 = out_push_in_slice(noff, nlen)
+            qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\":")
+            let _pv: u64 = out_u64(wit_val[k])
+            k = k + 1
+        }
+        qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "},\"concrete_confirmed\":")
+        if conc_m[0] == 1 {
+            qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "true,\"fault_va\":\"0x")
+            let _fv: u64 = elf_emit_hex_u64(conc_m[1])
+            qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"fault_kind\":\"")
+            let _fk: u64 = out_vc_kind_name(conc_m[2])
+            qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"steps\":")
+            let _st2: u64 = out_u64(conc_m[3])
+        } else {
+            qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "false")
+        }
+    }
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "}\n")
+    1
+
+fn out_sarif_hdr() cap(io) -> u64 =
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"velvet-prover-x86\",\"version\":\"4.0\"}},\"results\":[")
+    1
+
+fn out_sarif_ftr() cap(io) -> u64 =
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "]}]}\n")
+    1
+
+fn out_sarif_finding(si: u64, is_first: u64) cap(io) -> u64 =
+    if is_first == 0 { let _cm: u64 = out_byte(44) }
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "{\"ruleId\":\"")
+    let fk: u64 = if conc_m[0] == 1 { conc_m[2] } else if lf_m[0] > 0 { vc_kind[0] } else { VcKind.None }
+    let _kn: u64 = out_vc_kind_name(fk)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\",\"level\":\"error\",\"message\":{\"text\":\"")
+    let _nm: u64 = elf_emit_sym_name(si)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "@0x")
+    let fva: u64 = if conc_m[0] == 1 { conc_m[1] } else { ElfSym.get(elf_sym_arena, si, vaddr) }
+    let _hv: u64 = elf_emit_hex_u64(fva)
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "\"}}")
+    1
+
+// ---------------------------------------------------------------------------
+// Phase 4B: Parse `--ptr <reg>:len=<reg2>` / `--ptr <reg>:size=<N>` Contracts
+// ---------------------------------------------------------------------------
+
+// Parse ABI register name at `arg_buf[pos..]` -> (gpr_idx, abi_var_idx, consumed_len)
+// Returns (99, 99, 0) on miss.
+fn parse_abi_reg_at(pos: u64, alen: u64) cap(io) -> (u64, u64, u64) =
+    if pos + 3 <= alen and arg_buf[pos] == 114 and arg_buf[pos + 1] == 100 and arg_buf[pos + 2] == 105 { return (7, 0, 3) } // rdi
+    if pos + 3 <= alen and arg_buf[pos] == 114 and arg_buf[pos + 1] == 115 and arg_buf[pos + 2] == 105 { return (6, 1, 3) } // rsi
+    if pos + 3 <= alen and arg_buf[pos] == 114 and arg_buf[pos + 1] == 100 and arg_buf[pos + 2] == 120 { return (2, 2, 3) } // rdx
+    if pos + 3 <= alen and arg_buf[pos] == 114 and arg_buf[pos + 1] == 99  and arg_buf[pos + 2] == 120 { return (1, 3, 3) } // rcx
+    if pos + 2 <= alen and arg_buf[pos] == 114 and arg_buf[pos + 1] == 56 { return (8, 4, 2) } // r8
+    if pos + 2 <= alen and arg_buf[pos] == 114 and arg_buf[pos + 1] == 57 { return (9, 5, 2) } // r9
+    return (99, 99, 0)
+
+fn parse_ptr_contract(alen: u64) cap(io) -> u64 =
+    let k: u64 = ptr_c[0]
+    if k >= 4 { return 0 }
+    let (gpr, avar, clen) = parse_abi_reg_at(0, alen)
+    if gpr >= 16 or clen >= alen or arg_buf[clen] != 58 { return 0 } // expect ':'
+    let p: u64 = clen + 1
+    // `:len=<reg>`
+    if p + 4 < alen and arg_buf[p] == 108 and arg_buf[p + 1] == 101 and arg_buf[p + 2] == 110 and arg_buf[p + 3] == 61 {
+        let (_lg, lvar, _ll) = parse_abi_reg_at(p + 4, alen)
+        if lvar < 6 {
+            ptr_gpr[k] = gpr; ptr_abi_var[k] = avar
+            ptr_is_var[k] = 1; ptr_len_var[k] = lvar; ptr_const_sz[k] = 0
+            ptr_c[0] = k + 1
+            return 1
+        }
+    }
+    // `:size=<N>`
+    if p + 5 < alen and arg_buf[p] == 115 and arg_buf[p + 1] == 105 and arg_buf[p + 2] == 122 and arg_buf[p + 3] == 101 and arg_buf[p + 4] == 61 {
+        let acc: u64 = 0
+        let i: u64 = p + 5
+        loop {
+            if i >= alen { break }
+            let c: u64 = u64(arg_buf[i])
+            if c >= 48 and c <= 57 { acc = acc * 10 + (c - 48) }
+            i = i + 1
+        }
+        if acc > 0 and acc <= 1048576 {
+            ptr_gpr[k] = gpr; ptr_abi_var[k] = avar
+            ptr_is_var[k] = 0; ptr_len_var[k] = 0; ptr_const_sz[k] = acc
+            ptr_c[0] = k + 1
+            return 1
+        }
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Phase 4D: 8-Worker Lock-Free MAP_SHARED Work-Stealing Whole-Binary ELF Prover
+// ---------------------------------------------------------------------------
+
+fn elf_worker_steal(wq: slice[u64], res: slice[u64], meta: slice[u64], lim_n: u64, mode_sarif: u64) cap(io) -> u64 =
+    loop {
+        let si: u64 = atomic_xadd_u64(wq, 0, 1)
+        if si >= lim_n { break }
+        qm[10] = 0
+        let v: u64 = elf_verify_symbol(si, 0)
+        let rc: u64 = if v == VerdictKind.Proved { 0 } else if v == VerdictKind.Disproved { 1 } else { 2 }
+        if mode_sarif == 1 {
+            if v == VerdictKind.Disproved { let _f: u64 = out_sarif_finding(si, 1) }
+        } else {
+            let _e: u64 = out_elf_fn_json(si, v)
+        }
+        let rlen: u64 = qm[10]
+        let dst_off: u64 = atomic_xadd_u64(wq, 8, rlen)
+        if dst_off + rlen <= 8388608 {
+            if rlen > 0 { let _cp: u32 = mmap_copy(ptr_of(res), dst_off, out_arena, 0, rlen) }
+            let moff: u64 = si * 24
+            let _s0: u32 = mmap_store_u64(ptr_of(meta), moff, dst_off)
+            let _s1: u32 = mmap_store_u64(ptr_of(meta), moff + 8, rlen)
+            let _s2: u32 = mmap_store_u64(ptr_of(meta), moff + 16, rc)
+        }
+    }
+    0
+
+fn run_elf_parallel_all(lim_n: u64, mode_sarif: u64) cap(io) -> i64 =
+    let nw: u64 = if lim_n >= 32 { 8 } else { 4 }
+    let p_wq: u64 = sys_mmap_shared_rw(4096)
+    let p_res: u64 = sys_mmap_shared_rw(8388608)
+    let p_meta: u64 = sys_mmap_shared_rw(131072)
+    if p_wq == 0 or p_res == 0 or p_meta == 0 { return -1 }
+    wq_arena[0] = p_wq;     wq_arena[1] = 4096
+    res_arena[0] = p_res;   res_arena[1] = 8388608
+    meta_arena[0] = p_meta; meta_arena[1] = 131072
+    let _z0: u64 = mmap_store_u64(wq_arena, 0, 0)
+    let _z1: u64 = mmap_store_u64(wq_arena, 8, 0)
+
+    let w: u64 = 0
+    loop {
+        if w >= nw { break }
+        let pid: i64 = sys_fork()
+        if pid == 0 {
+            let _ws: u64 = elf_worker_steal(slice(wq_arena), slice(res_arena), slice(meta_arena), lim_n, mode_sarif)
+            let _ex: i64 = sys_exit(0)
+            return 0
+        } else {
+            w_pids[w] = pid
+        }
+        w = w + 1
+    }
+
+    let r: u64 = 0
+    loop {
+        if r >= nw { break }
+        if w_pids[r] > 0 { let _wp: i64 = sys_waitpid(w_pids[r]) }
+        r = r + 1
+    }
+
+    // Deterministic symbol-order merge (100% bit-for-bit identical to `-j1`!)
+    qm[10] = 0
+    let any_dis: u64 = 0
+    let any_unk: u64 = 0
+    let sarif_first: u64 = 1
+    if mode_sarif == 1 { let _h: u64 = out_sarif_hdr() }
+
+    let si: u64 = 0
+    loop {
+        if si >= lim_n { break }
+        let moff: u64 = si * 24
+        let roff: u64 = mmap_load_u64(meta_arena, moff)
+        let rlen: u64 = mmap_load_u64(meta_arena, moff + 8)
+        let rrc: u64 = mmap_load_u64(meta_arena, moff + 16)
+        if rrc == 1 { any_dis = 1 }
+        else if rrc == 2 { any_unk = 1 }
+        if rlen > 0 and qm[10] + rlen + 16 <= 8388608 {
+            if mode_sarif == 1 {
+                if sarif_first == 0 { let _cm: u64 = out_byte(44) }
+                sarif_first = 0
+            }
+            let _cp: u64 = mmap_copy(out_arena, qm[10], res_arena, roff, rlen)
+            qm[10] = qm[10] + rlen
+        }
+        si = si + 1
+    }
+    if mode_sarif == 1 { let _t: u64 = out_sarif_ftr() }
+    let _w: u64 = write_arena_to_stdout(out_arena, qm[10])
+    let _u0: i64 = sys_munmap(p_wq, 4096)
+    let _u1: i64 = sys_munmap(p_res, 8388608)
+    let _u2: i64 = sys_munmap(p_meta, 131072)
+    if any_dis == 1 { 1 }
+    else if any_unk == 1 { 2 }
+    else { 0 }
+
+// ---------------------------------------------------------------------------
+// Complete `prove-cli elf <binary> [options]` Product Entrypoint
+// ---------------------------------------------------------------------------
+// Flags:
+//   --syms                   list discovered symbols
+//   --disasm                 disassemble symbol (with --fn <name>, else entry)
+//   --fn <name>              verify one function symbol
+//   --all                    verify all functions (bottom-up summaries + 8-core work-stealing!)
+//   --sarif                  emit SARIF 2.1.0 report
+//   --max <N>                cap number of functions verified in --all mode (default 64)
+//   --ptr <reg>:len=<reg2>   symbolic slice/buffer contract (or --ptr <reg>:size=<N>)
+//   -j1                      force single-core sequential execution
+
+fn out_verify_usage() cap(io) -> u64 =
+    qm[10] = 0
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "usage: velvet-verify <elf64-binary> [options]\n")
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "  --all                    verify all functions (8-core parallel + bottom-up summaries)\n")
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "  --fn <sym>               verify one function symbol\n")
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "  --ptr <reg>:len=<reg2>   symbolic slice/buffer contract (or :size=<N>)\n")
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "  --sarif                  emit SARIF 2.1.0 report\n")
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "  --syms | --disasm        list symbols or disassemble x86_64 machine code\n")
+    qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "  --max <N> | -j1          cap function count (default 64) | single-core mode\n")
+    let _w: u64 = write_arena_to_stdout(out_arena, qm[10])
+    0
+
+fn run_elf_product_cli(path_idx: u32) cap(io) -> i64 =
+    let plen: i64 = sys_argv_copy(path_idx, elf_path_buf, 511)
+    if plen <= 0 {
+        let _u: u64 = out_verify_usage()
+        return 2
+    }
+    if plen == 6 and elf_path_buf[0] == 45 and elf_path_buf[1] == 45 and elf_path_buf[2] == 104 {
+        let _u: u64 = out_verify_usage()
+        return 0
+    }
+    elf_path_buf[u64(plen)] = 0
+    if elf_load_path() == 0 { return 2 }
+    if dec_init_arena() == 0 or cfg_init_arena() == 0 or sum_init_arena() == 0 { return 2 }
+    qm[10] = 0
+    ptr_c[0] = 0
+    sum_m[0] = 0; sum_m[1] = 0; sum_m[2] = 0; sum_m[3] = 0; sum_m[4] = 0; sum_m[5] = 0
+
+    let mode_syms: u64 = 0
+    let mode_disasm: u64 = 0
+    let mode_all: u64 = 0
+    let mode_sarif: u64 = 0
+    let force_seq: u64 = 0
+    let max_fns: u64 = 64
+    let fn_qlen: u64 = 0
+    let a: u32 = path_idx + 1
+    loop {
+        if a >= 24 { break }
+        let alen: i64 = sys_argv_copy(a, arg_buf, 64)
+        if alen <= 0 { break }
+        if alen == 6 and arg_buf[0] == 45 and arg_buf[1] == 45 and arg_buf[2] == 115 and arg_buf[3] == 121 {
+            mode_syms = 1
+        } else if alen == 8 and arg_buf[0] == 45 and arg_buf[1] == 45 and arg_buf[2] == 100 and arg_buf[3] == 105 {
+            mode_disasm = 1
+        } else if alen == 5 and arg_buf[0] == 45 and arg_buf[1] == 45 and arg_buf[2] == 97 and arg_buf[3] == 108 {
+            mode_all = 1
+        } else if alen == 7 and arg_buf[0] == 45 and arg_buf[1] == 45 and arg_buf[2] == 115 and arg_buf[3] == 97 {
+            mode_sarif = 1
+        } else if alen == 3 and arg_buf[0] == 45 and arg_buf[1] == 106 and arg_buf[2] == 49 {
+            force_seq = 1
+        } else if alen == 4 and arg_buf[0] == 45 and arg_buf[1] == 45 and arg_buf[2] == 102 and arg_buf[3] == 110 {
+            a = a + 1
+            let fl: i64 = sys_argv_copy(a, elf_query_buf, 255)
+            if fl > 0 { fn_qlen = u64(fl) }
+        } else if alen == 5 and arg_buf[0] == 45 and arg_buf[1] == 45 and arg_buf[2] == 112 and arg_buf[3] == 116 and arg_buf[4] == 114 {
+            a = a + 1
+            let pl: i64 = sys_argv_copy(a, arg_buf, 64)
+            if pl > 0 { let _pc: u64 = parse_ptr_contract(u64(pl)) }
+        } else if alen == 5 and arg_buf[0] == 45 and arg_buf[1] == 45 and arg_buf[2] == 109 and arg_buf[3] == 97 {
+            a = a + 1
+            let ml: i64 = sys_argv_copy(a, arg_buf, 64)
+            if ml > 0 {
+                let acc: u64 = 0
+                let k: u64 = 0
+                loop {
+                    if k >= u64(ml) { break }
+                    let c: u64 = u64(arg_buf[k])
+                    if c >= 48 and c <= 57 { acc = acc * 10 + (c - 48) }
+                    k = k + 1
+                }
+                if acc > 0 and acc <= 1024 { max_fns = acc }
+            }
+        }
+        a = a + 1
+    }
+
+    if mode_syms == 1 {
+        let n: u64 = elf_m[4]
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            qm[10] = qm[10] + mmap_write_lit(out_arena, qm[10], "0x")
+            let _va: u64 = elf_emit_hex_u64(ElfSym.get(elf_sym_arena, i, vaddr))
+            let _sp: u64 = out_byte(32)
+            let _sz: u64 = out_u64(ElfSym.get(elf_sym_arena, i, size))
+            let _s2: u64 = out_byte(32)
+            let _nm: u64 = elf_emit_sym_name(i)
+            let _nl: u64 = out_byte(10)
+            i = i + 1
+        }
+        let _w: u64 = write_arena_to_stdout(out_arena, qm[10])
+        return 0
+    }
+
+    if mode_disasm == 1 {
+        let si: u64 = if fn_qlen > 0 { elf_find_sym(fn_qlen) } else { 0 }
+        if si >= elf_m[4] { return 2 }
+        let va: u64 = ElfSym.get(elf_sym_arena, si, vaddr)
+        let fsz: u64 = ElfSym.get(elf_sym_arena, si, size)
+        let lim: u64 = if fsz > 0 and fsz <= 4096 { fsz } else { 128 }
+        let off: u64 = 0
+        let cnt: u64 = 0
+        loop {
+            if off >= lim or cnt >= 256 { break }
+            let cur_va: u64 = va + off
+            let fo: u64 = elf_vaddr_to_off(cur_va)
+            let av: u64 = elf_vaddr_avail(cur_va)
+            if fo >= elf_m[1] or av == 0 { break }
+            let ilen: u64 = x86_decode_at(cur_va, fo, av)
+            if ilen == 0 { break }
+            let _ln: u64 = out_x86_cur_line()
+            off = off + ilen
+            cnt = cnt + 1
+            if fsz == 0 and dec_cur[2] == X86Op.Ret { break }
+        }
+        let _w: u64 = write_arena_to_stdout(out_arena, qm[10])
+        return 0
+    }
+
+    // Single-function verification (`--fn <sym>`)
+    if fn_qlen > 0 and mode_all == 0 {
+        let si: u64 = elf_find_sym(fn_qlen)
+        if si >= elf_m[4] { return 2 }
+        let va0: u64 = ElfSym.get(elf_sym_arena, si, vaddr)
+        let sz0: u64 = ElfSym.get(elf_sym_arena, si, size)
+        let _c0: u64 = cfg_build_function(va0, sz0)
+        let ncal: u64 = cfg_m[4]
+        let ci: u64 = 0
+        loop {
+            if ci >= ncal or ci >= 16 { break }
+            let cva: u64 = cfg_callees[ci]
+            let csi: u64 = elf_find_sym_by_vaddr(cva)
+            if csi < elf_m[4] and csi != si {
+                let _cv: u64 = elf_verify_symbol(csi, 1)
+            }
+            ci = ci + 1
+        }
+        let v: u64 = elf_verify_symbol(si, 1)
+        if mode_sarif == 1 {
+            let _h: u64 = out_sarif_hdr()
+            if v == VerdictKind.Disproved { let _f: u64 = out_sarif_finding(si, 1) }
+            let _t: u64 = out_sarif_ftr()
+        } else {
+            let _e: u64 = out_elf_fn_json(si, v)
+        }
+        let _w: u64 = write_arena_to_stdout(out_arena, qm[10])
+        return if v == VerdictKind.Proved { 0 }
+               else if v == VerdictKind.Disproved { 1 }
+               else { 2 }
+    }
+
+    // Whole-binary verification (`--all`)
+    let n_all: u64 = elf_m[4]
+    let lim_n: u64 = if n_all < max_fns { n_all } else { max_fns }
+
+    // Pass 1: bottom-up callee summary seeding
+    let p1: u64 = 0
+    loop {
+        if p1 >= lim_n { break }
+        let idx1: u64 = lim_n - 1 - p1
+        let _v1: u64 = elf_verify_symbol(idx1, 1)
+        p1 = p1 + 1
+    }
+    sum_m[1] = 0; sum_m[2] = 0; sum_m[3] = 0; sum_m[4] = 0; sum_m[5] = 0
+
+    // Pass 2: Parallel 8-worker MAP_SHARED work-stealing when lim_n >= 8 and !force_seq!
+    if force_seq == 0 and lim_n >= 8 {
+        let prc: i64 = run_elf_parallel_all(lim_n, mode_sarif)
+        if prc >= 0 { return prc }
+    }
+
+    let any_dis: u64 = 0
+    let any_unk: u64 = 0
+    let sarif_first: u64 = 1
+    if mode_sarif == 1 { let _h: u64 = out_sarif_hdr() }
+
+    let i2: u64 = 0
+    loop {
+        if i2 >= lim_n { break }
+        let v2: u64 = elf_verify_symbol(i2, 0)
+        if v2 == VerdictKind.Disproved { any_dis = 1 }
+        else if v2 == VerdictKind.Unknown { any_unk = 1 }
+        if mode_sarif == 1 {
+            if v2 == VerdictKind.Disproved {
+                let _f: u64 = out_sarif_finding(i2, sarif_first)
+                sarif_first = 0
+            }
+        } else {
+            let _e: u64 = out_elf_fn_json(i2, v2)
+        }
+        i2 = i2 + 1
+    }
+
+    if mode_sarif == 1 { let _t: u64 = out_sarif_ftr() }
+    let _w: u64 = write_arena_to_stdout(out_arena, qm[10])
+    if any_dis == 1 { 1 }
+    else if any_unk == 1 { 2 }
+    else { 0 }

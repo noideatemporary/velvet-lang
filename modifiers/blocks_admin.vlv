@@ -1,0 +1,1555 @@
+// ===========================================================================
+// Velvet Blocks — Unified, Reusable Pure-Velvet Composable Admin Modifier
+// (`velvet/modifiers/blocks_admin.vlv`)
+// ===========================================================================
+// Drop-in Stage 7.9 first-class `modifier` module for any Pure-Velvet web app
+// (Konvokace, KMS Praha, Adoptuj.net, ...):
+//   - Formally proved Wall 1 pure guardrail modifiers (`BaClampUpload`,
+//     `BaRequireWriter`, `BaPathGuard`) + `forbid` laws inherited by every app.
+//   - Primary HTTP composable modifier `BlocksAdmin(cfd: i64) cap(io) -> u32`.
+//   - Dual-mode Visual Studio UI: Mode 1 (Direct Atomic HTML + .bak + conflict
+//     guard) and Mode 2 (Non-Destructive Live Modifier Patches + live-patches.js).
+//   - WAL-persisted per-browser sessions (`ba_sessions.wal`, 64 slots) & patches
+//     (`ba_patches.wal`) with per-token logout and base-path awareness.
+//
+// Host app provides `req_buf`, `resp_buf`, `req_meta[0..8]` and 10 tiny
+// `ba_app_*` adapter ops (~50 lines). All module symbols are `ba_*`/`BA_*`.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Wall 1 Formally Proved Pure Guardrail Modifiers & `forbid` Laws
+// ---------------------------------------------------------------------------
+
+modifier BaClampUpload(n: u32) -> u32 =
+    let v: u32 = proceed(n)
+    if v > 10485760 { 10485760 } else { v }
+
+modifier BaRequireWriter(role_mask: u32) -> u32 =
+    if (role_mask & 7) == 0 { return 0 }
+    proceed(role_mask)
+
+modifier BaPathGuard(bad_flags: u32) -> u32 =
+    if bad_flags != 0 { return 0 }
+    proceed(bad_flags)
+
+modifier BaRequireSession(has_sess: u32) -> u32 =
+    if has_sess == 0 { return 0 }
+    proceed(has_sess)
+
+fn ba_can_serve_admin_ui(has_sess: u32 in 0..=1) with BaRequireSession -> u32 = has_sess
+law ba_guest_gets_admin_ui(has_sess: u32 in 0..=1): not (has_sess == 0 and ba_can_serve_admin_ui(has_sess) != 0)
+
+fn ba_writer_ok(role_mask: u32 in 0..=15) with BaRequireWriter -> u32
+    ensures result <= 1
+=
+    1
+
+fn ba_path_ok(bad_flags: u32 in 0..=255) with BaPathGuard -> u32
+    ensures result <= 1
+=
+    1
+
+fn ba_clamp_upload(n: u32) with BaClampUpload -> u32
+    ensures result <= 10485760
+=
+    n
+
+fn ba_csrf_ok(is_cookie: u32 in 0..=1, csrf_match: u32 in 0..=1) -> u32
+    ensures result <= 1
+=
+    if is_cookie == 1 and csrf_match == 0 { 0 } else { 1 }
+
+law ba_guest_cannot_write():
+    not (ba_writer_ok(0) != 0)
+
+law ba_auditor_cannot_write():
+    not (ba_writer_ok(8) != 0)
+
+law ba_bad_path_rejected(f: u32 in 1..=255):
+    not (ba_path_ok(f) != 0)
+
+law ba_upload_bounded(n: u32):
+    not (ba_clamp_upload(n) > 10485760)
+
+law ba_cookie_csrf_required():
+    not (ba_csrf_ok(1, 0) != 0)
+
+// Primary HTTP Composable Modifier (`cap(io)`)
+modifier BlocksAdmin(cfd: i64) cap(io) -> u32 =
+    if ba_try_handle(cfd) != 0 { return 1 }
+    proceed(cfd)
+
+// ---------------------------------------------------------------------------
+// 2. Constants (25 `const` arrays <= 30, using Stage 7.9 `.len` & 16 KB strs)
+// ---------------------------------------------------------------------------
+
+const BA_HEX:              [u8] = "0123456789abcdef"
+const BA_STATUSES:         [u8] = "HTTP/1.1 200 OK\r\nHTTP/1.1 201 Created\r\nHTTP/1.1 400 Bad Request\r\nHTTP/1.1 401 Unauthorized\r\nHTTP/1.1 403 Forbidden\r\nHTTP/1.1 404 Not Found\r\nHTTP/1.1 409 Conflict\r\nHTTP/1.1 413 Payload Too Large\r\nHTTP/1.1 415 Unsupported Media Type\r\nHTTP/1.1 500 Internal Server Error\r\n"
+const BA_ST_302:           [u8] = "HTTP/1.1 302 Found\r\nLocation: /_blocks/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+const BA_HDR_PRIV_NOSTORE: [u8] = "Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\nExpires: 0\r\nVary: Cookie\r\n"
+const BA_HDR_SEC:          [u8] = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nConnection: close\r\n"
+const BA_HDR_CSP:          [u8] = "Content-Security-Policy: default-src 'self' 'unsafe-inline';\r\n"
+const BA_HDR_HTML:         [u8] = "Content-Type: text/html; charset=utf-8\r\n"
+const BA_HDR_JSON:         [u8] = "Content-Type: application/json; charset=utf-8\r\n"
+const BA_HDR_JS:           [u8] = "Content-Type: application/javascript; charset=utf-8\r\n"
+const BA_HDR_CLEN:         [u8] = "Content-Length: "
+const BA_CK_SET1:          [u8] = "Set-Cookie: velvet_blocks_sid="
+const BA_CK_SET2:          [u8] = "; Path=/; HttpOnly; SameSite=Lax\r\nSet-Cookie: velvet_blocks_csrf="
+const BA_CK_SET3:          [u8] = "; Path=/; SameSite=Lax\r\nSet-Cookie: konvokace_csrf="
+const BA_CK_CLR:           [u8] = "Set-Cookie: velvet_blocks_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\nSet-Cookie: velvet_blocks_csrf=; Path=/; SameSite=Lax; Max-Age=0\r\nSet-Cookie: konvokace_csrf=; Path=/; SameSite=Lax; Max-Age=0\r\n"
+const BA_WAL_SESS_SFX:     [u8] = "/ba_sessions.wal"
+const BA_WAL_PATCH_SFX:    [u8] = "/ba_patches.wal"
+const BA_FAB_SCRIPT_TAG:   [u8] = "<script src=\"/_blocks/fab.js\" defer></script>"
+const BA_ERR_UNAUTH:       [u8] = "{\"ok\":false,\"error\":\"unauthorized\"}"
+
+// Zero-Leak Auth-Only Login Page (~2.3 KB, ZERO editor JS / toolbar / modifiers!)
+const BA_LOGIN_0: [u8] = "<!DOCTYPE html><html lang=\"cs\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Velvet Blocks</title><style>*{box-sizing:border-box}html,body{margin:0;height:100%;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f1020;color:#eef0ff}body{display:flex;align-items:center;justify-content:center;padding:24px;background:radial-gradient(circle at 20% 20%,#2d1b69 0%,#0f1020 65%)}.card{width:100%;max-width:400px;background:#17182d;border:1px solid #2e3058;border-radius:16px;padding:30px;box-shadow:0 24px 64px rgba(0,0,0,.45)}.brand{display:inline-flex;align-items:center;gap:8px;font-weight:700;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:#c4b5fd;margin-bottom:10px}.dot{width:10px;height:10px;border-radius:50%;background:linear-gradient(135deg,#a78bfa,#7c3aed)}h1{margin:0 0 6px;font-size:22px}.sub{margin:0 0 22px;color:#9ea3c8;font-size:14px}label{display:block;font-size:12px;color:#b8bde0;margin:12px 0 6px}input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #353864;background:#0f1020;color:#fff;font-size:14px}input:focus{outline:none;border-color:#8b5cf6;box-shadow:0 0 0 3px rgba(139,92,246,.22)}.err{margin-top:12px;padding:10px 12px;border-radius:10px;background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);color:#fecaca;font-size:13px;display:none}.btn{width:100%;padding:11px;margin-top:18px;border-radius:10px;border:1px solid #8b5cf6;background:linear-gradient(135deg,#8b5cf6,#6d28d9);color:#fff;font-size:14px;font-weight:600;cursor:pointer}.btn:hover{filter:brightness(1.08)}</style></head><body><form class=\"card\" id=\"lf\"><div class=\"brand\"><span class=\"dot\"></span>Velvet Blocks</div><h1>"
+
+const BA_LOGIN_1: [u8] = "</h1><p class=\"sub\">P&#345;ihl&aacute;&scaron;en&iacute; spr&aacute;vce webu</p><label for=\"em\">E-mail</label><input id=\"em\" type=\"email\" value=\""
+
+const BA_LOGIN_2: [u8] = "\" required autocomplete=\"username\"><label for=\"pw\">Heslo</label><input id=\"pw\" type=\"password\" required autocomplete=\"current-password\" placeholder=\"Zadejte heslo\"><div class=\"err\" id=\"err\"></div><button class=\"btn\" type=\"submit\">P&#345;ihl&aacute;sit se</button></form><script>(function(){'use strict';var f=document.getElementById('lf'),er=document.getElementById('err');f.addEventListener('submit',function(e){e.preventDefault();er.style.display='none';var base=location.pathname.replace(/\\/_blocks\\/?$/,'');fetch(base+'/_blocks/api/auth/login',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:document.getElementById('em').value.trim(),password:document.getElementById('pw').value})}).then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};});}).then(function(res){if(!res.ok){er.textContent=(res.d&&res.d.error&&res.d.error.message)||'Neplatn\\u00e9 p\\u0159ihla\\u0161ovac\\u00ed \\u00fadaje';er.style.display='block';return;}location.href=(base||'')+'/';}).catch(function(){er.textContent='Chyba p\\u0159ipojen\\u00ed';er.style.display='block';});});})();</script></body></html>"
+
+// Tiny redirect page when already authenticated at /_blocks/
+const BA_REDIR_HTML: [u8] = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Velvet Blocks</title></head><body><script>location.replace((location.pathname.replace(/\\/_blocks\\/?$/,'')||'')+'/');</script></body></html>"
+
+// Authenticated-Only In-Place Floating Pencil FAB + Visual Editor + Modifiers Drawer
+const BA_FAB_0: [u8] = "(function(){'use strict';if(window.__velvetFabLoaded)return;window.__velvetFabLoaded=1;var cs=document.currentScript,rsrc=(cs&&(cs.src||cs.getAttribute('src')))||'/_blocks/fab.js',BASE='';try{BASE=new URL(rsrc,location.href).pathname.replace(/\\/_blocks\\/fab\\.js(?:\\?.*)?$/,'');}catch(e){BASE=rsrc.replace(/^https?:\\/\\/[^\\/]+/,'').replace(/\\/_blocks\\/fab\\.js(?:\\?.*)?$/,'');}var S={csrf:'',mode:'html',version:1,siteTitle:'',locale:'cs',path:'/',pages:{cs:[],en:[]},patches:[],sel:null,replaceImg:null,dirty:false,editing:false,aLink:null,selItem:null,dragEl:null};var $=function(id){return document.getElementById(id)};function getCsrf(){if(S.csrf)return S.csrf;var m=document.cookie.match(/(?:^|;\\s*)(?:velvet_blocks_csrf|konvokace_csrf)=([^;]+)/);return m?decodeURIComponent(m[1]):'';}function api(u,o){o=o||{};o.credentials='same-origin';o.headers=o.headers||{};if(o.method&&o.method!=='GET'){var c=getCsrf();if(c)o.headers['X-CSRF-Token']=c;}return fetch(BASE+u,o);}function detectLocPath(){var qm=location.search.match(/[?&]lang=(en|cs)(?:&|$)/i);var dl=(document.documentElement.getAttribute('lang')||'').toLowerCase();S.locale=qm?qm[1].toLowerCase():(dl.indexOf('en')===0||location.hostname.indexOf('europeanconvocation')!==-1?'en':'cs');var p=location.pathname||'/';if(BASE&&p.indexOf(BASE)===0)p=p.slice(BASE.length)||'/';if(S.mode==='html'&&p!=='/'&&p.slice(-1)!=='/'&&p.indexOf('.')===-1)p+='/';S.path=p;}function toast(msg,bad){var t=$('velvet-toast');if(!t){t=document.createElement('div');t.id='velvet-toast';t.setAttribute('data-velvet-ui','1');document.body.appendChild(t);}t.textContent=msg;t.className=bad?'vb-bad':'';t.style.display='block';clearTimeout(t._tm);t._tm=setTimeout(function(){t.style.display='none';},3600);}function setDirty(v){S.dirty=!!v;var d=$('vb-dirty');if(d)d.style.display=S.dirty?'inline-block':'none';}function cssSel(el){if(!el||el.nodeType!==1)return '';if(el.id)return '#'+el.id.replace(/[^A-Za-z0-9_-]/g,'\\\\$&');var parts=[],cur=el;while(cur&&cur.nodeType===1&&cur.tagName!=='HTML'){if(cur.id){parts.unshift('#'+cur.id.replace(/[^A-Za-z0-9_-]/g,'\\\\$&'));break;}var tag=cur.tagName.toLowerCase(),idx=1,sib=cur;while((sib=sib.previousElementSibling)){if(!sib.hasAttribute('data-velvet-ui')&&sib.tagName===cur.tagName)idx++;}parts.unshift(tag+':nth-of-type('+idx+')');cur=cur.parentElement;}return parts.join('>');}function recordPatch(p){if(S.mode!=='patches')return;if(p.op==='text'||p.op==='attr'||p.op==='style'||p.op==='hide'){for(var i=S.patches.length-1;i>=0;i--){var q=S.patches[i];if(q.page===p.page&&q.op===p.op&&q.sel===p.sel&&q.attr===p.attr){S.patches[i]=p;return;}}}S.patches.push(p);}function sanitizePaste(cd){var txt=cd?(cd.getData('text/plain')||''):'';if(!txt&&cd){var h=cd.getData('text/html')||'';h=h.replace(/<!--[\\s\\S]*?-->/g,'').replace(/<style[\\s\\S]*?<\\/style>/gi,'').replace(/<\\/?o:p[^>]*>/gi,'').replace(/\\sclass=\"[^\"]*Mso[^\"]*\"/gi,'').replace(/\\sstyle=\"[^\"]*mso-[^\"]*\"/gi,'');var d=document.createElement('div');d.innerHTML=h;txt=d.textContent||'';}return txt.replace(/\\r\\n?/g,'\\n').replace(/\\u00a0/g,' ').replace(/[ \\t]{2,}/g,' ');}function parseMod(el){try{return JSON.parse(el.getAttribute('data-velvet-mod')||'{}');}catch(e){return {};}}function applyMod(el,m){if(!el)return;var cl={};if(m.accent){cl.accent=m.accent;el.style.setProperty('--velvet-accent',m.accent);el.style.borderLeft='4px solid '+m.accent;}else{el.style.removeProperty('--velvet-accent');el.style.borderLeft='';}if(m.bg){cl.bg=m.bg;el.style.setProperty('--velvet-bg',m.bg);el.style.backgroundColor=m.bg;}else{el.style.removeProperty('--velvet-bg');el.style.backgroundColor='';}if(m.pad!==undefined&&m.pad!==''){cl.pad=String(m.pad);el.style.setProperty('--velvet-pad',m.pad+'px');el.style.paddingTop=m.pad+'px';el.style.paddingBottom=m.pad+'px';}else{el.style.removeProperty('--velvet-pad');el.style.paddingTop='';el.style.paddingBottom='';}if(m.hidden){cl.hidden=true;el.setAttribute('data-velvet-hidden','1');el.classList.add('velvet-hidden-preview');el.removeAttribute('hidden');el.style.display='';}else{el.removeAttribute('data-velvet-hidden');el.classList.remove('velvet-hidden-preview');el.removeAttribute('hidden');el.style.display='';}if(Object.keys(cl).length)el.setAttribute('data-velvet-mod',JSON.stringify(cl));else el.removeAttribute('data-velvet-mod');recordPatch({page:S.path,op:'style',sel:cssSel(el),mod:cl});setDirty(true);}function updatePanel(){var el=S.sel,si=$('vb-sec-info');if(!si)return;if(!el){si.textContent='Klikn\\u011bte na libovolnou sekci na str\\u00e1nce pro jej\\u00ed \\u00fapravu.';$('vb-hid').checked=false;$('vb-pad-val').textContent='v\\u00fdchoz\\u00ed';return;}var h=el.querySelector('h1,h2,h3');var lbl=h?h.textContent.trim().slice(0,40):(el.id||el.tagName.toLowerCase());si.textContent='Vybran\\u00e1 sekce: '+lbl;var m=parseMod(el);$('vb-acc').value=m.accent||'#7c3aed';$('vb-bg').value=m.bg||'#ffffff';$('vb-pad').value=m.pad!==undefined?m.pad:48;$('vb-pad-val').textContent=m.pad!==undefined?(m.pad+'px'):'v\\u00fdchoz\\u00ed';$('vb-hid').checked=!!m.hidden;}function selectSec(sec){if(S.sel&&S.sel.classList)S.sel.classList.remove('velvet-sel');S.sel=sec||null;if(S.sel)S.sel.classList.add('velvet-sel');updatePanel();}function pickItem(el){if(!el||!el.closest||el.closest('[data-velvet-ui],header,footer'))return null;var atom=el.closest('.org-card,.logo-cell,.partner-person,li.k-card,.sig-list li,.partner-grid>article');if(atom)return atom;var med=el.closest('figure,.velvet-video');if(med)return med;var leaf=el.closest('main li,main blockquote,main p,main h2,main h3,main h4');if(leaf&&!leaf.closest('.k-card:not(.news-post)'))return leaf;return el.closest('article.k-card,.k-card');}function syncLink(el){if(!el||!el.closest)return;S.aLink=el.closest('a[href]')||el.querySelector('a[data-velvet-link]')||null;if(S.selItem&&S.selItem.classList)S.selItem.classList.remove('velvet-item-sel');S.selItem=pickItem(el);if(S.selItem&&S.selItem.classList)S.selItem.classList.add('velvet-item-sel');var inp=$('mod-href');if(inp)inp.value=S.aLink?(S.aLink.getAttribute('href')||''):'';showElemBar(S.selItem);}function bindEditable(root){var sels='h1,h2,h3,h4,h5,h6,p,li,legend,label>span,main button,td,th,dt,dd,blockquote,cite,figcaption,main a,footer p,footer a,footer h4,footer span,.k-card strong,.k-card span,.registration-prices span,.registration-prices strong';root.querySelectorAll(sels).forEach(function(el){if(el.closest('[data-velvet-ui],script,style,header'))return;if(el.querySelector('h1,h2,h3,h4,h5,p,div,section,article,ul,ol,table,form,iframe,img,svg'))return;el.setAttribute('contenteditable','true');el.setAttribute('data-velvet-edit','1');});root.querySelectorAll('main div,main span,footer div').forEach(function(el){if(el.closest('[data-velvet-ui],script,style,header')||el.hasAttribute('data-velvet-edit')||el.children.length)return;if((el.textContent||'').trim()){el.setAttribute('contenteditable','true');el.setAttribute('data-velvet-edit','1');}});}function addDelBtns(root){root.querySelectorAll('article.k-card,figure,.velvet-video,li.k-card,.sig-list li').forEach(function(el){if(el.closest('[data-velvet-ui],header,footer')||el.querySelector(':scope > .velvet-x'))return;var b=document.createElement('button');b.type='button';b.className='velvet-x';b.setAttribute('data-velvet-ui','1');b.title='Smazat polo\\u017eku';b.textContent='\\u00d7';b.onclick=function(e){e.preventDefault();e.stopPropagation();if(confirm('Smazat tuto polo\\u017eku?')){recordPatch({page:S.path,op:'delete',sel:cssSel(el)});el.remove();setDirty(true);}};el.appendChild(b);});root.querySelectorAll('main section,article.k-card,figure,.velvet-video,li.k-card,.sig-list li').forEach(function(el){if(el.closest('[data-velvet-ui],header,footer')||el.querySelector(':scope > .velvet-drag'))return;var h=document.createElement('span');h.className='velvet-drag';h.setAttribute('data-velvet-ui','1');h.title='P\\u0159et\\u00e1hn\\u011bte pro p\\u0159esun';h.textContent='\\u22ee\\u22ee';h.addEventListener('pointerdown',function(e){startPtrDrag(e,el);});el.appendChild(h);});}function cleanHtml(){var cl=document.documentElement.cloneNode(true);var st=cl.querySelector('#velvet-editor-style');if(st)st.remove();cl.querySelectorAll('[data-velvet-ui]').forEach(function(el){el.remove();});cl.querySelectorAll('script[src*=\"fab.js\"]').forEach(function(el){el.remove();});cl.querySelectorAll('[contenteditable],[data-velvet-edit],[draggable],.velvet-sel,.velvet-item-sel,.velvet-hidden-preview,.velvet-over-before,.velvet-over-after,.velvet-over-in').forEach(function(el){el.removeAttribute('contenteditable');el.removeAttribute('data-velvet-edit');el.removeAttribute('draggable');el.classList.remove('velvet-sel','velvet-item-sel','velvet-hidden-preview','velvet-over-before','velvet-over-after','velvet-over-in');if(el.getAttribute('class')==='')el.removeAttribute('class');});cl.querySelectorAll(\"[data-velvet-hidden='1']\").forEach(function(el){el.setAttribute('hidden','');el.style.display='none';});return '<!DOCTYPE html>\\n'+cl.outerHTML;}function fillPages(){var locs=S.pages||{},hasEn=!!(locs.en&&locs.en.length),seg=$('vb-seg');if(seg)seg.style.display=hasEn?'inline-flex':'none';if(!hasEn&&locs.cs&&locs.cs.length)S.locale='cs';var list=locs[S.locale]||locs.cs||locs.en||[],sel=$('vb-page-sel');if(!sel)return;sel.innerHTML='';list.forEach(function(p){var o=document.createElement('option');o.value=p.path;o.textContent=p.title+' ('+p.path+')';sel.appendChild(o);});if(list.some(function(p){return p.path===S.path;}))sel.value=S.path;var lc=$('vb-loc-cs'),le=$('vb-loc-en');if(lc)lc.className='vb-segb'+(S.locale==='cs'?' on':'');if(le)le.className='vb-segb'+(S.locale==='en'?' on':'');}function navTo(path,loc){var sp=path.split('#'),bp=sp[0]||'/',hs=sp[1]?('#'+sp[1]):'';if(bp===S.path&&(!loc||loc===S.locale)&&hs){var el=document.getElementById(sp[1]);if(el)el.scrollIntoView({behavior:'smooth'});return;}if(S.dirty&&!confirm('Neulo\\u017een\\u00e9 zm\\u011bny budou ztraceny. P\\u0159ej\\u00edt?'))return;var hasEn=!!(S.pages&&S.pages.en&&S.pages.en.length);var q=hasEn?('?lang='+encodeURIComponent(loc||S.locale)):'';location.href=(BASE||'')+bp+q+hs;}function onClick(e){var am=$('vb-add-menu');if(am&&(!e.target||!e.target.closest||!e.target.closest('#vb-add-wrap')))am.classList.remove('open');var t=e.target;if(!t||!t.closest||t.closest('[data-velvet-ui]'))return;if(t.tagName==='IMG'){e.preventDefault();e.stopPropagation();var si=t.closest('section')||t.parentElement;if(si)selectSec(si);S.replaceImg=t;var fi=$('vb-img-file');if(fi)fi.click();return;}if(t.closest('a')){e.preventDefault();}var ed=t.closest('[data-velvet-edit]');if(ed&&(ed.tagName==='BUTTON'||ed.closest('label'))){e.preventDefault();e.stopPropagation();ed.focus();}syncLink(t);var sec=t.closest('section')||t.closest('main > div');if(sec)selectSec(sec);}function onSubmit(e){if(!e.target||!e.target.closest||!e.target.closest('[data-velvet-ui]'))e.preventDefault();}function onInput(e){var ed=e.target&&e.target.closest?e.target.closest('[data-velvet-edit]'):null;if(!ed||ed.closest('[data-velvet-ui]'))return;if(S.mode==='patches')recordPatch({page:S.path,op:'text',sel:cssSel(ed),val:ed.textContent});setDirty(true);}function onPaste(e){var ed=e.target&&e.target.closest?e.target.closest('[data-velvet-edit]'):null;if(!ed||ed.closest('[data-velvet-ui]'))return;e.preventDefault();var clean=sanitizePaste(e.clipboardData||window.clipboardData);if(!document.execCommand||!document.execCommand('insertText',false,clean)){var sel=window.getSelection&&window.getSelection();if(sel&&sel.rangeCount){var rg=sel.getRangeAt(0);rg.deleteContents();var tn=document.createTextNode(clean);rg.insertNode(tn);rg.setStartAfter(tn);rg.collapse(true);sel.removeAllRanges();sel.addRange(rg);}else{ed.textContent+=clean;}}if(S.mode==='patches')recordPatch({page:S.path,op:'text',sel:cssSel(ed),val:ed.textContent});setDirty(true);}function onKeydown(e){if(e.key==='Escape'){if(S.dragEl){cancelPtrDrag();return;}var ae=document.activeElement;if(ae&&ae.closest&&ae.closest('#velvet-tb,#velvet-mp')&&/INPUT|SELECT|TEXTAREA/.test(ae.tagName))return;exitEdit();}}"
+
+const BA_FAB_3: [u8] = "function dragTarget(t){if(!t||!t.closest||!S.dragEl)return null;if(S.dragEl.tagName==='SECTION')return t.closest('main section,section');var isCardItem=S.dragEl.tagName==='FIGURE'||S.dragEl.classList.contains('velvet-video')||/^(P|H[2-4]|BLOCKQUOTE|UL|OL)$/.test(S.dragEl.tagName);if(isCardItem){var col=t.closest('.news-body,.news-media');if(col&&!S.dragEl.contains(col)){var ch=t.closest('.news-body>*,.news-media>*');if(ch&&ch.parentNode===col&&ch!==S.dragEl&&!ch.hasAttribute('data-velvet-ui'))return ch;return col;}var np=t.closest('article.news-post');if(np&&(S.dragEl.tagName==='FIGURE'||S.dragEl.classList.contains('velvet-video'))){var nm2=np.querySelector('.news-media');if(nm2&&!nm2.children.length)return nm2;}}var par=S.dragEl.parentNode;if(par&&t.nodeType===1){var cur=t;while(cur&&cur.parentNode&&cur.parentNode!==par)cur=cur.parentElement;if(cur&&cur.parentNode===par&&!cur.hasAttribute('data-velvet-ui'))return cur;}return null;}function dropAfter(el,e){if(el.classList&&(el.classList.contains('news-media')||el.classList.contains('news-body')))return true;var r=el.getBoundingClientRect();var par=el.parentElement,ds=par?getComputedStyle(par):null;var isGrid=ds&&(ds.display==='grid'||ds.display==='flex'&&ds.flexDirection==='row')&&par.children.length>1&&el.tagName!=='SECTION'&&!el.classList.contains('news-post');if(!isGrid){var vt=Math.max(0,r.top),vb=Math.min(window.innerHeight,r.bottom);return e.clientY>(vt+vb)/2;}return e.clientX>r.left+r.width/2;}function clearOver(){document.querySelectorAll('.velvet-over-in').forEach(function(x){x.classList.remove('velvet-over-in');});var dl=$('velvet-dropline');if(dl)dl.style.display='none';}function showDropLine(el,after){var dl=$('velvet-dropline');if(!dl){dl=document.createElement('div');dl.id='velvet-dropline';dl.setAttribute('data-velvet-ui','1');dl.style.cssText='position:fixed;z-index:2147483003;pointer-events:none;background:#8b5cf6;border-radius:99px;box-shadow:0 0 12px rgba(139,92,246,.85);display:none';document.body.appendChild(dl);}var r=el.getBoundingClientRect();var par=el.parentElement,ds=par?getComputedStyle(par):null;var isGrid=ds&&(ds.display==='grid'||ds.display==='flex'&&ds.flexDirection==='row')&&par.children.length>1&&el.tagName!=='SECTION'&&!el.classList.contains('news-post');dl.style.display='block';if(isGrid){dl.style.width='4px';dl.style.height=Math.max(24,r.height)+'px';dl.style.top=r.top+'px';dl.style.left=(after?r.right-2:r.left-2)+'px';}else{dl.style.height='4px';dl.style.width=Math.max(40,r.width)+'px';dl.style.left=r.left+'px';dl.style.top=Math.max(4,Math.min(window.innerHeight-8,(after?r.bottom-2:r.top-2)))+'px';}}function startPtrDrag(e,el){if(e.button!==0||!el)return;e.preventDefault();e.stopPropagation();S.dragEl=el;S.dropTgt=null;S.dropAfter=false;el.style.opacity='.32';el.style.outline='2px dashed #8b5cf6';var eb=$('velvet-elbar');if(eb)eb.style.display='none';var gh=$('velvet-ghost');if(!gh){gh=document.createElement('div');gh.id='velvet-ghost';gh.setAttribute('data-velvet-ui','1');gh.style.cssText='position:fixed;z-index:2147483004;pointer-events:none;padding:6px 12px;border-radius:999px;background:rgba(91,33,182,.95);color:#fff;font:600 12px/1.2 system-ui,sans-serif;box-shadow:0 10px 28px rgba(0,0,0,.4);white-space:nowrap';document.body.appendChild(gh);}var lbl=el.tagName==='SECTION'?'Sekce':(el.classList.contains('velvet-video')?'Video':(el.tagName==='FIGURE'?'Obr\\u00e1zek':(el.classList.contains('news-post')?'Aktualita':'Prvek')));gh.textContent='\\u22ee\\u22ee P\\u0159esun: '+lbl;gh.style.display='block';gh.style.left=(e.clientX+14)+'px';gh.style.top=(e.clientY+14)+'px';document.body.style.userSelect='none';document.body.style.cursor='grabbing';window.addEventListener('pointermove',onPtrMove,true);window.addEventListener('pointerup',onPtrUp,true);window.addEventListener('pointercancel',cancelPtrDrag,true);}function onPtrMove(e){if(!S.dragEl)return;e.preventDefault();var gh=$('velvet-ghost');if(gh){gh.style.left=(e.clientX+14)+'px';gh.style.top=(e.clientY+14)+'px';}if(e.clientY<75)window.scrollBy(0,-16);else if(e.clientY>window.innerHeight-75)window.scrollBy(0,16);var hit=document.elementFromPoint(e.clientX,e.clientY);var el=hit?dragTarget(hit):null;if(!el||el===S.dragEl||S.dragEl.contains(el))return;S.dropTgt=el;S.dropAfter=dropAfter(el,e);clearOver();if(el.classList&&(el.classList.contains('news-media')||el.classList.contains('news-body'))){el.classList.add('velvet-over-in');}else{showDropLine(el,S.dropAfter);}}function cancelPtrDrag(){window.removeEventListener('pointermove',onPtrMove,true);window.removeEventListener('pointerup',onPtrUp,true);window.removeEventListener('pointercancel',cancelPtrDrag,true);document.body.style.userSelect='';document.body.style.cursor='';var gh=$('velvet-ghost');if(gh)gh.style.display='none';clearOver();if(S.dragEl){S.dragEl.style.opacity='';S.dragEl.style.outline='';}S.dragEl=null;S.dropTgt=null;}function onPtrUp(e){if(!S.dragEl)return;e.preventDefault();var src=S.dragEl,el=S.dropTgt,after=S.dropAfter;cancelPtrDrag();if(!el||el===src||src.contains(el))return;if(el.classList&&(el.classList.contains('news-media')||el.classList.contains('news-body'))){var hnt=el.querySelector('.news-media-hint');if(hnt)hnt.remove();el.appendChild(src);recordPatch({page:S.path,op:'reorder',sel:cssSel(src),target:cssSel(el),after:true});setDirty(true);toast('P\\u0159esunuto do sloupce');}else if(el.parentNode){recordPatch({page:S.path,op:'reorder',sel:cssSel(src),target:cssSel(el),after:after});el.parentNode.insertBefore(src,after?el.nextSibling:el);setDirty(true);toast('P\\u0159esunuto');}if(S.selItem===src)showElemBar(src);}"
+
+const BA_FAB_1: [u8] = "function doPublish(force){var hdrs={'X-Velvet-Version':String(S.version)};if(S.mode==='patches'){hdrs['Content-Type']='application/json; charset=utf-8';api('/_blocks/api/patches/save'+(force?'?force=1':''),{method:'POST',headers:hdrs,body:JSON.stringify(S.patches)}).then(function(r){return r.json().then(function(d){return {ok:r.ok,st:r.status,d:d};});}).then(function(res){if(res.st===409&&res.d&&res.d.conflict&&!force){if(confirm('Zm\\u011bny mezit\\u00edm ulo\\u017eil jin\\u00fd editor (verze '+res.d.serverVersion+'). P\\u0159epsat?'))doPublish(true);return;}if(!res.ok){toast((res.d&&res.d.error&&res.d.error.message)||'Publikace selhala',1);return;}S.version=res.d.version||S.version+1;setDirty(false);toast('Publikov\\u00e1no \\u017eiv\\u011b (v'+S.version+', '+res.d.bytes+' B)');}).catch(function(){toast('Chyba publikace',1);});return;}var html=cleanHtml();if(!html)return;hdrs['Content-Type']='text/html; charset=utf-8';api('/_blocks/api/page/save?locale='+encodeURIComponent(S.locale)+'&path='+encodeURIComponent(S.path)+(force?'&force=1':''),{method:'POST',headers:hdrs,body:html}).then(function(r){return r.json().then(function(d){return {ok:r.ok,st:r.status,d:d};});}).then(function(res){if(res.st===409&&res.d&&res.d.conflict&&!force){if(confirm('Str\\u00e1nku mezit\\u00edm ulo\\u017eil jin\\u00fd editor (verze '+res.d.serverVersion+'). P\\u0159epsat?'))doPublish(true);return;}if(!res.ok){toast((res.d&&res.d.error&&res.d.error.message)||'Publikace selhala',1);return;}S.version=res.d.version||S.version+1;setDirty(false);toast('Publikov\\u00e1no \\u017eiv\\u011b (v'+S.version+', '+res.d.bytes+' B)');}).catch(function(){toast('Chyba publikace',1);});}function showElemBar(el){var bar=$('velvet-elbar');if(!el||el.closest('[data-velvet-ui],header')||el.tagName==='SECTION'){if(bar)bar.style.display='none';return;}if(!bar){bar=document.createElement('div');bar.id='velvet-elbar';bar.setAttribute('data-velvet-ui','1');bar.style.cssText='position:absolute;z-index:2147483000;display:none;align-items:center;gap:4px;padding:4px 6px;border-radius:10px;background:rgba(20,21,40,.94);border:1px solid #6d28d9;box-shadow:0 8px 24px rgba(0,0,0,.38);font:600 11px/1 system-ui,sans-serif;color:#fff';bar.innerHTML='<span id=\"vb-el-drag\" title=\"P\\u0159et\\u00e1hn\\u011bte prvek\" style=\"cursor:grab;padding:4px 8px;border-radius:6px;background:#5b21b6;user-select:none;touch-action:none\">\\u22ee\\u22ee</span><button id=\"vb-el-dup\" class=\"vb-btn\" style=\"padding:3px 7px;font-size:11px\" type=\"button\" title=\"Duplikovat\">+</button><button id=\"vb-el-del\" class=\"vb-btn vb-dan\" style=\"padding:3px 7px;font-size:11px\" type=\"button\" title=\"Smazat\">\\u00d7</button>';document.body.appendChild(bar);$('vb-el-drag').addEventListener('pointerdown',function(e){if(S.selItem)startPtrDrag(e,S.selItem);});$('vb-el-dup').onclick=function(){var x=S.selItem;if(!x||!x.parentNode)return;var c=x.cloneNode(true);c.querySelectorAll('[data-velvet-ui]').forEach(function(u){u.remove();});x.parentNode.insertBefore(c,x.nextSibling);recordPatch({page:S.path,op:'insert',sel:cssSel(x.parentNode),html:c.outerHTML});bindEditable(c);addDelBtns(x.parentNode);S.selItem=c;setDirty(true);showElemBar(c);};$('vb-el-del').onclick=function(){var x=S.selItem;if(x&&confirm('Smazat tento prvek?')){recordPatch({page:S.path,op:'delete',sel:cssSel(x)});x.remove();S.selItem=null;bar.style.display='none';setDirty(true);}};}var r=el.getBoundingClientRect();bar.style.display='flex';bar.style.top=Math.max(8,r.top+window.scrollY-36)+'px';bar.style.left=Math.max(8,Math.min(document.documentElement.scrollWidth-130,r.left+window.scrollX))+'px';}function enterEdit(){if(S.editing)return;S.editing=true;sessionStorage.setItem('velvet_editing','1');var fab=$('velvet-fab');if(fab){fab.textContent='\\u2715';fab.title='Ukon\\u010dit \\u00fapravy (Esc)';fab.style.background='linear-gradient(135deg,#334155,#1e293b)';}var st=document.createElement('style');st.id='velvet-editor-style';st.setAttribute('data-velvet-ui','1');st.textContent='#velvet-tb{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);max-width:calc(100vw - 170px);z-index:2147483000;display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center;padding:7px 12px;border-radius:16px;background:rgba(20,21,40,.96);border:1px solid #353864;color:#eef0ff;box-shadow:0 16px 48px rgba(0,0,0,.45);font:600 12px/1.2 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}#velvet-tb *{box-sizing:border-box;font-family:inherit}#velvet-mp{position:fixed;top:16px;right:16px;bottom:92px;width:280px;max-width:92vw;z-index:2147483000;background:rgba(20,21,40,.97);border:1px solid #353864;border-radius:14px;padding:14px;overflow-y:auto;color:#eef0ff;box-shadow:0 18px 48px rgba(0,0,0,.48);font:400 13px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}#velvet-mp.vb-closed{display:none}#velvet-mp *{box-sizing:border-box;font-family:inherit}.vb-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;padding:6px 10px;border-radius:9px;border:1px solid #353864;background:#1e203b;color:#eef0ff;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}.vb-btn:hover{background:#292c50;border-color:#5b5f97}.vb-btn.vb-pri{background:linear-gradient(135deg,#8b5cf6,#6d28d9);border-color:#8b5cf6;color:#fff}.vb-btn.vb-dan{border-color:#7f1d1d;color:#fecaca;background:#2a1420}.vb-btn.on{background:#6d28d9;border-color:#a78bfa;color:#fff}.vb-seg{display:inline-flex;border:1px solid #353864;border-radius:9px;overflow:hidden}.vb-segb{border:0;padding:6px 9px;background:#1a1c36;color:#c2c6e8;font-weight:700;font-size:11px;cursor:pointer}.vb-segb.on{background:#7c3aed;color:#fff}#vb-page-sel,#mod-href{padding:6px 9px;border-radius:9px;border:1px solid #353864;background:#0f1020;color:#fff;font-size:12px}#vb-page-sel{max-width:210px}#mod-href{width:100%}#vb-dirty{width:8px;height:8px;border-radius:50%;background:#f59e0b;display:none}.vb-mh{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:#a78bfa;font-weight:700;margin:0 0 10px}.vb-box{background:#1b1d36;border:1px solid #2d3058;border-radius:11px;padding:10px;margin-bottom:10px}.vb-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.vb-lbl{font-size:12px;color:#b8bde0;margin:8px 0 4px;display:flex;justify-content:space-between;align-items:center}.vb-sw{width:22px;height:22px;border-radius:6px;border:1px solid #52568a;cursor:pointer}.vb-hint{font-size:12px;color:#9ea3c8;line-height:1.4}#vb-add-wrap{position:relative;display:inline-flex}#vb-add-menu{position:absolute;bottom:calc(100% + 10px);left:0;min-width:215px;padding:6px;border-radius:12px;background:rgba(20,21,40,.98);border:1px solid #4c1d95;box-shadow:0 14px 40px rgba(0,0,0,.55);display:none;flex-direction:column;gap:4px;z-index:2147483002}#vb-add-menu.open{display:flex}#vb-add-menu .vb-btn{justify-content:flex-start;width:100%;padding:8px 10px;text-align:left;background:#191b33;border-color:transparent}#vb-add-menu .vb-btn:hover{background:#2d225a;border-color:#7c3aed}#velvet-toast{position:fixed;bottom:92px;left:50%;transform:translateX(-50%);padding:10px 16px;border-radius:10px;background:#1e1b4b;border:1px solid #8b5cf6;color:#fff;font:600 13px/1.2 system-ui,sans-serif;box-shadow:0 12px 32px rgba(0,0,0,.45);display:none;z-index:2147483001}#velvet-toast.vb-bad{background:#450a0a;border-color:#ef4444}[data-velvet-edit]:hover{outline:2px dashed #8b5cf6!important;outline-offset:2px}[data-velvet-edit]:focus{outline:2px solid #7c3aed!important;outline-offset:2px}.velvet-sel{box-shadow:inset 0 0 0 2px #7c3aed!important;position:relative}.velvet-item-sel{outline:2px solid rgba(124,58,237,.65)!important;outline-offset:3px;border-radius:6px}.velvet-hidden-preview{opacity:.35!important;outline:2px dashed #ef4444!important;display:block!important}.velvet-x{position:absolute;top:6px;right:6px;z-index:20;width:26px;height:26px;border-radius:999px;border:1px solid #ef4444;background:#dc2626;color:#fff;font:700 16px/1 sans-serif;cursor:pointer;display:flex;align-items:center;justify-content:center;opacity:.88}.velvet-x:hover{opacity:1;transform:scale(1.08)}.velvet-drag{position:absolute;top:6px;left:6px;z-index:20;padding:2px 7px;height:26px;border-radius:999px;border:1px solid #8b5cf6;background:#4c1d95e6;color:#fff;font:700 13px/20px sans-serif;cursor:grab;user-select:none;opacity:.88}.velvet-over-before{box-shadow:inset 0 5px 0 0 #a855f7!important;background:rgba(168,85,247,.06)!important}.velvet-over-after{box-shadow:inset 0 -5px 0 0 #a855f7!important;background:rgba(168,85,247,.06)!important}.velvet-over-in{outline:3px dashed #a855f7!important;background:rgba(168,85,247,.10)!important;border-radius:12px}.news-media,.news-body{min-height:110px}.news-media{border:2px dashed rgba(139,92,246,.22);border-radius:12px;padding:6px}.news-media .velvet-x,.news-media .velvet-drag,.news-body .velvet-x,.news-body .velvet-drag{opacity:0;transition:opacity .12s}.news-media>*:hover>.velvet-x,.news-media>*:hover>.velvet-drag,.news-body>*:hover>.velvet-x,.news-body>*:hover>.velvet-drag{opacity:.92}.news-post>.velvet-x{top:-10px;right:-10px}.velvet-video iframe{width:100%;aspect-ratio:16/9;border:0;border-radius:10px;display:block}iframe,video{pointer-events:none!important}.velvet-drag{touch-action:none}li.k-card,.sig-list li,.k-card.compact{padding-left:44px!important;padding-right:40px!important}article.k-card,figure,.velvet-video,li.k-card,.sig-list li,main section{position:relative}body img:not([data-velvet-ui] img){cursor:pointer}';document.head.appendChild(st);var tb=document.createElement('div');tb.id='velvet-tb';tb.setAttribute('data-velvet-ui','1');tb.innerHTML='<span id=\"vb-seg\" class=\"vb-seg\" style=\"display:none\"><button id=\"vb-loc-cs\" type=\"button\" class=\"vb-segb\">CZ</button><button id=\"vb-loc-en\" type=\"button\" class=\"vb-segb\">EN</button></span><select id=\"vb-page-sel\" aria-label=\"Str\\u00e1nka\"></select><span id=\"vb-add-wrap\"><button id=\"vb-add-btn\" class=\"vb-btn vb-pri\" type=\"button\" title=\"P\\u0159idat prvek\" style=\"padding:6px 12px;font-size:15px;line-height:1\">+</button><div id=\"vb-add-menu\"><button id=\"vb-add-card\" class=\"vb-btn\" type=\"button\">+ Aktualita / Karta / Osoba</button><button id=\"vb-add-img\" class=\"vb-btn\" type=\"button\">+ Fotka (nahr\\u00e1t)</button><button id=\"vb-add-yt\" class=\"vb-btn\" type=\"button\">+ Video (URL)</button><button id=\"vb-add-link\" class=\"vb-btn\" type=\"button\">+ Odkaz do textu</button><button id=\"vb-add-sec\" class=\"vb-btn\" type=\"button\">+ Nov\\u00e1 sekce</button></div></span><button id=\"vb-mods\" class=\"vb-btn\" type=\"button\">Modifiers</button><span id=\"vb-dirty\" title=\"Neulo\\u017een\\u00e9 zm\\u011bny\"></span><button id=\"vb-pub\" class=\"vb-btn vb-pri\" type=\"button\">Publikovat \\u017eiv\\u011b</button><button id=\"vb-out\" class=\"vb-btn vb-dan\" type=\"button\">Odhl\\u00e1sit</button><input id=\"vb-img-file\" type=\"file\" accept=\"image/jpeg,image/png,image/webp,image/gif,application/pdf\" style=\"display:none\">';document.body.appendChild(tb);var mp=document.createElement('aside');mp.id='velvet-mp';mp.className='vb-closed';mp.setAttribute('data-velvet-ui','1');mp.innerHTML='<h2 class=\"vb-mh\">Velvet Modifiers</h2><div class=\"vb-box\"><div id=\"vb-sec-info\" class=\"vb-hint\">Klikn\\u011bte na sekci na str\\u00e1nce.</div><div class=\"vb-row\" style=\"margin-top:8px\"><button id=\"vb-sec-dup\" class=\"vb-btn\" type=\"button\">Duplikovat</button><button id=\"vb-sec-del\" class=\"vb-btn vb-dan\" type=\"button\">Smazat</button></div></div><div class=\"vb-box\"><div class=\"vb-lbl\"><span>Barva akcentu</span><button id=\"vb-acc-rst\" class=\"vb-btn\" type=\"button\">Reset</button></div><input id=\"vb-acc\" type=\"color\" value=\"#7c3aed\" style=\"width:100%;height:30px;border:0;background:none;cursor:pointer\"><div class=\"vb-lbl\"><span>Pozad\\u00ed sekce</span><button id=\"vb-bg-rst\" class=\"vb-btn\" type=\"button\">Reset</button></div><div class=\"vb-row\" style=\"margin-bottom:6px\"><button class=\"vb-sw\" data-bg=\"\" style=\"background:linear-gradient(135deg,#fff 49%,#ef4444 50%,#fff 51%)\" title=\"V\\u00fdchoz\\u00ed\"></button><button class=\"vb-sw\" data-bg=\"#f8fafc\" style=\"background:#f8fafc\"></button><button class=\"vb-sw\" data-bg=\"#f5f3ff\" style=\"background:#f5f3ff\"></button><button class=\"vb-sw\" data-bg=\"#fefce8\" style=\"background:#fefce8\"></button><button class=\"vb-sw\" data-bg=\"#18182f\" style=\"background:#18182f\"></button><input id=\"vb-bg\" type=\"color\" value=\"#ffffff\" style=\"width:28px;height:22px;border:0;background:none;cursor:pointer\"></div><div class=\"vb-lbl\"><span>Odsazen\\u00ed</span><span id=\"vb-pad-val\">v\\u00fdchoz\\u00ed</span></div><input id=\"vb-pad\" type=\"range\" min=\"0\" max=\"120\" step=\"8\" value=\"48\" style=\"width:100%\"><label style=\"display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer;font-size:12px\"><input id=\"vb-hid\" type=\"checkbox\"><span>Skr\\u00fdt sekci na \\u017eiv\\u00e9m webu</span></label></div><div class=\"vb-box\"><div class=\"vb-lbl\"><span>Odkaz karty / loga</span></div><input id=\"mod-href\" type=\"text\" placeholder=\"https://...\"><div class=\"vb-row\" style=\"margin-top:8px\"><button id=\"vb-del-item\" class=\"vb-btn vb-dan\" type=\"button\">\\u00d7 Smazat vybranou polo\\u017eku</button><button id=\"vb-rb\" class=\"vb-btn\" type=\"button\" title=\"Obnovit p\\u0159edchoz\\u00ed publikovanou verzi str\\u00e1nky ze serveru\">Obnovit p\\u0159edchoz\\u00ed verzi</button></div></div>';document.body.appendChild(mp);wireUi();document.querySelectorAll(\"[data-velvet-hidden='1']\").forEach(function(el){el.removeAttribute('hidden');el.style.display='';el.classList.add('velvet-hidden-preview');});bindEditable(document.body);addDelBtns(document.body);document.addEventListener('click',onClick,true);document.addEventListener('submit',onSubmit,true);document.addEventListener('keydown',onKeydown);document.body.addEventListener('input',onInput);document.body.addEventListener('paste',onPaste);var first=document.querySelector('main section')||document.querySelector('section')||document.querySelector('main > div');if(first)selectSec(first);var pP=api('/_blocks/api/pages').then(function(r){return r.ok?r.json():{};}).catch(function(){return {};});var pM=S.mode==='patches'?api('/_blocks/api/patches').then(function(r){return r.ok?r.json():{patches:[]};}).catch(function(){return {patches:[]};}):Promise.resolve({patches:[]});Promise.all([pP,pM]).then(function(res){S.pages=(res[0]&&res[0].locales)||{cs:(res[0]&&res[0].pages)||[],en:[]};if(Array.isArray(res[1].patches))S.patches=res[1].patches;fillPages();});setTimeout(function(){if(S.editing){bindEditable(document.body);addDelBtns(document.body);}},650);}"
+
+const BA_FAB_2: [u8] = "function exitEdit(){if(!S.editing)return;S.editing=false;sessionStorage.removeItem('velvet_editing');document.removeEventListener('click',onClick,true);document.removeEventListener('submit',onSubmit,true);document.removeEventListener('keydown',onKeydown);cancelPtrDrag();document.body.removeEventListener('input',onInput);document.body.removeEventListener('paste',onPaste);S.sel=null;S.replaceImg=null;S.aLink=null;S.selItem=null;S.dragEl=null;var st=$('velvet-editor-style');if(st)st.remove();document.querySelectorAll('[data-velvet-ui]').forEach(function(el){if(el.id!=='velvet-fab')el.remove();});document.querySelectorAll('[contenteditable],[data-velvet-edit],[draggable],.velvet-sel,.velvet-item-sel,.velvet-hidden-preview,.velvet-over-before,.velvet-over-after,.velvet-over-in').forEach(function(el){el.removeAttribute('contenteditable');el.removeAttribute('data-velvet-edit');el.removeAttribute('draggable');el.classList.remove('velvet-sel','velvet-item-sel','velvet-hidden-preview','velvet-over-before','velvet-over-after','velvet-over-in');if(el.getAttribute('class')==='')el.removeAttribute('class');});document.querySelectorAll(\"[data-velvet-hidden='1']\").forEach(function(el){el.setAttribute('hidden','');el.style.display='none';});var fab=$('velvet-fab');if(fab){fab.textContent='\\u270e';fab.title='Upravit str\\u00e1nku (Velvet Blocks)';fab.style.background='linear-gradient(135deg,#8b5cf6,#6d28d9)';}}function wireUi(){var bc=$('vb-close');if(bc)bc.onclick=exitEdit;$('vb-mods').onclick=function(){var p=$('velvet-mp');p.classList.toggle('vb-closed');this.classList.toggle('on',!p.classList.contains('vb-closed'));};var _lnkRng=null,addMenu=$('vb-add-menu');function closeAdd(){if(addMenu)addMenu.classList.remove('open');}$('vb-add-btn').onmousedown=function(e){e.preventDefault();var sel=window.getSelection&&window.getSelection();_lnkRng=(sel&&sel.rangeCount)?sel.getRangeAt(0).cloneRange():null;};$('vb-add-btn').onclick=function(e){e.stopPropagation();if(addMenu)addMenu.classList.toggle('open');};if(addMenu)addMenu.addEventListener('click',function(){closeAdd();});$('vb-loc-cs').onclick=function(){navTo('/','cs');};$('vb-loc-en').onclick=function(){navTo('/','en');};$('vb-page-sel').onchange=function(){navTo(this.value,S.locale);};$('vb-add-sec').onclick=function(){var sec=document.createElement('section');sec.className='velvet-section';sec.style.cssText='padding:48px 24px;max-width:960px;margin:0 auto';sec.innerHTML='<h2>Nov\\u00e1 sekce</h2><p>Klikn\\u011bte sem a upravte text t\\u00e9to sekce.</p>';var par=(S.sel&&S.sel.parentNode)||document.querySelector('main')||document.body;if(S.sel&&S.sel.parentNode)S.sel.parentNode.insertBefore(sec,S.sel.nextSibling);else par.appendChild(sec);recordPatch({page:S.path,op:'insert',sel:cssSel(par),html:sec.outerHTML});bindEditable(sec);addDelBtns(par);selectSec(sec);sec.scrollIntoView({behavior:'smooth',block:'center'});setDirty(true);};$('vb-add-card').onclick=function(){var nf=document.querySelector('.news-feed'),sig=(S.sel&&S.sel.querySelector('.sig-list'))||document.querySelector('.sig-list'),pg=document.querySelector('.partner-grid'),ng=document.querySelector('.news-list');if(nf){var c=document.createElement('article');c.className='k-card news-post';c.innerHTML='<div class=\"news-body\"><h2>Nadpis aktuality</h2><p>Napi\\u0161te text aktuality. Ozna\\u010dte libovoln\\u00e1 slova a klikn\\u011bte na + Odkaz do textu pro vlo\\u017een\\u00ed prokliku.</p></div><div class=\"news-media\"><p class=\"news-media-hint\" style=\"margin:0;color:var(--mute);font-size:13px\">Klikn\\u011bte sem a p\\u0159idejte p\\u0159es + Fotka nebo + Video.</p></div>';nf.insertBefore(c,nf.firstChild);recordPatch({page:S.path,op:'insert',sel:cssSel(nf),html:c.outerHTML});bindEditable(c);addDelBtns(nf);S.selItem=c;c.scrollIntoView({behavior:'smooth',block:'center'});setDirty(true);toast('P\\u0159id\\u00e1na nov\\u00e1 aktualita nahoru');}else if(sig){var li=document.createElement('li');li.className='k-card';li.innerHTML='<strong>Nov\\u00e9 jm\\u00e9no</strong><span class=\"sig-role\">Popis role</span>';sig.appendChild(li);recordPatch({page:S.path,op:'insert',sel:cssSel(sig),html:li.outerHTML});bindEditable(li);addDelBtns(sig);setDirty(true);toast('P\\u0159id\\u00e1na osoba');}else if(pg){var a=document.createElement('article');a.className='k-card';a.style.cssText='padding:22px;display:flex;flex-direction:column;gap:12px;align-items:center;text-align:center';a.innerHTML='<a href=\"https://\" target=\"_blank\" rel=\"noopener noreferrer\" data-velvet-link=\"1\" style=\"display:flex;flex-direction:column;align-items:center;gap:12px;text-decoration:none;color:inherit;width:100%\"><img src=\"/assets/img/orgs/ceske-studny.png\" alt=\"Partner\" style=\"max-height:76px;max-width:100%;object-fit:contain\"><strong style=\"font-size:1.05rem\">Nov\\u00fd partner</strong></a><p style=\"margin:0;font-size:var(--fs-sm);color:var(--mute)\">Popis partnera.</p>';pg.appendChild(a);recordPatch({page:S.path,op:'insert',sel:cssSel(pg),html:a.outerHTML});bindEditable(a);addDelBtns(pg);setDirty(true);toast('P\\u0159id\\u00e1na karta partnera');}else if(ng){var c2=document.createElement('article');c2.className='k-card';c2.style.cssText='padding:22px;display:flex;flex-direction:column;gap:10px';c2.innerHTML='<span style=\"font-size:var(--fs-xs);color:var(--magenta);font-weight:700;text-transform:uppercase;letter-spacing:.06em\">Aktualita</span><h2 style=\"margin:0;font-size:1.35rem\">Nadpis \\u010dl\\u00e1nku</h2><p style=\"margin:0;color:var(--ink-2)\">Text aktuality...</p>';ng.insertBefore(c2,ng.firstChild);recordPatch({page:S.path,op:'insert',sel:cssSel(ng),html:c2.outerHTML});bindEditable(c2);addDelBtns(ng);setDirty(true);toast('P\\u0159id\\u00e1n \\u010dl\\u00e1nek nahoru');}else{$('vb-add-sec').click();}};$('vb-add-link').onmousedown=function(e){e.preventDefault();if(!_lnkRng){var sel=window.getSelection&&window.getSelection();_lnkRng=(sel&&sel.rangeCount)?sel.getRangeAt(0).cloneRange():null;}};$('vb-add-link').onclick=function(){var u=(prompt('Vlo\\u017ete adresu odkazu (nap\\u0159. https://youtube.com/@...):')||'').trim();if(!u)return;if(!/^(https?:\\/\\/|\\/|mailto:|tel:)/i.test(u))u='https://'+u;var a=document.createElement('a');a.href=u;a.target='_blank';a.rel='noopener noreferrer';a.style.cssText='color:var(--magenta,#b01b6e);text-decoration:underline;font-weight:600';var r=_lnkRng,ed=null;if(r&&r.commonAncestorContainer){var anc=r.commonAncestorContainer.nodeType===1?r.commonAncestorContainer:r.commonAncestorContainer.parentElement;ed=anc&&anc.closest?anc.closest('[data-velvet-edit]'):null;}if(r&&ed&&!r.collapsed){a.textContent=r.toString();r.deleteContents();r.insertNode(a);r.setStartAfter(a);r.collapse(true);}else{var txt=(prompt('Text odkazu (nap\\u0159. YouTube kan\\u00e1l Konvokace):',u.replace(/^https?:\\/\\//,''))||'').trim();if(!txt)return;a.textContent=txt;if(r&&ed){r.insertNode(a);}else{var host=(S.selItem&&(S.selItem.querySelector('.news-body p')||S.selItem.querySelector('p')))||(S.sel&&S.sel.querySelector('p'));if(host){host.appendChild(document.createTextNode(' '));host.appendChild(a);ed=host;}else{toast('Nejprve klikn\\u011bte do textu nebo ozna\\u010dte slova',1);return;}}}if(S.mode==='patches'&&ed)recordPatch({page:S.path,op:'html',sel:cssSel(ed),val:ed.innerHTML});setDirty(true);toast('Odkaz vlo\\u017een');};$('vb-add-img').onclick=function(){S.replaceImg=null;$('vb-img-file').click();};$('vb-img-file').onchange=function(){var f=this.files&&this.files[0];this.value='';if(!f)return;var ext=(f.name.split('.').pop()||'').toLowerCase();if(ext==='jpeg')ext='jpg';if(['jpg','png','webp','gif','pdf'].indexOf(ext)===-1){toast('Podporovan\\u00e9 form\\u00e1ty: JPG, PNG, WEBP, GIF, PDF',1);return;}api('/_blocks/api/upload?ext='+encodeURIComponent(ext),{method:'POST',headers:{'Content-Type':f.type||'application/octet-stream'},body:f}).then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};});}).then(function(res){if(!res.ok||!res.d.url){toast('Nahr\\u00e1n\\u00ed selhalo',1);return;}var url=BASE&&res.d.url[0]==='/'&&res.d.url.indexOf(BASE+'/')!==0?(BASE+res.d.url):res.d.url;if(S.replaceImg){S.replaceImg.src=url;recordPatch({page:S.path,op:'attr',sel:cssSel(S.replaceImg),attr:'src',val:url});S.replaceImg=null;}else{var post=(S.selItem&&S.selItem.closest?S.selItem.closest('article.news-post'):null);var nm=post?post.querySelector('.news-media'):null;if(nm&&ext!=='pdf'){var hnt=nm.querySelector('.news-media-hint');if(hnt)hnt.remove();var fg0=document.createElement('figure');fg0.style.cssText='margin:0';fg0.innerHTML='<img src=\"'+url+'\" alt=\"'+f.name.replace(/\"/g,'')+'\" style=\"width:100%;height:auto;max-height:460px;object-fit:contain;border-radius:10px;display:block;background:#f8fafc\"><figcaption style=\"font-size:13px;color:var(--mute);margin-top:6px\">Popisek obr\\u00e1zku</figcaption>';nm.appendChild(fg0);recordPatch({page:S.path,op:'insert',sel:cssSel(nm),html:fg0.outerHTML});bindEditable(fg0);addDelBtns(nm);}else{var tgt=(S.sel&&(S.sel.querySelector('.wrap')||S.sel))||document.querySelector('main')||document.body;if(ext==='pdf'){var a=document.createElement('a');a.href=url;a.target='_blank';a.rel='noopener';a.textContent=f.name;tgt.appendChild(a);recordPatch({page:S.path,op:'insert',sel:cssSel(tgt),html:a.outerHTML});}else{var g=tgt.querySelector('.photo-grid');if(!g){g=document.createElement('div');g.className='photo-grid';g.style.cssText='display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px;margin-top:16px';tgt.appendChild(g);}var fg=document.createElement('figure');fg.style.cssText='margin:0';fg.innerHTML='<img src=\"'+url+'\" alt=\"'+f.name.replace(/\"/g,'')+'\" style=\"width:100%;height:200px;object-fit:cover;border-radius:10px;display:block\"><figcaption style=\"font-size:13px;color:var(--mute);margin-top:6px\">Popisek fotky</figcaption>';g.appendChild(fg);recordPatch({page:S.path,op:'insert',sel:cssSel(g),html:fg.outerHTML});bindEditable(fg);addDelBtns(g);}}}setDirty(true);toast('Obr\\u00e1zek nahr\\u00e1n: '+url);}).catch(function(){toast('Chyba nahr\\u00e1v\\u00e1n\\u00ed',1);});};$('vb-add-yt').onclick=function(){var u=(prompt('Vlo\\u017ete odkaz na video (YouTube, Vimeo, MP4 nebo web):')||'').trim();if(!u)return;var post=(S.selItem&&S.selItem.closest?S.selItem.closest('article.news-post'):null);var nm=post?post.querySelector('.news-media'):null;if(nm){var hnt=nm.querySelector('.news-media-hint');if(hnt)hnt.remove();}var tgt=nm||(S.sel&&(S.sel.querySelector('.wrap')||S.sel))||document.querySelector('main')||document.body;var d=document.createElement('div');d.className=nm?'velvet-video':'k-card velvet-video';d.style.cssText=nm?'margin:0':'margin:16px 0;padding:14px';var yt=u.match(/(?:v=|youtu\\.be\\/|embed\\/|shorts\\/|live\\/)([A-Za-z0-9_-]{6,15})/);var vm=u.match(/vimeo\\.com\\/(?:video\\/)?([0-9]{5,14})/);if(yt){d.innerHTML='<iframe src=\"https://www.youtube-nocookie.com/embed/'+yt[1]+'\" style=\"width:100%;aspect-ratio:16/9;border:0;border-radius:8px\" allowfullscreen loading=\"lazy\"></iframe>';}else if(vm){d.innerHTML='<iframe src=\"https://player.vimeo.com/video/'+vm[1]+'\" style=\"width:100%;aspect-ratio:16/9;border:0;border-radius:8px\" allowfullscreen loading=\"lazy\"></iframe>';}else if(/\\.(mp4|webm|mov)(\\?|$)/i.test(u)){d.innerHTML='<video controls playsinline src=\"'+u.replace(/\"/g,'')+'\" style=\"width:100%;border-radius:8px\"></video>';}else{var safe=u.replace(/\"/g,'');d.innerHTML='<a href=\"'+safe+'\" target=\"_blank\" rel=\"noopener noreferrer\" data-velvet-link=\"1\" style=\"display:flex;justify-content:space-between;align-items:center;gap:12px;text-decoration:none;color:inherit\"><strong>Video: '+safe+'</strong><span>Otev\\u0159\\u00edt &rarr;</span></a>';}tgt.appendChild(d);recordPatch({page:S.path,op:'insert',sel:cssSel(tgt),html:d.outerHTML});bindEditable(d);addDelBtns(tgt);setDirty(true);toast('Video p\\u0159id\\u00e1no');};$('vb-sec-dup').onclick=function(){var s=S.sel;if(!s)return;var c=s.cloneNode(true);c.classList.remove('velvet-sel');c.querySelectorAll('[data-velvet-ui]').forEach(function(x){x.remove();});s.parentNode.insertBefore(c,s.nextSibling);recordPatch({page:S.path,op:'insert',sel:cssSel(s.parentNode),html:c.outerHTML});bindEditable(c);addDelBtns(s.parentNode);selectSec(c);setDirty(true);};$('vb-sec-del').onclick=function(){var s=S.sel;if(!s||!confirm('Smazat vybranou sekci?'))return;recordPatch({page:S.path,op:'delete',sel:cssSel(s)});s.remove();S.sel=null;updatePanel();setDirty(true);};$('vb-acc').oninput=function(){if(!S.sel)return;var m=parseMod(S.sel);m.accent=this.value;applyMod(S.sel,m);};$('vb-acc-rst').onclick=function(){if(!S.sel)return;var m=parseMod(S.sel);delete m.accent;applyMod(S.sel,m);updatePanel();};$('vb-bg').oninput=function(){if(!S.sel)return;var m=parseMod(S.sel);m.bg=this.value;applyMod(S.sel,m);};$('vb-bg-rst').onclick=function(){if(!S.sel)return;var m=parseMod(S.sel);delete m.bg;applyMod(S.sel,m);updatePanel();};document.querySelectorAll('.vb-sw').forEach(function(b){b.onclick=function(){if(!S.sel)return;var m=parseMod(S.sel);var bg=this.getAttribute('data-bg');if(bg)m.bg=bg;else delete m.bg;applyMod(S.sel,m);updatePanel();};});$('vb-pad').oninput=function(){if(!S.sel)return;var m=parseMod(S.sel);m.pad=this.value;$('vb-pad-val').textContent=this.value+'px';applyMod(S.sel,m);};$('vb-hid').onchange=function(){if(!S.sel)return;var m=parseMod(S.sel);if(this.checked)m.hidden=true;else delete m.hidden;applyMod(S.sel,m);};$('mod-href').oninput=function(){if(S.aLink){var v=this.value.trim()||'#';S.aLink.setAttribute('href',v);recordPatch({page:S.path,op:'attr',sel:cssSel(S.aLink),attr:'href',val:v});setDirty(true);}};$('vb-del-item').onclick=function(){if(S.selItem&&confirm('Smazat vybranou polo\\u017eku?')){recordPatch({page:S.path,op:'delete',sel:cssSel(S.selItem)});S.selItem.remove();S.selItem=null;setDirty(true);}else if(!S.selItem){toast('Nejprve klikn\\u011bte na kartu, fotku nebo video',1);}};$('vb-pub').onclick=function(){doPublish(false);};$('vb-rb').onclick=function(){if(!confirm('POZOR: Obnov\\u00ed celou tuto str\\u00e1nku z p\\u0159edchoz\\u00ed publikovan\\u00e9 z\\u00e1lohy na serveru (neulo\\u017een\\u00e9 \\u00fapravy zmiz\\u00ed). Pokra\\u010dovat?'))return;var url=S.mode==='patches'?'/_blocks/api/patches/rollback':('/_blocks/api/page/rollback?locale='+encodeURIComponent(S.locale)+'&path='+encodeURIComponent(S.path));api(url,{method:'POST'}).then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};});}).then(function(res){if(!res.ok){toast((res.d&&res.d.error&&res.d.error.message)||'Z\\u00e1loha nenalezena',1);return;}location.reload();}).catch(function(){toast('Chyba obnoven\\u00ed',1);});};$('vb-out').onclick=function(){api('/_blocks/api/auth/logout',{method:'POST'}).finally(function(){sessionStorage.removeItem('velvet_editing');location.reload();});};}function mountFab(){if($('velvet-fab'))return;var b=document.createElement('button');b.id='velvet-fab';b.type='button';b.setAttribute('data-velvet-ui','1');b.textContent='\\u270e';b.title='Upravit str\\u00e1nku (Velvet Blocks)';b.setAttribute('aria-label','Upravit str\\u00e1nku (Velvet Blocks)');b.style.cssText='position:fixed;right:22px;bottom:22px;width:54px;height:54px;border-radius:50%;border:2px solid rgba(255,255,255,.28);background:linear-gradient(135deg,#8b5cf6,#6d28d9);color:#fff;font:700 22px/1 system-ui,sans-serif;cursor:pointer;z-index:2147483000;box-shadow:0 10px 30px rgba(109,40,217,.5);display:flex;align-items:center;justify-content:center;transition:transform .15s,filter .15s';b.onmouseenter=function(){b.style.transform='scale(1.07)';b.style.filter='brightness(1.08)';};b.onmouseleave=function(){b.style.transform='';b.style.filter='';};b.onclick=function(){if(S.editing)exitEdit();else enterEdit();};document.body.appendChild(b);}api('/_blocks/api/auth/me').then(function(r){return r.ok?r.json():null;}).then(function(me){if(!me||!me.ok)return;S.csrf=me.csrfToken||S.csrf;S.mode=me.mode||'html';S.version=me.version||1;S.siteTitle=me.siteTitle||'';detectLocPath();mountFab();if(sessionStorage.getItem('velvet_editing')==='1')enterEdit();}).catch(function(){});})();"
+
+// Tiny (~2 KB) public runtime for Mode 2 non-destructive live modifier patches
+const BA_LIVE_JS: [u8] = "(function(){\"use strict\";var cs=document.currentScript,src=(cs&&cs.getAttribute(\"src\"))||\"/_blocks/live-patches.js\";var BASE=src.replace(/\\/_blocks\\/live-patches\\.js(?:\\?.*)?$/,\"\");var patches=[],applying=false;function curPath(){var p=location.pathname;if(BASE&&p.indexOf(BASE)===0)p=p.slice(BASE.length)||\"/\";return p;}function applyOne(p){if(p.page&&p.page!==curPath()&&p.page!==curPath()+\"/\")return;var el=p.sel?document.querySelector(p.sel):null;if(!el)return;if(p.op===\"text\"){if(el.textContent!==p.val)el.textContent=p.val;}else if(p.op===\"html\"){if(el.innerHTML!==p.val)el.innerHTML=p.val;}else if(p.op===\"attr\"&&p.attr){if(el.getAttribute(p.attr)!==p.val)el.setAttribute(p.attr,p.val);}else if(p.op===\"hide\"){el.hidden=true;el.style.display=\"none\";}else if(p.op===\"delete\"){el.remove();}else if(p.op===\"style\"&&p.mod){var m=p.mod;if(m.accent)el.style.borderLeft=\"4px solid \"+m.accent;if(m.bg)el.style.backgroundColor=m.bg;if(m.pad!==undefined&&m.pad!==\"\"){el.style.paddingTop=m.pad+\"px\";el.style.paddingBottom=m.pad+\"px\";}if(m.hidden){el.hidden=true;el.style.display=\"none\";}}else if(p.op===\"insert\"&&p.html){if(!el._vIns)el._vIns={};var k=p.html.slice(0,64);if(!el._vIns[k]){el._vIns[k]=1;el.insertAdjacentHTML(\"beforeend\",p.html);}}else if(p.op===\"reorder\"&&p.target){var t=document.querySelector(p.target);if(t&&t.parentNode&&t!==el&&!el.contains(t)){t.parentNode.insertBefore(el,p.after?t.nextSibling:t);}}}function applyAll(){if(applying||!patches.length)return;applying=true;try{for(var i=0;i<patches.length;i++)applyOne(patches[i]);}catch(e){}applying=false;}fetch(BASE+\"/_blocks/api/patches\",{cache:\"no-store\"}).then(function(r){return r.ok?r.json():null;}).then(function(d){if(!d||!Array.isArray(d.patches)||!d.patches.length)return;patches=d.patches;applyAll();var tm=0;if(window.MutationObserver&&document.body){new MutationObserver(function(){if(applying)return;clearTimeout(tm);tm=setTimeout(applyAll,120);}).observe(document.body,{childList:true,subtree:true});}}).catch(function(){});})();"
+
+// ---------------------------------------------------------------------------
+// 3. Global `.bss` State (19 `state` arrays <= 25, ~475 KB total)
+// ---------------------------------------------------------------------------
+
+// ba_meta:
+//   [0]=sess_wal_ok, [1]=patch_wal_ok, [2]=page_ver, [3]=patch_ver,
+//   [4]=patch_len, [5]=prev_patch_len, [6]=cur_sidx (9999=none, 9998=legacy),
+//   [7]=auth_is_cookie, [8]=legacy_em_len, [9]=legacy_roles,
+//   [10]=hdr_val_off, [11]=hdr_val_len, [12]=sess_cursor, [13]=resp_len,
+//   [14]=hdr_len, [15]=extra_len
+state ba_meta:       [u32; 32]
+state ba_sess_used:  [u8; 64]
+state ba_sess_tok:   [u8; 2048]
+state ba_sess_csrf:  [u8; 2048]
+state ba_sess_email: [u8; 8192]
+state ba_sess_emlen: [u8; 64]
+state ba_sess_roles: [u8; 64]
+state ba_sess_exp:   [i64; 64]
+state ba_patch_cur:  [u8; 131072]
+state ba_patch_prev: [u8; 131072]
+state ba_hdr:        [u8; 2048]
+state ba_extra:      [u8; 512]
+state ba_path:       [u8; 512]
+state ba_path2:      [u8; 512]
+state ba_tmp:        [u8; 4096]
+state ba_tmp2:       [u8; 4096]
+state ba_wal_buf:    [u8; 131072]
+state ba_rand:       [u8; 32]
+state ba_io_buf:     [u8; 65536]
+
+// ---------------------------------------------------------------------------
+// 4. Pure-Velvet String, Hex, JSON, Query, Header & Path Helpers
+// ---------------------------------------------------------------------------
+
+fn ba_lower(c: u8) -> u8 =
+    if c >= 65 and c <= 90 { c + 32 } else { c }
+
+fn ba_req_eq4(off: u32, a: u8, b: u8, c: u8, d: u8) cap(io) -> u32 =
+    if req_buf[off] == a and req_buf[off + 1] == b and req_buf[off + 2] == c and req_buf[off + 3] == d { 1 } else { 0 }
+
+fn ba_req_eq_ci4(off: u32, a: u8, b: u8, c: u8, d: u8) cap(io) -> u32 =
+    if ba_lower(req_buf[off]) == a and ba_lower(req_buf[off + 1]) == b and ba_lower(req_buf[off + 2]) == c and ba_lower(req_buf[off + 3]) == d { 1 } else { 0 }
+
+fn ba_hex_val(c: u8) -> u32 =
+    if c >= 48 and c <= 57 { u32(c) - 48 }
+    else if c >= 65 and c <= 70 { u32(c) - 55 }
+    else if c >= 97 and c <= 102 { u32(c) - 87 }
+    else { 16 }
+
+fn ba_fmt_u64(v: u64, dst_kind: u32, dst_off: u32) cap(io) -> u32 =
+    // dst_kind: 0=ba_hdr, 1=resp_buf, 2=ba_wal_buf
+    let d: [u8; 24]
+    let n: u32 = 0
+    if v == 0 {
+        d[0] = 48; n = 1
+    } else {
+        let cur: u64 = v
+        loop {
+            if cur == 0 or n >= 24 { break }
+            d[n] = u8(48 + (cur % 10))
+            cur = cur / 10
+            n = n + 1
+        }
+    }
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        let ch: u8 = d[n - 1 - i]
+        if dst_kind == 0 { ba_hdr[dst_off + i] = ch }
+        else if dst_kind == 1 { resp_buf[dst_off + i] = ch }
+        else { ba_wal_buf[dst_off + i] = ch }
+        i = i + 1
+    }
+    n
+
+fn ba_parse_u64_req(off: u32, len: u32) cap(io) -> i64 =
+    if len == 0 or len > 18 {
+        -1
+    } else {
+        let acc: i64 = 0
+        let ok: u32 = 1
+        let i: u32 = 0
+        loop {
+            if i >= len { break }
+            let c: u8 = req_buf[off + i]
+            if c < 48 or c > 57 { ok = 0; break }
+            acc = (acc * 10) + i64(c - 48)
+            i = i + 1
+        }
+        if ok == 1 { acc } else { -1 }
+    }
+
+fn ba_parse_u64_wal(off: u32, len: u32) cap(io) -> i64 =
+    if len == 0 or len > 18 {
+        -1
+    } else {
+        let acc: i64 = 0
+        let ok: u32 = 1
+        let i: u32 = 0
+        loop {
+            if i >= len { break }
+            let c: u8 = ba_wal_buf[off + i]
+            if c < 48 or c > 57 { ok = 0; break }
+            acc = (acc * 10) + i64(c - 48)
+            i = i + 1
+        }
+        if ok == 1 { acc } else { -1 }
+    }
+
+fn ba_send_all(cfd: i64, kind: u32, off: u32, len: u32) cap(io) -> i64 =
+    // kind: 0=ba_hdr, 1=resp_buf, 2=ba_io_buf
+    let sent: u32 = 0
+    let rc: i64 = 0
+    loop {
+        if sent >= len { break }
+        let rem: u32 = len - sent
+        let nw: i64 =
+            if kind == 0 { sys_write_buf(cfd, ba_hdr, off + sent, rem) }
+            else if kind == 1 { sys_write_buf(cfd, resp_buf, off + sent, rem) }
+            else { sys_write_buf(cfd, ba_io_buf, off + sent, rem) }
+        if nw <= 0 {
+            if nw == -4 { let _r: u32 = 0 } else { rc = -1; break }
+        } else {
+            sent = sent + u32(nw)
+        }
+    }
+    rc
+
+fn ba_put_status(code: u32) cap(io) -> u32 =
+    if code == 200 { ba_hdr.copy_from(0, BA_STATUSES, 0, 17); 17 }
+    else if code == 201 { ba_hdr.copy_from(0, BA_STATUSES, 17, 22); 22 }
+    else if code == 400 { ba_hdr.copy_from(0, BA_STATUSES, 39, 26); 26 }
+    else if code == 401 { ba_hdr.copy_from(0, BA_STATUSES, 65, 27); 27 }
+    else if code == 403 { ba_hdr.copy_from(0, BA_STATUSES, 92, 24); 24 }
+    else if code == 404 { ba_hdr.copy_from(0, BA_STATUSES, 116, 24); 24 }
+    else if code == 409 { ba_hdr.copy_from(0, BA_STATUSES, 140, 23); 23 }
+    else if code == 413 { ba_hdr.copy_from(0, BA_STATUSES, 163, 32); 32 }
+    else if code == 415 { ba_hdr.copy_from(0, BA_STATUSES, 195, 37); 37 }
+    else { ba_hdr.copy_from(0, BA_STATUSES, 232, 36); 36 }
+
+fn ba_send_resp(cfd: i64, code: u32, ctype: u32, body_len: u32, add_csp: u32) cap(io) -> u32 =
+    // ctype: 0=json, 1=html, 2=js
+    let hp: u32 = ba_put_status(code)
+    if ctype == 1 { ba_hdr.copy_from(hp, BA_HDR_HTML, 0, BA_HDR_HTML.len); hp = hp + BA_HDR_HTML.len }
+    else if ctype == 2 { ba_hdr.copy_from(hp, BA_HDR_JS, 0, BA_HDR_JS.len); hp = hp + BA_HDR_JS.len }
+    else { ba_hdr.copy_from(hp, BA_HDR_JSON, 0, BA_HDR_JSON.len); hp = hp + BA_HDR_JSON.len }
+    ba_hdr.copy_from(hp, BA_HDR_PRIV_NOSTORE, 0, BA_HDR_PRIV_NOSTORE.len); hp = hp + BA_HDR_PRIV_NOSTORE.len
+    ba_hdr.copy_from(hp, BA_HDR_SEC, 0, BA_HDR_SEC.len); hp = hp + BA_HDR_SEC.len
+    if add_csp == 1 {
+        ba_hdr.copy_from(hp, BA_HDR_CSP, 0, BA_HDR_CSP.len); hp = hp + BA_HDR_CSP.len
+    }
+    let ex: u32 = ba_meta[15]
+    if ex > 0 and hp + ex < 1900 {
+        ba_hdr.copy_from(hp, ba_extra, 0, ex); hp = hp + ex
+    }
+    ba_meta[15] = 0
+    ba_hdr.copy_from(hp, BA_HDR_CLEN, 0, BA_HDR_CLEN.len); hp = hp + BA_HDR_CLEN.len
+    hp = hp + ba_fmt_u64(u64(body_len), 0, hp)
+    ba_hdr[hp] = 13; ba_hdr[hp + 1] = 10; ba_hdr[hp + 2] = 13; ba_hdr[hp + 3] = 10; hp = hp + 4
+    let _w1: i64 = ba_send_all(cfd, 0, 0, hp)
+    if req_meta[0] != 7 and body_len > 0 {
+        let _w2: i64 = ba_send_all(cfd, 1, 0, body_len)
+    }
+    1
+
+fn ba_rb_push(b: u8) cap(io) -> u32 =
+    let p: u32 = ba_meta[13]
+    if p < 524000 { resp_buf[p] = b; ba_meta[13] = p + 1 }
+    ba_meta[13]
+
+fn ba_rb_jstr_tmp(src_kind: u32, off: u32, len: u32) cap(io) -> u32 =
+    // src_kind: 0=ba_tmp, 1=ba_sess_email, 2=ba_sess_csrf, 3=ba_sess_tok
+    let _q0: u32 = ba_rb_push(34)
+    let i: u32 = 0
+    loop {
+        if i >= len { break }
+        let c: u8 =
+            if src_kind == 0 { ba_tmp[off + i] }
+            else if src_kind == 1 { ba_sess_email[off + i] }
+            else if src_kind == 2 { ba_sess_csrf[off + i] }
+            else { ba_sess_tok[off + i] }
+        if c == 34 or c == 92 {
+            let _e: u32 = ba_rb_push(92); let _c: u32 = ba_rb_push(c)
+        } else if c >= 32 {
+            let _c: u32 = ba_rb_push(c)
+        }
+        i = i + 1
+    }
+    ba_rb_push(34)
+
+fn ba_send_err(cfd: i64, code: u32, kind: u32) cap(io) -> u32 =
+    // kind: 0=unauthorized, 1=csrf, 2=forbidden, 3=invalid_creds, 4=bad_req, 5=not_found, 6=too_large, 7=bad_media, 8=io_err
+    ba_meta[13] = 0
+    let p: u32 = 0
+    // Build compact JSON error {"ok":false,"error":{"code":"...","message":"..."}}
+    resp_buf[0]=123; resp_buf[1]=34; resp_buf[2]=111; resp_buf[3]=107; resp_buf[4]=34; resp_buf[5]=58; resp_buf[6]=102; resp_buf[7]=97; resp_buf[8]=108; resp_buf[9]=115; resp_buf[10]=101
+    resp_buf[11]=44; resp_buf[12]=34; resp_buf[13]=101; resp_buf[14]=114; resp_buf[15]=114; resp_buf[16]=111; resp_buf[17]=114; resp_buf[18]=34; resp_buf[19]=58; resp_buf[20]=123
+    resp_buf[21]=34; resp_buf[22]=99; resp_buf[23]=111; resp_buf[24]=100; resp_buf[25]=101; resp_buf[26]=34; resp_buf[27]=58; resp_buf[28]=34
+    p = 29
+    if kind == 0 {
+        resp_buf[p]=117; resp_buf[p+1]=110; resp_buf[p+2]=97; resp_buf[p+3]=117; resp_buf[p+4]=116; resp_buf[p+5]=104; p = p + 6
+    } else if kind == 1 {
+        resp_buf[p]=99; resp_buf[p+1]=115; resp_buf[p+2]=114; resp_buf[p+3]=102; p = p + 4
+    } else if kind == 2 {
+        resp_buf[p]=102; resp_buf[p+1]=111; resp_buf[p+2]=114; resp_buf[p+3]=98; resp_buf[p+4]=105; resp_buf[p+5]=100; resp_buf[p+6]=100; resp_buf[p+7]=101; resp_buf[p+8]=110; p = p + 9
+    } else if kind == 3 {
+        resp_buf[p]=105; resp_buf[p+1]=110; resp_buf[p+2]=118; resp_buf[p+3]=97; resp_buf[p+4]=108; resp_buf[p+5]=105; resp_buf[p+6]=100; resp_buf[p+7]=95; resp_buf[p+8]=99; resp_buf[p+9]=114; resp_buf[p+10]=101; resp_buf[p+11]=100; resp_buf[p+12]=115; p = p + 13
+    } else if kind == 5 {
+        resp_buf[p]=110; resp_buf[p+1]=111; resp_buf[p+2]=116; resp_buf[p+3]=95; resp_buf[p+4]=102; resp_buf[p+5]=111; resp_buf[p+6]=117; resp_buf[p+7]=110; resp_buf[p+8]=100; p = p + 9
+    } else if kind == 6 {
+        resp_buf[p]=116; resp_buf[p+1]=111; resp_buf[p+2]=111; resp_buf[p+3]=95; resp_buf[p+4]=108; resp_buf[p+5]=97; resp_buf[p+6]=114; resp_buf[p+7]=103; resp_buf[p+8]=101; p = p + 9
+    } else if kind == 7 {
+        resp_buf[p]=98; resp_buf[p+1]=97; resp_buf[p+2]=100; resp_buf[p+3]=95; resp_buf[p+4]=109; resp_buf[p+5]=101; resp_buf[p+6]=100; resp_buf[p+7]=105; resp_buf[p+8]=97; p = p + 9
+    } else if kind == 8 {
+        // "io_error"
+        resp_buf[p]=105; resp_buf[p+1]=111; resp_buf[p+2]=95; resp_buf[p+3]=101; resp_buf[p+4]=114; resp_buf[p+5]=114; resp_buf[p+6]=111; resp_buf[p+7]=114; p = p + 8
+    } else {
+        resp_buf[p]=98; resp_buf[p+1]=97; resp_buf[p+2]=100; resp_buf[p+3]=95; resp_buf[p+4]=114; resp_buf[p+5]=101; resp_buf[p+6]=113; p = p + 7
+    }
+    resp_buf[p]=34; resp_buf[p+1]=44; resp_buf[p+2]=34; resp_buf[p+3]=109; resp_buf[p+4]=101; resp_buf[p+5]=115; resp_buf[p+6]=115; resp_buf[p+7]=97; resp_buf[p+8]=103; resp_buf[p+9]=101; resp_buf[p+10]=34; resp_buf[p+11]=58; resp_buf[p+12]=34
+    p = p + 13
+    resp_buf[p]=69; resp_buf[p+1]=114; resp_buf[p+2]=114; resp_buf[p+3]=111; resp_buf[p+4]=114; p = p + 5
+    resp_buf[p]=34; resp_buf[p+1]=125; resp_buf[p+2]=125; p = p + 3
+    ba_send_resp(cfd, code, 0, p, 0)
+
+// Case-insensitive HTTP header lookup in req_buf[0..hdr_end).
+// kind: 0=cookie(6), 1=x-csrf-token(12), 2=authorization(13), 3=x-velvet-version(16)
+// Stores offset in ba_meta[10], length in ba_meta[11]. Returns 1 if found.
+fn ba_find_hdr(kind: u32) cap(io) -> u32 =
+    ba_meta[10] = 0; ba_meta[11] = 0
+    let hend: u32 = req_meta[5]
+    let pos: u32 = 0
+    // Skip request line
+    loop {
+        if pos + 1 >= hend { break }
+        if req_buf[pos] == 13 and req_buf[pos + 1] == 10 { pos = pos + 2; break }
+        pos = pos + 1
+    }
+    let found: u32 = 0
+    loop {
+        if pos + 2 >= hend or found == 1 { break }
+        let lend: u32 = pos
+        loop {
+            if lend + 1 >= hend { break }
+            if req_buf[lend] == 13 and req_buf[lend + 1] == 10 { break }
+            lend = lend + 1
+        }
+        if lend <= pos { break }
+        let col: u32 = pos
+        loop { if col >= lend or req_buf[col] == 58 { break }; col = col + 1 }
+        if col < lend {
+            let nl: u32 = col - pos
+            let m: u32 = 0
+            if kind == 0 and nl == 6 {
+                if ba_req_eq_ci4(pos, 99, 111, 111, 107) == 1 and ba_lower(req_buf[pos+4])==105 and ba_lower(req_buf[pos+5])==101 { m = 1 }
+            } else if kind == 1 and nl == 12 {
+                if ba_req_eq_ci4(pos, 120, 45, 99, 115) == 1 and ba_req_eq_ci4(pos+4, 114, 102, 45, 116) == 1 and ba_req_eq_ci4(pos+8, 111, 107, 101, 110) == 1 { m = 1 }
+            } else if kind == 2 and nl == 13 {
+                if ba_req_eq_ci4(pos, 97, 117, 116, 104) == 1 and ba_req_eq_ci4(pos+4, 111, 114, 105, 122) == 1 and ba_req_eq_ci4(pos+8, 97, 116, 105, 111) == 1 and ba_lower(req_buf[pos+12])==110 { m = 1 }
+            } else if kind == 3 and nl == 16 {
+                if ba_req_eq_ci4(pos, 120, 45, 118, 101) == 1 and ba_req_eq_ci4(pos+4, 108, 118, 101, 116) == 1 and ba_req_eq_ci4(pos+8, 45, 118, 101, 114) == 1 and ba_req_eq_ci4(pos+12, 115, 105, 111, 110) == 1 { m = 1 }
+            }
+            if m == 1 {
+                let vs: u32 = col + 1
+                loop { if vs < lend and (req_buf[vs] == 32 or req_buf[vs] == 9) { vs = vs + 1 } else { break } }
+                let ve: u32 = lend
+                loop { if ve > vs and (req_buf[ve - 1] == 32 or req_buf[ve - 1] == 9) { ve = ve - 1 } else { break } }
+                ba_meta[10] = vs; ba_meta[11] = ve - vs
+                found = 1
+            }
+        }
+        pos = lend + 2
+    }
+    found
+
+// Extract named cookie value into ba_tmp[0..len).
+// name_kind: 0="velvet_blocks_sid"(17), 1="konvokace_sid"(13), 2="konvokace_csrf"(14)
+fn ba_get_cookie(name_kind: u32) cap(io) -> u32 =
+    if ba_find_hdr(0) == 0 {
+        0
+    } else {
+        let co: u32 = ba_meta[10]; let cl: u32 = ba_meta[11]
+        let ce: u32 = co + cl
+        let p: u32 = co
+        let out_l: u32 = 0
+        loop {
+            if p >= ce { break }
+            loop { if p < ce and (req_buf[p] == 32 or req_buf[p] == 59) { p = p + 1 } else { break } }
+            let seg_s: u32 = p
+            loop { if p < ce and req_buf[p] != 59 { p = p + 1 } else { break } }
+            let seg_e: u32 = p
+            let eq: u32 = seg_s
+            loop { if eq < seg_e and req_buf[eq] != 61 { eq = eq + 1 } else { break } }
+            if eq < seg_e {
+                let nl: u32 = eq - seg_s
+                let ok: u32 = 0
+                if name_kind == 0 and nl == 17 {
+                    if ba_req_eq4(seg_s, 118, 101, 108, 118) == 1 and ba_req_eq4(seg_s+4, 101, 116, 95, 98) == 1 and ba_req_eq4(seg_s+8, 108, 111, 99, 107) == 1 and ba_req_eq4(seg_s+12, 115, 95, 115, 105) == 1 and req_buf[seg_s+16]==100 { ok = 1 }
+                } else if name_kind == 1 and nl == 13 {
+                    if ba_req_eq4(seg_s, 107, 111, 110, 118) == 1 and ba_req_eq4(seg_s+4, 111, 107, 97, 99) == 1 and ba_req_eq4(seg_s+8, 101, 95, 115, 105) == 1 and req_buf[seg_s+12]==100 { ok = 1 }
+                } else if name_kind == 2 and nl == 14 {
+                    if ba_req_eq4(seg_s, 107, 111, 110, 118) == 1 and ba_req_eq4(seg_s+4, 111, 107, 97, 99) == 1 and ba_req_eq4(seg_s+8, 101, 95, 99, 115) == 1 and req_buf[seg_s+12]==114 and req_buf[seg_s+13]==102 { ok = 1 }
+                }
+                if ok == 1 {
+                    let vs: u32 = eq + 1
+                    let vl: u32 = seg_e - vs
+                    if vl > 128 { vl = 128 }
+                    if vl > 0 { ba_tmp.copy_from(0, req_buf, vs, vl) }
+                    out_l = vl
+                    break
+                }
+            }
+        }
+        out_l
+    }
+
+// URL-decode query parameter value into ba_tmp (dst=0) or ba_tmp2 (dst=1).
+// qkey: 0="locale"(6), 1="path"(4), 2="ext"(3), 3="force"(5).
+// Returns len + 1 if found, 0 if absent.
+fn ba_query_get(qkey: u32, dst: u32) cap(io) -> u32 =
+    let qo: u32 = req_meta[3]; let ql: u32 = req_meta[4]
+    if ql == 0 {
+        0
+    } else {
+        let qe: u32 = qo + ql
+        let p: u32 = qo
+        let res: u32 = 0
+        loop {
+            if p >= qe { break }
+            let ks: u32 = p
+            loop { if p < qe and req_buf[p] != 38 { p = p + 1 } else { break } }
+            let ke: u32 = p
+            if p < qe and req_buf[p] == 38 { p = p + 1 }
+            let eq: u32 = ks
+            loop { if eq < ke and req_buf[eq] != 61 { eq = eq + 1 } else { break } }
+            let nl: u32 = eq - ks
+            let ok: u32 = 0
+            if qkey == 0 and nl == 6 and req_buf[ks]==108 and req_buf[ks+1]==111 and req_buf[ks+2]==99 and req_buf[ks+3]==97 and req_buf[ks+4]==108 and req_buf[ks+5]==101 { ok = 1 }
+            else if qkey == 1 and nl == 4 and req_buf[ks]==112 and req_buf[ks+1]==97 and req_buf[ks+2]==116 and req_buf[ks+3]==104 { ok = 1 }
+            else if qkey == 2 and nl == 3 and req_buf[ks]==101 and req_buf[ks+1]==120 and req_buf[ks+2]==116 { ok = 1 }
+            else if qkey == 3 and nl == 5 and req_buf[ks]==102 and req_buf[ks+1]==111 and req_buf[ks+2]==114 and req_buf[ks+3]==99 and req_buf[ks+4]==101 { ok = 1 }
+            if ok == 1 {
+                let vs: u32 = if eq < ke { eq + 1 } else { ke }
+                let w: u32 = 0
+                let i: u32 = vs
+                loop {
+                    if i >= ke or w >= 510 { break }
+                    let c: u8 = req_buf[i]
+                    let out_b: u8 = c
+                    if c == 43 {
+                        out_b = 32; i = i + 1
+                    } else if c == 37 and i + 2 < ke {
+                        let hi: u32 = ba_hex_val(req_buf[i + 1])
+                        let lo: u32 = ba_hex_val(req_buf[i + 2])
+                        if hi < 16 and lo < 16 { out_b = u8((hi << 4) | lo); i = i + 3 }
+                        else { i = i + 1 }
+                    } else {
+                        i = i + 1
+                    }
+                    if dst == 0 { ba_tmp[w] = out_b } else { ba_tmp2[w] = out_b }
+                    w = w + 1
+                }
+                res = w + 1
+                break
+            }
+        }
+        res
+    }
+
+// Extract string field from JSON body req_buf[bs..be) into ba_tmp (dst=0) or ba_tmp2 (dst=1).
+// fkind: 0="email"(5), 1="password"(8). Returns length (0 if missing).
+fn ba_json_str(bs: u32, be: u32, fkind: u32, dst: u32) cap(io) -> u32 =
+    let p: u32 = bs
+    let out_l: u32 = 0
+    loop {
+        if p + 6 >= be { break }
+        if req_buf[p] == 34 {
+            let ks: u32 = p + 1
+            let ke: u32 = ks
+            loop { if ke < be and req_buf[ke] != 34 { ke = ke + 1 } else { break } }
+            let kl: u32 = ke - ks
+            let m: u32 = 0
+            if fkind == 0 and kl == 5 and ba_req_eq4(ks, 101, 109, 97, 105) == 1 and req_buf[ks+4]==108 { m = 1 }
+            else if fkind == 1 and kl == 8 and ba_req_eq4(ks, 112, 97, 115, 115) == 1 and ba_req_eq4(ks+4, 119, 111, 114, 100) == 1 { m = 1 }
+            if m == 1 and ke + 2 < be {
+                let q: u32 = ke + 1
+                loop { if q < be and (req_buf[q] == 32 or req_buf[q] == 9 or req_buf[q] == 10 or req_buf[q] == 13) { q = q + 1 } else { break } }
+                if q < be and req_buf[q] == 58 {
+                    q = q + 1
+                    loop { if q < be and (req_buf[q] == 32 or req_buf[q] == 9 or req_buf[q] == 10 or req_buf[q] == 13) { q = q + 1 } else { break } }
+                    if q < be and req_buf[q] == 34 {
+                        q = q + 1
+                        let w: u32 = 0
+                        loop {
+                            if q >= be or w >= 250 { break }
+                            let c: u8 = req_buf[q]
+                            if c == 34 { break }
+                            if c == 92 and q + 1 < be {
+                                let nx: u8 = req_buf[q + 1]
+                                let ub: u8 = if nx == 110 { 10 } else if nx == 114 { 13 } else if nx == 116 { 9 } else { nx }
+                                if dst == 0 { ba_tmp[w] = ub } else { ba_tmp2[w] = ub }
+                                w = w + 1; q = q + 2
+                            } else {
+                                if dst == 0 { ba_tmp[w] = c } else { ba_tmp2[w] = c }
+                                w = w + 1; q = q + 1
+                            }
+                        }
+                        out_l = w
+                        break
+                    }
+                }
+            }
+            p = ke + 1
+        } else {
+            p = p + 1
+        }
+    }
+    out_l
+
+// Path safety check backed by Wall 1 `BaPathGuard` (`ba_path_ok`)
+fn ba_path_safe(src_kind: u32, len: u32, allow_slash: u32) cap(io) -> u32 =
+    // src_kind: 0=ba_tmp, 1=ba_tmp2
+    let flags: u32 = 0
+    if len == 0 or len > 220 { flags = flags | 1 }
+    let i: u32 = 0
+    loop {
+        if i >= len { break }
+        let c: u8 = if src_kind == 0 { ba_tmp[i] } else { ba_tmp2[i] }
+        if c == 0 or c < 32 or c == 92 { flags = flags | 2 }
+        if allow_slash == 0 and c == 47 { flags = flags | 4 }
+        if c == 46 and i + 1 < len {
+            let nx: u8 = if src_kind == 0 { ba_tmp[i + 1] } else { ba_tmp2[i + 1] }
+            if nx == 46 { flags = flags | 8 }
+        }
+        if (i == 0 or (i > 0 and (if src_kind == 0 { ba_tmp[i - 1] } else { ba_tmp2[i - 1] }) == 47)) and c == 46 {
+            flags = flags | 16
+        }
+        if c == 46 and i + 3 < len {
+            let c1: u8 = ba_lower(if src_kind == 0 { ba_tmp[i + 1] } else { ba_tmp2[i + 1] })
+            let c2: u8 = ba_lower(if src_kind == 0 { ba_tmp[i + 2] } else { ba_tmp2[i + 2] })
+            let c3: u8 = ba_lower(if src_kind == 0 { ba_tmp[i + 3] } else { ba_tmp2[i + 3] })
+            if (c1==98 and c2==97 and c3==107) or (c1==116 and c2==109 and c3==112) or (c1==119 and c2==97 and c3==108) {
+                flags = flags | 32
+            }
+        }
+        i = i + 1
+    }
+    ba_path_ok(flags & 255)
+
+// ---------------------------------------------------------------------------
+// 5. WAL Persistence (Sessions + Live Modifier Patches)
+// ---------------------------------------------------------------------------
+
+fn ba_sess_find_tok_tmp() cap(io) -> u32 =
+    // Matches 32-byte token in ba_tmp[0..32) against active ba_sess_tok
+    let found: u32 = 9999
+    let i: u32 = 0
+    loop {
+        if i >= 64 { break }
+        if ba_sess_used[i] == 1 {
+            let diff: u32 = 0
+            let base: u32 = i * 32
+            let k: u32 = 0
+            loop {
+                if k >= 32 { break }
+                if ba_sess_tok[base + k] != ba_tmp[k] { diff = diff | 1 }
+                k = k + 1
+            }
+            if diff == 0 { found = i; break }
+        }
+        i = i + 1
+    }
+    found
+
+fn ba_sess_alloc() cap(io) -> u32 =
+    let found: u32 = 64
+    let i: u32 = 0
+    loop {
+        if i >= 64 { break }
+        if ba_sess_used[i] == 0 { found = i; break }
+        i = i + 1
+    }
+    if found >= 64 {
+        found = ba_meta[12] & 63
+        ba_meta[12] = (found + 1) & 63
+    }
+    found
+
+fn ba_wal_append_sess(is_revoke: u32, sidx: u32) cap(io) -> u32 =
+    let dl: u32 = ba_app_db_dir()
+    if dl == 0 or dl + BA_WAL_SESS_SFX.len + 2 >= 510 {
+        0
+    } else {
+        ba_path.copy_from(dl, BA_WAL_SESS_SFX, 0, BA_WAL_SESS_SFX.len)
+        ba_path[dl + BA_WAL_SESS_SFX.len] = 0
+        let w: u32 = 0
+        if is_revoke == 1 {
+            ba_wal_buf[0] = 82; ba_wal_buf[1] = 32 // "R "
+            ba_wal_buf.copy_from(2, ba_sess_tok, sidx * 32, 32)
+            ba_wal_buf[34] = 10; w = 35
+        } else {
+            ba_wal_buf[0] = 83; ba_wal_buf[1] = 32 // "S "
+            ba_wal_buf.copy_from(2, ba_sess_tok, sidx * 32, 32)
+            ba_wal_buf[34] = 32
+            ba_wal_buf.copy_from(35, ba_sess_csrf, sidx * 32, 32)
+            ba_wal_buf[67] = 32
+            w = 68 + ba_fmt_u64(u64(ba_sess_roles[sidx]), 2, 68)
+            ba_wal_buf[w] = 32; w = w + 1
+            let ex: i64 = ba_sess_exp[sidx]
+            w = w + ba_fmt_u64(if ex > 0 { u64(ex) } else { 0 }, 2, w)
+            ba_wal_buf[w] = 32; w = w + 1
+            let el: u32 = u32(ba_sess_emlen[sidx])
+            if el > 0 { ba_wal_buf.copy_from(w, ba_sess_email, sidx * 128, el); w = w + el }
+            ba_wal_buf[w] = 10; w = w + 1
+        }
+        let fd: i64 = sys_open_file(ba_path, 1089, 384) // O_WRONLY|O_CREAT|O_APPEND, 0600
+        if fd >= 0 {
+            let off: u32 = 0
+            loop {
+                if off >= w { break }
+                let nw: i64 = sys_write_buf(fd, ba_wal_buf, off, w - off)
+                if nw <= 0 { break }
+                off = off + u32(nw)
+            }
+            let fs: i64 = sys_fdatasync(fd)
+            let _cl: i64 = sys_close(fd)
+            if off == w and fs == 0 { 1 } else { 0 }
+        } else {
+            0
+        }
+    }
+
+fn ba_wal_append_patch(ver: u32, plen: u32) cap(io) -> u32 =
+    let dl: u32 = ba_app_db_dir()
+    if dl == 0 or dl + BA_WAL_PATCH_SFX.len + 2 >= 510 or plen > 130000 {
+        0
+    } else {
+        ba_path.copy_from(dl, BA_WAL_PATCH_SFX, 0, BA_WAL_PATCH_SFX.len)
+        ba_path[dl + BA_WAL_PATCH_SFX.len] = 0
+        ba_wal_buf[0] = 80; ba_wal_buf[1] = 32 // "P "
+        let w: u32 = 2 + ba_fmt_u64(u64(ver), 2, 2)
+        ba_wal_buf[w] = 32; w = w + 1
+        w = w + ba_fmt_u64(u64(plen), 2, w)
+        ba_wal_buf[w] = 10; w = w + 1
+        if plen > 0 { ba_wal_buf.copy_from(w, ba_patch_cur, 0, plen); w = w + plen }
+        ba_wal_buf[w] = 10; w = w + 1
+        let fd: i64 = sys_open_file(ba_path, 1089, 384)
+        if fd >= 0 {
+            let off: u32 = 0
+            loop {
+                if off >= w { break }
+                let nw: i64 = sys_write_buf(fd, ba_wal_buf, off, w - off)
+                if nw <= 0 { break }
+                off = off + u32(nw)
+            }
+            let _fs: i64 = sys_fdatasync(fd)
+            let _cl: i64 = sys_close(fd)
+            1
+        } else {
+            0
+        }
+    }
+
+fn ba_replay_sess_line(ls: u32, le: u32, now: i64) cap(io) -> u32 =
+    let ln: u32 = le - ls
+    if ln >= 34 and ba_wal_buf[ls] == 82 and ba_wal_buf[ls + 1] == 32 {
+        // R <tok32>
+        ba_tmp.copy_from(0, ba_wal_buf, ls + 2, 32)
+        let idx: u32 = ba_sess_find_tok_tmp()
+        if idx < 64 { ba_sess_used[idx] = 0 }
+    } else if ln >= 72 and ba_wal_buf[ls] == 83 and ba_wal_buf[ls + 1] == 32 and ba_wal_buf[ls + 34] == 32 and ba_wal_buf[ls + 67] == 32 {
+        // S <tok32> <csrf32> <roles> <exp> <email>
+        let p1: u32 = ls + 68
+        let s1: u32 = p1
+        loop { if s1 < le and ba_wal_buf[s1] != 32 { s1 = s1 + 1 } else { break } }
+        let roles: i64 = ba_parse_u64_wal(p1, s1 - p1)
+        let p2: u32 = s1 + 1
+        let s2: u32 = p2
+        loop { if s2 < le and ba_wal_buf[s2] != 32 { s2 = s2 + 1 } else { break } }
+        let exp: i64 = ba_parse_u64_wal(p2, s2 - p2)
+        if roles > 0 and exp > now and s2 < le {
+            let em_s: u32 = s2 + 1
+            let em_l: u32 = le - em_s
+            if em_l > 128 { em_l = 128 }
+            ba_tmp.copy_from(0, ba_wal_buf, ls + 2, 32)
+            let idx: u32 = ba_sess_find_tok_tmp()
+            if idx >= 64 { idx = ba_sess_alloc() }
+            ba_sess_used[idx] = 1
+            ba_sess_tok.copy_from(idx * 32, ba_wal_buf, ls + 2, 32)
+            ba_sess_csrf.copy_from(idx * 32, ba_wal_buf, ls + 35, 32)
+            ba_sess_roles[idx] = u8(roles & 255)
+            ba_sess_exp[idx] = exp
+            if em_l > 0 { ba_sess_email.copy_from(idx * 128, ba_wal_buf, em_s, em_l) }
+            ba_sess_emlen[idx] = u8(em_l)
+        }
+    }
+    0
+
+fn ba_init() cap(io) -> u32 =
+    for i in 0..32 max 32 { ba_meta[i] = 0 }
+    for i in 0..64 max 64 { ba_sess_used[i] = 0 }
+    ba_meta[2] = 1
+    ba_meta[6] = 9999
+    let dl: u32 = ba_app_db_dir()
+    if dl > 0 and dl + 24 < 510 {
+        ba_path[dl] = 0
+        let _mk: i64 = sys_mkdir(ba_path, 493)
+        let now: i64 = sys_clock_gettime_real_sec()
+        // 1. Replay ba_sessions.wal
+        ba_path.copy_from(dl, BA_WAL_SESS_SFX, 0, BA_WAL_SESS_SFX.len)
+        ba_path[dl + BA_WAL_SESS_SFX.len] = 0
+        let fd: i64 = sys_open_file(ba_path, 0, 0)
+        if fd >= 0 {
+            let fsz: i64 = sys_file_size(fd)
+            let foff: i64 = 0
+            let carry: u32 = 0
+            loop {
+                if foff >= fsz { break }
+                let want: u32 = 131000 - carry
+                let rem: i64 = fsz - foff
+                let to_rd: u32 = if rem < i64(want) { u32(rem) } else { want }
+                let nr: i64 = sys_pread_buf(fd, ba_wal_buf, carry, to_rd, foff)
+                if nr <= 0 { break }
+                foff = foff + nr
+                let total: u32 = carry + u32(nr)
+                let ls: u32 = 0
+                let i: u32 = 0
+                loop {
+                    if i >= total { break }
+                    if ba_wal_buf[i] == 10 {
+                        let _rl: u32 = ba_replay_sess_line(ls, i, now)
+                        ls = i + 1
+                    }
+                    i = i + 1
+                }
+                carry = total - ls
+                if carry > 0 and ls > 0 { ba_wal_buf.copy_from(0, ba_wal_buf, ls, carry) }
+                if carry >= 1024 { carry = 0 }
+            }
+            let _cl: i64 = sys_close(fd)
+        }
+        ba_meta[0] = 1
+
+        // 2. Replay ba_patches.wal
+        ba_path.copy_from(dl, BA_WAL_PATCH_SFX, 0, BA_WAL_PATCH_SFX.len)
+        ba_path[dl + BA_WAL_PATCH_SFX.len] = 0
+        let pfd: i64 = sys_open_file(ba_path, 0, 0)
+        if pfd >= 0 {
+            let psz: i64 = sys_file_size(pfd)
+            let poff: i64 = 0
+            loop {
+                if poff >= psz { break }
+                let hr: i64 = sys_pread_buf(pfd, ba_wal_buf, 0, 64, poff)
+                if hr <= 4 or ba_wal_buf[0] != 80 or ba_wal_buf[1] != 32 { break }
+                let nl: u32 = 0
+                loop { if nl < u32(hr) and ba_wal_buf[nl] != 10 { nl = nl + 1 } else { break } }
+                if nl >= u32(hr) { break }
+                let sp: u32 = 2
+                loop { if sp < nl and ba_wal_buf[sp] != 32 { sp = sp + 1 } else { break } }
+                let ver: i64 = ba_parse_u64_wal(2, sp - 2)
+                let plen: i64 = if sp + 1 < nl { ba_parse_u64_wal(sp + 1, nl - sp - 1) } else { -1 }
+                if ver < 0 or plen < 0 or plen > 130000 or poff + i64(nl + 1) + plen > psz { break }
+                let cur_l: u32 = ba_meta[4]
+                if cur_l > 0 { ba_patch_prev.copy_from(0, ba_patch_cur, 0, cur_l) }
+                ba_meta[5] = cur_l
+                if plen > 0 {
+                    let pr: i64 = sys_pread_buf(pfd, ba_patch_cur, 0, u32(plen), poff + i64(nl + 1))
+                    if pr != plen { break }
+                }
+                ba_meta[3] = u32(ver)
+                ba_meta[4] = u32(plen)
+                poff = poff + i64(nl + 1) + plen + 1
+            }
+            let _pcl: i64 = sys_close(pfd)
+        }
+        ba_meta[1] = 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 6. Auth & CSRF Enforcement
+// ---------------------------------------------------------------------------
+
+fn ba_auth_req() cap(io) -> u32 =
+    ba_meta[6] = 9999; ba_meta[7] = 0; ba_meta[8] = 0; ba_meta[9] = 0; ba_meta[16] = 0
+    let tlen: u32 = 0
+    // 1. Authorization: Bearer <tok>
+    if ba_find_hdr(2) == 1 {
+        let ao: u32 = ba_meta[10]; let al: u32 = ba_meta[11]
+        if al > 7 and ba_req_eq_ci4(ao, 98, 101, 97, 114) == 1 and ba_lower(req_buf[ao+4])==101 and ba_lower(req_buf[ao+5])==114 and req_buf[ao+6]==32 {
+            let s: u32 = ao + 7
+            let e: u32 = ao + al
+            loop { if s < e and req_buf[s] == 32 { s = s + 1 } else { break } }
+            tlen = if e - s <= 64 { e - s } else { 64 }
+            if tlen > 0 { ba_tmp.copy_from(0, req_buf, s, tlen) }
+            ba_meta[7] = 0
+            ba_meta[16] = 1
+        }
+    }
+    // 2. Cookie: velvet_blocks_sid or konvokace_sid
+    if tlen == 0 {
+        tlen = ba_get_cookie(0)
+        if tlen == 0 { tlen = ba_get_cookie(1) }
+        if tlen > 0 { ba_meta[7] = 1 }
+    }
+    let authed: u32 = 0
+    if tlen == 32 {
+        let sidx: u32 = ba_sess_find_tok_tmp()
+        if sidx < 64 {
+            let now: i64 = sys_clock_gettime_real_sec()
+            if ba_sess_exp[sidx] > now {
+                ba_meta[6] = sidx
+                authed = 1
+            } else {
+                ba_sess_used[sidx] = 0
+            }
+        }
+    }
+    if authed == 0 and ba_app_check_legacy_session() == 1 {
+        ba_meta[6] = 9998
+        authed = 1
+    }
+    authed
+
+// Double-submit CSRF check for legacy host sessions: X-CSRF-Token must equal
+// the `konvokace_csrf` cookie (>= 16 bytes). Returns 1 on match.
+fn ba_legacy_csrf_ok() cap(io) -> u32 =
+    let ck: u32 = ba_get_cookie(2)
+    if ck < 16 or ck >= 128 or ba_find_hdr(1) == 0 or ba_meta[11] != ck {
+        0
+    } else {
+        let co: u32 = ba_meta[10]
+        let diff: u32 = 0
+        let k: u32 = 0
+        loop {
+            if k >= ck { break }
+            if req_buf[co + k] != ba_tmp[k] { diff = diff | 1 }
+            k = k + 1
+        }
+        if diff == 0 { 1 } else { 0 }
+    }
+
+// A session that arrived via an ambient browser credential (any cookie, incl. a
+// legacy host session cookie) must pass CSRF; only an explicit
+// `Authorization: Bearer` request is exempt (browsers never attach it cross-site).
+fn ba_check_csrf() cap(io) -> u32 =
+    let sidx: u32 = ba_meta[6]
+    let is_ck: u32 = if ba_meta[7] == 1 or (sidx == 9998 and ba_meta[16] == 0) { 1 } else { 0 }
+    let matched: u32 = 0
+    if is_ck == 0 {
+        matched = 1
+    } else if sidx < 64 {
+        if ba_find_hdr(1) == 1 and ba_meta[11] == 32 {
+            let co: u32 = ba_meta[10]
+            let base: u32 = ba_meta[6] * 32
+            let diff: u32 = 0
+            let k: u32 = 0
+            loop {
+                if k >= 32 { break }
+                if req_buf[co + k] != ba_sess_csrf[base + k] { diff = diff | 1 }
+                k = k + 1
+            }
+            if diff == 0 { matched = 1 }
+        }
+    } else if sidx == 9998 {
+        matched = ba_legacy_csrf_ok()
+    }
+    ba_csrf_ok(is_ck, matched)
+
+fn ba_cur_roles() cap(io) -> u32 =
+    let sidx: u32 = ba_meta[6]
+    if sidx < 64 { u32(ba_sess_roles[sidx]) }
+    else if sidx == 9998 { ba_meta[9] }
+    else { 0 }
+
+fn ba_write_me_json(sidx: u32, include_tok: u32) cap(io) -> u32 =
+    ba_meta[13] = 0
+    // {"ok":true,"user":{"email":"...","roles":N},"csrfToken":"...","mode":"...","siteTitle":"...","version":V}
+    let s0: u32 = 0
+    resp_buf[0]=123; resp_buf[1]=34; resp_buf[2]=111; resp_buf[3]=107; resp_buf[4]=34; resp_buf[5]=58; resp_buf[6]=116; resp_buf[7]=114; resp_buf[8]=117; resp_buf[9]=101
+    resp_buf[10]=44; resp_buf[11]=34; resp_buf[12]=117; resp_buf[13]=115; resp_buf[14]=101; resp_buf[15]=114; resp_buf[16]=34; resp_buf[17]=58; resp_buf[18]=123
+    resp_buf[19]=34; resp_buf[20]=101; resp_buf[21]=109; resp_buf[22]=97; resp_buf[23]=105; resp_buf[24]=108; resp_buf[25]=34; resp_buf[26]=58
+    ba_meta[13] = 27
+    if sidx < 64 {
+        let _e: u32 = ba_rb_jstr_tmp(1, sidx * 128, u32(ba_sess_emlen[sidx]))
+    } else {
+        let _e: u32 = ba_rb_jstr_tmp(0, 0, ba_meta[8])
+    }
+    let p: u32 = ba_meta[13]
+    resp_buf[p]=44; resp_buf[p+1]=34; resp_buf[p+2]=114; resp_buf[p+3]=111; resp_buf[p+4]=108; resp_buf[p+5]=101; resp_buf[p+6]=115; resp_buf[p+7]=34; resp_buf[p+8]=58
+    p = p + 9
+    p = p + ba_fmt_u64(u64(ba_cur_roles()), 1, p)
+    resp_buf[p]=125; resp_buf[p+1]=44; resp_buf[p+2]=34; resp_buf[p+3]=99; resp_buf[p+4]=115; resp_buf[p+5]=114; resp_buf[p+6]=102; resp_buf[p+7]=84; resp_buf[p+8]=111; resp_buf[p+9]=107; resp_buf[p+10]=101; resp_buf[p+11]=110; resp_buf[p+12]=34; resp_buf[p+13]=58
+    ba_meta[13] = p + 14
+    if sidx < 64 {
+        let _c: u32 = ba_rb_jstr_tmp(2, sidx * 32, 32)
+    } else {
+        let _c: u32 = ba_rb_push(34); let _c2: u32 = ba_rb_push(34)
+    }
+    if include_tok == 1 and sidx < 64 {
+        p = ba_meta[13]
+        resp_buf[p]=44; resp_buf[p+1]=34; resp_buf[p+2]=116; resp_buf[p+3]=111; resp_buf[p+4]=107; resp_buf[p+5]=101; resp_buf[p+6]=110; resp_buf[p+7]=34; resp_buf[p+8]=58
+        ba_meta[13] = p + 9
+        let _t: u32 = ba_rb_jstr_tmp(3, sidx * 32, 32)
+    }
+    p = ba_meta[13]
+    resp_buf[p]=44; resp_buf[p+1]=34; resp_buf[p+2]=109; resp_buf[p+3]=111; resp_buf[p+4]=100; resp_buf[p+5]=101; resp_buf[p+6]=34; resp_buf[p+7]=58; resp_buf[p+8]=34
+    p = p + 9
+    let mode: u32 = ba_app_mode()
+    if mode == 1 {
+        resp_buf[p]=104; resp_buf[p+1]=116; resp_buf[p+2]=109; resp_buf[p+3]=108; p = p + 4
+    } else {
+        resp_buf[p]=112; resp_buf[p+1]=97; resp_buf[p+2]=116; resp_buf[p+3]=99; resp_buf[p+4]=104; resp_buf[p+5]=101; resp_buf[p+6]=115; p = p + 7
+    }
+    resp_buf[p]=34; resp_buf[p+1]=44; resp_buf[p+2]=34; resp_buf[p+3]=115; resp_buf[p+4]=105; resp_buf[p+5]=116; resp_buf[p+6]=101; resp_buf[p+7]=84; resp_buf[p+8]=105; resp_buf[p+9]=116; resp_buf[p+10]=108; resp_buf[p+11]=101; resp_buf[p+12]=34; resp_buf[p+13]=58
+    ba_meta[13] = p + 14
+    let tl: u32 = ba_app_site_title()
+    let _st: u32 = ba_rb_jstr_tmp(0, 0, tl)
+    p = ba_meta[13]
+    resp_buf[p]=44; resp_buf[p+1]=34; resp_buf[p+2]=118; resp_buf[p+3]=101; resp_buf[p+4]=114; resp_buf[p+5]=115; resp_buf[p+6]=105; resp_buf[p+7]=111; resp_buf[p+8]=110; resp_buf[p+9]=34; resp_buf[p+10]=58
+    p = p + 11
+    let ver: u32 = if mode == 1 { ba_meta[2] } else { ba_meta[3] }
+    p = p + ba_fmt_u64(u64(ver), 1, p)
+    resp_buf[p] = 125; p = p + 1
+    ba_meta[13] = p
+    p
+
+fn ba_resolve_session() cap(io) -> u32 =
+    ba_auth_req()
+
+fn ba_has_admin_session() cap(io) -> u32 =
+    let s: u32 = if ba_resolve_session() != 0 { 1 } else { 0 }
+    ba_can_serve_admin_ui(s)
+
+// ---------------------------------------------------------------------------
+// 7. Endpoint Handlers
+// ---------------------------------------------------------------------------
+
+fn ba_serve_ui(cfd: i64) cap(io) -> u32 =
+    let has_s: u32 = if ba_resolve_session() != 0 { 1 } else { 0 }
+    if ba_can_serve_admin_ui(has_s) == 1 {
+        resp_buf.copy_from(0, BA_REDIR_HTML, 0, BA_REDIR_HTML.len)
+        ba_send_resp(cfd, 200, 1, BA_REDIR_HTML.len, 1)
+    } else {
+        let p: u32 = 0
+        resp_buf.copy_from(p, BA_LOGIN_0, 0, BA_LOGIN_0.len); p = p + BA_LOGIN_0.len
+        let tl: u32 = ba_app_site_title()
+        if tl > 0 { resp_buf.copy_from(p, ba_tmp, 0, tl); p = p + tl }
+        resp_buf.copy_from(p, BA_LOGIN_1, 0, BA_LOGIN_1.len); p = p + BA_LOGIN_1.len
+        let el: u32 = ba_app_default_email()
+        if el > 0 { resp_buf.copy_from(p, ba_tmp, 0, el); p = p + el }
+        resp_buf.copy_from(p, BA_LOGIN_2, 0, BA_LOGIN_2.len); p = p + BA_LOGIN_2.len
+        ba_send_resp(cfd, 200, 1, p, 1)
+    }
+
+fn ba_serve_fab(cfd: i64) cap(io) -> u32 =
+    let has_s: u32 = if ba_resolve_session() != 0 { 1 } else { 0 }
+    if ba_can_serve_admin_ui(has_s) == 0 {
+        resp_buf.copy_from(0, BA_ERR_UNAUTH, 0, BA_ERR_UNAUTH.len)
+        ba_send_resp(cfd, 401, 0, BA_ERR_UNAUTH.len, 0)
+    } else {
+        let p: u32 = 0
+        resp_buf.copy_from(p, BA_FAB_0, 0, BA_FAB_0.len); p = p + BA_FAB_0.len
+        resp_buf.copy_from(p, BA_FAB_3, 0, BA_FAB_3.len); p = p + BA_FAB_3.len
+        resp_buf.copy_from(p, BA_FAB_1, 0, BA_FAB_1.len); p = p + BA_FAB_1.len
+        resp_buf.copy_from(p, BA_FAB_2, 0, BA_FAB_2.len); p = p + BA_FAB_2.len
+        ba_send_resp(cfd, 200, 2, p, 0)
+    }
+
+fn ba_handle_login(cfd: i64) cap(io) -> u32 =
+    let bs: u32 = req_meta[6]; let be: u32 = bs + req_meta[7]
+    let elen: u32 = ba_json_str(bs, be, 0, 0)
+    let i: u32 = 0
+    loop { if i >= elen { break }; ba_tmp[i] = ba_lower(ba_tmp[i]); i = i + 1 }
+    let plen: u32 = ba_json_str(bs, be, 1, 1)
+    let roles: u32 = if elen > 0 and plen > 0 { ba_app_verify_login(elen, plen) } else { 0 }
+    if roles == 0 {
+        ba_send_err(cfd, 401, 3)
+    } else {
+        let rr: i64 = sys_getrandom(ba_rand, 0, 32)
+        if rr != 32 { return ba_send_err(cfd, 500, 8) }
+        let sidx: u32 = ba_sess_alloc()
+        let base: u32 = sidx * 32
+        for k in 0..16 max 16 {
+            let b0: u32 = u32(ba_rand[k])
+            ba_sess_tok[base + (k * 2)]     = BA_HEX[(b0 >> 4) & 15]
+            ba_sess_tok[base + (k * 2) + 1] = BA_HEX[b0 & 15]
+            let b1: u32 = u32(ba_rand[16 + k])
+            ba_sess_csrf[base + (k * 2)]     = BA_HEX[(b1 >> 4) & 15]
+            ba_sess_csrf[base + (k * 2) + 1] = BA_HEX[b1 & 15]
+        }
+        let ec: u32 = if elen <= 128 { elen } else { 128 }
+        ba_sess_email.copy_from(sidx * 128, ba_tmp, 0, ec)
+        ba_sess_emlen[sidx] = u8(ec)
+        ba_sess_roles[sidx] = u8(roles & 255)
+        ba_sess_exp[sidx] = sys_clock_gettime_real_sec() + 604800
+        ba_sess_used[sidx] = 1
+        let _wa: u32 = ba_wal_append_sess(0, sidx)
+        ba_meta[6] = sidx
+
+        // Build Set-Cookie headers for velvet_blocks_sid + velvet_blocks_csrf + konvokace_csrf
+        let ep: u32 = 0
+        ba_extra.copy_from(ep, BA_CK_SET1, 0, BA_CK_SET1.len); ep = ep + BA_CK_SET1.len
+        ba_extra.copy_from(ep, ba_sess_tok, base, 32); ep = ep + 32
+        ba_extra.copy_from(ep, BA_CK_SET2, 0, BA_CK_SET2.len); ep = ep + BA_CK_SET2.len
+        ba_extra.copy_from(ep, ba_sess_csrf, base, 32); ep = ep + 32
+        ba_extra.copy_from(ep, BA_CK_SET3, 0, BA_CK_SET3.len); ep = ep + BA_CK_SET3.len
+        ba_extra.copy_from(ep, ba_sess_csrf, base, 32); ep = ep + 32
+        ba_extra.copy_from(ep, BA_CK_SET3, 0, 24); ep = ep + 24
+        ba_meta[15] = ep
+
+        let blen: u32 = ba_write_me_json(sidx, 1)
+        ba_send_resp(cfd, 200, 0, blen, 0)
+    }
+
+fn ba_handle_logout(cfd: i64) cap(io) -> u32 =
+    let sidx: u32 = ba_meta[6]
+    if sidx < 64 {
+        ba_sess_used[sidx] = 0
+        let _wr: u32 = ba_wal_append_sess(1, sidx)
+    }
+    ba_extra.copy_from(0, BA_CK_CLR, 0, BA_CK_CLR.len)
+    ba_meta[15] = BA_CK_CLR.len
+    resp_buf[0]=123; resp_buf[1]=34; resp_buf[2]=111; resp_buf[3]=107; resp_buf[4]=34; resp_buf[5]=58; resp_buf[6]=116; resp_buf[7]=114; resp_buf[8]=117; resp_buf[9]=101; resp_buf[10]=125
+    ba_send_resp(cfd, 200, 0, 11, 0)
+
+fn ba_send_conflict(cfd: i64, srv_ver: u32) cap(io) -> u32 =
+    // {"ok":false,"conflict":true,"serverVersion":<srv_ver>}
+    resp_buf[0]=123; resp_buf[1]=34; resp_buf[2]=111; resp_buf[3]=107; resp_buf[4]=34; resp_buf[5]=58; resp_buf[6]=102; resp_buf[7]=97; resp_buf[8]=108; resp_buf[9]=115; resp_buf[10]=101
+    resp_buf[11]=44; resp_buf[12]=34; resp_buf[13]=99; resp_buf[14]=111; resp_buf[15]=110; resp_buf[16]=102; resp_buf[17]=108; resp_buf[18]=105; resp_buf[19]=99; resp_buf[20]=116; resp_buf[21]=34; resp_buf[22]=58; resp_buf[23]=116; resp_buf[24]=114; resp_buf[25]=117; resp_buf[26]=101
+    resp_buf[27]=44; resp_buf[28]=34; resp_buf[29]=115; resp_buf[30]=101; resp_buf[31]=114; resp_buf[32]=118; resp_buf[33]=101; resp_buf[34]=114; resp_buf[35]=86; resp_buf[36]=101; resp_buf[37]=114; resp_buf[38]=115; resp_buf[39]=105; resp_buf[40]=111; resp_buf[41]=110; resp_buf[42]=34; resp_buf[43]=58
+    let p: u32 = 44 + ba_fmt_u64(u64(srv_ver), 1, 44)
+    resp_buf[p] = 125; p = p + 1
+    ba_send_resp(cfd, 409, 0, p, 0)
+
+fn ba_check_version_conflict(cur_ver: u32) cap(io) -> u32 =
+    // Returns 1 if X-Velvet-Version header mismatches cur_ver and force!=1
+    let force: u32 = 0
+    let fv: u32 = ba_query_get(3, 0)
+    if fv == 2 and ba_tmp[0] == 49 { force = 1 }
+    if force == 1 {
+        0
+    } else if ba_find_hdr(3) == 1 {
+        let req_v: i64 = ba_parse_u64_req(ba_meta[10], ba_meta[11])
+        if req_v >= 0 and u32(req_v) != cur_ver { 1 } else { 0 }
+    } else {
+        0
+    }
+
+fn ba_send_ok_bytes_ver(cfd: i64, bytes: u32, ver: u32) cap(io) -> u32 =
+    // {"ok":true,"bytes":B,"version":V}
+    resp_buf[0]=123; resp_buf[1]=34; resp_buf[2]=111; resp_buf[3]=107; resp_buf[4]=34; resp_buf[5]=58; resp_buf[6]=116; resp_buf[7]=114; resp_buf[8]=117; resp_buf[9]=101
+    resp_buf[10]=44; resp_buf[11]=34; resp_buf[12]=98; resp_buf[13]=121; resp_buf[14]=116; resp_buf[15]=101; resp_buf[16]=115; resp_buf[17]=34; resp_buf[18]=58
+    let p: u32 = 19 + ba_fmt_u64(u64(bytes), 1, 19)
+    resp_buf[p]=44; resp_buf[p+1]=34; resp_buf[p+2]=118; resp_buf[p+3]=101; resp_buf[p+4]=114; resp_buf[p+5]=115; resp_buf[p+6]=105; resp_buf[p+7]=111; resp_buf[p+8]=110; resp_buf[p+9]=34; resp_buf[p+10]=58
+    p = p + 11
+    p = p + ba_fmt_u64(u64(ver), 1, p)
+    resp_buf[p] = 125; p = p + 1
+    ba_send_resp(cfd, 200, 0, p, 0)
+
+fn ba_handle_page_save(cfd: i64) cap(io) -> u32 =
+    if ba_writer_ok(ba_cur_roles() & 15) == 0 {
+        ba_send_err(cfd, 403, 2)
+    } else if ba_check_version_conflict(ba_meta[2]) == 1 {
+        ba_send_conflict(cfd, ba_meta[2])
+    } else {
+        let bs: u32 = req_meta[6]; let blen: u32 = req_meta[7]
+        if blen == 0 {
+            ba_send_err(cfd, 400, 4)
+        } else if blen > 262144 {
+            ba_send_err(cfd, 413, 6)
+        } else {
+            let lv: u32 = ba_query_get(0, 0)
+            let pv: u32 = ba_query_get(1, 1)
+            let ll: u32 = if lv > 1 { lv - 1 } else { 0 }
+            let pl: u32 = if pv > 1 { pv - 1 } else { 0 }
+            if ba_path_safe(1, pl, 1) == 0 {
+                ba_send_err(cfd, 400, 4)
+            } else {
+                let tlen: u32 = ba_app_resolve_html_path(ll, pl)
+                if tlen == 0 or tlen + 6 >= 510 {
+                    ba_send_err(cfd, 400, 4)
+                } else {
+                    // 1. Backup live HTML -> .bak atomically: copy into .bkt with every
+                    //    read/write checked, fdatasync, then rename over .bak. A failed
+                    //    backup aborts the save (rollback must never restore a torn .bak).
+                    ba_tmp.copy_from(0, ba_path, 0, tlen)
+                    ba_tmp[tlen]=46; ba_tmp[tlen+1]=98; ba_tmp[tlen+2]=97; ba_tmp[tlen+3]=107; ba_tmp[tlen+4]=0
+                    let bak_ok: u32 = 1
+                    let ofd: i64 = sys_open_file(ba_path, 0, 0)
+                    if ofd >= 0 {
+                        let osz: i64 = sys_file_size(ofd)
+                        if osz > 262144 {
+                            // Too large for rollback: drop any stale .bak instead of keeping an older version.
+                            let _us: i64 = sys_unlink(ba_tmp)
+                        } else if osz > 0 {
+                            ba_path2.copy_from(0, ba_path, 0, tlen)
+                            ba_path2[tlen]=46; ba_path2[tlen+1]=98; ba_path2[tlen+2]=107; ba_path2[tlen+3]=116; ba_path2[tlen+4]=0
+                            let bfd: i64 = sys_open_file(ba_path2, 577, 384)
+                            if bfd < 0 {
+                                bak_ok = 0
+                            } else {
+                                let off: u32 = 0
+                                let ot: u32 = u32(osz)
+                                loop {
+                                    if off >= ot or bak_ok == 0 { break }
+                                    let ch: u32 = if ot - off > 65536 { 65536 } else { ot - off }
+                                    let nr: i64 = sys_pread_buf(ofd, ba_io_buf, 0, ch, i64(off))
+                                    if nr <= 0 { bak_ok = 0; break }
+                                    let nru: u32 = u32(nr)
+                                    let wo: u32 = 0
+                                    loop {
+                                        if wo >= nru { break }
+                                        let nw: i64 = sys_pwrite_buf(bfd, ba_io_buf, wo, nru - wo, i64(off + wo))
+                                        if nw <= 0 { bak_ok = 0; break }
+                                        wo = wo + u32(nw)
+                                    }
+                                    off = off + nru
+                                }
+                                if sys_fdatasync(bfd) != 0 { bak_ok = 0 }
+                                let _bcl: i64 = sys_close(bfd)
+                                if bak_ok == 1 and sys_rename(ba_path2, ba_tmp) != 0 { bak_ok = 0 }
+                                if bak_ok == 0 { let _ub: i64 = sys_unlink(ba_path2) }
+                            }
+                        }
+                        let _ocl: i64 = sys_close(ofd)
+                    }
+                    if bak_ok == 0 { return ba_send_err(cfd, 500, 8) }
+                    // 2. Atomic write .tmp -> fdatasync -> rename
+                    ba_path2.copy_from(0, ba_path, 0, tlen)
+                    ba_path2[tlen]=46; ba_path2[tlen+1]=116; ba_path2[tlen+2]=109; ba_path2[tlen+3]=112; ba_path2[tlen+4]=0
+                    let fd: i64 = sys_open_file(ba_path2, 577, 420)
+                    let ok: u32 = 0
+                    if fd >= 0 {
+                        let off: u32 = 0
+                        let wr_ok: u32 = 1
+                        loop {
+                            if off >= blen { break }
+                            let nw: i64 = sys_pwrite_buf(fd, req_buf, bs + off, blen - off, i64(off))
+                            if nw <= 0 { wr_ok = 0; break }
+                            off = off + u32(nw)
+                        }
+                        let _fs: i64 = sys_fdatasync(fd)
+                        let _cl: i64 = sys_close(fd)
+                        if wr_ok == 1 and sys_rename(ba_path2, ba_path) == 0 { ok = 1 }
+                        else { let _un: i64 = sys_unlink(ba_path2) }
+                    }
+                    if ok == 0 {
+                        ba_send_err(cfd, 500, 8)
+                    } else {
+                        ba_meta[2] = ba_meta[2] + 1
+                        ba_send_ok_bytes_ver(cfd, blen, ba_meta[2])
+                    }
+                }
+            }
+        }
+    }
+
+fn ba_handle_page_rollback(cfd: i64) cap(io) -> u32 =
+    if ba_writer_ok(ba_cur_roles() & 15) == 0 {
+        ba_send_err(cfd, 403, 2)
+    } else {
+        let lv: u32 = ba_query_get(0, 0)
+        let pv: u32 = ba_query_get(1, 1)
+        let ll: u32 = if lv > 1 { lv - 1 } else { 0 }
+        let pl: u32 = if pv > 1 { pv - 1 } else { 0 }
+        if ba_path_safe(1, pl, 1) == 0 {
+            ba_send_err(cfd, 400, 4)
+        } else {
+            let tlen: u32 = ba_app_resolve_html_path(ll, pl)
+            if tlen == 0 or tlen + 6 >= 510 {
+                ba_send_err(cfd, 400, 4)
+            } else {
+                ba_path2.copy_from(0, ba_path, 0, tlen)
+                ba_path2[tlen]=46; ba_path2[tlen+1]=98; ba_path2[tlen+2]=97; ba_path2[tlen+3]=107; ba_path2[tlen+4]=0
+                let bfd: i64 = sys_open_file(ba_path2, 0, 0)
+                if bfd < 0 {
+                    ba_send_err(cfd, 404, 5)
+                } else {
+                    let bsz: i64 = sys_file_size(bfd)
+                    if bsz <= 0 or bsz > 262144 {
+                        let _c: i64 = sys_close(bfd)
+                        ba_send_err(cfd, 500, 8)
+                    } else {
+                        let bt: u32 = u32(bsz)
+                        let roff: u32 = 0
+                        loop {
+                            if roff >= bt { break }
+                            let nr: i64 = sys_pread_buf(bfd, resp_buf, roff, bt - roff, i64(roff))
+                            if nr <= 0 { break }
+                            roff = roff + u32(nr)
+                        }
+                        let _bcl: i64 = sys_close(bfd)
+                        ba_path2.copy_from(0, ba_path, 0, tlen)
+                        ba_path2[tlen]=46; ba_path2[tlen+1]=116; ba_path2[tlen+2]=109; ba_path2[tlen+3]=112; ba_path2[tlen+4]=0
+                        let fd: i64 = sys_open_file(ba_path2, 577, 420)
+                        let ok: u32 = 0
+                        if fd >= 0 and roff == bt {
+                            let woff: u32 = 0
+                            let wr_ok: u32 = 1
+                            loop {
+                                if woff >= bt { break }
+                                let nw: i64 = sys_pwrite_buf(fd, resp_buf, woff, bt - woff, i64(woff))
+                                if nw <= 0 { wr_ok = 0; break }
+                                woff = woff + u32(nw)
+                            }
+                            let _fs: i64 = sys_fdatasync(fd)
+                            let _cl: i64 = sys_close(fd)
+                            if wr_ok == 1 and sys_rename(ba_path2, ba_path) == 0 { ok = 1 }
+                            else { let _u: i64 = sys_unlink(ba_path2) }
+                        }
+                        if ok == 0 {
+                            ba_send_err(cfd, 500, 8)
+                        } else {
+                            ba_meta[2] = ba_meta[2] + 1
+                            ba_send_ok_bytes_ver(cfd, bt, ba_meta[2])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+fn ba_handle_patches_get(cfd: i64) cap(io) -> u32 =
+    // {"ok":true,"version":V,"patches":<raw JSON or []>}
+    resp_buf[0]=123; resp_buf[1]=34; resp_buf[2]=111; resp_buf[3]=107; resp_buf[4]=34; resp_buf[5]=58; resp_buf[6]=116; resp_buf[7]=114; resp_buf[8]=117; resp_buf[9]=101
+    resp_buf[10]=44; resp_buf[11]=34; resp_buf[12]=118; resp_buf[13]=101; resp_buf[14]=114; resp_buf[15]=115; resp_buf[16]=105; resp_buf[17]=111; resp_buf[18]=110; resp_buf[19]=34; resp_buf[20]=58
+    let p: u32 = 21 + ba_fmt_u64(u64(ba_meta[3]), 1, 21)
+    resp_buf[p]=44; resp_buf[p+1]=34; resp_buf[p+2]=112; resp_buf[p+3]=97; resp_buf[p+4]=116; resp_buf[p+5]=99; resp_buf[p+6]=104; resp_buf[p+7]=101; resp_buf[p+8]=115; resp_buf[p+9]=34; resp_buf[p+10]=58
+    p = p + 11
+    let pl: u32 = ba_meta[4]
+    if pl > 0 {
+        resp_buf.copy_from(p, ba_patch_cur, 0, pl); p = p + pl
+    } else {
+        resp_buf[p] = 91; resp_buf[p + 1] = 93; p = p + 2
+    }
+    resp_buf[p] = 125; p = p + 1
+    ba_send_resp(cfd, 200, 0, p, 0)
+
+fn ba_handle_patches_save(cfd: i64) cap(io) -> u32 =
+    if ba_writer_ok(ba_cur_roles() & 15) == 0 {
+        ba_send_err(cfd, 403, 2)
+    } else if ba_check_version_conflict(ba_meta[3]) == 1 {
+        ba_send_conflict(cfd, ba_meta[3])
+    } else {
+        let bs: u32 = req_meta[6]; let blen: u32 = req_meta[7]
+        if blen == 0 or (req_buf[bs] != 91 and req_buf[bs] != 123) {
+            ba_send_err(cfd, 400, 4)
+        } else if blen > 130000 {
+            ba_send_err(cfd, 413, 6)
+        } else {
+            let old_l: u32 = ba_meta[4]
+            if old_l > 0 { ba_patch_prev.copy_from(0, ba_patch_cur, 0, old_l) }
+            ba_meta[5] = old_l
+            ba_patch_cur.copy_from(0, req_buf, bs, blen)
+            ba_meta[4] = blen
+            ba_meta[3] = ba_meta[3] + 1
+            let _wp: u32 = ba_wal_append_patch(ba_meta[3], blen)
+            ba_send_ok_bytes_ver(cfd, blen, ba_meta[3])
+        }
+    }
+
+fn ba_handle_patches_rollback(cfd: i64) cap(io) -> u32 =
+    if ba_writer_ok(ba_cur_roles() & 15) == 0 {
+        ba_send_err(cfd, 403, 2)
+    } else if ba_meta[3] == 0 {
+        ba_send_err(cfd, 404, 5)
+    } else {
+        let pl: u32 = ba_meta[5]
+        if pl > 0 { ba_patch_cur.copy_from(0, ba_patch_prev, 0, pl) }
+        ba_meta[4] = pl
+        ba_meta[5] = 0
+        ba_meta[3] = ba_meta[3] + 1
+        let _wp: u32 = ba_wal_append_patch(ba_meta[3], pl)
+        ba_send_ok_bytes_ver(cfd, pl, ba_meta[3])
+    }
+
+fn ba_check_magic(mk: u32, bs: u32, blen: u32) cap(io) -> u32 =
+    if mk == 0 {
+        if blen >= 3 and req_buf[bs]==0xFF and req_buf[bs+1]==0xD8 and req_buf[bs+2]==0xFF { 1 } else { 0 }
+    } else if mk == 1 {
+        if blen >= 8 and req_buf[bs]==0x89 and req_buf[bs+1]==80 and req_buf[bs+2]==78 and req_buf[bs+3]==71 { 1 } else { 0 }
+    } else if mk == 2 {
+        if blen >= 12 and req_buf[bs]==82 and req_buf[bs+1]==73 and req_buf[bs+2]==70 and req_buf[bs+3]==70 and req_buf[bs+8]==87 and req_buf[bs+9]==69 and req_buf[bs+10]==66 and req_buf[bs+11]==80 { 1 } else { 0 }
+    } else if mk == 3 {
+        if blen >= 6 and req_buf[bs]==71 and req_buf[bs+1]==73 and req_buf[bs+2]==70 and req_buf[bs+3]==56 { 1 } else { 0 }
+    } else if mk == 4 {
+        if blen >= 4 and req_buf[bs]==37 and req_buf[bs+1]==80 and req_buf[bs+2]==68 and req_buf[bs+3]==70 { 1 } else { 0 }
+    } else {
+        0
+    }
+
+fn ba_handle_upload(cfd: i64) cap(io) -> u32 =
+    if ba_writer_ok(ba_cur_roles() & 15) == 0 {
+        ba_send_err(cfd, 403, 2)
+    } else {
+        let bs: u32 = req_meta[6]; let blen: u32 = req_meta[7]
+        let ev: u32 = ba_query_get(2, 0)
+        let mk: u32 = 9
+        if ev > 1 {
+            let el: u32 = ev - 1
+            let c0: u8 = ba_lower(ba_tmp[0]); let c1: u8 = ba_lower(ba_tmp[1]); let c2: u8 = ba_lower(ba_tmp[2])
+            if el == 3 and c0==106 and c1==112 and c2==103 { mk = 0 }
+            else if el == 4 and c0==106 and c1==112 and c2==101 and ba_lower(ba_tmp[3])==103 { mk = 0 }
+            else if el == 3 and c0==112 and c1==110 and c2==103 { mk = 1 }
+            else if el == 4 and c0==119 and c1==101 and c2==98 and ba_lower(ba_tmp[3])==112 { mk = 2 }
+            else if el == 3 and c0==103 and c1==105 and c2==102 { mk = 3 }
+            else if el == 3 and c0==112 and c1==100 and c2==102 { mk = 4 }
+        }
+        if mk == 9 {
+            ba_send_err(cfd, 415, 7)
+        } else if blen == 0 or blen != ba_clamp_upload(blen) {
+            ba_send_err(cfd, 413, 6)
+        } else if ba_check_magic(mk, bs, blen) == 0 {
+            ba_send_err(cfd, 400, 7)
+        } else {
+            // Generate CSPRNG filename: v_<16hex>.<ext> in ba_tmp2
+            ba_tmp2[0] = 118; ba_tmp2[1] = 95
+            let rr: i64 = sys_getrandom(ba_rand, 0, 8)
+            if rr != 8 { return ba_send_err(cfd, 500, 8) }
+            for k in 0..8 max 8 {
+                let b: u32 = u32(ba_rand[k])
+                ba_tmp2[2 + (k * 2)]     = BA_HEX[(b >> 4) & 15]
+                ba_tmp2[2 + (k * 2) + 1] = BA_HEX[b & 15]
+            }
+            let fnlen: u32 = 22
+            if mk == 0 { ba_tmp2[18]=46; ba_tmp2[19]=106; ba_tmp2[20]=112; ba_tmp2[21]=103 }
+            else if mk == 1 { ba_tmp2[18]=46; ba_tmp2[19]=112; ba_tmp2[20]=110; ba_tmp2[21]=103 }
+            else if mk == 2 { ba_tmp2[18]=46; ba_tmp2[19]=119; ba_tmp2[20]=101; ba_tmp2[21]=98; ba_tmp2[22]=112; fnlen = 23 }
+            else if mk == 3 { ba_tmp2[18]=46; ba_tmp2[19]=103; ba_tmp2[20]=105; ba_tmp2[21]=102 }
+            else { ba_tmp2[18]=46; ba_tmp2[19]=112; ba_tmp2[20]=100; ba_tmp2[21]=102 }
+
+            let udl: u32 = ba_app_upload_dir()
+            if udl == 0 or udl + fnlen + 8 >= 510 {
+                ba_send_err(cfd, 500, 8)
+            } else {
+                ba_path[udl] = 0
+                let _mk: i64 = sys_mkdir(ba_path, 493)
+                ba_path[udl] = 47
+                ba_path.copy_from(udl + 1, ba_tmp2, 0, fnlen)
+                let tlen: u32 = udl + 1 + fnlen
+                ba_path[tlen] = 0
+                ba_path2.copy_from(0, ba_path, 0, tlen)
+                ba_path2[tlen]=46; ba_path2[tlen+1]=116; ba_path2[tlen+2]=109; ba_path2[tlen+3]=112; ba_path2[tlen+4]=0
+                let fd: i64 = sys_open_file(ba_path2, 577, 420)
+                let ok: u32 = 0
+                if fd >= 0 {
+                    let off: u32 = 0
+                    let wr_ok: u32 = 1
+                    loop {
+                        if off >= blen { break }
+                        let nw: i64 = sys_pwrite_buf(fd, req_buf, bs + off, blen - off, i64(off))
+                        if nw <= 0 { wr_ok = 0; break }
+                        off = off + u32(nw)
+                    }
+                    let _fs: i64 = sys_fdatasync(fd)
+                    let _cl: i64 = sys_close(fd)
+                    if wr_ok == 1 and sys_rename(ba_path2, ba_path) == 0 { ok = 1 }
+                    else { let _un: i64 = sys_unlink(ba_path2) }
+                }
+                if ok == 0 {
+                    ba_send_err(cfd, 500, 8)
+                } else {
+                    let pfxl: u32 = ba_app_upload_url_prefix()
+                    // {"ok":true,"url":"<pfx><fn>","size":<blen>}
+                    resp_buf[0]=123; resp_buf[1]=34; resp_buf[2]=111; resp_buf[3]=107; resp_buf[4]=34; resp_buf[5]=58; resp_buf[6]=116; resp_buf[7]=114; resp_buf[8]=117; resp_buf[9]=101
+                    resp_buf[10]=44; resp_buf[11]=34; resp_buf[12]=117; resp_buf[13]=114; resp_buf[14]=108; resp_buf[15]=34; resp_buf[16]=58; resp_buf[17]=34
+                    let p: u32 = 18
+                    if pfxl > 0 { resp_buf.copy_from(p, ba_tmp, 0, pfxl); p = p + pfxl }
+                    resp_buf.copy_from(p, ba_tmp2, 0, fnlen); p = p + fnlen
+                    resp_buf[p]=34; resp_buf[p+1]=44; resp_buf[p+2]=34; resp_buf[p+3]=115; resp_buf[p+4]=105; resp_buf[p+5]=122; resp_buf[p+6]=101; resp_buf[p+7]=34; resp_buf[p+8]=58
+                    p = p + 9
+                    p = p + ba_fmt_u64(u64(blen), 1, p)
+                    resp_buf[p] = 125; p = p + 1
+                    ba_send_resp(cfd, 201, 0, p, 0)
+                }
+            }
+        }
+    }
+
+fn ba_serve_upload(cfd: i64, rpo: u32, rpl: u32) cap(io) -> u32 =
+    // Path starts with "/_blocks/uploads/" (17 bytes)
+    let fnl: u32 = if rpl > 17 { rpl - 17 } else { 0 }
+    if fnl == 0 or fnl > 120 {
+        ba_send_err(cfd, 404, 5)
+    } else {
+        ba_tmp.copy_from(0, req_buf, rpo + 17, fnl)
+        if ba_path_safe(0, fnl, 0) == 0 {
+            ba_send_err(cfd, 403, 2)
+        } else {
+            let udl: u32 = ba_app_upload_dir()
+            if udl == 0 or udl + fnl + 4 >= 510 {
+                ba_send_err(cfd, 404, 5)
+            } else {
+                ba_path[udl] = 47
+                ba_path.copy_from(udl + 1, ba_tmp, 0, fnl)
+                ba_path[udl + 1 + fnl] = 0
+                let fd: i64 = sys_open_file(ba_path, 0, 0)
+                if fd < 0 {
+                    ba_send_err(cfd, 404, 5)
+                } else {
+                    let fsz: i64 = sys_file_size(fd)
+                    if fsz < 0 or fsz > 10485760 {
+                        let _c: i64 = sys_close(fd)
+                        ba_send_err(cfd, 404, 5)
+                    } else {
+                        let hp: u32 = ba_put_status(200)
+                        // Content-Type by extension
+                        ba_hdr[hp]=67; ba_hdr[hp+1]=111; ba_hdr[hp+2]=110; ba_hdr[hp+3]=116; ba_hdr[hp+4]=101; ba_hdr[hp+5]=110; ba_hdr[hp+6]=116; ba_hdr[hp+7]=45; ba_hdr[hp+8]=84; ba_hdr[hp+9]=121; ba_hdr[hp+10]=112; ba_hdr[hp+11]=101; ba_hdr[hp+12]=58; ba_hdr[hp+13]=32
+                        hp = hp + 14
+                        let e1: u8 = if fnl >= 4 { ba_lower(ba_tmp[fnl - 3]) } else { 0 }
+                        let e2: u8 = if fnl >= 4 { ba_lower(ba_tmp[fnl - 2]) } else { 0 }
+                        let e3: u8 = if fnl >= 4 { ba_lower(ba_tmp[fnl - 1]) } else { 0 }
+                        if e1==112 and e2==110 and e3==103 {
+                            ba_hdr[hp]=105; ba_hdr[hp+1]=109; ba_hdr[hp+2]=97; ba_hdr[hp+3]=103; ba_hdr[hp+4]=101; ba_hdr[hp+5]=47; ba_hdr[hp+6]=112; ba_hdr[hp+7]=110; ba_hdr[hp+8]=103; hp = hp + 9
+                        } else if e1==106 and e2==112 and e3==103 {
+                            ba_hdr[hp]=105; ba_hdr[hp+1]=109; ba_hdr[hp+2]=97; ba_hdr[hp+3]=103; ba_hdr[hp+4]=101; ba_hdr[hp+5]=47; ba_hdr[hp+6]=106; ba_hdr[hp+7]=112; ba_hdr[hp+8]=101; ba_hdr[hp+9]=103; hp = hp + 10
+                        } else if e1==103 and e2==105 and e3==102 {
+                            ba_hdr[hp]=105; ba_hdr[hp+1]=109; ba_hdr[hp+2]=97; ba_hdr[hp+3]=103; ba_hdr[hp+4]=101; ba_hdr[hp+5]=47; ba_hdr[hp+6]=103; ba_hdr[hp+7]=105; ba_hdr[hp+8]=102; hp = hp + 9
+                        } else if e1==112 and e2==100 and e3==102 {
+                            ba_hdr[hp]=97; ba_hdr[hp+1]=112; ba_hdr[hp+2]=112; ba_hdr[hp+3]=108; ba_hdr[hp+4]=105; ba_hdr[hp+5]=99; ba_hdr[hp+6]=97; ba_hdr[hp+7]=116; ba_hdr[hp+8]=105; ba_hdr[hp+9]=111; ba_hdr[hp+10]=110; ba_hdr[hp+11]=47; ba_hdr[hp+12]=112; ba_hdr[hp+13]=100; ba_hdr[hp+14]=102; hp = hp + 15
+                        } else if fnl >= 5 and ba_lower(ba_tmp[fnl - 4])==119 and e1==101 and e2==98 and e3==112 {
+                            ba_hdr[hp]=105; ba_hdr[hp+1]=109; ba_hdr[hp+2]=97; ba_hdr[hp+3]=103; ba_hdr[hp+4]=101; ba_hdr[hp+5]=47; ba_hdr[hp+6]=119; ba_hdr[hp+7]=101; ba_hdr[hp+8]=98; ba_hdr[hp+9]=112; hp = hp + 10
+                        } else {
+                            ba_hdr[hp]=97; ba_hdr[hp+1]=112; ba_hdr[hp+2]=112; ba_hdr[hp+3]=108; ba_hdr[hp+4]=105; ba_hdr[hp+5]=99; ba_hdr[hp+6]=97; ba_hdr[hp+7]=116; ba_hdr[hp+8]=105; ba_hdr[hp+9]=111; ba_hdr[hp+10]=110; ba_hdr[hp+11]=47; ba_hdr[hp+12]=111; ba_hdr[hp+13]=99; ba_hdr[hp+14]=116; ba_hdr[hp+15]=101; ba_hdr[hp+16]=116; ba_hdr[hp+17]=45; ba_hdr[hp+18]=115; ba_hdr[hp+19]=116; ba_hdr[hp+20]=114; ba_hdr[hp+21]=101; ba_hdr[hp+22]=97; ba_hdr[hp+23]=109; hp = hp + 24
+                        }
+                        ba_hdr[hp]=13; ba_hdr[hp+1]=10; hp = hp + 2
+                        ba_hdr.copy_from(hp, BA_HDR_PRIV_NOSTORE, 0, BA_HDR_PRIV_NOSTORE.len); hp = hp + BA_HDR_PRIV_NOSTORE.len
+                        ba_hdr.copy_from(hp, BA_HDR_SEC, 0, BA_HDR_SEC.len); hp = hp + BA_HDR_SEC.len
+                        ba_hdr.copy_from(hp, BA_HDR_CLEN, 0, BA_HDR_CLEN.len); hp = hp + BA_HDR_CLEN.len
+                        hp = hp + ba_fmt_u64(u64(fsz), 0, hp)
+                        ba_hdr[hp]=13; ba_hdr[hp+1]=10; ba_hdr[hp+2]=13; ba_hdr[hp+3]=10; hp = hp + 4
+                        let _wh: i64 = ba_send_all(cfd, 0, 0, hp)
+                        if req_meta[0] != 7 and fsz > 0 {
+                            let off: u64 = 0
+                            let tot: u64 = u64(fsz)
+                            loop {
+                                if off >= tot { break }
+                                let ch: u32 = if tot - off > 65536 { 65536 } else { u32(tot - off) }
+                                let nr: i64 = sys_pread_buf(fd, ba_io_buf, 0, ch, i64(off))
+                                if nr <= 0 { break }
+                                if ba_send_all(cfd, 2, 0, u32(nr)) < 0 { break }
+                                off = off + u64(nr)
+                            }
+                        }
+                        let _cl: i64 = sys_close(fd)
+                        1
+                    }
+                }
+            }
+        }
+    }
+
+// ---------------------------------------------------------------------------
+// 8. Primary `/_blocks` Route Interceptor (`ba_try_handle`)
+// ---------------------------------------------------------------------------
+
+fn ba_try_handle(cfd: i64) cap(io) -> u32 =
+    let m: u32 = req_meta[0]
+    let rpo: u32 = req_meta[1]
+    let rpl: u32 = req_meta[2]
+    // Fast-path reject if path does not start with "/_blocks"
+    if rpl < 8 or ba_req_eq4(rpo, 47, 95, 98, 108) == 0 or ba_req_eq4(rpo+4, 111, 99, 107, 115) == 0 or (rpl > 8 and req_buf[rpo+8]!=47) {
+        0
+    } else if (m == 1 or m == 7) and rpl == 8 {
+        // GET /_blocks -> 302 /_blocks/
+        ba_hdr.copy_from(0, BA_ST_302, 0, BA_ST_302.len)
+        let _w: i64 = ba_send_all(cfd, 0, 0, BA_ST_302.len)
+        1
+    } else if (m == 1 or m == 7) and rpl == 9 and req_buf[rpo + 8] == 47 {
+        // GET /_blocks/ -> Auth-gated login or redirect
+        ba_serve_ui(cfd)
+    } else if (m == 1 or m == 7) and rpl == 15 and ba_req_eq4(rpo+9, 102, 97, 98, 46) == 1 and req_buf[rpo+13]==106 and req_buf[rpo+14]==115 {
+        // GET /_blocks/fab.js -> Auth-gated In-Place FAB Editor (401 for guests!)
+        ba_serve_fab(cfd)
+    } else if (m == 1 or m == 7) and rpl == 24 and ba_req_eq4(rpo+9, 108, 105, 118, 101) == 1 and ba_req_eq4(rpo+13, 45, 112, 97, 116) == 1 and ba_req_eq4(rpo+17, 99, 104, 101, 115) == 1 and req_buf[rpo+21]==46 and req_buf[rpo+22]==106 and req_buf[rpo+23]==115 {
+        // GET /_blocks/live-patches.js
+        resp_buf.copy_from(0, BA_LIVE_JS, 0, BA_LIVE_JS.len)
+        ba_send_resp(cfd, 200, 2, BA_LIVE_JS.len, 0)
+    } else if (m == 1 or m == 7) and rpl > 17 and ba_req_eq4(rpo+9, 117, 112, 108, 111) == 1 and ba_req_eq4(rpo+13, 97, 100, 115, 47) == 1 {
+        // GET /_blocks/uploads/<file>
+        ba_serve_upload(cfd, rpo, rpl)
+    } else if rpl >= 13 and ba_req_eq4(rpo+9, 97, 112, 105, 47) == 1 {
+        // /_blocks/api/* (strip optional trailing '/')
+        let alen: u32 = rpl - 13
+        if alen > 1 and req_buf[rpo + 13 + alen - 1] == 47 { alen = alen - 1 }
+        let a0: u32 = rpo + 13
+        if m == 2 and alen == 10 and ba_req_eq4(a0, 97, 117, 116, 104) == 1 and ba_req_eq4(a0+4, 47, 108, 111, 103) == 1 and req_buf[a0+8]==105 and req_buf[a0+9]==110 {
+            // POST /_blocks/api/auth/login (public)
+            ba_handle_login(cfd)
+        } else if (m == 1 or m == 7) and alen == 7 and ba_req_eq4(a0, 112, 97, 116, 99) == 1 and req_buf[a0+4]==104 and req_buf[a0+5]==101 and req_buf[a0+6]==115 {
+            // GET /_blocks/api/patches (public read)
+            ba_handle_patches_get(cfd)
+        } else if ba_auth_req() == 0 {
+            ba_send_err(cfd, 401, 0)
+        } else if m != 1 and m != 7 and ba_check_csrf() == 0 {
+            ba_send_err(cfd, 403, 1)
+        } else if (m == 1 or m == 7) and alen == 7 and ba_req_eq4(a0, 97, 117, 116, 104) == 1 and req_buf[a0+4]==47 and req_buf[a0+5]==109 and req_buf[a0+6]==101 {
+            // GET /_blocks/api/auth/me
+            let blen: u32 = ba_write_me_json(ba_meta[6], 0)
+            ba_send_resp(cfd, 200, 0, blen, 0)
+        } else if m == 2 and alen == 11 and ba_req_eq4(a0, 97, 117, 116, 104) == 1 and ba_req_eq4(a0+4, 47, 108, 111, 103) == 1 and req_buf[a0+8]==111 and req_buf[a0+9]==117 and req_buf[a0+10]==116 {
+            // POST /_blocks/api/auth/logout
+            ba_handle_logout(cfd)
+        } else if (m == 1 or m == 7) and alen == 5 and ba_req_eq4(a0, 112, 97, 103, 101) == 1 and req_buf[a0+4]==115 {
+            // GET /_blocks/api/pages
+            let blen: u32 = ba_app_write_pages_json()
+            ba_send_resp(cfd, 200, 0, blen, 0)
+        } else if m == 2 and alen == 9 and ba_req_eq4(a0, 112, 97, 103, 101) == 1 and ba_req_eq4(a0+4, 47, 115, 97, 118) == 1 and req_buf[a0+8]==101 {
+            // POST /_blocks/api/page/save
+            ba_handle_page_save(cfd)
+        } else if m == 2 and alen == 13 and ba_req_eq4(a0, 112, 97, 103, 101) == 1 and ba_req_eq4(a0+4, 47, 114, 111, 108) == 1 and ba_req_eq4(a0+8, 108, 98, 97, 99) == 1 and req_buf[a0+12]==107 {
+            // POST /_blocks/api/page/rollback
+            ba_handle_page_rollback(cfd)
+        } else if m == 2 and alen == 12 and ba_req_eq4(a0, 112, 97, 116, 99) == 1 and ba_req_eq4(a0+4, 104, 101, 115, 47) == 1 and ba_req_eq4(a0+8, 115, 97, 118, 101) == 1 {
+            // POST /_blocks/api/patches/save
+            ba_handle_patches_save(cfd)
+        } else if m == 2 and alen == 16 and ba_req_eq4(a0, 112, 97, 116, 99) == 1 and ba_req_eq4(a0+4, 104, 101, 115, 47) == 1 and ba_req_eq4(a0+8, 114, 111, 108, 108) == 1 and ba_req_eq4(a0+12, 98, 97, 99, 107) == 1 {
+            // POST /_blocks/api/patches/rollback
+            ba_handle_patches_rollback(cfd)
+        } else if m == 2 and alen == 6 and ba_req_eq4(a0, 117, 112, 108, 111) == 1 and req_buf[a0+4]==97 and req_buf[a0+5]==100 {
+            // POST /_blocks/api/upload
+            ba_handle_upload(cfd)
+        } else {
+            ba_send_err(cfd, 404, 5)
+        }
+    } else {
+        ba_send_err(cfd, 404, 5)
+    }

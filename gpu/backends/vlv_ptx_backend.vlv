@@ -1,0 +1,2362 @@
+// ===========================================================================
+// Native Pure-Velvet `VIR4` -> NVIDIA PTX 8.0 / 8.4 GPU Backend
+// (`gpu/backends/vlv_ptx_backend.vlv`) — 100% Velvet! Zero C, Zero Zig, Zero Python!
+// ===========================================================================
+// Compiles Velvet VIR4 compute functions into valid NVIDIA PTX 8.0 / 8.4
+// (`sm_75`, `sm_80`, `sm_89`, `sm_90a`) assembly ready for `cuModuleLoadData`
+// or `ptxas`.
+//
+// DUAL-MODE DESIGN (Standalone CLI + Includable Module):
+//   1. Standalone CLI binary (`build/vlv_ptx_backend`):
+//        velvetc --allow-cap gpu/backends/vlv_ptx_backend.vlv -o build/vlv_ptx_backend
+//        ./build/vlv_ptx_backend [input.vir] [--arch sm_75|sm_80|sm_89|sm_90a]
+//                                [--kernel <name>] [--include-main] [-o out.ptx]
+//      Reads VIR4 from `input.vir` or stdin (fd 0), emits PTX to `-o` or
+//      stdout (fd 1). (Because `ptx_backend_cli` is the last function and no
+//      `fn main` is declared, Velvet binds `_start` to `ptx_backend_cli` when
+//      compiled standalone, while `include "vlv_ptx_backend.vlv"` has zero
+//      `main` symbol collisions in `vlv_frontend.vlv` or test harnesses!)
+//   2. Callable API (for Wave 2 `with GPU(ptx)` inside `vlv_frontend.vlv`):
+//        ptx_reset() -> u32
+//        ptx_compile_vir_module(vir_ptr: u64, vir_len: u32, arch: u32) -> u32
+//        ptx_compile_vir_fn(vir_ptr: u64, vir_len: u32, fid: u32, arch: u32) -> u32
+//        ptx_compile_vir_fn_by_name(vir_ptr: u64, vir_len: u32, name_ptr: u64, arch: u32) -> u32
+//        ptx_copy_out(dst: u64, max_bytes: u64) -> u64
+//        ptx_validate_out() -> u32
+//      Output buffer: `ptx_out[0..len)` (NUL-terminated ASCII PTX)
+//      Metadata:      `ptx_meta[0]=out_len, [1]=overflow, [2]=arch, [3]=n_kernels, [4]=err_code`
+//      Arch IDs:      PTX_ARCH_SM75=75, PTX_ARCH_SM80=80, PTX_ARCH_SM89=89, PTX_ARCH_SM90A=90
+//
+// GPU INTRINSICS (lowered natively via SYMS function-name recognition OR
+// dedicated VIR4 opcodes 210..237 for Wave 2 `with GPU(ptx)`):
+//   210 (imm8=0/1/2) / gpu_tid_x/y/z           -> mov.u32 %r, %tid.{x,y,z}
+//   211 (imm8=0/1/2) / gpu_ctaid_x/y/z         -> mov.u32 %r, %ctaid.{x,y,z}
+//   212 (imm8=0/1/2) / gpu_ntid_x/y/z          -> mov.u32 %r, %ntid.{x,y,z}
+//   213 (imm8=0/1/2) / gpu_nctaid_x/y/z        -> mov.u32 %r, %nctaid.{x,y,z}
+//   214 (imm8=0/1/2) / gpu_global_id[_x/y/z]   -> mad.lo.u32 %r, %ctaid, %ntid, %tid
+//   215              / gpu_lane_id             -> mov.u32 %r, %laneid
+//   216              / gpu_warp_id             -> shr.u32 %r, %tid.x, 5
+//   217              / gpu_bar_sync/barrier    -> bar.sync 0
+//   218              / gpu_shfl_bfly_f32       -> shfl.sync.bfly.b32 (f32)
+//   219              / gpu_shfl_bfly_u32       -> shfl.sync.bfly.b32 (u32)
+//   220              / gpu_fma_f32             -> fma.rn.f32
+//   221              / gpu_max_f32             -> max.f32
+//   222              / gpu_min_f32             -> min.f32
+//   223              / gpu_ex2_f32             -> ex2.approx.f32
+//   224              / gpu_rsqrt_f32           -> rsqrt.approx.f32
+//   225              / gpu_i32_to_f32          -> cvt.rn.f32.s32
+//   226              / gpu_f32_to_i32          -> cvt.rzi.s32.f32
+//   227              / gpu_dp4a_s32            -> dp4a.s32.s32
+//   228              / gpu_f16_to_f32          -> cvt.f32.f16
+//   229              / gpu_load_f32            -> ld.global.f32
+//   230              / gpu_store_f32           -> st.global.f32
+//   231              / gpu_smem_ptr            -> cvta.shared.u64 %rd, smem
+//   232              / gpu_smem_load_f32       -> ld.shared.f32
+//   233              / gpu_smem_store_f32      -> st.shared.f32
+//   234              / gpu_smem_load_u32       -> ld.shared.u32
+//   235              / gpu_smem_store_u32      -> st.shared.u32
+//   236              / gpu_atomic_add_f32      -> atom.global.add.f32
+//   237              / gpu_atomic_add_u32      -> atom.global.add.u32
+// ===========================================================================
+
+include "std/linux.vlv"
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Formally Proved Bounds, Target, Alignment & GPU Sandbox Laws
+// ---------------------------------------------------------------------------
+
+const PTX_ARCH_SM75:  u32 = 75
+const PTX_ARCH_SM80:  u32 = 80
+const PTX_ARCH_SM89:  u32 = 89
+const PTX_ARCH_SM90A: u32 = 90
+
+const PTX_OK:            u32 = 0
+const PTX_ERR_HDR:       u32 = 1
+const PTX_ERR_UNSUP:     u32 = 2
+const PTX_ERR_OVERFLOW:  u32 = 3
+const PTX_ERR_NO_KERNEL: u32 = 4
+const PTX_ERR_BAD_FID:   u32 = 5
+const PTX_ERR_UNRES_CALL: u32 = 6
+const PTX_ERR_BAD_STK:   u32 = 7
+const PTX_ERR_HOST_OP:   u32 = 8
+const PTX_ERR_BAD_LBL:   u32 = 9
+
+fn ptx_out_in_bounds(pos: u32 in 0..=4194304) -> u32
+    ensures result <= 1
+=
+    if pos < 2097151 { 1 } else { 0 }
+
+law ptx_out_oob(pos: u32 in 2097151..=4194304):
+    ptx_out_in_bounds(pos) == 0
+
+fn ptx_body_in_bounds(pos: u32 in 0..=2097152) -> u32
+    ensures result <= 1
+=
+    if pos < 1048575 { 1 } else { 0 }
+
+law ptx_body_oob(pos: u32 in 1048575..=2097152):
+    ptx_body_in_bounds(pos) == 0
+
+fn ptx_arch_valid(arch: u32) -> u32
+    ensures result <= 1
+=
+    if arch == 75 or arch == 80 or arch == 89 or arch == 90 { 1 } else { 0 }
+
+law ptx_arch_unknown_rejected(arch: u32)
+    requires arch != 75 and arch != 80 and arch != 89 and arch != 90
+    : ptx_arch_valid(arch) == 0
+
+fn ptx_arch_ver_minor(arch: u32) -> u32
+    ensures result == 0 or result == 4
+=
+    if arch == 90 { 4 } else { 0 }
+
+law ptx_sm90a_requires_ptx84():
+    ptx_arch_ver_minor(90) == 4
+
+// Wall-2 GPU sandbox: Linux host syscall / FFI / thread-clone opcodes are NEVER lowered to PTX
+fn ptx_is_host_only_op(opc: u8) -> u32
+    ensures result <= 1
+=
+    if opc == 16 or opc == 47 or opc == 48 or opc == 51 or opc == 52
+       or (opc >= 63 and opc <= 71) or opc == 75 or (opc >= 80 and opc <= 84)
+       or (opc >= 87 and opc <= 102) or opc == 104 or opc == 105
+       or (opc >= 108 and opc <= 129) or opc == 135 or (opc >= 146 and opc <= 150)
+       or opc == 157 or opc == 158 or opc == 172 or opc == 178 or opc == 183 or opc == 192
+    { 1 } else { 0 }
+
+law ptx_rejects_linux_syscall():
+    ptx_is_host_only_op(16) == 1
+
+law ptx_rejects_linux_uring():
+    ptx_is_host_only_op(66) == 1
+
+law ptx_rejects_ffi_invoke():
+    ptx_is_host_only_op(178) == 1
+
+fn ptx_smem_align16(n: u32 in 0..=49152) -> u32
+    ensures result <= 49168
+=
+    ((n + 15) / 16) * 16
+
+law ptx_smem_aligned(n: u32 in 0..=49152):
+    not (ptx_smem_align16(n) % 16 != 0)
+
+// ---------------------------------------------------------------------------
+// 2. Zero-Heap `.bss` Compiler Buffers & Metadata (all `ptx_` prefixed)
+// ---------------------------------------------------------------------------
+
+state ptx_ir_in:      [u8; 5242880]
+state ptx_out:        [u8; 2097152]
+state ptx_body:       [u8; 1048576]
+
+// ptx_meta:
+//   [0]=out_len, [1]=overflow, [2]=arch, [3]=n_kernels, [4]=err_code,
+//   [5]=body_len, [6]=nf, [7]=ef, [8]=ro_len, [9]=bss_pages,
+//   [10]=n_insns, [11]=flags, [12]=insns_off, [13]=ro_src_off,
+//   [14]=syms_off, [15]=syms_cnt, [16]=include_main, [17]=mod_uses_bss,
+//   [18]=mod_uses_ro, [19]=cur_fid, [20]=cur_is_entry, [21]=has_target_kernel
+state ptx_meta:       [u32; 32]
+state ptx_vir_ptr:    [u64; 2]       // [0]=vir_ptr, [1]=vir_len
+
+// Per-function metadata (up to 1024 functions)
+state ptx_fn_start:   [u32; 1024]
+state ptx_fn_end:     [u32; 1024]
+state ptx_fn_seen:    [u8; 1024]
+state ptx_fn_noff:    [u32; 1024]
+state ptx_fn_nlen:    [u32; 1024]
+// ptx_fn_kind: 0=GPU function, 1..38=GPU intrinsic ID, 99=host-only (syscall/FFI)
+state ptx_fn_kind:    [u8; 1024]
+state ptx_fn_nparams: [u8; 1024]
+state ptx_fn_pmax:    [u8; 1024]
+state ptx_fn_pend:    [u32; 1024]
+state ptx_fn_ptype:   [u8; 16384]    // fid*16 + k -> 0:.u64, 1:.u32, 2:.f32, 3:.f64
+state ptx_fn_pslot:   [u8; 16384]    // fid*16 + k -> local slot index of param k
+state ptx_fn_frame:   [u32; 1024]    // FUNC_DEF imm32 local stack-buffer frame bytes
+state ptx_fn_helper:  [u8; 1024]     // 1 if called by another GPU function -> emit .func
+state ptx_fn_emit:    [u8; 1024]     // 1 if selected as .visible .entry
+state ptx_fn_taint:   [u8; 1024]     // 1 if transitively calls a host-only (kind==99) function
+state ptx_lbl_ptr:    [u64; 1] // dynamic per-function defined label bitmap (u8[])
+state ptx_lbl_cap:    [u32; 1] // allocated label slots (multiple of 8)
+
+// Per-kernel register allocation state
+// ptx_rcnt: [0]=n_r (.b32), [1]=n_rd (.b64), [2]=n_f (.f32), [3]=n_fd (.f64),
+//           [4]=n_p (.pred), [5]=n_rs (.b16), [6]=uses_smem, [7]=uses_lframe
+state ptx_rcnt:       [u32; 8]
+state ptx_vreg_rd:    [u32; 16]      // VIR reg 0..15 -> %rd index (0xFFFFFFFF=unallocated)
+state ptx_vslot_rd:   [u32; 256]     // VIR slot 0..255 -> %rd index (0xFFFFFFFF=unallocated)
+state ptx_cmp_st:     [u32; 4]       // [0]=cmp_a_rd, [1]=cmp_b_rd, [2]=cmp_valid, [3]=last_was_ret
+
+// CLI scratch buffers
+state ptx_cli_arg:    [u8; 4096]
+state ptx_in_path:    [u8; 4096]
+state ptx_out_path:   [u8; 4096]
+state ptx_kern_name:  [u8; 256]
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Copy VIR Byte Readers & PTX Text Emitters
+// ---------------------------------------------------------------------------
+
+fn ptx_ir_u8(off: u32) cap(io) -> u8 =
+    if u64(off) < ptx_vir_ptr[1] {
+        ptr_read_u8(ptx_vir_ptr[0] + u64(off))
+    } else {
+        0
+    }
+
+fn ptx_ir_u16(off: u32) cap(io) -> u32 =
+    u32(ptx_ir_u8(off)) | (u32(ptx_ir_u8(off + 1)) << 8)
+
+fn ptx_ir_u32(off: u32) cap(io) -> u32 =
+    u32(ptx_ir_u8(off))
+    | (u32(ptx_ir_u8(off + 1)) << 8)
+    | (u32(ptx_ir_u8(off + 2)) << 16)
+    | (u32(ptx_ir_u8(off + 3)) << 24)
+
+fn ptx_reset() cap(io) -> u32 =
+    ptx_meta[0] = 0
+    ptx_meta[1] = 0
+    ptx_meta[3] = 0
+    ptx_meta[4] = 0
+    ptx_meta[5] = 0
+    ptx_out[0] = 0
+    ptx_body[0] = 0
+    0
+
+// Target: 0 = ptx_out, 1 = ptx_body
+fn ptx_putc(tgt: u32, ch: u8) cap(io) -> u32 =
+    if tgt == 0 {
+        let p: u32 = ptx_meta[0]
+        if ptx_out_in_bounds(if p <= 4194304 { p } else { 4194304 }) == 1 {
+            ptx_out[p] = ch
+            ptx_meta[0] = p + 1
+            ptx_out[p + 1] = 0
+        } else {
+            ptx_meta[1] = 1
+            ptx_meta[4] = PTX_ERR_OVERFLOW
+        }
+    } else {
+        let p: u32 = ptx_meta[5]
+        if ptx_body_in_bounds(if p <= 2097152 { p } else { 2097152 }) == 1 {
+            ptx_body[p] = ch
+            ptx_meta[5] = p + 1
+            ptx_body[p + 1] = 0
+        } else {
+            ptx_meta[1] = 1
+            ptx_meta[4] = PTX_ERR_OVERFLOW
+        }
+    }
+    0
+
+fn ptx_puts(tgt: u32, s: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        let ch: u8 = ptr_read_u8(s + i)
+        if ch == 0 { break }
+        _ = ptx_putc(tgt, ch)
+        if ptx_meta[1] != 0 { break }
+        i = i + 1
+    }
+    0
+
+fn ptx_putln(tgt: u32, s: u64) cap(io) -> u32 =
+    _ = ptx_puts(tgt, s)
+    ptx_putc(tgt, 10)
+
+fn ptx_put_u64(tgt: u32, v_in: u64) cap(io) -> u32 =
+    let digs: [u8; 24]
+    let v: u64 = v_in
+    let n: u32 = 0
+    if v == 0 {
+        return ptx_putc(tgt, 48)
+    }
+    loop {
+        if v == 0 or n >= 24 { break }
+        digs[n] = u8(48 + (v % 10))
+        v = v / 10
+        n = n + 1
+    }
+    let k: u32 = n
+    loop {
+        if k == 0 { break }
+        k = k - 1
+        _ = ptx_putc(tgt, digs[k])
+    }
+    0
+
+fn ptx_put_i64(tgt: u32, v: i64) cap(io) -> u32 =
+    if v < 0 {
+        _ = ptx_putc(tgt, 45)
+        // Guard INT64_MIN (-9223372036854775808)
+        let mag: u64 = u64(0 - v)
+        ptx_put_u64(tgt, mag)
+    } else {
+        ptx_put_u64(tgt, u64(v))
+    }
+
+fn ptx_put_hex_byte(tgt: u32, b: u8) cap(io) -> u32 =
+    let hi: u8 = (b >> 4) & 15
+    let lo: u8 = b & 15
+    _ = ptx_putc(tgt, if hi < 10 { 48 + hi } else { 87 + hi })
+    ptx_putc(tgt, if lo < 10 { 48 + lo } else { 87 + lo })
+
+fn ptx_put_hex32(tgt: u32, v: u32) cap(io) -> u32 =
+    _ = ptx_puts(tgt, "0x")
+    _ = ptx_put_hex_byte(tgt, u8((v >> 24) & 255))
+    _ = ptx_put_hex_byte(tgt, u8((v >> 16) & 255))
+    _ = ptx_put_hex_byte(tgt, u8((v >> 8) & 255))
+    ptx_put_hex_byte(tgt, u8(v & 255))
+
+fn ptx_put_fn_name(tgt: u32, fid: u32) cap(io) -> u32 =
+    let f: u32 = fid & 1023
+    let nl: u32 = ptx_fn_nlen[f]
+    let no: u32 = ptx_fn_noff[f]
+    if nl > 0 and nl < 200 {
+        let i: u32 = 0
+        loop {
+            if i >= nl { break }
+            let ch: u8 = ptx_ir_u8(no + i)
+            // Keep PTX identifier characters strictly valid: [A-Za-z0-9_$]
+            let ok: u32 =
+                if (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90)
+                   or (ch >= 97 and ch <= 122) or ch == 95
+                { 1 } else { 0 }
+            _ = ptx_putc(tgt, if ok == 1 { ch } else { 95 })
+            i = i + 1
+        }
+        0
+    } else {
+        _ = ptx_puts(tgt, "vlv_fn_")
+        ptx_put_u64(tgt, u64(f))
+    }
+
+// Typed virtual register allocators
+fn ptx_alloc_r() cap(io) -> u32 =
+    let id: u32 = ptx_rcnt[0]; ptx_rcnt[0] = id + 1; id
+
+fn ptx_alloc_rd() cap(io) -> u32 =
+    let id: u32 = ptx_rcnt[1]; ptx_rcnt[1] = id + 1; id
+
+fn ptx_alloc_f() cap(io) -> u32 =
+    let id: u32 = ptx_rcnt[2]; ptx_rcnt[2] = id + 1; id
+
+fn ptx_alloc_fd() cap(io) -> u32 =
+    let id: u32 = ptx_rcnt[3]; ptx_rcnt[3] = id + 1; id
+
+fn ptx_alloc_p() cap(io) -> u32 =
+    let id: u32 = ptx_rcnt[4]; ptx_rcnt[4] = id + 1; id
+
+fn ptx_alloc_rs() cap(io) -> u32 =
+    let id: u32 = ptx_rcnt[5]; ptx_rcnt[5] = id + 1; id
+
+fn ptx_vreg(r_in: u8) cap(io) -> u32 =
+    let r: u32 = u32(r_in) & 15
+    let cur: u32 = ptx_vreg_rd[r]
+    if cur == 0xFFFFFFFF {
+        let id: u32 = ptx_alloc_rd()
+        ptx_vreg_rd[r] = id
+        id
+    } else {
+        cur
+    }
+
+fn ptx_vslot(s_in: u8) cap(io) -> u32 =
+    let s: u32 = u32(s_in) & 255
+    let cur: u32 = ptx_vslot_rd[s]
+    if cur == 0xFFFFFFFF {
+        let id: u32 = ptx_alloc_rd()
+        ptx_vslot_rd[s] = id
+        id
+    } else {
+        cur
+    }
+
+// Register & label emitters (into ptx_body, tgt = 1)
+fn ptx_er(id: u32) cap(io) -> u32 = _ = ptx_puts(1, "%r"); ptx_put_u64(1, u64(id))
+fn ptx_erd(id: u32) cap(io) -> u32 = _ = ptx_puts(1, "%rd"); ptx_put_u64(1, u64(id))
+fn ptx_ef(id: u32) cap(io) -> u32 = _ = ptx_puts(1, "%f"); ptx_put_u64(1, u64(id))
+fn ptx_efd(id: u32) cap(io) -> u32 = _ = ptx_puts(1, "%fd"); ptx_put_u64(1, u64(id))
+fn ptx_ep(id: u32) cap(io) -> u32 = _ = ptx_puts(1, "%p"); ptx_put_u64(1, u64(id))
+fn ptx_ers(id: u32) cap(io) -> u32 = _ = ptx_puts(1, "%rs"); ptx_put_u64(1, u64(id))
+
+fn ptx_elbl(fid: u32, lid: u32) cap(io) -> u32 =
+    _ = ptx_puts(1, "L_f"); _ = ptx_put_u64(1, u64(fid))
+    _ = ptx_putc(1, 95); ptx_put_u64(1, u64(lid))
+
+// Emit `    <op> %rd<d>, %rd<a>, %rd<b>;\n`
+fn ptx_b_rd3(op: u64, d: u32, a: u32, b: u32) cap(io) -> u32 =
+    _ = ptx_puts(1, "    "); _ = ptx_puts(1, op); _ = ptx_putc(1, 32)
+    _ = ptx_erd(d); _ = ptx_puts(1, ", ")
+    _ = ptx_erd(a); _ = ptx_puts(1, ", ")
+    _ = ptx_erd(b); ptx_putln(1, ";")
+
+// Emit `    <op> %rd<d>, %rd<a>;\n`
+fn ptx_b_rd2(op: u64, d: u32, a: u32) cap(io) -> u32 =
+    _ = ptx_puts(1, "    "); _ = ptx_puts(1, op); _ = ptx_putc(1, 32)
+    _ = ptx_erd(d); _ = ptx_puts(1, ", ")
+    _ = ptx_erd(a); ptx_putln(1, ";")
+
+// Emit `    <op> %r<d>, %r<a>, %r<b>;\n`
+fn ptx_b_r3(op: u64, d: u32, a: u32, b: u32) cap(io) -> u32 =
+    _ = ptx_puts(1, "    "); _ = ptx_puts(1, op); _ = ptx_putc(1, 32)
+    _ = ptx_er(d); _ = ptx_puts(1, ", ")
+    _ = ptx_er(a); _ = ptx_puts(1, ", ")
+    _ = ptx_er(b); ptx_putln(1, ";")
+
+// Emit `    <op> %f<d>, %f<a>, %f<b>;\n`
+fn ptx_b_f3(op: u64, d: u32, a: u32, b: u32) cap(io) -> u32 =
+    _ = ptx_puts(1, "    "); _ = ptx_puts(1, op); _ = ptx_putc(1, 32)
+    _ = ptx_ef(d); _ = ptx_puts(1, ", ")
+    _ = ptx_ef(a); _ = ptx_puts(1, ", ")
+    _ = ptx_ef(b); ptx_putln(1, ";")
+
+// Unpack low 32 bits of %rd -> %f (via cvt.u32.u64 + mov.b32)
+fn ptx_rd_to_f32(src_rd: u32) cap(io) -> u32 =
+    let r: u32 = ptx_alloc_r()
+    let f: u32 = ptx_alloc_f()
+    _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(r); _ = ptx_puts(1, ", "); _ = ptx_erd(src_rd); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    mov.b32 "); _ = ptx_ef(f); _ = ptx_puts(1, ", "); _ = ptx_er(r); _ = ptx_putln(1, ";")
+    f
+
+// Pack %f -> low 32 bits of %rd (zero-extended)
+fn ptx_f32_to_rd(src_f: u32, dst_rd: u32) cap(io) -> u32 =
+    let r: u32 = ptx_alloc_r()
+    _ = ptx_puts(1, "    mov.b32 "); _ = ptx_er(r); _ = ptx_puts(1, ", "); _ = ptx_ef(src_f); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(dst_rd); _ = ptx_puts(1, ", "); _ = ptx_er(r); ptx_putln(1, ";")
+
+// Bitcast %rd <-> %fd
+fn ptx_rd_to_f64(src_rd: u32) cap(io) -> u32 =
+    let fd: u32 = ptx_alloc_fd()
+    _ = ptx_puts(1, "    mov.b64 "); _ = ptx_efd(fd); _ = ptx_puts(1, ", "); _ = ptx_erd(src_rd); _ = ptx_putln(1, ";")
+    fd
+
+fn ptx_f64_to_rd(src_fd: u32, dst_rd: u32) cap(io) -> u32 =
+    _ = ptx_puts(1, "    mov.b64 "); _ = ptx_erd(dst_rd); _ = ptx_puts(1, ", "); _ = ptx_efd(src_fd); ptx_putln(1, ";")
+
+// ---------------------------------------------------------------------------
+// 4. VIR4 Header Parser, SYMS Indexer & GPU Intrinsic Classifier
+// ---------------------------------------------------------------------------
+
+fn ptx_sym_eq(off: u32, ln: u32, lit: u64) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        let b: u8 = ptr_read_u8(lit + u64(i))
+        if i == ln { return if b == 0 { 1 } else { 0 } }
+        if b == 0 or ptx_ir_u8(off + i) != b { return 0 }
+        i = i + 1
+    }
+    0
+
+// Intrinsic IDs:
+//   1=gpu_tid_x, 2=gpu_tid_y, 3=gpu_tid_z,
+//   4=gpu_ctaid_x, 5=gpu_ctaid_y, 6=gpu_ctaid_z,
+//   7=gpu_ntid_x, 8=gpu_ntid_y, 9=gpu_ntid_z,
+//   10=gpu_nctaid_x, 11=gpu_nctaid_y, 12=gpu_nctaid_z,
+//   13=gpu_global_id / gpu_global_id_x, 14=gpu_global_id_y, 15=gpu_global_id_z,
+//   16=gpu_lane_id, 17=gpu_warp_id,
+//   18=gpu_bar_sync / gpu_barrier,
+//   19=gpu_shfl_bfly_f32, 20=gpu_shfl_bfly_u32,
+//   21=gpu_fma_f32, 22=gpu_max_f32, 23=gpu_min_f32, 24=gpu_ex2_f32, 25=gpu_rsqrt_f32,
+//   26=gpu_i32_to_f32, 27=gpu_f32_to_i32, 28=gpu_dp4a_s32, 29=gpu_f16_to_f32,
+//   30=gpu_load_f32, 31=gpu_store_f32,
+//   32=gpu_smem_ptr, 33=gpu_smem_load_f32, 34=gpu_smem_store_f32,
+//   35=gpu_smem_load_u32, 36=gpu_smem_store_u32,
+//   37=gpu_atomic_add_f32, 38=gpu_atomic_add_u32
+fn ptx_classify_gpu_intrinsic(off: u32, ln: u32) cap(io) -> u8 =
+    if ln < 9 or ln > 24 { return 0 }
+    if ptx_ir_u8(off) != 103 or ptx_ir_u8(off + 1) != 112 or ptx_ir_u8(off + 2) != 117 or ptx_ir_u8(off + 3) != 95 { return 0 }
+    if ptx_sym_eq(off, ln, "gpu_tid_x") == 1 { return 1 }
+    if ptx_sym_eq(off, ln, "gpu_tid_y") == 1 { return 2 }
+    if ptx_sym_eq(off, ln, "gpu_tid_z") == 1 { return 3 }
+    if ptx_sym_eq(off, ln, "gpu_ctaid_x") == 1 { return 4 }
+    if ptx_sym_eq(off, ln, "gpu_ctaid_y") == 1 { return 5 }
+    if ptx_sym_eq(off, ln, "gpu_ctaid_z") == 1 { return 6 }
+    if ptx_sym_eq(off, ln, "gpu_ntid_x") == 1 { return 7 }
+    if ptx_sym_eq(off, ln, "gpu_ntid_y") == 1 { return 8 }
+    if ptx_sym_eq(off, ln, "gpu_ntid_z") == 1 { return 9 }
+    if ptx_sym_eq(off, ln, "gpu_nctaid_x") == 1 { return 10 }
+    if ptx_sym_eq(off, ln, "gpu_nctaid_y") == 1 { return 11 }
+    if ptx_sym_eq(off, ln, "gpu_nctaid_z") == 1 { return 12 }
+    if ptx_sym_eq(off, ln, "gpu_global_id") == 1 or ptx_sym_eq(off, ln, "gpu_global_id_x") == 1 { return 13 }
+    if ptx_sym_eq(off, ln, "gpu_global_id_y") == 1 { return 14 }
+    if ptx_sym_eq(off, ln, "gpu_global_id_z") == 1 { return 15 }
+    if ptx_sym_eq(off, ln, "gpu_lane_id") == 1 { return 16 }
+    if ptx_sym_eq(off, ln, "gpu_warp_id") == 1 { return 17 }
+    if ptx_sym_eq(off, ln, "gpu_bar_sync") == 1 or ptx_sym_eq(off, ln, "gpu_barrier") == 1 { return 18 }
+    if ptx_sym_eq(off, ln, "gpu_shfl_bfly_f32") == 1 { return 19 }
+    if ptx_sym_eq(off, ln, "gpu_shfl_bfly_u32") == 1 { return 20 }
+    if ptx_sym_eq(off, ln, "gpu_fma_f32") == 1 { return 21 }
+    if ptx_sym_eq(off, ln, "gpu_max_f32") == 1 { return 22 }
+    if ptx_sym_eq(off, ln, "gpu_min_f32") == 1 { return 23 }
+    if ptx_sym_eq(off, ln, "gpu_ex2_f32") == 1 { return 24 }
+    if ptx_sym_eq(off, ln, "gpu_rsqrt_f32") == 1 { return 25 }
+    if ptx_sym_eq(off, ln, "gpu_i32_to_f32") == 1 { return 26 }
+    if ptx_sym_eq(off, ln, "gpu_f32_to_i32") == 1 { return 27 }
+    if ptx_sym_eq(off, ln, "gpu_dp4a_s32") == 1 { return 28 }
+    if ptx_sym_eq(off, ln, "gpu_f16_to_f32") == 1 { return 29 }
+    if ptx_sym_eq(off, ln, "gpu_load_f32") == 1 { return 30 }
+    if ptx_sym_eq(off, ln, "gpu_store_f32") == 1 { return 31 }
+    if ptx_sym_eq(off, ln, "gpu_smem_ptr") == 1 { return 32 }
+    if ptx_sym_eq(off, ln, "gpu_smem_load_f32") == 1 { return 33 }
+    if ptx_sym_eq(off, ln, "gpu_smem_store_f32") == 1 { return 34 }
+    if ptx_sym_eq(off, ln, "gpu_smem_load_u32") == 1 { return 35 }
+    if ptx_sym_eq(off, ln, "gpu_smem_store_u32") == 1 { return 36 }
+    if ptx_sym_eq(off, ln, "gpu_atomic_add_f32") == 1 { return 37 }
+    if ptx_sym_eq(off, ln, "gpu_atomic_add_u32") == 1 { return 38 }
+    0
+
+fn ptx_abi_reg(k: u32) cap(io) -> u8 =
+    if k == 0 { 7 } else if k == 1 { 6 } else if k == 2 { 2 } else if k == 3 { 1 }
+    else if k == 4 { 8 } else if k == 5 { 9 } else if k == 6 { 10 } else { 11 }
+
+fn ptx_parse_vir_hdr(vir_ptr: u64, vir_len: u32) cap(io) -> u32 =
+    ptx_vir_ptr[0] = vir_ptr
+    ptx_vir_ptr[1] = u64(vir_len)
+    if vir_len < 24 or ptx_ir_u8(0) != 0x56 or ptx_ir_u8(1) != 0x49 or ptx_ir_u8(2) != 0x52 or ptx_ir_u8(3) != 0x34 {
+        ptx_meta[4] = PTX_ERR_HDR
+        return 0
+    }
+    let nf: u32 = ptx_ir_u16(4)
+    let ef: u32 = ptx_ir_u16(6)
+    let ro: u32 = ptx_ir_u32(8)
+    let bp: u32 = ptx_ir_u32(12)
+    let ni: u32 = ptx_ir_u32(16)
+    let fl: u32 = ptx_ir_u32(20)
+    let hsz: u32 = 24
+    if nf == 0 or nf > 1024 or ro > 524288 or bp > 32768 or ni > 524288 {
+        ptx_meta[4] = PTX_ERR_HDR
+        return 0
+    }
+    let ioff: u32 = hsz + ro
+    if ioff > vir_len or u64(ioff) + (u64(ni) << 3) > u64(vir_len) {
+        ptx_meta[4] = PTX_ERR_HDR
+        return 0
+    }
+    ptx_meta[6] = nf
+    ptx_meta[7] = if ef < nf { ef } else { 0 }
+    ptx_meta[8] = ro
+    ptx_meta[9] = if bp < 1 { 1 } else { bp }
+    ptx_meta[10] = ni
+    ptx_meta[11] = fl
+    ptx_meta[12] = ioff
+    ptx_meta[13] = hsz
+    ptx_meta[14] = 0
+    ptx_meta[15] = 0
+    let so: u32 = ioff + (ni << 3)
+    if so + 8 <= vir_len and ptx_ir_u8(so) == 83 and ptx_ir_u8(so + 1) == 89 and ptx_ir_u8(so + 2) == 77 and ptx_ir_u8(so + 3) == 83 {
+        ptx_meta[14] = so + 8
+        ptx_meta[15] = ptx_ir_u32(so + 4)
+    }
+    1
+
+fn ptx_index_syms() cap(io) -> u32 =
+    let nf: u32 = ptx_meta[6]
+    let i: u32 = 0
+    loop {
+        if i >= 1024 { break }
+        ptx_fn_noff[i] = 0
+        ptx_fn_nlen[i] = 0
+        ptx_fn_kind[i] = 0
+        ptx_fn_seen[i] = 0
+        ptx_fn_nparams[i] = 0
+        ptx_fn_pmax[i] = 0
+        ptx_fn_pend[i] = 0
+        ptx_fn_frame[i] = 0
+        ptx_fn_helper[i] = 0
+        ptx_fn_emit[i] = 0
+        i = i + 1
+    }
+    let so: u32 = ptx_meta[14]
+    let cnt: u32 = ptx_meta[15]
+    let ln: u32 = u32(ptx_vir_ptr[1])
+    if so == 0 { return 0 }
+    let k: u32 = 0
+    let p: u32 = so
+    loop {
+        if k >= cnt or k >= 1024 or p >= ln { break }
+        let st: u32 = p
+        loop {
+            if p >= ln { break }
+            if ptx_ir_u8(p) == 0 { break }
+            p = p + 1
+        }
+        if p < ln {
+            ptx_fn_noff[k] = st
+            ptx_fn_nlen[k] = p - st
+            ptx_fn_kind[k] = ptx_classify_gpu_intrinsic(st, p - st)
+            p = p + 1
+        }
+        k = k + 1
+    }
+    if nf > 0 { k } else { 0 }
+
+// Scan VIR instruction stream: split per-function spans, detect host-only ops,
+// infer parameter counts & parameter types (.u64 / .u32 / .f32 / .f64), and
+// locate helper function calls.
+fn ptx_scan_module() cap(io) -> u32 =
+    let ni: u32 = ptx_meta[10]
+    let ioff: u32 = ptx_meta[12]
+    let cur: u32 = 9999
+    let i: u32 = 0
+    ptx_meta[17] = 0
+    ptx_meta[18] = 0
+    loop {
+        if i >= ni { break }
+        let p: u32 = ioff + (i << 3)
+        let opc: u8 = ptx_ir_u8(p)
+        if opc == 30 {
+            if cur < 1024 { ptx_fn_end[cur] = i }
+            let fid: u32 = u32(ptx_ir_u8(p + 1)) | ((u32(ptx_ir_u8(p + 2)) & 31) << 8)
+            if fid >= 1024 { ptx_meta[4] = PTX_ERR_BAD_FID; return 0 }
+            cur = fid
+            ptx_fn_seen[fid] = 1
+            ptx_fn_start[fid] = i + 1
+            ptx_fn_frame[fid] = ptx_ir_u32(p + 4)
+        } else if cur < 1024 {
+            if ptx_fn_kind[cur] == 0 {
+                if ptx_is_host_only_op(opc) == 1 {
+                    ptx_fn_kind[cur] = 99
+                }
+            }
+        }
+        i = i + 1
+    }
+    if cur < 1024 { ptx_fn_end[cur] = ni }
+
+    // Per-function parameter & type analysis + helper tracking
+    let nf: u32 = ptx_meta[6]
+    let fid: u32 = 0
+    loop {
+        if fid >= nf or fid >= 1024 { break }
+        if ptx_fn_seen[fid] == 1 and ptx_fn_kind[fid] == 0 {
+            let fs: u32 = ptx_fn_start[fid]
+            let fe: u32 = ptx_fn_end[fid]
+            // 1. Detect parameter count & slots from the standard VIR4 entry prologue
+            let np: u32 = 0
+            let k: u32 = fs
+            loop {
+                if k >= fe or np >= 16 { break }
+                let p: u32 = ioff + (k << 3)
+                let opc: u8 = ptx_ir_u8(p)
+                if opc == 205 and ptx_ir_u8(p + 2) == 0 and u32(ptx_ir_u8(p + 3)) == np {
+                    ptx_fn_pslot[fid * 16 + np] = ptx_ir_u8(p + 1)
+                    ptx_fn_ptype[fid * 16 + np] = 0 // default .u64
+                    np = np + 1
+                    k = k + 1
+                } else if np < 8 {
+                    if opc == 34 and ptx_ir_u8(p + 2) == ptx_abi_reg(np) {
+                        ptx_fn_pslot[fid * 16 + np] = ptx_ir_u8(p + 3)
+                        ptx_fn_ptype[fid * 16 + np] = 0 // default .u64
+                        np = np + 1
+                        k = k + 1
+                    } else {
+                        break
+                    }
+                } else {
+                    if opc == 186 and k + 1 < fe and ptx_ir_u8(ioff + ((k + 1) << 3)) == 34 {
+                        ptx_fn_pslot[fid * 16 + np] = ptx_ir_u8(ioff + ((k + 1) << 3) + 3)
+                        ptx_fn_ptype[fid * 16 + np] = 0
+                        np = np + 1
+                        k = k + 2
+                    } else {
+                        break
+                    }
+                }
+            }
+            ptx_fn_nparams[fid] = u8(np)
+            ptx_fn_pmax[fid] = u8(np)
+            ptx_fn_pend[fid] = k
+
+            // 2. Lightweight dataflow pass to infer param types (.u64 ptr vs .f32 vs .f64 vs .u32)
+            //    and track helper calls + module BSS/RO usage.
+            //    reg_src_p[r] = param index 0..15 if r currently holds param, else 255.
+            //    reg_is_u32[r] = 1 if r holds a 32-bit GPU builtin (tid/ctaid/global_id/etc).
+            let reg_p:    [u8; 16]
+            let reg_u32:  [u8; 16]
+            let slot_p:   [u8; 256]
+            let slot_u32: [u8; 256]
+            let p_ptr:    [u8; 16]
+            let p_f32:    [u8; 16]
+            let p_f64:    [u8; 16]
+            let p_u32:    [u8; 16]
+            for r0 in 0..16 max 16 {
+                reg_p[r0] = 255; reg_u32[r0] = 0
+                p_ptr[r0] = 0; p_f32[r0] = 0; p_f64[r0] = 0; p_u32[r0] = 0
+            }
+            for s0 in 0..256 max 256 { slot_p[s0] = 255; slot_u32[s0] = 0 }
+            let pi0: u32 = 0
+            loop {
+                if pi0 >= np { break }
+                slot_p[u32(ptx_fn_pslot[fid * 16 + pi0])] = u8(pi0)
+                pi0 = pi0 + 1
+            }
+            let j: u32 = fs
+            loop {
+                if j >= fe { break }
+                let p: u32 = ioff + (j << 3)
+                let opc: u8 = ptx_ir_u8(p)
+                let dst: u8 = ptx_ir_u8(p + 1) & 15
+                let src: u8 = ptx_ir_u8(p + 2) & 15
+                let imm8: u8 = ptx_ir_u8(p + 3)
+                if opc == 33 {
+                    // LOAD_LOCAL dst <- slot imm8
+                    reg_p[u32(dst)] = slot_p[u32(imm8)]
+                    reg_u32[u32(dst)] = slot_u32[u32(imm8)]
+                } else if opc == 34 {
+                    // STORE_LOCAL slot imm8 <- src (preserve initial param binding on prologue store)
+                    if j >= ptx_fn_pend[fid] {
+                        slot_p[u32(imm8)] = reg_p[u32(src)]
+                        slot_u32[u32(imm8)] = reg_u32[u32(src)]
+                    }
+                } else if opc == 205 {
+                    let pdst_raw: u8 = ptx_ir_u8(p + 1)
+                    let pmode_raw: u8 = ptx_ir_u8(p + 2)
+                    if u32(imm8) < 16 and u32(imm8) + 1 > u32(ptx_fn_pmax[fid]) {
+                        ptx_fn_pmax[fid] = u8(u32(imm8) + 1)
+                    }
+                    if j >= ptx_fn_pend[fid] and imm8 < 8 {
+                        let ar_p: u32 = u32(ptx_abi_reg(u32(imm8)))
+                        if pmode_raw == 0 {
+                            slot_p[u32(pdst_raw)] = reg_p[ar_p]
+                            slot_u32[u32(pdst_raw)] = reg_u32[ar_p]
+                        } else if pmode_raw == 1 {
+                            reg_p[u32(pdst_raw & 15)] = reg_p[ar_p]
+                            reg_u32[u32(pdst_raw & 15)] = reg_u32[ar_p]
+                        }
+                    }
+                } else if opc == 206 {
+                    let amode_raw: u8 = ptx_ir_u8(p + 1)
+                    let asrc_raw: u8 = ptx_ir_u8(p + 2)
+                    let aimm_raw: u32 = ptx_ir_u32(p + 4)
+                    if imm8 < 8 {
+                        let ar_a: u32 = u32(ptx_abi_reg(u32(imm8)))
+                        if amode_raw == 0 {
+                            let sl_a: u32 = aimm_raw & 255
+                            reg_p[ar_a] = slot_p[sl_a]
+                            reg_u32[ar_a] = slot_u32[sl_a]
+                        } else if amode_raw == 1 {
+                            reg_p[ar_a] = reg_p[u32(asrc_raw & 15)]
+                            reg_u32[ar_a] = reg_u32[u32(asrc_raw & 15)]
+                        }
+                    }
+                } else if opc == 2 {
+                    reg_p[u32(dst)] = reg_p[u32(src)]
+                    reg_u32[u32(dst)] = reg_u32[u32(src)]
+                } else if opc == 3 or opc == 4 or opc == 21 {
+                    // ADD/SUB preserves pointer origin if either operand is a param
+                    if reg_p[u32(dst)] == 255 and opc != 21 { reg_p[u32(dst)] = reg_p[u32(src)] }
+                } else if opc == 12 {
+                    // CMP_RR: if comparing a param against a u32 GPU builtin -> param is u32
+                    let pd: u8 = reg_p[u32(dst)]
+                    let ps: u8 = reg_p[u32(src)]
+                    if pd < 16 and reg_u32[u32(src)] == 1 { p_u32[u32(pd)] = 1 }
+                    if ps < 16 and reg_u32[u32(dst)] == 1 { p_u32[u32(ps)] = 1 }
+                } else if opc == 162 or opc == 163 or opc == 164 or opc == 165 or opc == 166 or opc == 167 or opc == 180 or opc == 181 {
+                    let p7: u8 = reg_p[7]
+                    if p7 < 16 { p_ptr[u32(p7)] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc == 188 or opc == 189 or opc == 190 {
+                    let pi: u32 = 0
+                    loop {
+                        if pi >= np { break }
+                        if ptx_fn_pslot[fid * 16 + pi] == imm8 { p_ptr[pi] = 1; break }
+                        pi = pi + 1
+                    }
+                    if opc != 189 { reg_p[u32(dst)] = 255; reg_u32[u32(dst)] = 0 }
+                } else if (opc >= 151 and opc <= 156) or opc == 169 or opc == 195 {
+                    let p7: u8 = reg_p[7]
+                    let p6: u8 = reg_p[6]
+                    if p7 < 16 { p_f32[u32(p7)] = 1 }
+                    if p6 < 16 and opc != 155 and opc != 169 and opc != 195 { p_f32[u32(p6)] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if (opc >= 136 and opc <= 141) or opc == 143 or opc == 194 {
+                    let p7: u8 = reg_p[7]
+                    let p6: u8 = reg_p[6]
+                    if p7 < 16 { p_f64[u32(p7)] = 1 }
+                    if p6 < 16 and opc != 140 and opc != 143 and opc != 194 { p_f64[u32(p6)] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc == 32 {
+                    let cfid: u32 = u32(ptx_ir_u8(p + 1)) | ((u32(ptx_ir_u8(p + 2)) & 31) << 8)
+                    if cfid >= 1024 { ptx_meta[4] = PTX_ERR_UNRES_CALL; return 0 }
+                    let ck: u8 = ptx_fn_kind[cfid]
+                    if ck == 0 {
+                        if cfid != fid { ptx_fn_helper[cfid] = 1 }
+                    } else if ck >= 1 and ck <= 17 {
+                        reg_u32[0] = 1; reg_p[0] = 255
+                    } else if ck == 30 or ck == 31 or ck == 37 or ck == 38 {
+                        if reg_p[7] < 16 { p_ptr[u32(reg_p[7])] = 1 }
+                        if ck == 31 and reg_p[2] < 16 { p_f32[u32(reg_p[2])] = 1 }
+                        if ck == 37 and reg_p[6] < 16 { p_f32[u32(reg_p[6])] = 1 }
+                        if ck == 38 and reg_p[6] < 16 { p_u32[u32(reg_p[6])] = 1 }
+                        reg_p[0] = 255; reg_u32[0] = 0
+                    } else if ck == 21 {
+                        if reg_p[7] < 16 { p_f32[u32(reg_p[7])] = 1 }
+                        if reg_p[6] < 16 { p_f32[u32(reg_p[6])] = 1 }
+                        if reg_p[2] < 16 { p_f32[u32(reg_p[2])] = 1 }
+                        reg_p[0] = 255; reg_u32[0] = 0
+                    } else if ck == 22 or ck == 23 {
+                        if reg_p[7] < 16 { p_f32[u32(reg_p[7])] = 1 }
+                        if reg_p[6] < 16 { p_f32[u32(reg_p[6])] = 1 }
+                        reg_p[0] = 255; reg_u32[0] = 0
+                    } else if ck == 24 or ck == 25 or ck == 27 {
+                        if reg_p[7] < 16 { p_f32[u32(reg_p[7])] = 1 }
+                        reg_p[0] = 255; reg_u32[0] = 0
+                    } else if ck == 19 {
+                        if reg_p[7] < 16 { p_f32[u32(reg_p[7])] = 1 }
+                        if reg_p[6] < 16 { p_u32[u32(reg_p[6])] = 1 }
+                        reg_p[0] = 255; reg_u32[0] = 0
+                    } else if ck == 20 or ck == 28 or ck == 35 or ck == 36 {
+                        if reg_p[7] < 16 { p_u32[u32(reg_p[7])] = 1 }
+                        if reg_p[6] < 16 and (ck == 20 or ck == 28 or ck == 36) { p_u32[u32(reg_p[6])] = 1 }
+                        reg_p[0] = 255; reg_u32[0] = 0
+                    } else if ck == 34 {
+                        if reg_p[7] < 16 { p_u32[u32(reg_p[7])] = 1 }
+                        if reg_p[6] < 16 { p_f32[u32(reg_p[6])] = 1 }
+                        reg_p[0] = 255; reg_u32[0] = 0
+                    } else {
+                        reg_p[0] = 255; reg_u32[0] = 0
+                    }
+                } else if opc >= 210 and opc <= 216 {
+                    reg_u32[0] = 1; reg_p[0] = 255
+                } else if opc == 229 or opc == 230 or opc == 236 or opc == 237 {
+                    if reg_p[7] < 16 { p_ptr[u32(reg_p[7])] = 1 }
+                    if opc == 230 and reg_p[2] < 16 { p_f32[u32(reg_p[2])] = 1 }
+                    if opc == 236 and reg_p[6] < 16 { p_f32[u32(reg_p[6])] = 1 }
+                    if opc == 237 and reg_p[6] < 16 { p_u32[u32(reg_p[6])] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc == 220 {
+                    if reg_p[7] < 16 { p_f32[u32(reg_p[7])] = 1 }
+                    if reg_p[6] < 16 { p_f32[u32(reg_p[6])] = 1 }
+                    if reg_p[2] < 16 { p_f32[u32(reg_p[2])] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc == 221 or opc == 222 {
+                    if reg_p[7] < 16 { p_f32[u32(reg_p[7])] = 1 }
+                    if reg_p[6] < 16 { p_f32[u32(reg_p[6])] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc == 223 or opc == 224 or opc == 226 {
+                    if reg_p[7] < 16 { p_f32[u32(reg_p[7])] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc == 218 {
+                    if reg_p[7] < 16 { p_f32[u32(reg_p[7])] = 1 }
+                    if reg_p[6] < 16 { p_u32[u32(reg_p[6])] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc == 219 or opc == 227 or opc == 234 or opc == 235 {
+                    if reg_p[7] < 16 { p_u32[u32(reg_p[7])] = 1 }
+                    if reg_p[6] < 16 and (opc == 219 or opc == 227 or opc == 235) { p_u32[u32(reg_p[6])] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc == 233 {
+                    if reg_p[7] < 16 { p_u32[u32(reg_p[7])] = 1 }
+                    if reg_p[6] < 16 { p_f32[u32(reg_p[6])] = 1 }
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc >= 217 and opc <= 237 {
+                    reg_p[0] = 255; reg_u32[0] = 0
+                } else if opc == 35 or (opc >= 37 and opc <= 42) or (opc >= 55 and opc <= 60) {
+                    ptx_meta[17] = 1
+                } else if opc == 36 or opc == 54 {
+                    ptx_meta[18] = 1
+                } else if opc == 1 or opc == 5 or opc == 6 or opc == 7 or opc == 8 or opc == 9 or opc == 10 or opc == 74 {
+                    reg_p[u32(dst)] = 255
+                    if opc != 1 { reg_u32[u32(dst)] = 0 }
+                }
+                j = j + 1
+            }
+            // Finalize param types (priority: ptr/.u64 > .f32 > .f64 > .u32 > default .u64)
+            let pi: u32 = 0
+            loop {
+                if pi >= np { break }
+                let ty: u8 =
+                    if p_ptr[pi] == 1 { 0 }
+                    else if p_f32[pi] == 1 { 2 }
+                    else if p_f64[pi] == 1 { 3 }
+                    else if p_u32[pi] == 1 { 1 }
+                    else { 0 }
+                ptx_fn_ptype[fid * 16 + pi] = ty
+                pi = pi + 1
+            }
+        }
+        fid = fid + 1
+    }
+
+    // 3. Transitive Wall-2 taint propagation: any GPU function calling a host-only
+    //    (kind == 99) function (directly or indirectly) is rejected with PTX_ERR_HOST_OP!
+    let ti: u32 = 0
+    loop {
+        if ti >= 1024 { break }
+        ptx_fn_taint[ti] = 0
+        ti = ti + 1
+    }
+    let t_changed: u32 = 1
+    let t_iters: u32 = 0
+    loop {
+        if t_changed == 0 or t_iters >= 32 { break }
+        t_changed = 0
+        t_iters = t_iters + 1
+        let tf: u32 = 0
+        loop {
+            if tf >= nf or tf >= 1024 { break }
+            if ptx_fn_seen[tf] == 1 and ptx_fn_kind[tf] == 0 {
+                let tk: u32 = ptx_fn_start[tf]
+                let tfe: u32 = ptx_fn_end[tf]
+                loop {
+                    if tk >= tfe { break }
+                    let tp: u32 = ioff + (tk << 3)
+                    if ptx_ir_u8(tp) == 32 {
+                        let tcf: u32 = u32(ptx_ir_u8(tp + 1)) | ((u32(ptx_ir_u8(tp + 2)) & 31) << 8)
+                        if tcf < 1024 and (ptx_fn_kind[tcf] == 99 or ptx_fn_taint[tcf] == 1) {
+                            ptx_fn_taint[tf] = 1
+                            ptx_fn_kind[tf] = 99
+                            t_changed = 1
+                            break
+                        }
+                    }
+                    tk = tk + 1
+                }
+            }
+            tf = tf + 1
+        }
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 5. GPU Intrinsic, Floating-Point, Division & Branch Lowering Helpers
+// ---------------------------------------------------------------------------
+
+fn ptx_emit_special_reg(sreg: u64) cap(io) -> u32 =
+    let r: u32 = ptx_alloc_r()
+    let d0: u32 = ptx_vreg(0)
+    _ = ptx_puts(1, "    mov.u32 "); _ = ptx_er(r); _ = ptx_puts(1, ", "); _ = ptx_puts(1, sreg); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(r); ptx_putln(1, ";")
+
+fn ptx_emit_global_id_axis(axis: u32) cap(io) -> u32 =
+    let rc: u32 = ptx_alloc_r()
+    let rn: u32 = ptx_alloc_r()
+    let rt: u32 = ptx_alloc_r()
+    let rg: u32 = ptx_alloc_r()
+    let d0: u32 = ptx_vreg(0)
+    let ax_c: u64 = if axis == 0 { "%ctaid.x" } else if axis == 1 { "%ctaid.y" } else { "%ctaid.z" }
+    let ax_n: u64 = if axis == 0 { "%ntid.x" } else if axis == 1 { "%ntid.y" } else { "%ntid.z" }
+    let ax_t: u64 = if axis == 0 { "%tid.x" } else if axis == 1 { "%tid.y" } else { "%tid.z" }
+    _ = ptx_puts(1, "    mov.u32 "); _ = ptx_er(rc); _ = ptx_puts(1, ", "); _ = ptx_puts(1, ax_c); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    mov.u32 "); _ = ptx_er(rn); _ = ptx_puts(1, ", "); _ = ptx_puts(1, ax_n); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    mov.u32 "); _ = ptx_er(rt); _ = ptx_puts(1, ", "); _ = ptx_puts(1, ax_t); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    mad.lo.u32 "); _ = ptx_er(rg); _ = ptx_puts(1, ", "); _ = ptx_er(rc); _ = ptx_puts(1, ", "); _ = ptx_er(rn); _ = ptx_puts(1, ", "); _ = ptx_er(rt); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(rg); ptx_putln(1, ";")
+
+fn ptx_emit_gpu_intrinsic(kind: u32) cap(io) -> u32 =
+    let d0: u32 = ptx_vreg(0)
+    if kind == 1 { return ptx_emit_special_reg("%tid.x") }
+    if kind == 2 { return ptx_emit_special_reg("%tid.y") }
+    if kind == 3 { return ptx_emit_special_reg("%tid.z") }
+    if kind == 4 { return ptx_emit_special_reg("%ctaid.x") }
+    if kind == 5 { return ptx_emit_special_reg("%ctaid.y") }
+    if kind == 6 { return ptx_emit_special_reg("%ctaid.z") }
+    if kind == 7 { return ptx_emit_special_reg("%ntid.x") }
+    if kind == 8 { return ptx_emit_special_reg("%ntid.y") }
+    if kind == 9 { return ptx_emit_special_reg("%ntid.z") }
+    if kind == 10 { return ptx_emit_special_reg("%nctaid.x") }
+    if kind == 11 { return ptx_emit_special_reg("%nctaid.y") }
+    if kind == 12 { return ptx_emit_special_reg("%nctaid.z") }
+    if kind == 13 { return ptx_emit_global_id_axis(0) }
+    if kind == 14 { return ptx_emit_global_id_axis(1) }
+    if kind == 15 { return ptx_emit_global_id_axis(2) }
+    if kind == 16 { return ptx_emit_special_reg("%laneid") }
+    if kind == 17 {
+        let rt: u32 = ptx_alloc_r()
+        let rw: u32 = ptx_alloc_r()
+        _ = ptx_puts(1, "    mov.u32 "); _ = ptx_er(rt); _ = ptx_putln(1, ", %tid.x;")
+        _ = ptx_puts(1, "    shr.u32 "); _ = ptx_er(rw); _ = ptx_puts(1, ", "); _ = ptx_er(rt); _ = ptx_putln(1, ", 5;")
+        _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(rw); return ptx_putln(1, ";")
+    }
+    if kind == 18 {
+        _ = ptx_putln(1, "    bar.sync 0;")
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(d0); return ptx_putln(1, ", 0;")
+    }
+    if kind == 19 or kind == 20 {
+        // gpu_shfl_bfly_f32 / gpu_shfl_bfly_u32(val: r7, delta: r6)
+        let rv: u32 = ptx_alloc_r()
+        let ro: u32 = ptx_alloc_r()
+        let rr: u32 = ptx_alloc_r()
+        let a7: u32 = ptx_vreg(7)
+        let a6: u32 = ptx_vreg(6)
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(rv); _ = ptx_puts(1, ", "); _ = ptx_erd(a7); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(ro); _ = ptx_puts(1, ", "); _ = ptx_erd(a6); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    shfl.sync.bfly.b32 "); _ = ptx_er(rr); _ = ptx_puts(1, ", "); _ = ptx_er(rv); _ = ptx_puts(1, ", "); _ = ptx_er(ro); _ = ptx_putln(1, ", 31, 0xffffffff;")
+        _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(rr); return ptx_putln(1, ";")
+    }
+    if kind == 21 {
+        // gpu_fma_f32(a: r7, b: r6, c: r2)
+        let fa: u32 = ptx_rd_to_f32(ptx_vreg(7))
+        let fb: u32 = ptx_rd_to_f32(ptx_vreg(6))
+        let fc: u32 = ptx_rd_to_f32(ptx_vreg(2))
+        let fr: u32 = ptx_alloc_f()
+        _ = ptx_puts(1, "    fma.rn.f32 "); _ = ptx_ef(fr); _ = ptx_puts(1, ", "); _ = ptx_ef(fa); _ = ptx_puts(1, ", "); _ = ptx_ef(fb); _ = ptx_puts(1, ", "); _ = ptx_ef(fc); _ = ptx_putln(1, ";")
+        return ptx_f32_to_rd(fr, d0)
+    }
+    if kind == 22 or kind == 23 {
+        let fa: u32 = ptx_rd_to_f32(ptx_vreg(7))
+        let fb: u32 = ptx_rd_to_f32(ptx_vreg(6))
+        let fr: u32 = ptx_alloc_f()
+        _ = ptx_b_f3(if kind == 22 { "max.f32" } else { "min.f32" }, fr, fa, fb)
+        return ptx_f32_to_rd(fr, d0)
+    }
+    if kind == 24 or kind == 25 {
+        let fa: u32 = ptx_rd_to_f32(ptx_vreg(7))
+        let fr: u32 = ptx_alloc_f()
+        _ = ptx_puts(1, if kind == 24 { "    ex2.approx.f32 " } else { "    rsqrt.approx.f32 " })
+        _ = ptx_ef(fr); _ = ptx_puts(1, ", "); _ = ptx_ef(fa); _ = ptx_putln(1, ";")
+        return ptx_f32_to_rd(fr, d0)
+    }
+    if kind == 26 {
+        // gpu_i32_to_f32(x: r7)
+        let ra: u32 = ptx_alloc_r()
+        let fr: u32 = ptx_alloc_f()
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(ra); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(7)); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.rn.f32.s32 "); _ = ptx_ef(fr); _ = ptx_puts(1, ", "); _ = ptx_er(ra); _ = ptx_putln(1, ";")
+        return ptx_f32_to_rd(fr, d0)
+    }
+    if kind == 27 {
+        // gpu_f32_to_i32(x: r7)
+        let fa: u32 = ptx_rd_to_f32(ptx_vreg(7))
+        let rr: u32 = ptx_alloc_r()
+        _ = ptx_puts(1, "    cvt.rzi.s32.f32 "); _ = ptx_er(rr); _ = ptx_puts(1, ", "); _ = ptx_ef(fa); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.s64.s32 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(rr); return ptx_putln(1, ";")
+    }
+    if kind == 28 {
+        // gpu_dp4a_s32(a: r7, b: r6, c: r2)
+        let ra: u32 = ptx_alloc_r()
+        let rb: u32 = ptx_alloc_r()
+        let rc: u32 = ptx_alloc_r()
+        let rr: u32 = ptx_alloc_r()
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(ra); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(7)); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(rb); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(6)); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(rc); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(2)); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    dp4a.s32.s32 "); _ = ptx_er(rr); _ = ptx_puts(1, ", "); _ = ptx_er(ra); _ = ptx_puts(1, ", "); _ = ptx_er(rb); _ = ptx_puts(1, ", "); _ = ptx_er(rc); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.s64.s32 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(rr); return ptx_putln(1, ";")
+    }
+    if kind == 29 {
+        // gpu_f16_to_f32(h: r7)
+        let ra: u32 = ptx_alloc_r()
+        let rh: u32 = ptx_alloc_rs()
+        let fr: u32 = ptx_alloc_f()
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(ra); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(7)); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.u16.u32 "); _ = ptx_ers(rh); _ = ptx_puts(1, ", "); _ = ptx_er(ra); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.f32.f16 "); _ = ptx_ef(fr); _ = ptx_puts(1, ", "); _ = ptx_ers(rh); _ = ptx_putln(1, ";")
+        return ptx_f32_to_rd(fr, d0)
+    }
+    if kind == 30 {
+        // gpu_load_f32(base: r7, idx: r6)
+        let roff: u32 = ptx_alloc_rd()
+        let rptr: u32 = ptx_alloc_rd()
+        let fv: u32 = ptx_alloc_f()
+        _ = ptx_puts(1, "    shl.b64 "); _ = ptx_erd(roff); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(6)); _ = ptx_putln(1, ", 2;")
+        _ = ptx_b_rd3("add.u64", rptr, ptx_vreg(7), roff)
+        _ = ptx_puts(1, "    ld.global.f32 "); _ = ptx_ef(fv); _ = ptx_puts(1, ", ["); _ = ptx_erd(rptr); _ = ptx_putln(1, "];")
+        return ptx_f32_to_rd(fv, d0)
+    }
+    if kind == 31 {
+        // gpu_store_f32(base: r7, idx: r6, val: r2)
+        let roff: u32 = ptx_alloc_rd()
+        let rptr: u32 = ptx_alloc_rd()
+        let fv: u32 = ptx_rd_to_f32(ptx_vreg(2))
+        _ = ptx_puts(1, "    shl.b64 "); _ = ptx_erd(roff); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(6)); _ = ptx_putln(1, ", 2;")
+        _ = ptx_b_rd3("add.u64", rptr, ptx_vreg(7), roff)
+        _ = ptx_puts(1, "    st.global.f32 ["); _ = ptx_erd(rptr); _ = ptx_puts(1, "], "); _ = ptx_ef(fv); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(d0); return ptx_putln(1, ", 0;")
+    }
+    if kind == 32 {
+        ptx_rcnt[6] = 1
+        _ = ptx_puts(1, "    cvta.shared.u64 "); _ = ptx_erd(d0); return ptx_putln(1, ", smem;")
+    }
+    if kind == 33 or kind == 35 {
+        // gpu_smem_load_f32 / gpu_smem_load_u32(idx: r7)
+        ptx_rcnt[6] = 1
+        let rsb: u32 = ptx_alloc_rd()
+        let roff: u32 = ptx_alloc_rd()
+        let rptr: u32 = ptx_alloc_rd()
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(rsb); _ = ptx_putln(1, ", smem;")
+        _ = ptx_puts(1, "    shl.b64 "); _ = ptx_erd(roff); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(7)); _ = ptx_putln(1, ", 2;")
+        _ = ptx_b_rd3("add.u64", rptr, rsb, roff)
+        if kind == 33 {
+            let fv: u32 = ptx_alloc_f()
+            _ = ptx_puts(1, "    ld.shared.f32 "); _ = ptx_ef(fv); _ = ptx_puts(1, ", ["); _ = ptx_erd(rptr); _ = ptx_putln(1, "];")
+            return ptx_f32_to_rd(fv, d0)
+        } else {
+            let rv: u32 = ptx_alloc_r()
+            _ = ptx_puts(1, "    ld.shared.u32 "); _ = ptx_er(rv); _ = ptx_puts(1, ", ["); _ = ptx_erd(rptr); _ = ptx_putln(1, "];")
+            _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(rv); return ptx_putln(1, ";")
+        }
+    }
+    if kind == 34 or kind == 36 {
+        // gpu_smem_store_f32 / gpu_smem_store_u32(idx: r7, val: r6)
+        ptx_rcnt[6] = 1
+        let rsb: u32 = ptx_alloc_rd()
+        let roff: u32 = ptx_alloc_rd()
+        let rptr: u32 = ptx_alloc_rd()
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(rsb); _ = ptx_putln(1, ", smem;")
+        _ = ptx_puts(1, "    shl.b64 "); _ = ptx_erd(roff); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(7)); _ = ptx_putln(1, ", 2;")
+        _ = ptx_b_rd3("add.u64", rptr, rsb, roff)
+        if kind == 34 {
+            let fv: u32 = ptx_rd_to_f32(ptx_vreg(6))
+            _ = ptx_puts(1, "    st.shared.f32 ["); _ = ptx_erd(rptr); _ = ptx_puts(1, "], "); _ = ptx_ef(fv); _ = ptx_putln(1, ";")
+        } else {
+            let rv: u32 = ptx_alloc_r()
+            _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(rv); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(6)); _ = ptx_putln(1, ";")
+            _ = ptx_puts(1, "    st.shared.u32 ["); _ = ptx_erd(rptr); _ = ptx_puts(1, "], "); _ = ptx_er(rv); _ = ptx_putln(1, ";")
+        }
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(d0); return ptx_putln(1, ", 0;")
+    }
+    if kind == 37 {
+        let fv: u32 = ptx_rd_to_f32(ptx_vreg(6))
+        let fr: u32 = ptx_alloc_f()
+        _ = ptx_puts(1, "    atom.global.add.f32 "); _ = ptx_ef(fr); _ = ptx_puts(1, ", ["); _ = ptx_erd(ptx_vreg(7)); _ = ptx_puts(1, "], "); _ = ptx_ef(fv); _ = ptx_putln(1, ";")
+        return ptx_f32_to_rd(fr, d0)
+    }
+    if kind == 38 {
+        let rv: u32 = ptx_alloc_r()
+        let rr: u32 = ptx_alloc_r()
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(rv); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(6)); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    atom.global.add.u32 "); _ = ptx_er(rr); _ = ptx_puts(1, ", ["); _ = ptx_erd(ptx_vreg(7)); _ = ptx_puts(1, "], "); _ = ptx_er(rv); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(rr); return ptx_putln(1, ";")
+    }
+    0
+
+fn ptx_emit_f32_bin(op: u64) cap(io) -> u32 =
+    let fa: u32 = ptx_rd_to_f32(ptx_vreg(7))
+    let fb: u32 = ptx_rd_to_f32(ptx_vreg(6))
+    let fr: u32 = ptx_alloc_f()
+    _ = ptx_b_f3(op, fr, fa, fb)
+    ptx_f32_to_rd(fr, ptx_vreg(0))
+
+fn ptx_emit_f64_bin(op: u64) cap(io) -> u32 =
+    let fa: u32 = ptx_rd_to_f64(ptx_vreg(7))
+    let fb: u32 = ptx_rd_to_f64(ptx_vreg(6))
+    let fr: u32 = ptx_alloc_fd()
+    _ = ptx_puts(1, "    "); _ = ptx_puts(1, op); _ = ptx_putc(1, 32)
+    _ = ptx_efd(fr); _ = ptx_puts(1, ", "); _ = ptx_efd(fa); _ = ptx_puts(1, ", "); _ = ptx_efd(fb); _ = ptx_putln(1, ";")
+    ptx_f64_to_rd(fr, ptx_vreg(0))
+
+fn ptx_emit_fp_cmp(is_f64: u32) cap(io) -> u32 =
+    let plt: u32 = ptx_alloc_p()
+    let peq: u32 = ptx_alloc_p()
+    let pgt: u32 = ptx_alloc_p()
+    let t0: u32 = ptx_alloc_rd()
+    let t1: u32 = ptx_alloc_rd()
+    let d0: u32 = ptx_vreg(0)
+    if is_f64 == 0 {
+        let fa: u32 = ptx_rd_to_f32(ptx_vreg(7))
+        let fb: u32 = ptx_rd_to_f32(ptx_vreg(6))
+        _ = ptx_puts(1, "    setp.lt.f32 "); _ = ptx_ep(plt); _ = ptx_puts(1, ", "); _ = ptx_ef(fa); _ = ptx_puts(1, ", "); _ = ptx_ef(fb); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    setp.eq.f32 "); _ = ptx_ep(peq); _ = ptx_puts(1, ", "); _ = ptx_ef(fa); _ = ptx_puts(1, ", "); _ = ptx_ef(fb); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    setp.gt.f32 "); _ = ptx_ep(pgt); _ = ptx_puts(1, ", "); _ = ptx_ef(fa); _ = ptx_puts(1, ", "); _ = ptx_ef(fb); _ = ptx_putln(1, ";")
+    } else {
+        let fa: u32 = ptx_rd_to_f64(ptx_vreg(7))
+        let fb: u32 = ptx_rd_to_f64(ptx_vreg(6))
+        _ = ptx_puts(1, "    setp.lt.f64 "); _ = ptx_ep(plt); _ = ptx_puts(1, ", "); _ = ptx_efd(fa); _ = ptx_puts(1, ", "); _ = ptx_efd(fb); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    setp.eq.f64 "); _ = ptx_ep(peq); _ = ptx_puts(1, ", "); _ = ptx_efd(fa); _ = ptx_puts(1, ", "); _ = ptx_efd(fb); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    setp.gt.f64 "); _ = ptx_ep(pgt); _ = ptx_puts(1, ", "); _ = ptx_efd(fa); _ = ptx_puts(1, ", "); _ = ptx_efd(fb); _ = ptx_putln(1, ";")
+    }
+    // 0=NaN, 1=<, 2===, 3=>
+    _ = ptx_puts(1, "    selp.u64 "); _ = ptx_erd(t0); _ = ptx_puts(1, ", 3, 0, "); _ = ptx_ep(pgt); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    selp.u64 "); _ = ptx_erd(t1); _ = ptx_puts(1, ", 2, "); _ = ptx_erd(t0); _ = ptx_puts(1, ", "); _ = ptx_ep(peq); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    selp.u64 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", 1, "); _ = ptx_erd(t1); _ = ptx_puts(1, ", "); _ = ptx_ep(plt); ptx_putln(1, ";")
+
+// Branchless div/rem guarded against divisor == 0 (returns 0 on div-by-zero)
+fn ptx_emit_guarded_div(is_signed: u32, is_rem: u32, lhs_rd: u32, rhs_rd: u32) cap(io) -> u32 =
+    let pz: u32 = ptx_alloc_p()
+    let safe_d: u32 = ptx_alloc_rd()
+    let raw_q: u32 = ptx_alloc_rd()
+    let d0: u32 = ptx_vreg(0)
+    _ = ptx_puts(1, "    setp.eq.u64 "); _ = ptx_ep(pz); _ = ptx_puts(1, ", "); _ = ptx_erd(rhs_rd); _ = ptx_putln(1, ", 0;")
+    _ = ptx_puts(1, "    selp.u64 "); _ = ptx_erd(safe_d); _ = ptx_puts(1, ", 1, "); _ = ptx_erd(rhs_rd); _ = ptx_puts(1, ", "); _ = ptx_ep(pz); _ = ptx_putln(1, ";")
+    let op: u64 =
+        if is_signed == 0 {
+            if is_rem == 0 { "div.u64" } else { "rem.u64" }
+        } else {
+            if is_rem == 0 { "div.s64" } else { "rem.s64" }
+        }
+    _ = ptx_b_rd3(op, raw_q, lhs_rd, safe_d)
+    _ = ptx_puts(1, "    selp.u64 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", 0, "); _ = ptx_erd(raw_q); _ = ptx_puts(1, ", "); _ = ptx_ep(pz); ptx_putln(1, ";")
+
+fn ptx_is_jcc_op(opc: u8) cap(io) -> u32 =
+    if (opc >= 26 and opc <= 29) or opc == 45 or opc == 46 or (opc >= 76 and opc <= 79) { 1 } else { 0 }
+
+fn ptx_jcc_setp_op(opc: u8) cap(io) -> u64 =
+    if opc == 26 { "setp.eq.u64" }
+    else if opc == 27 { "setp.ne.u64" }
+    else if opc == 28 { "setp.lt.s64" }
+    else if opc == 29 { "setp.ge.s64" }
+    else if opc == 45 { "setp.le.s64" }
+    else if opc == 46 { "setp.gt.s64" }
+    else if opc == 76 { "setp.lt.u64" }
+    else if opc == 77 { "setp.ge.u64" }
+    else if opc == 78 { "setp.le.u64" }
+    else { "setp.gt.u64" }
+
+fn ptx_lbl_ensure(need: u32) cap(io) -> u32 =
+    let cur: u32 = ptx_lbl_cap[0]
+    if need <= cur { return 1 }
+    let ncap: u32 = if cur >= 65536 { cur } else { 65536 }
+    loop {
+        if ncap >= need { break }
+        if ncap >= 0x80000000 { return 0 }
+        ncap = ncap << 1
+    }
+    let nb: u64 = u64(ncap >> 3)
+    let np: i64 = sys_mmap_anon_rw(nb)
+    if np < 0 { return 0 }
+    ptx_lbl_ptr[0] = u64(np)
+    ptx_lbl_cap[0] = ncap
+    1
+
+fn ptx_lbl_clear() cap(io) -> u32 =
+    let nb: u32 = ptx_lbl_cap[0] >> 3
+    let base: u64 = ptx_lbl_ptr[0]
+    let i: u32 = 0
+    loop {
+        if i >= nb { break }
+        let _w: u64 = ptr_write_u8(base + u64(i), 0)
+        i = i + 1
+    }
+    0
+
+fn ptx_lbl_mark(lid: u32) cap(io) -> u32 =
+    if lid >= ptx_lbl_cap[0] { return 0 }
+    let bi: u64 = u64(lid >> 3)
+    let cur: u8 = ptr_read_u8(ptx_lbl_ptr[0] + bi)
+    let _w: u64 = ptr_write_u8(ptx_lbl_ptr[0] + bi, cur | (u8(1) << u8(lid & 7)))
+    0
+
+fn ptx_lbl_has(lid: u32) cap(io) -> u32 =
+    if lid >= ptx_lbl_cap[0] { return 0 }
+    if (ptr_read_u8(ptx_lbl_ptr[0] + u64(lid >> 3)) & (u8(1) << u8(lid & 7))) != 0 { 1 } else { 0 }
+
+fn ptx_emit_jcc(opc: u8, a_rd: u32, b_rd: u32, fid: u32, lid: u32) cap(io) -> u32 =
+    let pr: u32 = ptx_alloc_p()
+    _ = ptx_puts(1, "    "); _ = ptx_puts(1, ptx_jcc_setp_op(opc)); _ = ptx_putc(1, 32)
+    _ = ptx_ep(pr); _ = ptx_puts(1, ", "); _ = ptx_erd(a_rd); _ = ptx_puts(1, ", "); _ = ptx_erd(b_rd); _ = ptx_putln(1, ";")
+    _ = ptx_puts(1, "    @"); _ = ptx_ep(pr); _ = ptx_puts(1, " bra "); _ = ptx_elbl(fid, lid); ptx_putln(1, ";")
+
+fn ptx_emit_global_ld(sz_k: u32, dst_rd: u32, addr_rd: u32) cap(io) -> u32 =
+    if sz_k == 3 {
+        _ = ptx_puts(1, "    ld.global.u64 "); _ = ptx_erd(dst_rd); _ = ptx_puts(1, ", ["); _ = ptx_erd(addr_rd); ptx_putln(1, "];")
+    } else {
+        let rt: u32 = ptx_alloc_r()
+        let lop: u64 = if sz_k == 0 { "    ld.global.u8 " } else if sz_k == 1 { "    ld.global.u16 " } else { "    ld.global.u32 " }
+        _ = ptx_puts(1, lop); _ = ptx_er(rt); _ = ptx_puts(1, ", ["); _ = ptx_erd(addr_rd); _ = ptx_putln(1, "];")
+        _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(dst_rd); _ = ptx_puts(1, ", "); _ = ptx_er(rt); ptx_putln(1, ";")
+    }
+
+fn ptx_emit_global_st(sz_k: u32, addr_rd: u32, val_rd: u32) cap(io) -> u32 =
+    if sz_k == 3 {
+        _ = ptx_puts(1, "    st.global.u64 ["); _ = ptx_erd(addr_rd); _ = ptx_puts(1, "], "); _ = ptx_erd(val_rd); ptx_putln(1, ";")
+    } else {
+        let rt: u32 = ptx_alloc_r()
+        let sop: u64 = if sz_k == 0 { "    st.global.u8 [" } else if sz_k == 1 { "    st.global.u16 [" } else { "    st.global.u32 [" }
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(rt); _ = ptx_puts(1, ", "); _ = ptx_erd(val_rd); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, sop); _ = ptx_erd(addr_rd); _ = ptx_puts(1, "], "); _ = ptx_er(rt); ptx_putln(1, ";")
+    }
+
+fn ptx_emit_ret_stmt() cap(io) -> u32 =
+    if ptx_meta[20] == 0 {
+        let d0: u32 = ptx_vreg(0)
+        _ = ptx_puts(1, "    st.param.b64 [ret0], "); _ = ptx_erd(d0); _ = ptx_putln(1, ";")
+    }
+    ptx_putln(1, "    ret;")
+
+// Emit a device `.func` call to another pure GPU function `cfid`
+fn ptx_emit_device_call(cfid: u32) cap(io) -> u32 =
+    let np: u32 = u32(ptx_fn_nparams[cfid & 1023])
+    _ = ptx_putln(1, "    {")
+    let k: u32 = 0
+    loop {
+        if k >= np or k >= 8 { break }
+        _ = ptx_puts(1, "        .param .b64 ca"); _ = ptx_put_u64(1, u64(k)); _ = ptx_putln(1, ";")
+        k = k + 1
+    }
+    _ = ptx_putln(1, "        .param .b64 cr0;")
+    k = 0
+    loop {
+        if k >= np or k >= 8 { break }
+        let ar: u32 = ptx_vreg(ptx_abi_reg(k))
+        _ = ptx_puts(1, "        st.param.b64 [ca"); _ = ptx_put_u64(1, u64(k)); _ = ptx_puts(1, "], "); _ = ptx_erd(ar); _ = ptx_putln(1, ";")
+        k = k + 1
+    }
+    _ = ptx_puts(1, "        call.uni (cr0), "); _ = ptx_put_fn_name(1, cfid); _ = ptx_puts(1, ", (")
+    k = 0
+    loop {
+        if k >= np or k >= 8 { break }
+        if k > 0 { _ = ptx_puts(1, ", ") }
+        _ = ptx_puts(1, "ca"); _ = ptx_put_u64(1, u64(k))
+        k = k + 1
+    }
+    _ = ptx_putln(1, ");")
+    _ = ptx_puts(1, "        ld.param.b64 "); _ = ptx_erd(ptx_vreg(0)); _ = ptx_putln(1, ", [cr0];")
+    ptx_putln(1, "    }")
+
+// ---------------------------------------------------------------------------
+// 6. VIR4 Instruction Lowering (`ptx_emit_insn`)
+// ---------------------------------------------------------------------------
+
+fn ptx_emit_insn_mem_fp(opc: u8, dst: u8, src: u8, imm8: u8, imm32: u32) cap(io) -> u32 =
+    let d: u32 = ptx_vreg(dst)
+    let s: u32 = ptx_vreg(src)
+    if opc == 33 {
+        let sl: u32 = ptx_vslot(imm8)
+        return ptx_b_rd2("mov.b64", d, sl)
+    }
+    if opc == 34 {
+        let sl: u32 = ptx_vslot(imm8)
+        return ptx_b_rd2("mov.b64", sl, s)
+    }
+    if opc == 35 {
+        let tr: u32 = if dst == 0 { ptx_vreg(12) } else { d }
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(tr); _ = ptx_putln(1, ", vlv_bss;")
+        if imm32 != 0 {
+            _ = ptx_puts(1, "    add.u64 "); _ = ptx_erd(tr); _ = ptx_puts(1, ", "); _ = ptx_erd(tr); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(imm32)); _ = ptx_putln(1, ";")
+        }
+        return 0
+    }
+    if opc == 36 {
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(d); _ = ptx_putln(1, ", vlv_rodata;")
+        if imm32 != 0 {
+            _ = ptx_puts(1, "    add.u64 "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(imm32)); _ = ptx_putln(1, ";")
+        }
+        return 0
+    }
+    if opc == 37 or opc == 38 or opc == 59 or opc == 60 {
+        let addr: u32 = ptx_alloc_rd()
+        _ = ptx_puts(1, "    add.u64 "); _ = ptx_erd(addr); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(12)); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(imm32)); _ = ptx_putln(1, ";")
+        if opc == 37 { return ptx_emit_global_ld(3, d, addr) }
+        if opc == 38 { return ptx_emit_global_st(3, addr, s) }
+        if opc == 59 { return ptx_emit_global_ld(2, d, addr) }
+        return ptx_emit_global_st(2, addr, s)
+    }
+    if opc == 39 or opc == 40 or opc == 41 or opc == 42 or (opc >= 55 and opc <= 58) {
+        let sh: u32 =
+            if opc == 39 or opc == 40 { 3 }
+            else if opc == 55 or opc == 56 { 2 }
+            else if opc == 57 or opc == 58 { 1 }
+            else { 0 }
+        let idx_b: u32 = ptx_alloc_rd()
+        let addr: u32 = ptx_alloc_rd()
+        if sh > 0 {
+            _ = ptx_puts(1, "    shl.b64 "); _ = ptx_erd(idx_b); _ = ptx_puts(1, ", "); _ = ptx_erd(s); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(sh)); _ = ptx_putln(1, ";")
+        } else {
+            _ = ptx_b_rd2("mov.b64", idx_b, s)
+        }
+        _ = ptx_b_rd3("add.u64", addr, ptx_vreg(12), idx_b)
+        if imm32 != 0 {
+            _ = ptx_puts(1, "    add.u64 "); _ = ptx_erd(addr); _ = ptx_puts(1, ", "); _ = ptx_erd(addr); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(imm32)); _ = ptx_putln(1, ";")
+        }
+        if opc == 39 { return ptx_emit_global_ld(3, d, addr) }
+        if opc == 40 { return ptx_emit_global_st(3, addr, d) }
+        if opc == 41 { return ptx_emit_global_ld(0, d, addr) }
+        if opc == 42 { return ptx_emit_global_st(0, addr, d) }
+        if opc == 55 { return ptx_emit_global_ld(2, d, addr) }
+        if opc == 56 { return ptx_emit_global_st(2, addr, d) }
+        if opc == 57 { return ptx_emit_global_ld(1, d, addr) }
+        return ptx_emit_global_st(1, addr, d)
+    }
+    if opc == 54 {
+        // RO_LOAD_IDX8: dst = u8 .const vlv_rodata[imm32 + src]
+        let rb: u32 = ptx_alloc_rd()
+        let ra: u32 = ptx_alloc_rd()
+        let rt: u32 = ptx_alloc_r()
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(rb); _ = ptx_putln(1, ", vlv_rodata;")
+        _ = ptx_b_rd3("add.u64", ra, rb, s)
+        if imm32 != 0 {
+            _ = ptx_puts(1, "    add.u64 "); _ = ptx_erd(ra); _ = ptx_puts(1, ", "); _ = ptx_erd(ra); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(imm32)); _ = ptx_putln(1, ";")
+        }
+        _ = ptx_puts(1, "    ld.const.u8 "); _ = ptx_er(rt); _ = ptx_puts(1, ", ["); _ = ptx_erd(ra); _ = ptx_putln(1, "];")
+        _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_er(rt); return ptx_putln(1, ";")
+    }
+    if opc == 162 or opc == 163 or opc == 164 or opc == 180 {
+        let sk: u32 = if opc == 162 { 0 } else if opc == 180 { 1 } else if opc == 163 { 2 } else { 3 }
+        return ptx_emit_global_ld(sk, ptx_vreg(0), ptx_vreg(7))
+    }
+    if opc == 165 or opc == 166 or opc == 167 or opc == 181 {
+        let sk: u32 = if opc == 165 { 0 } else if opc == 181 { 1 } else if opc == 166 { 2 } else { 3 }
+        _ = ptx_emit_global_st(sk, ptx_vreg(7), ptx_vreg(6))
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(ptx_vreg(0)); return ptx_putln(1, ", 0;")
+    }
+    if opc == 188 or opc == 189 {
+        // PTR_READ_LOCAL / PTR_WRITE_LOCAL: [slot(imm8) + sext(imm32)]
+        let base_rd: u32 = ptx_vslot(imm8)
+        let addr_rd: u32 = if imm32 == 0 { base_rd } else { ptx_alloc_rd() }
+        if imm32 != 0 {
+            let disp_s: i64 = if imm32 >= 0x80000000 { i64(imm32) - 4294967296 } else { i64(imm32) }
+            _ = ptx_puts(1, "    add.s64 "); _ = ptx_erd(addr_rd); _ = ptx_puts(1, ", "); _ = ptx_erd(base_rd); _ = ptx_puts(1, ", "); _ = ptx_put_i64(1, disp_s); _ = ptx_putln(1, ";")
+        }
+        let sk: u32 = u32(src) & 3
+        if opc == 188 { return ptx_emit_global_ld(sk, d, addr_rd) }
+        return ptx_emit_global_st(sk, addr_rd, ptx_vreg(0))
+    }
+    if opc == 190 {
+        // PTR_READ_IDX: [slot(imm8) + slot(imm32 & 255)]
+        let addr_rd: u32 = ptx_alloc_rd()
+        _ = ptx_b_rd3("add.u64", addr_rd, ptx_vslot(imm8), ptx_vslot(u8(imm32 & 255)))
+        return ptx_emit_global_ld(u32(src) & 3, d, addr_rd)
+    }
+    if opc == 193 {
+        // LEA_STK: local thread-private buffer address
+        if imm32 > 16777216 {
+            ptx_meta[4] = PTX_ERR_BAD_STK
+            ptx_meta[1] = 1
+            return 0
+        }
+        ptx_rcnt[7] = 1
+        let fr: u32 = ptx_fn_frame[ptx_meta[19] & 1023]
+        let off: u32 = if fr >= imm32 { fr - imm32 } else { 0 }
+        _ = ptx_puts(1, "    cvta.local.u64 "); _ = ptx_erd(d); _ = ptx_putln(1, ", lframe;")
+        if off != 0 {
+            _ = ptx_puts(1, "    add.u64 "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(off)); _ = ptx_putln(1, ";")
+        }
+        return 1
+    }
+    // Floating-point f32 (151..156, 168, 169) and f64 (136..143, 194, 195)
+    if opc == 151 { _ = ptx_emit_f32_bin("add.f32"); return 1 }
+    if opc == 152 { _ = ptx_emit_f32_bin("sub.f32"); return 1 }
+    if opc == 153 { _ = ptx_emit_f32_bin("mul.f32"); return 1 }
+    if opc == 154 { _ = ptx_emit_f32_bin("div.rn.f32"); return 1 }
+    if opc == 155 {
+        let fa: u32 = ptx_rd_to_f32(ptx_vreg(7))
+        let fr: u32 = ptx_alloc_f()
+        _ = ptx_puts(1, "    sqrt.rn.f32 "); _ = ptx_ef(fr); _ = ptx_puts(1, ", "); _ = ptx_ef(fa); _ = ptx_putln(1, ";")
+        _ = ptx_f32_to_rd(fr, ptx_vreg(0)); return 1
+    }
+    if opc == 156 { _ = ptx_emit_fp_cmp(0); return 1 }
+    if opc == 168 {
+        let fr: u32 = ptx_alloc_f()
+        _ = ptx_puts(1, "    cvt.rn.f32.s64 "); _ = ptx_ef(fr); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(7)); _ = ptx_putln(1, ";")
+        _ = ptx_f32_to_rd(fr, ptx_vreg(0)); return 1
+    }
+    if opc == 169 {
+        let fa: u32 = ptx_rd_to_f32(ptx_vreg(7))
+        _ = ptx_puts(1, "    cvt.rzi.s64.f32 "); _ = ptx_erd(ptx_vreg(0)); _ = ptx_puts(1, ", "); _ = ptx_ef(fa); _ = ptx_putln(1, ";"); return 1
+    }
+    if opc == 136 { _ = ptx_emit_f64_bin("add.f64"); return 1 }
+    if opc == 137 { _ = ptx_emit_f64_bin("sub.f64"); return 1 }
+    if opc == 138 { _ = ptx_emit_f64_bin("mul.f64"); return 1 }
+    if opc == 139 { _ = ptx_emit_f64_bin("div.rn.f64"); return 1 }
+    if opc == 140 {
+        let fa: u32 = ptx_rd_to_f64(ptx_vreg(7))
+        let fr: u32 = ptx_alloc_fd()
+        _ = ptx_puts(1, "    sqrt.rn.f64 "); _ = ptx_efd(fr); _ = ptx_puts(1, ", "); _ = ptx_efd(fa); _ = ptx_putln(1, ";")
+        _ = ptx_f64_to_rd(fr, ptx_vreg(0)); return 1
+    }
+    if opc == 141 { _ = ptx_emit_fp_cmp(1); return 1 }
+    if opc == 142 {
+        let fr: u32 = ptx_alloc_fd()
+        _ = ptx_puts(1, "    cvt.rn.f64.s64 "); _ = ptx_efd(fr); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(7)); _ = ptx_putln(1, ";")
+        _ = ptx_f64_to_rd(fr, ptx_vreg(0)); return 1
+    }
+    if opc == 143 {
+        let fa: u32 = ptx_rd_to_f64(ptx_vreg(7))
+        _ = ptx_puts(1, "    cvt.rzi.s64.f64 "); _ = ptx_erd(ptx_vreg(0)); _ = ptx_puts(1, ", "); _ = ptx_efd(fa); _ = ptx_putln(1, ";"); return 1
+    }
+    if opc == 194 {
+        let fa: u32 = ptx_rd_to_f64(ptx_vreg(7))
+        let fr: u32 = ptx_alloc_f()
+        _ = ptx_puts(1, "    cvt.rn.f32.f64 "); _ = ptx_ef(fr); _ = ptx_puts(1, ", "); _ = ptx_efd(fa); _ = ptx_putln(1, ";")
+        _ = ptx_f32_to_rd(fr, ptx_vreg(0)); return 1
+    }
+    if opc == 195 {
+        let fa: u32 = ptx_rd_to_f32(ptx_vreg(7))
+        let fr: u32 = ptx_alloc_fd()
+        _ = ptx_puts(1, "    cvt.f64.f32 "); _ = ptx_efd(fr); _ = ptx_puts(1, ", "); _ = ptx_ef(fa); _ = ptx_putln(1, ";")
+        _ = ptx_f64_to_rd(fr, ptx_vreg(0)); return 1
+    }
+    // Fail closed on unknown/unsupported opcode in GPU kernel!
+    ptx_meta[4] = PTX_ERR_UNSUP
+    ptx_meta[1] = 1
+    0
+
+fn ptx_emit_insn_gpu_op(opc: u8, imm8: u8) cap(io) -> u32 =
+    // Dedicated VIR4 GPU opcodes 210..237 (Wave 2 `with GPU(ptx)` direct lowering)
+    let ax: u32 = u32(imm8) & 3
+    if opc == 210 { return ptx_emit_gpu_intrinsic(1 + (if ax <= 2 { ax } else { 0 })) }
+    if opc == 211 { return ptx_emit_gpu_intrinsic(4 + (if ax <= 2 { ax } else { 0 })) }
+    if opc == 212 { return ptx_emit_gpu_intrinsic(7 + (if ax <= 2 { ax } else { 0 })) }
+    if opc == 213 { return ptx_emit_gpu_intrinsic(10 + (if ax <= 2 { ax } else { 0 })) }
+    if opc == 214 { return ptx_emit_gpu_intrinsic(13 + (if ax <= 2 { ax } else { 0 })) }
+    if opc >= 215 and opc <= 237 {
+        return ptx_emit_gpu_intrinsic(u32(opc) - 199)
+    }
+    0
+
+fn ptx_emit_insn(k: u32, fe: u32, fid: u32) cap(io) -> u32 =
+    let ioff: u32 = ptx_meta[12]
+    let p: u32 = ioff + (k << 3)
+    let opc: u8 = ptx_ir_u8(p)
+    let dst: u8 = ptx_ir_u8(p + 1)
+    let src: u8 = ptx_ir_u8(p + 2)
+    let imm8: u8 = ptx_ir_u8(p + 3)
+    let imm32: u32 = ptx_ir_u32(p + 4)
+
+    ptx_cmp_st[3] = 0
+    if opc == 1 {
+        let d: u32 = ptx_vreg(dst)
+        if imm8 != 0 and imm32 >= 0x80000000 {
+            let v: i64 = i64(imm32) - 4294967296
+            _ = ptx_puts(1, "    mov.s64 "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_put_i64(1, v); _ = ptx_putln(1, ";")
+        } else {
+            _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(imm32)); _ = ptx_putln(1, ";")
+        }
+        return 1
+    }
+    if opc == 2 { _ = ptx_b_rd2("mov.b64", ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 3 { _ = ptx_b_rd3("add.u64", ptx_vreg(dst), ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 4 { _ = ptx_b_rd3("sub.u64", ptx_vreg(dst), ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 5 { _ = ptx_b_rd3("mul.lo.u64", ptx_vreg(dst), ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 6 { _ = ptx_b_rd3("xor.b64", ptx_vreg(dst), ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 7 { _ = ptx_b_rd3("and.b64", ptx_vreg(dst), ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 8 { _ = ptx_b_rd3("or.b64", ptx_vreg(dst), ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 9 or opc == 10 or opc == 74 {
+        let d: u32 = ptx_vreg(dst)
+        let sh: u32 = u32(imm8) & 63
+        let sop: u64 = if opc == 9 { "    shl.b64 " } else if opc == 10 { "    shr.u64 " } else { "    shr.s64 " }
+        _ = ptx_puts(1, sop); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(sh)); _ = ptx_putln(1, ";")
+        return 1
+    }
+    if opc == 182 {
+        let d0: u32 = ptx_vreg(0)
+        let rc: u32 = ptx_alloc_r()
+        _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(rc); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(1)); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    and.b32 "); _ = ptx_er(rc); _ = ptx_puts(1, ", "); _ = ptx_er(rc); _ = ptx_putln(1, ", 63;")
+        let sop: u64 = if imm8 == 0 { "    shl.b64 " } else if imm8 == 2 { "    shr.s64 " } else { "    shr.u64 " }
+        _ = ptx_puts(1, sop); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(rc); _ = ptx_putln(1, ";")
+        return 1
+    }
+    if opc == 11 {
+        let rt: u32 = ptx_alloc_r()
+        _ = ptx_puts(1, "    popc.b64 "); _ = ptx_er(rt); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(src)); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(ptx_vreg(dst)); _ = ptx_puts(1, ", "); _ = ptx_er(rt); _ = ptx_putln(1, ";")
+        return 1
+    }
+    if opc == 50 {
+        let rev: u32 = ptx_alloc_rd()
+        let rt: u32 = ptx_alloc_r()
+        _ = ptx_b_rd2("brev.b64", rev, ptx_vreg(src))
+        _ = ptx_puts(1, "    clz.b64 "); _ = ptx_er(rt); _ = ptx_puts(1, ", "); _ = ptx_erd(rev); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(ptx_vreg(dst)); _ = ptx_puts(1, ", "); _ = ptx_er(rt); _ = ptx_putln(1, ";")
+        return 1
+    }
+    if opc == 130 {
+        let rt: u32 = ptx_alloc_r()
+        _ = ptx_puts(1, "    clz.b64 "); _ = ptx_er(rt); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(7)); _ = ptx_putln(1, ";")
+        _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(ptx_vreg(0)); _ = ptx_puts(1, ", "); _ = ptx_er(rt); _ = ptx_putln(1, ";")
+        return 1
+    }
+    if opc == 21 {
+        let d: u32 = ptx_vreg(dst)
+        if imm32 >= 0x80000000 {
+            let v: i64 = i64(imm32) - 4294967296
+            _ = ptx_puts(1, "    add.s64 "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_put_i64(1, v); _ = ptx_putln(1, ";")
+        } else {
+            _ = ptx_puts(1, "    add.u64 "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_erd(d); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(imm32)); _ = ptx_putln(1, ";")
+        }
+        return 1
+    }
+    if opc == 73 { _ = ptx_b_rd2("neg.s64", ptx_vreg(dst), ptx_vreg(dst)); return 1 }
+    if opc == 22 { _ = ptx_emit_guarded_div(0, 0, ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 23 { _ = ptx_emit_guarded_div(0, 1, ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 72 { _ = ptx_emit_guarded_div(1, if imm8 != 0 { 1 } else { 0 }, ptx_vreg(dst), ptx_vreg(src)); return 1 }
+    if opc == 85 or opc == 86 {
+        let dv: u32 = if imm32 == 0 { 1 } else { imm32 }
+        _ = ptx_puts(1, if opc == 85 { "    div.u64 " } else { "    rem.u64 " })
+        _ = ptx_erd(ptx_vreg(0)); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(dst)); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(dv)); _ = ptx_putln(1, ";")
+        return 1
+    }
+    if opc == 103 or opc == 131 {
+        let op: u64 = if opc == 103 { "mul.hi.u64" } else { "mul.hi.s64" }
+        _ = ptx_b_rd3(op, ptx_vreg(0), ptx_vreg(0), ptx_vreg(1))
+        _ = ptx_b_rd2("mov.b64", ptx_vreg(2), ptx_vreg(0))
+        return 1
+    }
+    if opc == 106 {
+        // BSWAP 32-bit (imm8==0) or 64-bit
+        let d0: u32 = ptx_vreg(0)
+        if imm8 == 0 {
+            let r0: u32 = ptx_alloc_r()
+            let r1: u32 = ptx_alloc_r()
+            _ = ptx_puts(1, "    cvt.u32.u64 "); _ = ptx_er(r0); _ = ptx_puts(1, ", "); _ = ptx_erd(d0); _ = ptx_putln(1, ";")
+            _ = ptx_puts(1, "    prmt.b32 "); _ = ptx_er(r1); _ = ptx_puts(1, ", "); _ = ptx_er(r0); _ = ptx_putln(1, ", 0, 0x0123;")
+            _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", "); _ = ptx_er(r1); _ = ptx_putln(1, ";")
+        } else {
+            let rlo: u32 = ptx_alloc_r()
+            let rhi: u32 = ptx_alloc_r()
+            let blo: u32 = ptx_alloc_r()
+            let bhi: u32 = ptx_alloc_r()
+            _ = ptx_puts(1, "    mov.b64 {"); _ = ptx_er(rlo); _ = ptx_puts(1, ", "); _ = ptx_er(rhi); _ = ptx_puts(1, "}, "); _ = ptx_erd(d0); _ = ptx_putln(1, ";")
+            _ = ptx_puts(1, "    prmt.b32 "); _ = ptx_er(blo); _ = ptx_puts(1, ", "); _ = ptx_er(rhi); _ = ptx_putln(1, ", 0, 0x0123;")
+            _ = ptx_puts(1, "    prmt.b32 "); _ = ptx_er(bhi); _ = ptx_puts(1, ", "); _ = ptx_er(rlo); _ = ptx_putln(1, ", 0, 0x0123;")
+            _ = ptx_puts(1, "    mov.b64 "); _ = ptx_erd(d0); _ = ptx_puts(1, ", {"); _ = ptx_er(blo); _ = ptx_puts(1, ", "); _ = ptx_er(bhi); _ = ptx_putln(1, "};")
+        }
+        return 1
+    }
+    if opc == 12 {
+        // Peephole fuse CMP_RR + single following Jcc directly into setp + @p bra!
+        let a_rd: u32 = ptx_vreg(dst)
+        let b_rd: u32 = ptx_vreg(src)
+        if k + 1 < fe {
+            let p1: u32 = ioff + ((k + 1) << 3)
+            let op1: u8 = ptx_ir_u8(p1)
+            let op2: u8 = if k + 2 < fe { ptx_ir_u8(ioff + ((k + 2) << 3)) } else { 0 }
+            if ptx_is_jcc_op(op1) == 1 and ptx_is_jcc_op(op2) == 0 {
+                let lid: u32 = ptx_ir_u32(p1 + 4)
+                if ptx_lbl_has(lid) == 0 {
+                    ptx_meta[4] = PTX_ERR_BAD_LBL
+                    ptx_meta[1] = 1
+                    return 0
+                }
+                _ = ptx_emit_jcc(op1, a_rd, b_rd, fid, lid)
+                return 2
+            }
+        }
+        if ptx_cmp_st[2] == 0 {
+            ptx_cmp_st[0] = ptx_alloc_rd()
+            ptx_cmp_st[1] = ptx_alloc_rd()
+            ptx_cmp_st[2] = 1
+        }
+        _ = ptx_b_rd2("mov.b64", ptx_cmp_st[0], a_rd)
+        _ = ptx_b_rd2("mov.b64", ptx_cmp_st[1], b_rd)
+        return 1
+    }
+    if opc == 24 {
+        let lid: u32 = imm32
+        _ = ptx_elbl(fid, lid); _ = ptx_putln(1, ":")
+        return 1
+    }
+    if opc == 25 {
+        let lid: u32 = imm32
+        if ptx_lbl_has(lid) == 0 {
+            ptx_meta[4] = PTX_ERR_BAD_LBL
+            ptx_meta[1] = 1
+            return 0
+        }
+        _ = ptx_puts(1, "    bra "); _ = ptx_elbl(fid, lid); _ = ptx_putln(1, ";")
+        return 1
+    }
+    if ptx_is_jcc_op(opc) == 1 {
+        let lid: u32 = imm32
+        if ptx_lbl_has(lid) == 0 {
+            ptx_meta[4] = PTX_ERR_BAD_LBL
+            ptx_meta[1] = 1
+            return 0
+        }
+        if ptx_cmp_st[2] == 0 {
+            ptx_cmp_st[0] = ptx_alloc_rd()
+            ptx_cmp_st[1] = ptx_alloc_rd()
+            ptx_cmp_st[2] = 1
+        }
+        _ = ptx_emit_jcc(opc, ptx_cmp_st[0], ptx_cmp_st[1], fid, lid)
+        return 1
+    }
+    if opc == 176 {
+        // JMP_TABLE: dispatch r0 against following JMP_TABLE entries (177)
+        let span: u32 = imm32
+        let n: u32 = 0
+        loop {
+            if n >= span or k + 1 + n >= fe { break }
+            let pe: u32 = ioff + ((k + 1 + n) << 3)
+            if ptx_ir_u8(pe) != 177 { break }
+            let lid: u32 = ptx_ir_u32(pe + 4)
+            if ptx_lbl_has(lid) == 0 {
+                ptx_meta[4] = PTX_ERR_BAD_LBL
+                ptx_meta[1] = 1
+                return 0
+            }
+            let pr: u32 = ptx_alloc_p()
+            _ = ptx_puts(1, "    setp.eq.u64 "); _ = ptx_ep(pr); _ = ptx_puts(1, ", "); _ = ptx_erd(ptx_vreg(0)); _ = ptx_puts(1, ", "); _ = ptx_put_u64(1, u64(n)); _ = ptx_putln(1, ";")
+            _ = ptx_puts(1, "    @"); _ = ptx_ep(pr); _ = ptx_puts(1, " bra "); _ = ptx_elbl(fid, lid); _ = ptx_putln(1, ";")
+            n = n + 1
+        }
+        return 1 + n
+    }
+    if opc == 31 or opc == 18 {
+        _ = ptx_emit_ret_stmt()
+        ptx_cmp_st[3] = 1
+        return 1
+    }
+    if opc == 32 {
+        let cfid: u32 = u32(dst) | ((u32(src) & 31) << 8)
+        if imm32 != 0 or cfid >= 1024 or cfid >= ptx_meta[6] or (ptx_fn_seen[cfid] == 0 and ptx_fn_kind[cfid] == 0) {
+            ptx_meta[4] = PTX_ERR_UNRES_CALL
+            ptx_meta[1] = 1
+            return 0
+        }
+        let ck: u8 = ptx_fn_kind[cfid]
+        if ck == 99 or ptx_fn_taint[cfid] == 1 {
+            ptx_meta[4] = PTX_ERR_HOST_OP
+            ptx_meta[1] = 1
+            return 0
+        }
+        if ck >= 1 and ck <= 38 {
+            _ = ptx_emit_gpu_intrinsic(u32(ck))
+        } else {
+            _ = ptx_emit_device_call(cfid)
+        }
+        return 1
+    }
+    if opc == 170 {
+        _ = ptx_puts(1, "    mov.u64 "); _ = ptx_erd(ptx_vreg(0)); _ = ptx_putln(1, ", 0;")
+        return 1
+    }
+    if opc == 198 {
+        _ = ptx_putln(1, "    trap;")
+        return 1
+    }
+    if opc == 186 {
+        // LOAD_STK_ARG outside prologue (param index 8 + (imm8 - 16)/8)
+        let pk: u32 = if imm8 >= 16 { 8 + (u32(imm8) - 16) / 8 } else { 8 }
+        _ = ptx_puts(1, "    ld.param.u64 "); _ = ptx_erd(ptx_vreg(dst)); _ = ptx_puts(1, ", [p"); _ = ptx_put_u64(1, u64(pk)); _ = ptx_putln(1, "];")
+        return 1
+    }
+    if opc == 205 {
+        if src > 1 or imm32 != 0 or (src == 1 and dst >= 16) or imm8 >= 16 {
+            ptx_meta[1] = 1
+            return 0
+        }
+        if imm8 < 8 {
+            let ar_v: u32 = ptx_vreg(ptx_abi_reg(u32(imm8)))
+            let dst_v: u32 = if src == 0 { ptx_vslot(dst) } else { ptx_vreg(dst) }
+            _ = ptx_b_rd2("mov.b64", dst_v, ar_v)
+        } else {
+            let dst_v: u32 = if src == 0 { ptx_vslot(dst) } else { ptx_vreg(dst) }
+            _ = ptx_puts(1, "    ld.param.u64 "); _ = ptx_erd(dst_v); _ = ptx_puts(1, ", [p"); _ = ptx_put_u64(1, u64(imm8)); _ = ptx_putln(1, "];")
+        }
+        return 1
+    }
+    if opc == 206 {
+        if dst > 1 or imm8 >= 8 or (dst == 0 and (src != 0 or imm32 > 255)) or (dst == 1 and (src >= 16 or imm32 != 0)) {
+            ptx_meta[1] = 1
+            return 0
+        }
+        let ar_v: u32 = ptx_vreg(ptx_abi_reg(u32(imm8)))
+        let src_v: u32 = if dst == 0 { ptx_vslot(u8(imm32 & 255)) } else { ptx_vreg(src) }
+        _ = ptx_b_rd2("mov.b64", ar_v, src_v)
+        return 1
+    }
+    if opc >= 210 and opc <= 237 {
+        _ = ptx_emit_insn_gpu_op(opc, imm8)
+        return 1
+    }
+    _ = ptx_emit_insn_mem_fp(opc, dst, src, imm8, imm32)
+    1
+
+// ---------------------------------------------------------------------------
+// 7. Complete PTX Function / Entry Kernel Emitter (Exact `.reg` Header!)
+// ---------------------------------------------------------------------------
+
+fn ptx_emit_param_type_str(tgt: u32, pty: u8) cap(io) -> u32 =
+    if pty == 1 { ptx_puts(tgt, ".u32") }
+    else if pty == 2 { ptx_puts(tgt, ".f32") }
+    else if pty == 3 { ptx_puts(tgt, ".f64") }
+    else { ptx_puts(tgt, ".u64") }
+
+fn ptx_emit_function(fid: u32, is_entry: u32) cap(io) -> u32 =
+    let f: u32 = fid & 1023
+    ptx_meta[5] = 0
+    ptx_body[0] = 0
+    ptx_meta[19] = f
+    ptx_meta[20] = is_entry
+    for i in 0..8 max 8 { ptx_rcnt[i] = 0 }
+    for r in 0..16 max 16 { ptx_vreg_rd[r] = 0xFFFFFFFF }
+    for s in 0..256 max 256 { ptx_vslot_rd[s] = 0xFFFFFFFF }
+    ptx_cmp_st[0] = 0; ptx_cmp_st[1] = 0; ptx_cmp_st[2] = 0; ptx_cmp_st[3] = 0
+
+    let fs: u32 = ptx_fn_start[f]
+    let fe: u32 = ptx_fn_end[f]
+    let np: u32 = u32(ptx_fn_nparams[f])
+    let max_lp: u32 = 0
+    let li_p0: u32 = fs
+    let ioff_l: u32 = ptx_meta[12]
+    loop {
+        if li_p0 >= fe { break }
+        let lp0: u32 = ioff_l + (li_p0 << 3)
+        if ptx_ir_u8(lp0) == 24 {
+            let l0: u32 = ptx_ir_u32(lp0 + 4)
+            if l0 + 1 > max_lp { max_lp = l0 + 1 }
+        }
+        li_p0 = li_p0 + 1
+    }
+    if ptx_lbl_ensure(if max_lp > 65536 { max_lp } else { 65536 }) == 0 {
+        ptx_meta[4] = PTX_ERR_BAD_LBL; ptx_meta[1] = 1; return 0
+    }
+    _ = ptx_lbl_clear()
+    let li_p: u32 = fs
+    loop {
+        if li_p >= fe { break }
+        let lp: u32 = ioff_l + (li_p << 3)
+        if ptx_ir_u8(lp) == 24 {
+            let lid_d: u32 = ptx_ir_u32(lp + 4)
+            _ = ptx_lbl_mark(lid_d)
+        }
+        li_p = li_p + 1
+    }
+
+    // 1. Emit parameter loads directly into the kernel body staging buffer (ptx_body)
+    let k: u32 = 0
+    loop {
+        if k >= np or k >= 16 { break }
+        let pty: u8 = if is_entry == 1 { ptx_fn_ptype[f * 16 + k] } else { 0 }
+        let sl: u8 = ptx_fn_pslot[f * 16 + k]
+        let dst_rd: u32 = if k < 8 { ptx_vreg(ptx_abi_reg(k)) } else { ptx_vslot(sl) }
+        if pty == 1 {
+            let rt: u32 = ptx_alloc_r()
+            _ = ptx_puts(1, "    ld.param.u32 "); _ = ptx_er(rt); _ = ptx_puts(1, ", [p"); _ = ptx_put_u64(1, u64(k)); _ = ptx_putln(1, "];")
+            _ = ptx_puts(1, "    cvt.u64.u32 "); _ = ptx_erd(dst_rd); _ = ptx_puts(1, ", "); _ = ptx_er(rt); _ = ptx_putln(1, ";")
+        } else if pty == 2 {
+            let ft: u32 = ptx_alloc_f()
+            _ = ptx_puts(1, "    ld.param.f32 "); _ = ptx_ef(ft); _ = ptx_puts(1, ", [p"); _ = ptx_put_u64(1, u64(k)); _ = ptx_putln(1, "];")
+            _ = ptx_f32_to_rd(ft, dst_rd)
+        } else if pty == 3 {
+            let fdt: u32 = ptx_alloc_fd()
+            _ = ptx_puts(1, "    ld.param.f64 "); _ = ptx_efd(fdt); _ = ptx_puts(1, ", [p"); _ = ptx_put_u64(1, u64(k)); _ = ptx_putln(1, "];")
+            _ = ptx_f64_to_rd(fdt, dst_rd)
+        } else {
+            _ = ptx_puts(1, if is_entry == 1 { "    ld.param.u64 " } else { "    ld.param.b64 " })
+            _ = ptx_erd(dst_rd); _ = ptx_puts(1, ", [p"); _ = ptx_put_u64(1, u64(k)); _ = ptx_putln(1, "];")
+        }
+        k = k + 1
+    }
+
+    // 2. Lower VIR instructions [fs, fe), skipping the redundant stack-arg load pairs for params 8+
+    let idx: u32 = fs
+    let pend: u32 = ptx_fn_pend[f]
+    loop {
+        if idx >= fe or ptx_meta[1] != 0 { break }
+        let ip: u32 = ioff_l + (idx << 3)
+        let iop: u8 = ptx_ir_u8(ip)
+        if idx < pend and (iop == 186 or (iop == 205 and ptx_ir_u8(ip + 3) >= 8) or (iop == 34 and idx > fs and ptx_ir_u8(ip - 8) == 186)) {
+            idx = idx + 1
+        } else {
+            let adv: u32 = ptx_emit_insn(idx, fe, f)
+            idx = idx + (if adv > 0 { adv } else { 1 })
+        }
+    }
+    if ptx_cmp_st[3] == 0 {
+        _ = ptx_emit_ret_stmt()
+    }
+
+    // 3. Emit kernel / device-func header + EXACT .reg / .shared / .local declarations to ptx_out (tgt 0)
+    if is_entry == 1 {
+        _ = ptx_puts(0, ".visible .entry "); _ = ptx_put_fn_name(0, f); _ = ptx_puts(0, "(")
+    } else {
+        _ = ptx_puts(0, ".func (.param .b64 ret0) "); _ = ptx_put_fn_name(0, f); _ = ptx_puts(0, "(")
+    }
+    let np_decl: u32 = if u32(ptx_fn_pmax[f]) > np { u32(ptx_fn_pmax[f]) } else { np }
+    if np_decl > 0 {
+        _ = ptx_putc(0, 10)
+        k = 0
+        loop {
+            if k >= np_decl or k >= 16 { break }
+            _ = ptx_puts(0, "    .param ")
+            if is_entry == 1 {
+                if k < np {
+                    _ = ptx_emit_param_type_str(0, ptx_fn_ptype[f * 16 + k])
+                } else {
+                    _ = ptx_puts(0, ".u64")
+                }
+            } else {
+                _ = ptx_puts(0, ".b64")
+            }
+            _ = ptx_puts(0, " p"); _ = ptx_put_u64(0, u64(k))
+            if k + 1 < np_decl { _ = ptx_putc(0, 44) }
+            _ = ptx_putc(0, 10)
+            k = k + 1
+        }
+    }
+    _ = ptx_putln(0, ")")
+    _ = ptx_putln(0, "{")
+
+    // Exact shared & local memory declarations (only if used by this function)
+    if ptx_rcnt[6] != 0 {
+        let sm_sz: u32 = ptx_smem_align16(4096)
+        _ = ptx_puts(0, "    .shared .align 16 .b8 smem["); _ = ptx_put_u64(0, u64(sm_sz)); _ = ptx_putln(0, "];")
+    }
+    if ptx_rcnt[7] != 0 {
+        let lf: u32 = ptx_fn_frame[f]
+        let lf_c: u32 = if lf == 0 { 64 } else if lf > 49152 { 49152 } else { lf }
+        let lf_al: u32 = ptx_smem_align16(lf_c)
+        _ = ptx_puts(0, "    .local .align 16 .b8 lframe["); _ = ptx_put_u64(0, u64(lf_al)); _ = ptx_putln(0, "];")
+    }
+
+    // Exact typed register declarations matching 100% of allocated registers
+    if ptx_rcnt[4] > 0 {
+        _ = ptx_puts(0, "    .reg .pred %p<"); _ = ptx_put_u64(0, u64(ptx_rcnt[4])); _ = ptx_putln(0, ">;")
+    }
+    if ptx_rcnt[5] > 0 {
+        _ = ptx_puts(0, "    .reg .b16 %rs<"); _ = ptx_put_u64(0, u64(ptx_rcnt[5])); _ = ptx_putln(0, ">;")
+    }
+    if ptx_rcnt[0] > 0 {
+        _ = ptx_puts(0, "    .reg .b32 %r<"); _ = ptx_put_u64(0, u64(ptx_rcnt[0])); _ = ptx_putln(0, ">;")
+    }
+    if ptx_rcnt[1] > 0 {
+        _ = ptx_puts(0, "    .reg .b64 %rd<"); _ = ptx_put_u64(0, u64(ptx_rcnt[1])); _ = ptx_putln(0, ">;")
+    }
+    if ptx_rcnt[2] > 0 {
+        _ = ptx_puts(0, "    .reg .f32 %f<"); _ = ptx_put_u64(0, u64(ptx_rcnt[2])); _ = ptx_putln(0, ">;")
+    }
+    if ptx_rcnt[3] > 0 {
+        _ = ptx_puts(0, "    .reg .f64 %fd<"); _ = ptx_put_u64(0, u64(ptx_rcnt[3])); _ = ptx_putln(0, ">;")
+    }
+
+    // 4. Append staged ptx_body into ptx_out
+    let blen: u32 = ptx_meta[5]
+    let op: u32 = ptx_meta[0]
+    if op + blen < 2097151 {
+        if blen > 0 {
+            ptx_out.copy_from(op, ptx_body, 0, blen)
+            ptx_meta[0] = op + blen
+            ptx_out[op + blen] = 0
+        }
+    } else {
+        ptx_meta[1] = 1
+        ptx_meta[4] = PTX_ERR_OVERFLOW
+    }
+    _ = ptx_putln(0, "}")
+    _ = ptx_putc(0, 10)
+    if is_entry == 1 { ptx_meta[3] = ptx_meta[3] + 1 }
+    0
+
+fn ptx_emit_module_header(arch: u32) cap(io) -> u32 =
+    let a: u32 = if ptx_arch_valid(arch) == 1 { arch } else { PTX_ARCH_SM80 }
+    ptx_meta[2] = a
+    _ = ptx_putln(0, "// Generated by Velvet Pure-PTX VIR4 Compiler Backend (gpu/backends/vlv_ptx_backend.vlv)")
+    if ptx_arch_ver_minor(a) == 4 {
+        _ = ptx_putln(0, ".version 8.4")
+    } else {
+        _ = ptx_putln(0, ".version 8.0")
+    }
+    if a == PTX_ARCH_SM75 { _ = ptx_putln(0, ".target sm_75") }
+    else if a == PTX_ARCH_SM80 { _ = ptx_putln(0, ".target sm_80") }
+    else if a == PTX_ARCH_SM89 { _ = ptx_putln(0, ".target sm_89") }
+    else { _ = ptx_putln(0, ".target sm_90a") }
+    _ = ptx_putln(0, ".address_size 64")
+    _ = ptx_putc(0, 10)
+    // Emit module-level .global vlv_bss / .const vlv_rodata ONLY if referenced
+    if ptx_meta[17] != 0 {
+        let bsz: u32 = ptx_meta[9] * 4096
+        _ = ptx_puts(0, ".global .align 16 .b8 vlv_bss["); _ = ptx_put_u64(0, u64(bsz)); _ = ptx_putln(0, "];")
+    }
+    if ptx_meta[18] != 0 and ptx_meta[8] > 0 {
+        let ro: u32 = ptx_meta[8]
+        let ro_off: u32 = ptx_meta[13]
+        _ = ptx_puts(0, ".const .align 16 .b8 vlv_rodata["); _ = ptx_put_u64(0, u64(ro)); _ = ptx_puts(0, "] = {")
+        let i: u32 = 0
+        loop {
+            if i >= ro { break }
+            if i > 0 { _ = ptx_puts(0, ", ") }
+            _ = ptx_put_u64(0, u64(ptx_ir_u8(ro_off + i)))
+            i = i + 1
+        }
+        _ = ptx_putln(0, "};")
+    }
+    if ptx_meta[17] != 0 or (ptx_meta[18] != 0 and ptx_meta[8] > 0) {
+        _ = ptx_putc(0, 10)
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 8. Pure-Velvet Built-in Structural PTX 8.0 / 8.4 Validator
+//    Returns 0 on valid PTX, or error code 1..8:
+//      1=empty/overflow/no NUL, 2=missing .version 8.0/8.4, 3=missing .target sm_,
+//      4=missing .address_size 64, 5=unbalanced braces, 6=no .visible .entry,
+//      7=missing .reg declarations, 8=ret; count < entry count
+// ---------------------------------------------------------------------------
+
+fn ptx_find_needle(needle: u64) cap(io) -> u32 =
+    let nlen: u32 = 0
+    loop { if ptr_read_u8(needle + u64(nlen)) == 0 { break }; nlen = nlen + 1 }
+    let tot: u32 = ptx_meta[0]
+    if nlen == 0 or nlen > tot { return 0 }
+    let cnt: u32 = 0
+    let i: u32 = 0
+    let lim: u32 = tot - nlen
+    loop {
+        if i > lim { break }
+        let ok: u32 = 1
+        let j: u32 = 0
+        loop {
+            if j >= nlen { break }
+            if ptx_out[i + j] != ptr_read_u8(needle + u64(j)) { ok = 0; break }
+            j = j + 1
+        }
+        if ok == 1 { cnt = cnt + 1 }
+        i = i + 1
+    }
+    cnt
+
+fn ptx_validate_out() cap(io) -> u32 =
+    let n: u32 = ptx_meta[0]
+    if n == 0 or ptx_meta[1] != 0 or n >= 2097152 { return 1 }
+    if ptx_out[n] != 0 { return 1 }
+    if ptx_find_needle(".version 8.0") == 0 and ptx_find_needle(".version 8.4") == 0 { return 2 }
+    if ptx_find_needle(".target sm_") == 0 { return 3 }
+    if ptx_find_needle(".address_size 64") == 0 { return 4 }
+    let depth: i32 = 0
+    let pairs: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        let ch: u8 = ptx_out[i]
+        if ch == 123 { depth = depth + 1; pairs = pairs + 1 }
+        else if ch == 125 {
+            depth = depth - 1
+            if depth < 0 { return 5 }
+        }
+        i = i + 1
+    }
+    if depth != 0 or pairs == 0 { return 5 }
+    let entries: u32 = ptx_find_needle(".visible .entry ")
+    if entries == 0 { return 6 }
+    if ptx_find_needle(".reg .") == 0 { return 7 }
+    let rets: u32 = ptx_find_needle("    ret;")
+    if rets < entries { return 8 }
+    0
+
+// ---------------------------------------------------------------------------
+// 9. Public Callable API (for Wave 2 `with GPU(ptx)` & Test Harnesses)
+// ---------------------------------------------------------------------------
+
+fn ptx_copy_out(dst: u64, max_bytes: u64) cap(io) -> u64 =
+    let n: u64 = u64(ptx_meta[0])
+    if ptx_meta[1] != 0 or n + 1 > max_bytes { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(dst + i, u64(ptx_out[i]))
+        i = i + 1
+    }
+    _ = ptr_write_u8(dst + n, 0)
+    n
+
+fn ptx_is_main_sym(fid: u32) cap(io) -> u32 =
+    let f: u32 = fid & 1023
+    ptx_sym_eq(ptx_fn_noff[f], ptx_fn_nlen[f], "main")
+
+// Mark only helper functions transitively called from `root_fid` (keeps single-kernel PTX blobs minimal!)
+fn ptx_mark_reachable(root_fid: u32) cap(io) -> u32 =
+    let nf: u32 = ptx_meta[6]
+    let ioff: u32 = ptx_meta[12]
+    let i: u32 = 0
+    loop {
+        if i >= nf or i >= 1024 { break }
+        ptx_fn_emit[i] = 0
+        i = i + 1
+    }
+    ptx_fn_emit[root_fid & 1023] = 1
+    let changed: u32 = 1
+    let iters: u32 = 0
+    loop {
+        if changed == 0 or iters >= 32 { break }
+        changed = 0
+        iters = iters + 1
+        let f: u32 = 0
+        loop {
+            if f >= nf or f >= 1024 { break }
+            if ptx_fn_emit[f] == 1 and ptx_fn_seen[f] == 1 {
+                let k: u32 = ptx_fn_start[f]
+                let fe: u32 = ptx_fn_end[f]
+                loop {
+                    if k >= fe { break }
+                    let p: u32 = ioff + (k << 3)
+                    if ptx_ir_u8(p) == 32 {
+                        let cfid: u32 = u32(ptx_ir_u8(p + 1)) | ((u32(ptx_ir_u8(p + 2)) & 31) << 8)
+                        if cfid < 1024 and cfid < nf and ptx_fn_seen[cfid] == 1 and ptx_fn_kind[cfid] == 0 and ptx_fn_emit[cfid] == 0 {
+                            ptx_fn_emit[cfid] = 1
+                            changed = 1
+                        }
+                    }
+                    k = k + 1
+                }
+            }
+            f = f + 1
+        }
+    }
+    0
+
+// Compile a single VIR function `fid` (plus any pure GPU helpers it transitively calls)
+// into a complete NUL-terminated PTX module in `ptx_out[0..len)`.
+fn ptx_compile_vir_fn(vir_ptr: u64, vir_len: u32, fid: u32, arch: u32) cap(io) -> u32 =
+    _ = ptx_reset()
+    if ptx_parse_vir_hdr(vir_ptr, vir_len) == 0 { return 0 }
+    _ = ptx_index_syms()
+    if ptx_scan_module() == 0 { return 0 }
+    let nf: u32 = ptx_meta[6]
+    if fid >= nf or fid >= 1024 or ptx_fn_seen[fid] == 0 {
+        ptx_meta[4] = PTX_ERR_BAD_FID
+        return 0
+    }
+    if ptx_fn_kind[fid] == 99 or ptx_fn_taint[fid] == 1 {
+        ptx_meta[4] = PTX_ERR_HOST_OP
+        return 0
+    }
+    if ptx_fn_kind[fid] != 0 {
+        ptx_meta[4] = PTX_ERR_BAD_FID
+        return 0
+    }
+    _ = ptx_mark_reachable(fid)
+    _ = ptx_emit_module_header(arch)
+    // Emit only helper functions transitively called by `fid` as `.func`
+    let h: u32 = 0
+    loop {
+        if h >= nf or h >= 1024 { break }
+        if h != fid and ptx_fn_emit[h] == 1 and ptx_fn_seen[h] == 1 and ptx_fn_kind[h] == 0 {
+            _ = ptx_emit_function(h, 0)
+        }
+        h = h + 1
+    }
+    _ = ptx_emit_function(fid, 1)
+    if ptx_meta[1] != 0 { return 0 }
+    ptx_meta[0]
+
+// Compile a single VIR function looked up by NUL-terminated name in SYMS.
+fn ptx_compile_vir_fn_by_name(vir_ptr: u64, vir_len: u32, name_ptr: u64, arch: u32) cap(io) -> u32 =
+    _ = ptx_reset()
+    if ptx_parse_vir_hdr(vir_ptr, vir_len) == 0 { return 0 }
+    _ = ptx_index_syms()
+    if ptx_scan_module() == 0 { return 0 }
+    let nf: u32 = ptx_meta[6]
+    let found: u32 = 0xFFFFFFFF
+    let i: u32 = 0
+    loop {
+        if i >= nf or i >= 1024 { break }
+        if ptx_fn_seen[i] == 1 and ptx_sym_eq(ptx_fn_noff[i], ptx_fn_nlen[i], name_ptr) == 1 {
+            found = i
+            break
+        }
+        i = i + 1
+    }
+    if found == 0xFFFFFFFF {
+        ptx_meta[4] = PTX_ERR_NO_KERNEL
+        return 0
+    }
+    ptx_compile_vir_fn(vir_ptr, vir_len, found, arch)
+
+// Compile all eligible GPU kernels in a VIR4 module into `ptx_out[0..len)`.
+fn ptx_compile_vir_module(vir_ptr: u64, vir_len: u32, arch: u32) cap(io) -> u32 =
+    _ = ptx_reset()
+    if ptx_parse_vir_hdr(vir_ptr, vir_len) == 0 { return 0 }
+    _ = ptx_index_syms()
+    if ptx_scan_module() == 0 { return 0 }
+    let nf: u32 = ptx_meta[6]
+
+    // Count non-main pure GPU kernels
+    let n_non_main: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= nf or i >= 1024 { break }
+        if ptx_fn_seen[i] == 1 and ptx_fn_kind[i] == 0 and ptx_is_main_sym(i) == 0 {
+            n_non_main = n_non_main + 1
+        }
+        i = i + 1
+    }
+    let emit_main: u32 = if ptx_meta[16] != 0 or n_non_main == 0 { 1 } else { 0 }
+
+    // Select entries & helpers
+    let n_entries: u32 = 0
+    i = 0
+    loop {
+        if i >= nf or i >= 1024 { break }
+        if ptx_fn_seen[i] == 1 and ptx_fn_kind[i] == 0 {
+            let is_m: u32 = ptx_is_main_sym(i)
+            if is_m == 0 or emit_main == 1 {
+                if ptx_fn_helper[i] == 0 {
+                    ptx_fn_emit[i] = 1
+                    n_entries = n_entries + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    if n_entries == 0 {
+        let any_taint: u32 = 0
+        i = 0
+        loop {
+            if i >= nf or i >= 1024 { break }
+            if ptx_fn_taint[i] == 1 { any_taint = 1; break }
+            i = i + 1
+        }
+        ptx_meta[4] = if any_taint == 1 { PTX_ERR_HOST_OP } else { PTX_ERR_NO_KERNEL }
+        return 0
+    }
+    _ = ptx_emit_module_header(arch)
+    // Emit device `.func` helpers first
+    i = 0
+    loop {
+        if i >= nf or i >= 1024 { break }
+        if ptx_fn_seen[i] == 1 and ptx_fn_kind[i] == 0 and ptx_fn_helper[i] == 1 {
+            _ = ptx_emit_function(i, 0)
+        }
+        i = i + 1
+    }
+    // Emit `.visible .entry` kernels
+    i = 0
+    loop {
+        if i >= nf or i >= 1024 { break }
+        if ptx_fn_emit[i] == 1 {
+            _ = ptx_emit_function(i, 1)
+        }
+        i = i + 1
+    }
+    if ptx_meta[1] != 0 { return 0 }
+    ptx_meta[0]
+
+// ---------------------------------------------------------------------------
+// 10. Standalone CLI Entrypoint (LAST function -> `_start` when standalone!)
+// ---------------------------------------------------------------------------
+
+fn ptx_str_eq(buf_p: u64, blen: u32, lit: u64) cap(io) -> u32 =
+    let i: u32 = 0
+    loop {
+        let c: u8 = ptr_read_u8(lit + u64(i))
+        if i == blen { return if c == 0 { 1 } else { 0 } }
+        if c == 0 or ptr_read_u8(buf_p + u64(i)) != c { return 0 }
+        i = i + 1
+    }
+    0
+
+fn ptx_parse_arch_str(buf_p: u64, blen: u32) cap(io) -> u32 =
+    if ptx_str_eq(buf_p, blen, "sm_75") == 1 { return PTX_ARCH_SM75 }
+    if ptx_str_eq(buf_p, blen, "sm_80") == 1 { return PTX_ARCH_SM80 }
+    if ptx_str_eq(buf_p, blen, "sm_89") == 1 { return PTX_ARCH_SM89 }
+    if ptx_str_eq(buf_p, blen, "sm_90a") == 1 { return PTX_ARCH_SM90A }
+    0
+
+fn ptx_write_stderr(s: u64) cap(io) -> u32 =
+    let n: u64 = 0
+    loop { if ptr_read_u8(s + n) == 0 or n >= 2048 { break }; n = n + 1 }
+    _ = sys_write_buf(2, s, 0, n)
+    0
+
+fn ptx_be_main(arg_off: u64) cap(io) -> i64 =
+    let arch: u32 = PTX_ARCH_SM80
+    let has_in: u32 = 0
+    let has_out: u32 = 0
+    let has_kern: u32 = 0
+    ptx_meta[16] = 0
+
+    let idx: u32 = 1 + u32(arg_off)
+    let idx_lim: u32 = 64 + u32(arg_off)
+    loop {
+        if idx >= idx_lim { break }
+        let alen_i: i64 = sys_argv_copy(idx, ptr_of(ptx_cli_arg), 4096)
+        if alen_i < 0 { break }
+        let alen: u32 = if alen_i > 4095 { 4095 } else { u32(alen_i) }
+        let ap: u64 = ptr_of(ptx_cli_arg)
+        if ptx_str_eq(ap, alen, "-h") == 1 or ptx_str_eq(ap, alen, "--help") == 1 {
+            _ = ptx_write_stderr("Usage: vlv_ptx_backend [input.vir] [--arch sm_75|sm_80|sm_89|sm_90a] [--kernel <name>] [--include-main] [-o out.ptx]\n")
+            return 0
+        } else if ptx_str_eq(ap, alen, "--include-main") == 1 {
+            ptx_meta[16] = 1
+        } else if ptx_str_eq(ap, alen, "--arch") == 1 {
+            idx = idx + 1
+            let vlen_i: i64 = sys_argv_copy(idx, ap, 4096)
+            if vlen_i <= 0 {
+                _ = ptx_write_stderr("ERROR [ptx_backend:missing_arch]\n")
+                return 2
+            }
+            let a_id: u32 = ptx_parse_arch_str(ap, u32(vlen_i))
+            if a_id == 0 {
+                _ = ptx_write_stderr("ERROR [ptx_backend:unknown_arch] expected sm_75, sm_80, sm_89, or sm_90a\n")
+                return 2
+            }
+            arch = a_id
+        } else if ptx_str_eq(ap, alen, "--kernel") == 1 {
+            idx = idx + 1
+            let klen_i: i64 = sys_argv_copy(idx, ptr_of(ptx_kern_name), 256)
+            if klen_i <= 0 {
+                _ = ptx_write_stderr("ERROR [ptx_backend:missing_kernel]\n")
+                return 2
+            }
+            has_kern = 1
+        } else if ptx_str_eq(ap, alen, "-o") == 1 {
+            idx = idx + 1
+            let olen_i: i64 = sys_argv_copy(idx, ptr_of(ptx_out_path), 4096)
+            if olen_i <= 0 {
+                _ = ptx_write_stderr("ERROR [ptx_backend:missing_output]\n")
+                return 2
+            }
+            has_out = 1
+        } else if alen >= 1 and ptx_cli_arg[0] != 45 {
+            let k: u32 = 0
+            loop {
+                if k >= alen or k >= 4095 { break }
+                ptx_in_path[k] = ptx_cli_arg[k]
+                k = k + 1
+            }
+            ptx_in_path[k] = 0
+            has_in = 1
+        }
+        idx = idx + 1
+    }
+
+    // Read VIR4 binary from input file or stdin (fd 0)
+    let in_fd: i64 = 0
+    if has_in == 1 {
+        in_fd = sys_open_file(ptr_of(ptx_in_path), 0, 0)
+        if in_fd < 0 {
+            _ = ptx_write_stderr("ERROR [ptx_backend:open_input_failed]\n")
+            return 1
+        }
+    }
+    let rlen: u32 = 0
+    loop {
+        if rlen >= 5242880 { break }
+        let rem: u32 = 5242880 - rlen
+        let nr: i64 = sys_read_buf(in_fd, ptr_of(ptx_ir_in), u64(rlen), u64(rem))
+        if nr <= 0 { break }
+        let nu: u32 = if nr > i64(rem) { rem } else { u32(nr) }
+        rlen = rlen + nu
+    }
+    if has_in == 1 { _ = sys_close(in_fd) }
+
+    // Compile VIR -> PTX
+    let plen: u32 =
+        if has_kern == 1 {
+            ptx_compile_vir_fn_by_name(ptr_of(ptx_ir_in), rlen, ptr_of(ptx_kern_name), arch)
+        } else {
+            ptx_compile_vir_module(ptr_of(ptx_ir_in), rlen, arch)
+        }
+    if plen == 0 {
+        let ec: u32 = ptx_meta[4]
+        if ec == PTX_ERR_HDR { _ = ptx_write_stderr("REJECTED [ptx_backend:bad_vir4_header]\n") }
+        else if ec == PTX_ERR_NO_KERNEL { _ = ptx_write_stderr("REJECTED [ptx_backend:no_gpu_kernel]\n") }
+        else if ec == PTX_ERR_UNSUP { _ = ptx_write_stderr("REJECTED [ptx_backend:unsupported_op]\n") }
+        else if ec == PTX_ERR_UNRES_CALL { _ = ptx_write_stderr("REJECTED [ptx_backend:unresolved_call]\n") }
+        else if ec == PTX_ERR_BAD_STK { _ = ptx_write_stderr("REJECTED [ptx_backend:bad_stack_offset]\n") }
+        else if ec == PTX_ERR_HOST_OP { _ = ptx_write_stderr("REJECTED [ptx_backend:host_only_op]\n") }
+        else if ec == PTX_ERR_BAD_LBL { _ = ptx_write_stderr("REJECTED [ptx_backend:bad_jump_label]\n") }
+        else if ec == PTX_ERR_OVERFLOW { _ = ptx_write_stderr("ERROR [ptx_backend:buffer_overflow]\n") }
+        else { _ = ptx_write_stderr("ERROR [ptx_backend:compile_failed]\n") }
+        return 1
+    }
+    let val_rc: u32 = ptx_validate_out()
+    if val_rc != 0 {
+        _ = ptx_write_stderr("ERROR [ptx_backend:internal_validation_failed]\n")
+        return 3
+    }
+
+    // Write PTX to output file or stdout (fd 1)
+    let out_fd: i64 = 1
+    if has_out == 1 {
+        // O_WRONLY(1) | O_CREAT(64) | O_TRUNC(512) = 577, mode 0644 = 420
+        out_fd = sys_open_file(ptr_of(ptx_out_path), 577, 420)
+        if out_fd < 0 {
+            _ = ptx_write_stderr("ERROR [ptx_backend:open_output_failed]\n")
+            return 4
+        }
+    }
+    let sent: u32 = 0
+    loop {
+        if sent >= plen { break }
+        let nw: i64 = sys_write_buf(out_fd, ptr_of(ptx_out), u64(sent), u64(plen - sent))
+        if nw <= 0 { break }
+        sent = sent + u32(nw)
+    }
+    if has_out == 1 { _ = sys_close(out_fd) }
+    if sent == plen { 0 } else { 5 }
+
+fn ptx_backend_cli() cap(io) -> i64 = ptx_be_main(0)

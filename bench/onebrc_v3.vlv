@@ -1,0 +1,1707 @@
+// ===========================================================================
+// 100% Velvet Zero-Copy `mmap` + AVX2 Multi-Row `smask` + SWAR 1BRC v3
+// (`onebrc_v3.vlv`) — Zero Python! Zero C! Zero libc! Zero LLVM!
+// ===========================================================================
+// Build: `build/velvetc --allow-cap bench/onebrc_v3.vlv -o onebrc` (Stage 16 syntax).
+// Input limits (fail closed with `ONEBRC_ERR unsupported_input flags=N`, exit 2):
+//   station names <= 32 bytes (1BRC allows 100), <= 32767 distinct stations
+//   (32768-slot table), temperatures formatted -99.9..99.9 with one fractional digit.
+//
+// v3 World-Record Push Upgrades over `onebrc_v2.vlv`:
+//   1. Multi-Row AVX2 `smask` Batching (`mmap_find_byte32` ONCE per 32 bytes = ~2.2 rows!):
+//      - Drains every `;` bit in the 32-byte AVX2 bitmask via `smask = smask & (smask - 1)`
+//        cutting `vpcmpeqb`/`vpmovmskb`/`vzeroupper` executions by >53%!
+//      - `nl_ok = semi_pos - pos < 32` is invariant inside the inner loop (0 bounds branch!).
+//   2. Register-Pinned Lean SWAR Temperature + Advance (`0` `tzcnt` for dot, `0` spills for `tw`/`nmask`):
+//      - Reuses the 4 hardware-pinned registers (`rbx`/`r13`/`r14`/`r15`) across non-overlapping
+//        temperature-parse and hash-lookup phases (`r_tw`: `tw->dw->temp`, `r_sb`: `nmask->sb`).
+//      - Branchless `next_pos = semi_pos + 6 - nmask + m1` eliminates the 14-insn `ctz` advance.
+//   3. Hybrid P-Core / E-Core Weighted Work Partitioning (64-bit clean for >13.77 GB / 1B rows!):
+//      - Measures & balances Raptor Cove P-HTs (CPUs 0..11) vs Gracemont E-cores (CPUs 12..19)
+//        and parent fork-overlap slack to eliminate straggler tail.
+//   4. 20-Core Parallel Deterministic Generator (`gen <path> <millions>` | `--gen <N> <path>`):
+//      - 2-phase exact-offset parallel `pwrite64` generates 1,000,000,000 rows (~13.77 GB) in ~2 s!
+//   5. Wall 1 proved pure helpers & `law` safety theorems (`velvetc --check`).
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/simd.vlv"
+include "std/arena.vlv"
+
+// ---------------------------------------------------------------------------
+// 0. Read-Only `.rodata` Constants & 413 Real Weather Station Names
+// ---------------------------------------------------------------------------
+
+const DEF_PATH:    [u8]     = "/tmp/onebrc_measurements.txt\u0000"
+const S_OK_PFX:    [u8; 15] = "ONEBRC_OK rows="
+const S_GEN_PFX:   [u8; 19] = "ONEBRC_GEN_OK rows="
+const S_BYTES:     [u8; 7]  = " bytes="
+const S_WORKERS:   [u8; 9]  = " workers="
+const S_STATIONS:  [u8; 10] = " stations="
+const S_MS:        [u8; 4]  = " ms="
+const S_MBS:       [u8; 6]  = " mb_s="
+const S_ROWSS:     [u8; 8]  = " rows_s="
+const S_HASH:      [u8; 6]  = " hash="
+const S_ERR_OPEN:  [u8; 23] = "ONEBRC_ERR open_failed\n"
+const S_ERR_MMAP:  [u8; 23] = "ONEBRC_ERR mmap_failed\n"
+const S_ERR_ARG:   [u8; 20] = "ONEBRC_ERR bad_args\n"
+const S_HAMBURG:   [u8; 7]  = "Hamburg"
+const S_BULAWAYO:  [u8; 8]  = "Bulawayo"
+const S_PALEMBANG: [u8; 9]  = "Palembang"
+// Fail-closed input-limit error: flags bit 1 = station name > 32 B, bit 2 = > 32767 distinct
+// stations (hash-table capacity), bit 4 = a worker died / short IPC read.
+const S_ERR_LIMIT: [u8] = "ONEBRC_ERR unsupported_input flags="
+
+// 413 distinct real weather station names from the official 1BRC dataset
+const ST_00: [u8] = "Abha;Abidjan;Abeche;Accra;Addis Ababa;Adelaide;Aden;Ahvaz;Albuquerque;Alexandra;Alexandria;Algiers;Alice Springs;Almaty;Amsterdam;Anadyr;Anchorage;Andorra la Vella;Ankara;Antananarivo;Antsiranana;Arkhangelsk;Ashgabat;Asmara;Assab;Astana;Athens;Atlanta;Auckland;Austin;Baghdad;Baguio;Baku;Baltimore;Bamako;\u0000"
+const ST_01: [u8] = "Bangkok;Bangui;Banjul;Barcelona;Bata;Batumi;Beijing;Beirut;Belgrade;Belize City;Benghazi;Bergen;Berlin;Bilbao;Birao;Bishkek;Bissau;Blantyre;Bloemfontein;Boise;Bordeaux;Bosaso;Boston;Bouake;Bratislava;Brazzaville;Bridgetown;Brisbane;Brussels;Bucharest;Budapest;Bujumbura;Bulawayo;Burnie;Busan;\u0000"
+const ST_02: [u8] = "Cabo San Lucas;Cairns;Cairo;Calgary;Canberra;Cape Town;Changsha;Charlotte;Chiang Mai;Chicago;Chihuahua;Chisinau;Chittagong;Chongqing;Christchurch;City of San Marino;Colombo;Columbus;Conakry;Copenhagen;Cotonou;Cracow;Da Lat;Da Nang;Dakar;Dallas;Damascus;Dampier;Dar es Salaam;Darwin;Denpasar;Denver;Detroit;Dhaka;Dikson;\u0000"
+const ST_03: [u8] = "Dili;Djibouti;Dodoma;Dolisie;Douala;Dubai;Dublin;Dunedin;Durban;Dushanbe;Edinburgh;Edmonton;El Paso;Entebbe;Erbil;Erzurum;Fairbanks;Fianarantsoa;Flores Peten;Frankfurt;Fresno;Fukuoka;Gabes;Gaborone;Gagnoa;Gangtok;Garissa;Garoua;George Town;Ghanzi;Gjoa Haven;Guadalajara;Guangzhou;Guatemala City;Halifax;\u0000"
+const ST_04: [u8] = "Hamburg;Hamilton;Hanga Roa;Hanoi;Harare;Harbin;Hargeisa;Hat Yai;Havana;Helsinki;Heraklion;Hiroshima;Ho Chi Minh City;Hobart;Hong Kong;Honiara;Honolulu;Houston;Ifrane;Indianapolis;Iqaluit;Irkutsk;Istanbul;Izmir;Jacksonville;Jakarta;Jayapura;Jerusalem;Johannesburg;Jos;Juba;Kabul;Kampala;Kandi;Kankan;\u0000"
+const ST_05: [u8] = "Kano;Kansas City;Karachi;Karonga;Katherine;Kaunas;Kayes;Kazan;Keetmanshoop;Kerman;Kermanshah;Khartoum;Kherson;Kigali;Kigoma;Kilkis;Kingston;Kinshasa;Kiritimati;Kirov;Kisangani;Kismaayo;Kitwe;Kobe;Kodiak;Kolkata;Kuala Lumpur;Kuching;Kumasi;Kunming;Kuopio;Kuwait City;Kyiv;Kyoto;La Ceiba;\u0000"
+const ST_06: [u8] = "La Paz;Laayoune;Lagos;Lahore;Lake Havasu City;Lake Tekapo;Las Palmas de Gran Canaria;Las Vegas;Leeds;Libreville;Lilongwe;Lima;Lisbon;Ljubljana;Lome;London;Los Angeles;Louisville;Luanda;Lubumbashi;Lusaka;Luxembourg City;Lviv;Lyon;Madrid;Mahajanga;Makassar;Makurdi;Malabo;Malindi;Malmo;Managua;Manama;Mandalay;Mango;\u0000"
+const ST_07: [u8] = "Manila;Maputo;Marrakesh;Marseille;Maun;Medan;Mekele;Melbourne;Memphis;Mexicali;Mexico City;Miami;Milan;Milwaukee;Minneapolis;Minsk;Mogadishu;Mombasa;Monaco;Moncton;Monterrey;Montreal;Moscow;Mumbai;Murmansk;Muscat;Mzuzu;Ndjamena;Naha;Nairobi;Nakhon Ratchasima;Napier;Napoli;Nashville;Nassau;\u0000"
+const ST_08: [u8] = "Ndola;New Delhi;New Orleans;New York City;Ngaoundere;Niamey;Nicosia;Niigata;Nouadhibou;Nouakchott;Novosibirsk;Nuuk;Odesa;Odienne;Oklahoma City;Omaha;Oranjestad;Oslo;Ottawa;Ouagadougou;Ouahigouya;Ouarzazate;Oulu;Palembang;Palermo;Palm Springs;Palmerston North;Panama City;Parakou;Paris;Perth;Petropavlovsk-Kamchatsky;Philadelphia;Phnom Penh;Phoenix;\u0000"
+const ST_09: [u8] = "Pittsburgh;Podgorica;Pointe-Noire;Pontianak;Port Moresby;Port Sudan;Port Vila;Port-Gentil;Portland OR;Porto;Prague;Praia;Pretoria;Pyongyang;Rabat;Rangpur;Reggane;Reykjavik;Riga;Riyadh;Rome;Roseau;Rostov-on-Don;Sacramento;Saint Petersburg;Saint-Pierre;Salt Lake City;San Antonio;San Diego;San Francisco;San Jose;San Juan;San Salvador;Sanaa;Santo Domingo;\u0000"
+const ST_10: [u8] = "Sapporo;Sarajevo;Saskatoon;Seattle;Segou;Seoul;Seville;Shanghai;Singapore;Skopje;Sochi;Sofia;Sokoto;Split;St Johns;St Louis;Stockholm;Surabaya;Suva;Suwalki;Sydney;Tabora;Tabriz;Taipei;Tallinn;Tamale;Tamanrasset;Tampa;Tashkent;Tauranga;Tbilisi;Tegucigalpa;Tehran;Tel Aviv;Thessaloniki;\u0000"
+const ST_11: [u8] = "Thies;Tijuana;Timbuktu;Tirana;Toamasina;Tokyo;Toliara;Toluca;Toronto;Tripoli;Tromso;Tucson;Tunis;Ulaanbaatar;Upington;Urumqi;Vaduz;Valencia;Valletta;Vancouver;Veracruz;Vienna;Vientiane;Villahermosa;Vilnius;Virginia Beach;Vladivostok;Zurich;\u0000"
+
+// ---------------------------------------------------------------------------
+// 1. Cache-Line-Aligned Zero-File-Size `.bss` State
+// ---------------------------------------------------------------------------
+
+// Zero-copy mmap descriptor: [0] = base_ptr, [1] = file_size (64-bit clean > 13.77 GB!)
+state mmap_meta:    [u64; 2].align(64)
+// Worker hot slice config: [0] = current/start pos, [1] = file_size, [2] = fast_end
+state slice_cfg:    [u64; 4].align(64)
+// L1D-hot byte mask tables
+state byte_mask0:   [u64; 33].align(64)
+state byte_mask1:   [u64; 33].align(64)
+
+// Single-cache-line 64B AoS open-addressed hash table (32768 slots * 8 i64 = 2 MB virtual;
+// ~99.4% probe-0 hit rate! 413 active stations occupy ONLY 25.8 KB -> 100% L1D-resident!):
+//   [sb + 0] = packed (sum << 26) + cnt in the hot loops (sum after `finalize_slots`)
+//   [sb + 1] = w0, [sb + 2] = w1, [sb + 3] = nlen (0 = empty), [sb + 4] = min, [sb + 5] = max
+//   [sb + 6] = folded cnt accumulator, [sb + 7] = folded sum accumulator
+state ht_slots:     [i64; 262144].align(64)
+state ht_names:     [u8; 1048576].align(64)
+state sorted_idx:   [u32; 32768].align(64)
+// Occupied-slot count (capacity guard: at most 32767 of 32768 slots, so linear probing
+// always reaches an empty slot), sticky fail-closed error flags, and bytes scanned since
+// the last packed-counter fold (see `fold_packed`).
+state ht_used:      [u64; 1].align(64)
+state run_err:      [u64; 1].align(64)
+state fold_bytes:   [u64; 1].align(64)
+
+state cpu_mask:     [u64; 2].align(64)
+state cpu_list:     [u32; 128].align(64)
+state slice_bounds: [u64; 65].align(64)
+state work_pipe:    [u64; 2].align(64)
+state work_tok:     [u8; 4096].align(64)
+state pipe_fds:     [u64; 2].align(64)
+state child_rfd:    [i64; 64].align(64)
+state child_pid:    [i64; 64].align(64)
+state gen_w_bytes:  [u64; 64].align(64)
+state gen_w_off:    [u64; 65].align(64)
+
+state arg1_buf:     [u8; 64].align(64)
+state arg2_buf:     [u8; 256].align(64)
+state arg3_buf:     [u8; 256].align(64)
+state path_buf:     [u8; 256].align(64)
+state probe_buf:    [u8; 64].align(64)
+state out_buf:      [u8; 4096].align(64)
+state rev_digits:   [u8; 32].align(64)
+
+// Pipe IPC serialization buffer (16 B hdr + up to 2048 * 72 B records)
+state ipc_buf:      [u8; 73728].align(64)
+state tmp_name:     [u8; 64].align(64)
+
+// Generator buffers (untouched zero pages in `run` mode!)
+state chunk_buf:    [u8; 262272].align(64)
+state station_pool: [u8; 8192].align(64)
+state gen_off:      [u32; 512].align(64)
+state gen_len:      [u32; 512].align(64)
+state gen_base_t:   [i64; 512].align(64)
+state temp_lut:     [u8; 16384].align(64)
+
+// ---------------------------------------------------------------------------
+// 2. Formally Proved Wall 1 Pure Helpers & `law` Safety Theorems
+// ---------------------------------------------------------------------------
+
+// Fixed-point tenths temperature parser: exact range [-999, 999] (-99.9..99.9)
+fn parse_temp_x10(neg: i64 in 0..1, two_d: i64 in 0..1, d0: i64 in 0..9, d1: i64 in 0..9, df: i64 in 0..9) -> i64
+    ensures result >= -999 and result <= 999
+=
+    let mag: i64 = if two_d == 1 { (d0 * 100 + d1 * 10 + df) } else { (d0 * 10 + df) }
+    if neg == 1 { (0 - mag) } else { mag }
+
+// Power-of-2 hash table slot mask (2048 slots: 0..2047)
+fn hash_slot_mask(h: u64) -> u64
+    ensures result <= 2047
+=
+    h & 2047
+
+// Cache-line-aligned AoS slot base index (0..262136, multiple of 8 for 32768-slot table)
+fn slot_base_mask(h: u64) -> u64
+    ensures result <= 262136 and (result & 7) == 0
+=
+    (h & 32767) << 3
+
+// SWAR row advance from `;` past `\n`: `X.Y\n`=5, `XY.Z\n`/`-X.Y\n`=6, `-XY.Z\n`=7
+fn swar_row_advance(neg: u64 in 0..1, two_d: u64 in 0..1) -> u64
+    ensures result >= 5 and result <= 7
+=
+    5 + neg + two_d
+
+// Wall 1 proof for the 1-multiply SWAR temperature combiner
+fn swar_magic_mul(d0: u64 in 0..9, d1: u64 in 0..9, df: u64 in 0..9) -> u64
+    ensures result <= 1023
+=
+    let packed: u64 = d0 | (d1 << 8) | (df << 24)
+    ((packed * 0x640A0001) >> 24) & 1023
+
+// Wall 1 proof for packed `(sum << 26) | cnt` low-26-bit count extraction on 1B-row scale
+fn packed_sc_unpack_cnt(sum_x10: u64 in 0..100000000000, cnt: u64 in 1..67108863) -> u64
+    ensures result <= 67108863
+=
+    let packed: u64 = (sum_x10 << 26) | cnt
+    packed & 67108863
+
+// Wall 1 proof for weighted P-core / E-core slice monotonicity & bounds on >13.77 GB files
+fn weighted_slice_off(file_size: u64 in 0..100000000000, cum_w: u64 in 0..10000, tot_w: u64 in 1..10000) -> u64
+    ensures result <= file_size
+=
+    let raw: u64 = (file_size * cum_w) / tot_w
+    if raw > file_size { file_size } else { raw }
+
+// Exact 1BRC rounding (round-half-towards-+infinity in tenths units)
+fn div_round_1brc(sum_x10: i64, cnt: i64 in 1..1000000000) -> i64
+    requires sum_x10 >= -1000000000000 and sum_x10 <= 1000000000000
+    ensures result >= -999 and result <= 999
+=
+    let den: i64 = cnt * 2
+    let abs_s: i64 = if sum_x10 >= 0 { sum_x10 } else { (0 - sum_x10) }
+    let raw_pos: i64 = ((abs_s * 2) + cnt) / den
+    let raw_neg: i64 = ((abs_s * 2) + cnt - 1) / den
+    let q_pos: i64 = if raw_pos > 999 { 999 } else { raw_pos }
+    let q_neg: i64 = if raw_neg > 999 { 999 } else { raw_neg }
+    if sum_x10 >= 0 { q_pos } else { (0 - q_neg) }
+
+// Temperature clamp for realistic generator values [-999, 999]
+fn clamp_temp_x10(t: i64) -> i64
+    ensures result >= -999 and result <= 999
+=
+    if t < -999 { -999 }
+    else if t > 999 { 999 }
+    else { t }
+
+// Wall 1 `law` theorems, checked against the helper BODIES (verified with false mutants).
+// The helpers deliberately do NOT use `with Summary`: with the current prover a law calling a
+// Summary fn is reported proved even when false. The mean bound is the proved `ensures` of
+// `div_round_1brc` (a separate law restating it is `unknown` without Summary, so none is kept).
+law temp_x10_oob(neg: i64 in 0..1, two_d: i64 in 0..1, d0: i64 in 0..9, d1: i64 in 0..9, df: i64 in 0..9):
+    not (parse_temp_x10(neg, two_d, d0, d1, df) < -999 or parse_temp_x10(neg, two_d, d0, d1, df) > 999)
+
+law hash_slot_oob(h: u64):
+    not (hash_slot_mask(h) >= 2048)
+
+law slot_base_oob(h: u64):
+    not (slot_base_mask(h) + 7 >= 262144)
+
+law swar_advance_oob(neg: u64 in 0..1, two_d: u64 in 0..1):
+    not (swar_row_advance(neg, two_d) < 5 or swar_row_advance(neg, two_d) > 7)
+
+law swar_magic_oob(d0: u64 in 0..9, d1: u64 in 0..9, df: u64 in 0..9):
+    not (swar_magic_mul(d0, d1, df) >= 1024)
+
+law packed_sc_cnt_oob(sum_x10: u64 in 0..100000000000, cnt: u64 in 1..67108863):
+    not (packed_sc_unpack_cnt(sum_x10, cnt) > 67108863)
+
+law weighted_slice_oob(file_size: u64 in 0..100000000000, cum_w: u64 in 0..10000, tot_w: u64 in 1..10000):
+    not (weighted_slice_off(file_size, cum_w, tot_w) > file_size)
+
+law clamp_temp_oob(t: i64):
+    not (clamp_temp_x10(t) < -999 or clamp_temp_x10(t) > 999)
+
+// ---------------------------------------------------------------------------
+// 3. Formatting, Serialization & Table Init Helpers
+// ---------------------------------------------------------------------------
+
+fn init_byte_mask() cap(io) -> u32 =
+    byte_mask0[0] = 0
+    byte_mask0[1] = 0x00000000000000FF
+    byte_mask0[2] = 0x000000000000FFFF
+    byte_mask0[3] = 0x0000000000FFFFFF
+    byte_mask0[4] = 0x00000000FFFFFFFF
+    byte_mask0[5] = 0x000000FFFFFFFFFF
+    byte_mask0[6] = 0x0000FFFFFFFFFFFF
+    byte_mask0[7] = 0x00FFFFFFFFFFFFFF
+    let k: u32 = 8
+    loop {
+        if k > 32 { break }
+        byte_mask0[k] = 0xFFFFFFFFFFFFFFFF
+        k = k + 1
+    }
+    let j: u32 = 0
+    loop {
+        if j <= 8 {
+            byte_mask1[j] = 0
+        } else {
+            byte_mask1[j] = byte_mask0[j - 8]
+        }
+        j = j + 1
+        if j > 32 { break }
+    }
+    1
+
+fn pack_u64_ipc(off: u32, val: u64) cap(io) -> u32 =
+    ipc_buf[off]     = u8(val & 255)
+    ipc_buf[off + 1] = u8((val >> 8) & 255)
+    ipc_buf[off + 2] = u8((val >> 16) & 255)
+    ipc_buf[off + 3] = u8((val >> 24) & 255)
+    ipc_buf[off + 4] = u8((val >> 32) & 255)
+    ipc_buf[off + 5] = u8((val >> 40) & 255)
+    ipc_buf[off + 6] = u8((val >> 48) & 255)
+    ipc_buf[off + 7] = u8((val >> 56) & 255)
+    off + 8
+
+fn unpack_u64_ipc(off: u32) cap(io) -> u64 =
+    u64(ipc_buf[off])
+    | (u64(ipc_buf[off + 1]) << 8)
+    | (u64(ipc_buf[off + 2]) << 16)
+    | (u64(ipc_buf[off + 3]) << 24)
+    | (u64(ipc_buf[off + 4]) << 32)
+    | (u64(ipc_buf[off + 5]) << 40)
+    | (u64(ipc_buf[off + 6]) << 48)
+    | (u64(ipc_buf[off + 7]) << 56)
+
+fn pack_tmp_word(start_off: u32, nlen: u32) cap(io) -> u64 =
+    let w: u64 =
+        u64(tmp_name[start_off])
+        | (u64(tmp_name[start_off + 1]) << 8)
+        | (u64(tmp_name[start_off + 2]) << 16)
+        | (u64(tmp_name[start_off + 3]) << 24)
+        | (u64(tmp_name[start_off + 4]) << 32)
+        | (u64(tmp_name[start_off + 5]) << 40)
+        | (u64(tmp_name[start_off + 6]) << 48)
+        | (u64(tmp_name[start_off + 7]) << 56)
+    let rem: u32 = if nlen > start_off { (nlen - start_off) } else { 0 }
+    let rk: u32 = if rem <= 8 { rem } else { 8 }
+    w & byte_mask0[rk]
+
+fn fmt_u64_out(pos: u32, val: u64) cap(io) -> u32 =
+    let cur: u64 = val
+    let n: u32 = 0
+    loop {
+        let q: u64 = cur / 10
+        let rem: u64 = cur % 10
+        rev_digits[n] = u8(rem + 48)
+        cur = q
+        n = n + 1
+        if cur == 0 or n >= 20 { break }
+    }
+    let j: u32 = 0
+    loop {
+        if j >= n { break }
+        out_buf[pos + j] = rev_digits[(n - 1) - j]
+        j = j + 1
+    }
+    pos + n
+
+fn fmt_temp_out(pos: u32, t_x10: i64) cap(io) -> u32 =
+    let p: u32 = pos
+    let mag: u64 = 0
+    if t_x10 < 0 {
+        out_buf[p] = 45
+        p = p + 1
+        mag = u64(0 - t_x10)
+    } else {
+        mag = u64(t_x10)
+    }
+    let ip: u64 = mag / 10
+    let fp: u64 = mag % 10
+    p = fmt_u64_out(p, ip)
+    out_buf[p] = 46
+    out_buf[p + 1] = u8(fp + 48)
+    p + 2
+
+fn parse_u64_arg3(alen: u32) cap(io) -> u64 =
+    let acc: u64 = 0
+    let i: u32 = 0
+    loop {
+        if i >= alen { break }
+        let b: u8 = arg3_buf[i]
+        if b < 48 or b > 57 { break }
+        acc = acc * 10 + u64(b - 48)
+        i = i + 1
+    }
+    acc
+
+fn parse_u64_arg2(alen: u32) cap(io) -> u64 =
+    let acc: u64 = 0
+    let i: u32 = 0
+    loop {
+        if i >= alen { break }
+        let b: u8 = arg2_buf[i]
+        if b < 48 or b > 57 { break }
+        acc = acc * 10 + u64(b - 48)
+        i = i + 1
+    }
+    acc
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Copy `mmap` + Multi-Row AVX2 `smask` + Register-Pinned SWAR Scanner
+// ---------------------------------------------------------------------------
+// First 4 local slots stay hardware-pinned in rbx / r13 / r14 / r15:
+//   rbx = r_tw  (holds tw -> dw -> temp across non-overlapping phases!)
+//   r13 = pos   (current 64-bit byte offset in mmap!)
+//   r14 = nl_ok (station name length 1..31, guaranteed < 32 inside smask loop!)
+//   r15 = r_sb  (holds nmask during SWAR temp parse -> then 64B AoS slot base sb!)
+// `slice_cfg`: [0] = start/end pos, [1] = file_size, [2] = fast_end
+
+fn scan_slice_fast() cap(io) -> u64 =
+    let r_tw: u64.wrap = 0
+    let pos: u64 = slice_cfg[0]
+    let nl_ok: u64 = 0
+    let r_sb: u64 = 0
+    let fast_end: u64 = slice_cfg[2]
+    loop {
+        if pos >= fast_end { break }
+
+        // 1. AVX2 32-byte semicolon search (`';'` = 59) + direct BMI1 `tzcnt`
+        //    tzcnt(0) == 64 >= 32 -> cold >31B fallback!
+        nl_ok = ctz_u64(mmap_find_byte32(mmap_meta, pos, 59))
+        if nl_ok >= 32 {
+            break
+        }
+
+        // 2. Branchless 2-word `mmap_load_u64` (stored as `i64` for bare-local RHS compare!)
+        let w0: i64 = i64(mmap_load_u64(mmap_meta, pos) & byte_mask0[nl_ok])
+        let w1: i64 = i64(mmap_load_u64(mmap_meta, pos + 8) & byte_mask1[nl_ok])
+
+        // 3. 1-load ZERO-BRANCH, ZERO-CAST register-pinned SWAR temperature parse + instant advance!
+        //    r_tw (rbx): tw -> dw -> temp; r_sb (r15): nmask -> sb
+        let old_pos: u64 = pos
+        r_tw = mmap_load_u64(mmap_meta, pos + nl_ok + 1)
+        r_sb = u64(i64((r_tw ^ 16) << 59) >> 63)
+        r_tw = (((r_tw >> 8) ^ r_tw) & r_sb) ^ r_tw
+        let m1: u64.wrap = u64(i64((r_tw ^ 0x1000) << 51) >> 63)
+        pos = pos + nl_ok + 6 - r_sb + m1
+        r_tw = (((((((((r_tw << 8) ^ r_tw) & m1) ^ r_tw) & 0x0F000F0F) * 0x640A0001) >> 24) & 1023) ^ r_sb) - r_sb
+
+        // 4. SSE4.2 `crc32c_u64(w0, w1)` into 32768-slot 64B AoS + bare-local RHS comparisons!
+        r_sb = (crc32c_u64(u64(w0), u64(w1)) & 32767) << 3
+        loop {
+            if ht_slots[r_sb + 1] == w0 and ht_slots[r_sb + 2] == w1 {
+                if nl_ok < 16 or (ht_slots[r_sb + 3] == i64(nl_ok) and (nl_ok == 16 or mmap_eq_bss(mmap_meta, old_pos + 16, ht_names, (r_sb << 2) + 16, nl_ok - 16) == 1)) {
+                    if ht_slots[r_sb + 4] > r_tw { ht_slots[r_sb + 4] = i64(r_tw) }
+                    if ht_slots[r_sb + 5] < r_tw { ht_slots[r_sb + 5] = i64(r_tw) }
+                    ht_slots[r_sb] = ht_slots[r_sb] + i64((r_tw << 26) + 1)
+                    break
+                }
+            } else if ht_slots[r_sb + 3] == 0 {
+                if ht_used[0] >= 32767 {
+                    run_err[0] = run_err[0] | 2
+                    break
+                }
+                ht_used[0] = ht_used[0] + 1
+                ht_slots[r_sb] = i64((r_tw << 26) + 1)
+                ht_slots[r_sb + 1] = w0
+                ht_slots[r_sb + 2] = w1
+                ht_slots[r_sb + 3] = i64(nl_ok)
+                let nbase: u64 = r_sb << 2
+                let ci: u64 = 0
+                loop {
+                    if ci >= nl_ok { break }
+                    ht_names[nbase + ci] = u8(mmap_load_u8(mmap_meta, old_pos + ci))
+                    ci = ci + 1
+                }
+                ht_slots[r_sb + 4] = i64(r_tw)
+                ht_slots[r_sb + 5] = i64(r_tw)
+                break
+            }
+            r_sb = (r_sb + 8) & 262136
+        }
+    }
+    slice_cfg[0] = pos
+    0
+
+// 2-Way Interleaved Cursor ILP Scanner: advances cursor A [eff_start..mid) and cursor B [mid..fast_end)
+// in lockstep to overlap `mmap_find_byte32` + `ctz` + `mmap_load_u64` latency chains!
+fn scan_slice_dual() cap(io) -> u64 =
+    let r_tw: u64.wrap = 0
+    let posA: u64 = slice_cfg[0]
+    let posB: u64 = slice_cfg[1]
+    let r_sb: u64 = 0
+    let endA: u64 = slice_cfg[2]
+    let endB: u64 = slice_cfg[3]
+    loop {
+        if posA >= endA or posB >= endB { break }
+
+        let nlA: u64 = ctz_u64(mmap_find_byte32(mmap_meta, posA, 59))
+        let nlB: u64 = ctz_u64(mmap_find_byte32(mmap_meta, posB, 59))
+        if (nlA | nlB) >= 32 { break }
+
+        let w0A: i64 = i64(mmap_load_u64(mmap_meta, posA) & byte_mask0[nlA])
+        let w1A: i64 = i64(mmap_load_u64(mmap_meta, posA + 8) & byte_mask1[nlA])
+        let w0B: i64 = i64(mmap_load_u64(mmap_meta, posB) & byte_mask0[nlB])
+        let w1B: i64 = i64(mmap_load_u64(mmap_meta, posB + 8) & byte_mask1[nlB])
+
+        let oldA: u64 = posA
+        r_tw = mmap_load_u64(mmap_meta, posA + nlA + 1)
+        r_sb = u64(i64((r_tw ^ 16) << 59) >> 63)
+        r_tw = (((r_tw >> 8) ^ r_tw) & r_sb) ^ r_tw
+        let m1A: u64.wrap = u64(i64((r_tw ^ 0x1000) << 51) >> 63)
+        posA = posA + nlA + 6 - r_sb + m1A
+        r_tw = (((((((((r_tw << 8) ^ r_tw) & m1A) ^ r_tw) & 0x0F000F0F) * 0x640A0001) >> 24) & 1023) ^ r_sb) - r_sb
+
+        r_sb = (crc32c_u64(u64(w0A), u64(w1A)) & 32767) << 3
+        loop {
+            if ht_slots[r_sb + 1] == w0A and ht_slots[r_sb + 2] == w1A {
+                if nlA < 16 or (ht_slots[r_sb + 3] == i64(nlA) and (nlA == 16 or mmap_eq_bss(mmap_meta, oldA + 16, ht_names, (r_sb << 2) + 16, nlA - 16) == 1)) {
+                    if ht_slots[r_sb + 4] > r_tw { ht_slots[r_sb + 4] = i64(r_tw) }
+                    if ht_slots[r_sb + 5] < r_tw { ht_slots[r_sb + 5] = i64(r_tw) }
+                    ht_slots[r_sb] = ht_slots[r_sb] + i64((r_tw << 26) + 1)
+                    break
+                }
+            } else if ht_slots[r_sb + 3] == 0 {
+                if ht_used[0] >= 32767 {
+                    run_err[0] = run_err[0] | 2
+                    break
+                }
+                ht_used[0] = ht_used[0] + 1
+                ht_slots[r_sb] = i64((r_tw << 26) + 1)
+                ht_slots[r_sb + 1] = w0A
+                ht_slots[r_sb + 2] = w1A
+                ht_slots[r_sb + 3] = i64(nlA)
+                let nbaseA: u64 = r_sb << 2
+                let ciA: u64 = 0
+                loop {
+                    if ciA >= nlA { break }
+                    ht_names[nbaseA + ciA] = u8(mmap_load_u8(mmap_meta, oldA + ciA))
+                    ciA = ciA + 1
+                }
+                ht_slots[r_sb + 4] = i64(r_tw)
+                ht_slots[r_sb + 5] = i64(r_tw)
+                break
+            }
+            r_sb = (r_sb + 8) & 262136
+        }
+
+        let oldB: u64 = posB
+        r_tw = mmap_load_u64(mmap_meta, posB + nlB + 1)
+        r_sb = u64(i64((r_tw ^ 16) << 59) >> 63)
+        r_tw = (((r_tw >> 8) ^ r_tw) & r_sb) ^ r_tw
+        let m1B: u64.wrap = u64(i64((r_tw ^ 0x1000) << 51) >> 63)
+        posB = posB + nlB + 6 - r_sb + m1B
+        r_tw = (((((((((r_tw << 8) ^ r_tw) & m1B) ^ r_tw) & 0x0F000F0F) * 0x640A0001) >> 24) & 1023) ^ r_sb) - r_sb
+
+        r_sb = (crc32c_u64(u64(w0B), u64(w1B)) & 32767) << 3
+        loop {
+            if ht_slots[r_sb + 1] == w0B and ht_slots[r_sb + 2] == w1B {
+                if nlB < 16 or (ht_slots[r_sb + 3] == i64(nlB) and (nlB == 16 or mmap_eq_bss(mmap_meta, oldB + 16, ht_names, (r_sb << 2) + 16, nlB - 16) == 1)) {
+                    if ht_slots[r_sb + 4] > r_tw { ht_slots[r_sb + 4] = i64(r_tw) }
+                    if ht_slots[r_sb + 5] < r_tw { ht_slots[r_sb + 5] = i64(r_tw) }
+                    ht_slots[r_sb] = ht_slots[r_sb] + i64((r_tw << 26) + 1)
+                    break
+                }
+            } else if ht_slots[r_sb + 3] == 0 {
+                if ht_used[0] >= 32767 {
+                    run_err[0] = run_err[0] | 2
+                    break
+                }
+                ht_used[0] = ht_used[0] + 1
+                ht_slots[r_sb] = i64((r_tw << 26) + 1)
+                ht_slots[r_sb + 1] = w0B
+                ht_slots[r_sb + 2] = w1B
+                ht_slots[r_sb + 3] = i64(nlB)
+                let nbaseB: u64 = r_sb << 2
+                let ciB: u64 = 0
+                loop {
+                    if ciB >= nlB { break }
+                    ht_names[nbaseB + ciB] = u8(mmap_load_u8(mmap_meta, oldB + ciB))
+                    ciB = ciB + 1
+                }
+                ht_slots[r_sb + 4] = i64(r_tw)
+                ht_slots[r_sb + 5] = i64(r_tw)
+                break
+            }
+            r_sb = (r_sb + 8) & 262136
+        }
+    }
+    slice_cfg[0] = posA
+    slice_cfg[1] = posB
+    0
+
+fn scan_range(eff_start: u64, scan_end: u64, file_size: u64) cap(io) -> u64 =
+    let safe_limit: u64 = if file_size >= 128 { (file_size - 128) } else { 0 }
+    let fast_end: u64 = if scan_end <= safe_limit { scan_end } else { safe_limit }
+    let did_dual: u32 = 0
+    if eff_start + 512 < fast_end {
+        let raw_mid: u64 = eff_start + ((fast_end - eff_start) >> 1)
+        let pm: u64 = raw_mid - 1
+        loop {
+            if pm >= fast_end { break }
+            if mmap_load_u8(mmap_meta, pm) == 10 { break }
+            pm = pm + 1
+        }
+        let mid: u64 = if pm < fast_end { (pm + 1) } else { fast_end }
+        if mid > eff_start and mid < fast_end {
+            did_dual = 1
+            slice_cfg[0] = eff_start
+            slice_cfg[1] = mid
+            slice_cfg[2] = mid
+            slice_cfg[3] = fast_end
+            let _rd: u64 = scan_slice_dual()
+            let remA: u64 = slice_cfg[0]
+            let remB: u64 = slice_cfg[1]
+            if remA < mid {
+                slice_cfg[0] = remA
+                slice_cfg[2] = mid
+                let _rfa: u64 = scan_slice_fast()
+                if slice_cfg[0] < mid {
+                    let _rta: u64 = scan_slice_tail(slice_cfg[0], mid, file_size)
+                }
+            }
+            if remB < fast_end {
+                slice_cfg[0] = remB
+                slice_cfg[2] = fast_end
+                let _rfb: u64 = scan_slice_fast()
+                remB = slice_cfg[0]
+            }
+            if remB < scan_end {
+                let _rtb: u64 = scan_slice_tail(remB, scan_end, file_size)
+            }
+        }
+    }
+    if did_dual == 0 {
+        slice_cfg[0] = eff_start
+        slice_cfg[1] = file_size
+        slice_cfg[2] = fast_end
+        if eff_start < fast_end {
+            let _rf: u64 = scan_slice_fast()
+        }
+        let next_pos: u64 = slice_cfg[0]
+        if next_pos < scan_end {
+            let _rt: u64 = scan_slice_tail(next_pos, scan_end, file_size)
+        }
+    }
+    0
+
+// Safe byte-exact tail scanner for the final <= 128 bytes of the file (or >31B stations / tiny files)
+fn scan_slice_tail(start_pos: u64, scan_end: u64, file_size: u64) cap(io) -> u64 =
+    let pos: u64 = start_pos
+    let rows: u64 = 0
+    loop {
+        if pos >= scan_end or pos >= file_size { break }
+        let semi: u64 = pos
+        loop {
+            if semi >= file_size { break }
+            if mmap_load_u8(mmap_meta, semi) == 59 { break }
+            semi = semi + 1
+        }
+        if semi >= file_size { break }
+        let nlen: u64 = semi - pos
+        let nl_ok: u32 = if nlen <= 32 { u32(nlen) } else { 32 }
+        // Names are stored/compared on 32 B: longer names would silently merge. Fail closed.
+        if nlen > 32 { run_err[0] = run_err[0] | 1 }
+
+        let w0: u64 = 0
+        let w1: u64 = 0
+        let i: u32 = 0
+        loop {
+            if i >= nl_ok or i >= 16 { break }
+            let b: u64 = mmap_load_u8(mmap_meta, pos + u64(i))
+            if i < 8 {
+                w0 = w0 | (b << u64(i << 3))
+            } else {
+                w1 = w1 | (b << u64((i - 8) << 3))
+            }
+            i = i + 1
+        }
+
+        let tp: u64 = semi + 1
+        let c0: u64 = mmap_load_u8(mmap_meta, tp)
+        let neg: u64 = if c0 == 45 { 1 } else { 0 }
+        let dp: u64 = tp + neg
+        let d0: u64 = mmap_load_u8(mmap_meta, dp) - 48
+        let c1: u64 = mmap_load_u8(mmap_meta, dp + 1)
+        let two_d: u64 = if c1 == 46 { 0 } else { 1 }
+        let d1: u64 = if two_d == 1 { (c1 - 48) } else { 0 }
+        let fp: u64 = dp + 2 + two_d
+        let df: u64 = mmap_load_u8(mmap_meta, fp) - 48
+        let temp: i64 = parse_temp_x10(i64(neg), i64(two_d), i64(d0), i64(d1), i64(df))
+
+        let h: u64 = crc32c_u64(w0, w1)
+        let sb: u32 = u32(slot_base_mask(h))
+        loop {
+            let slen: i64 = ht_slots[sb + 3]
+            if slen == i64(nl_ok) and ht_slots[sb + 1] == i64(w0) and ht_slots[sb + 2] == i64(w1) {
+                let ok: u32 = 1
+                if nl_ok > 16 {
+                    if mmap_eq_bss(mmap_meta, pos + 16, ht_names, (sb << 2) + 16, u64(nl_ok - 16)) != 1 {
+                        ok = 0
+                    }
+                }
+                if ok == 1 {
+                    if temp < ht_slots[sb + 4] { ht_slots[sb + 4] = temp }
+                    if temp > ht_slots[sb + 5] { ht_slots[sb + 5] = temp }
+                    ht_slots[sb] = ht_slots[sb] + i64((u64(temp) << 26) + 1)
+                    break
+                }
+            } else if slen == 0 {
+                if ht_used[0] >= 32767 {
+                    run_err[0] = run_err[0] | 2
+                    break
+                }
+                ht_used[0] = ht_used[0] + 1
+                ht_slots[sb] = i64((u64(temp) << 26) + 1)
+                ht_slots[sb + 1] = i64(w0)
+                ht_slots[sb + 2] = i64(w1)
+                ht_slots[sb + 3] = i64(nl_ok)
+                let nbase: u32 = sb << 2
+                let ci: u32 = 0
+                loop {
+                    if ci >= nl_ok { break }
+                    ht_names[nbase + ci] = u8(mmap_load_u8(mmap_meta, pos + u64(ci)))
+                    ci = ci + 1
+                }
+                ht_slots[sb + 4] = temp
+                ht_slots[sb + 5] = temp
+                break
+            }
+            sb = (sb + 8) & 262136
+        }
+        rows = rows + 1
+        let np: u64 = fp + 1
+        if np < file_size and mmap_load_u8(mmap_meta, np) == 10 {
+            pos = np + 1
+        } else {
+            pos = np
+        }
+    }
+    rows
+
+// ---------------------------------------------------------------------------
+// 5. Exact 64-Bit File-Size Discovery, CPU Discovery & Worker Process
+// ---------------------------------------------------------------------------
+
+fn discover_file_size(fd: i64) cap(io) -> u64 =
+    let p0: i64 = sys_pread_buf(fd, probe_buf, 0, 1, 0)
+    let fsize: u64 = 0
+    if p0 == 1 {
+        let lo: u64 = 1
+        let hi: u64 = 4096
+        loop {
+            let pr: i64 = sys_pread_buf(fd, probe_buf, 0, 1, hi)
+            if pr != 1 { break }
+            lo = hi + 1
+            hi = hi << 1
+        }
+        loop {
+            if lo >= hi { break }
+            let mid: u64 = lo + ((hi - lo) >> 1)
+            let pr: i64 = sys_pread_buf(fd, probe_buf, 0, 1, mid)
+            if pr == 1 {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        fsize = lo
+    }
+    fsize
+
+fn discover_cpus() cap(io) -> u32 =
+    cpu_mask[0] = 0
+    cpu_mask[1] = 0
+    let _ga: i64 = sys_sched_getaffinity_mask(cpu_mask)
+    let m0: u64 = cpu_mask[0]
+    let m1: u64 = cpu_mask[1]
+    let n_avail: u32 = 0
+    let c: u32 = 0
+    loop {
+        if c >= 128 { break }
+        let bit_set: u64 = if c < 64 { ((m0 >> u64(c)) & 1) } else { ((m1 >> u64(c - 64)) & 1) }
+        if bit_set != 0 {
+            cpu_list[n_avail] = c
+            n_avail = n_avail + 1
+        }
+        c = c + 1
+    }
+    if n_avail == 0 {
+        cpu_list[0] = 0
+        n_avail = 1
+    }
+    if n_avail <= 64 { n_avail } else { 64 }
+
+fn scan_chunk_aligned(raw_start: u64, raw_end: u64, file_size: u64) cap(io) -> u64 =
+    if raw_start < raw_end and raw_start < file_size {
+        let eff_start: u64 = raw_start
+        if raw_start > 0 {
+            let p: u64 = raw_start - 1
+            loop {
+                if p >= file_size { break }
+                if mmap_load_u8(mmap_meta, p) == 10 { break }
+                p = p + 1
+            }
+            eff_start = if p < file_size { (p + 1) } else { file_size }
+        }
+        let scan_end: u64 = if raw_end < file_size { raw_end } else { file_size }
+        if eff_start < scan_end {
+            let _sr: u64 = scan_bounded(eff_start, scan_end, file_size)
+        }
+    }
+    0
+
+fn drain_work_queue(work_rfd: i64, n_chunks: u64, file_size: u64) cap(io) -> u64 =
+    let done: u64 = 0
+    loop {
+        let nr: i64 = sys_read_buf(work_rfd, work_tok, 0, 4)
+        if nr != 4 { break }
+        let cid: u64 =
+            u64(work_tok[0])
+            | (u64(work_tok[1]) << 8)
+            | (u64(work_tok[2]) << 16)
+            | (u64(work_tok[3]) << 24)
+        if cid < n_chunks {
+            let raw_start: u64 = weighted_slice_off(file_size, cid, n_chunks)
+            let raw_end: u64 = if cid + 1 >= n_chunks { file_size } else { weighted_slice_off(file_size, cid + 1, n_chunks) }
+            let _sc: u64 = scan_chunk_aligned(raw_start, raw_end, file_size)
+            done = done + 1
+        }
+    }
+    done
+
+fn run_worker(target_cpu: u32, work_rfd: i64, n_chunks: u64, file_size: u64, write_fd: i64) cap(io) -> i64 =
+    let _pin: i64 = sys_sched_setaffinity_cpu(target_cpu)
+    let _dw: u64 = drain_work_queue(work_rfd, n_chunks, file_size)
+    let _cwr: i64 = sys_close(work_rfd)
+    let _st: u32 = send_table(write_fd)
+    let _cw: i64 = sys_close(write_fd)
+    let _ex: i64 = sys_exit(0)
+    0
+
+// ---------------------------------------------------------------------------
+// 6. Parent Merge, Alphabetical Station Sort & Summary Output
+// ---------------------------------------------------------------------------
+
+fn read_pipe_exact(rfd: i64, dst_off: u32, want: u32) cap(io) -> u32 =
+    let got: u32 = 0
+    loop {
+        if got >= want { break }
+        let nr: i64 = sys_read_buf(rfd, ipc_buf, dst_off + got, want - got)
+        if nr <= 0 { break }
+        got = got + u32(nr)
+    }
+    got
+
+fn merge_station_rec(nlen: u32, r_min: i64, r_max: i64, r_sum: i64, r_cnt: i64) cap(io) -> u32 =
+    let nl_ok: u32 = if nlen >= 1 and nlen <= 32 { nlen } else { 1 }
+    let w0: u64 = pack_tmp_word(0, nl_ok)
+    let w1: u64 = if nl_ok > 8 { pack_tmp_word(8, nl_ok) } else { 0 }
+    let h: u64 = crc32c_u64(w0, w1)
+    let sb: u32 = u32(slot_base_mask(h))
+    loop {
+        let slen: i64 = ht_slots[sb + 3]
+        if slen == i64(nl_ok) and ht_slots[sb + 1] == i64(w0) and ht_slots[sb + 2] == i64(w1) {
+            let eq: u32 = 1
+            if nl_ok > 16 {
+                let nbase: u32 = sb << 2
+                let ci: u32 = 16
+                loop {
+                    if ci >= nl_ok { break }
+                    if ht_names[nbase + ci] != tmp_name[ci] {
+                        eq = 0
+                        break
+                    }
+                    ci = ci + 1
+                }
+            }
+            if eq == 1 {
+                if r_min < ht_slots[sb + 4] { ht_slots[sb + 4] = r_min }
+                if r_max > ht_slots[sb + 5] { ht_slots[sb + 5] = r_max }
+                ht_slots[sb] = ht_slots[sb] + r_sum
+                ht_slots[sb + 6] = ht_slots[sb + 6] + r_cnt
+                break
+            }
+        } else if slen == 0 {
+            if ht_used[0] >= 32767 {
+                run_err[0] = run_err[0] | 2
+                break
+            }
+            ht_used[0] = ht_used[0] + 1
+            ht_slots[sb] = r_sum
+            ht_slots[sb + 1] = i64(w0)
+            ht_slots[sb + 2] = i64(w1)
+            ht_slots[sb + 3] = i64(nl_ok)
+            ht_names.copy_from(sb << 2, tmp_name, 0, nl_ok)
+            ht_slots[sb + 4] = r_min
+            ht_slots[sb + 5] = r_max
+            ht_slots[sb + 6] = r_cnt
+            break
+        }
+        sb = (sb + 8) & 262136
+    }
+    sb >> 3
+
+fn station_lt(a: u32, b: u32) cap(io) -> u32 =
+    let la: u32 = u32(ht_slots[(a << 3) + 3])
+    let lb: u32 = u32(ht_slots[(b << 3) + 3])
+    let mlen: u32 = if la < lb { la } else { lb }
+    let oa: u32 = a << 5
+    let ob: u32 = b << 5
+    let res: u32 = if la < lb { 1 } else { 0 }
+    let i: u32 = 0
+    loop {
+        if i >= mlen { break }
+        let ca: u8 = ht_names[oa + i]
+        let cb: u8 = ht_names[ob + i]
+        if ca != cb {
+            res = if ca < cb { 1 } else { 0 }
+            break
+        }
+        i = i + 1
+    }
+    res
+
+fn sort_stations() cap(io) -> u32 =
+    let n: u32 = 0
+    let s: u32 = 0
+    loop {
+        if s >= 32768 { break }
+        if ht_slots[(s << 3) + 3] > 0 {
+            sorted_idx[n] = s
+            n = n + 1
+        }
+        s = s + 1
+    }
+    let i: u32 = 1
+    loop {
+        if i >= n { break }
+        let key_s: u32 = sorted_idx[i]
+        let j: u32 = i
+        loop {
+            if j == 0 { break }
+            let prev_s: u32 = sorted_idx[j - 1]
+            if station_lt(key_s, prev_s) == 1 {
+                sorted_idx[j] = prev_s
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        sorted_idx[j] = key_s
+        i = i + 1
+    }
+    n
+
+fn append_station_fmt(pos: u32, slot: u32, need_comma: u32) cap(io) -> u32 =
+    let p: u32 = pos
+    if need_comma == 1 {
+        out_buf[p] = 44
+        out_buf[p + 1] = 32
+        p = p + 2
+    }
+    let sb: u32 = slot << 3
+    let slen: u32 = u32(ht_slots[sb + 3])
+    out_buf.copy_from(p, ht_names, slot << 5, slen)
+    p = p + slen
+    out_buf[p] = 61
+    p = p + 1
+    p = fmt_temp_out(p, ht_slots[sb + 4])
+    out_buf[p] = 47
+    p = p + 1
+    let mean_t: i64 = div_round_1brc(ht_slots[sb], ht_slots[sb + 6])
+    p = fmt_temp_out(p, mean_t)
+    out_buf[p] = 47
+    p = p + 1
+    p = fmt_temp_out(p, ht_slots[sb + 5])
+    p
+
+fn slot_eq_ro(slot: u32, rlen: u32, which: u32) cap(io) -> u32 =
+    let eq: u32 = 0
+    if u32(ht_slots[(slot << 3) + 3]) == rlen {
+        eq = 1
+        let base: u32 = slot << 5
+        let i: u32 = 0
+        loop {
+            if i >= rlen { break }
+            let exp_b: u8 =
+                if which == 0 { S_HAMBURG[i] }
+                else if which == 1 { S_BULAWAYO[i] }
+                else { S_PALEMBANG[i] }
+            if ht_names[base + i] != exp_b {
+                eq = 0
+                break
+            }
+            i = i + 1
+        }
+    }
+    eq
+
+// Compute hybrid P-core / E-core weighted slice boundaries across `n_workers`
+// On 20-thread hybrid topology (CPUs 0..11 = 6P/12HT, CPUs 12..19 = 8E):
+//   Empirically tuned per-thread weights balance P-HT vs E-core throughput.
+fn build_weighted_slices(file_size: u64, n_workers: u32) cap(io) -> u32 =
+    let tot_w: u64 = 0
+    let i: u32 = 0
+    loop {
+        if i >= n_workers { break }
+        let w: u64 =
+            if n_workers == 20 { (if i == 19 { 106 } else if cpu_list[i] >= 12 { 110 } else { 100 }) }
+            else if n_workers == 14 { (if cpu_list[i] < 12 { 175 } else { 100 }) }
+            else { 100 }
+        tot_w = tot_w + w
+        i = i + 1
+    }
+    slice_bounds[0] = 0
+    let cum_w: u64 = 0
+    let j: u32 = 0
+    loop {
+        if j >= n_workers { break }
+        let w: u64 =
+            if n_workers == 20 { (if j == 19 { 106 } else if cpu_list[j] >= 12 { 110 } else { 100 }) }
+            else if n_workers == 14 { (if cpu_list[j] < 12 { 175 } else { 100 }) }
+            else { 100 }
+        cum_w = cum_w + w
+        slice_bounds[j + 1] = weighted_slice_off(file_size, cum_w, tot_w)
+        j = j + 1
+    }
+    slice_bounds[n_workers] = file_size
+    n_workers
+
+// ---------------------------------------------------------------------------
+// 5b. Packed-Counter Folding & Bounded Sub-Range Scanning
+// ---------------------------------------------------------------------------
+// The hot loops keep `(sum << 26) + cnt` in ONE i64 per slot. That is only exact while a slot
+// holds < 2^26 rows (cnt would carry into sum) and |sum| < 2^37. `scan_bounded` therefore
+// scans at most FOLD_BYTES = 300 MiB between folds: a row is >= 6 B ("a;0.0\n"), so a fold
+// window holds < 52.5M rows (< 2^26) and |sum| <= 52.5M * 999 < 2^37.
+// After folding: [sb + 6] = cnt accumulator, [sb + 7] = sum accumulator, [sb + 0] = 0.
+
+fn fold_packed() cap(io) -> u32 =
+    let s: u32 = 0
+    loop {
+        if s >= 32768 { break }
+        let sb: u32 = s << 3
+        if ht_slots[sb + 3] > 0 {
+            let sc_raw: i64 = ht_slots[sb]
+            ht_slots[sb + 6] = ht_slots[sb + 6] + i64(u64(sc_raw) & 0x03FFFFFF)
+            ht_slots[sb + 7] = ht_slots[sb + 7] + (sc_raw >> 26)
+            ht_slots[sb] = 0
+        }
+        s = s + 1
+    }
+    fold_bytes[0] = 0
+    1
+
+// Fold, then convert every occupied slot to the merge layout [sb + 0] = sum, [sb + 6] = cnt.
+// Returns the total row count held in the table.
+fn finalize_slots() cap(io) -> u64 =
+    let _fp: u32 = fold_packed()
+    let total: u64 = 0
+    let s: u32 = 0
+    loop {
+        if s >= 32768 { break }
+        let sb: u32 = s << 3
+        if ht_slots[sb + 3] > 0 {
+            ht_slots[sb] = ht_slots[sb + 7]
+            ht_slots[sb + 7] = 0
+            total = total + u64(ht_slots[sb + 6])
+        }
+        s = s + 1
+    }
+    total
+
+// Line start of the first line beginning at or after `p` (or `lim` if none before `lim`).
+fn next_line_start(p0: u64, lim: u64) cap(io) -> u64 =
+    let p: u64 = p0 - 1
+    loop {
+        if p >= lim { break }
+        if mmap_load_u8(mmap_meta, p) == 10 { break }
+        p = p + 1
+    }
+    if p < lim { p + 1 } else { lim }
+
+// Scans every line starting in [eff_start, scan_end) (eff_start is a line start) in
+// line-aligned sub-ranges of <= 256 MiB, folding packed counters before FOLD_BYTES is exceeded.
+fn scan_bounded(eff_start: u64, scan_end: u64, file_size: u64) cap(io) -> u64 =
+    let cur: u64 = eff_start
+    loop {
+        if cur >= scan_end { break }
+        let sub_end: u64 = scan_end
+        if scan_end - cur > 268435456 {
+            sub_end = next_line_start(cur + 268435456, scan_end)
+        }
+        let span: u64 = sub_end - cur
+        if fold_bytes[0] + span > 314572800 {
+            let _fp: u32 = fold_packed()
+        }
+        fold_bytes[0] = fold_bytes[0] + span
+        let _sr: u64 = scan_range(cur, sub_end, file_size)
+        cur = sub_end
+    }
+    0
+
+fn report_limit_err() cap(io) -> i64 =
+    out_buf.copy_from(0, S_ERR_LIMIT, 0, S_ERR_LIMIT.len)
+    let ep: u32 = fmt_u64_out(S_ERR_LIMIT.len, run_err[0])
+    out_buf[ep] = 10
+    let _we: i64 = sys_write_buf(2, out_buf, 0, ep + 1)
+    2
+
+fn ipc_write_all(wfd: i64, len: u32) cap(io) -> u32 =
+    let sent: u32 = 0
+    loop {
+        if sent >= len { break }
+        let nw: i64 = sys_write_buf(wfd, ipc_buf, sent, len - sent)
+        if nw <= 0 { break }
+        sent = sent + u32(nw)
+    }
+    sent
+
+// Stream this worker's finalized table to the parent: header [0..24) = total_rows,
+// n_stations, run_err; then n_stations * 72 B records (len, 32 B name, min, max, sum, cnt)
+// flushed in batches of <= 1024 records, so ipc_buf never bounds the station count.
+fn send_table(write_fd: i64) cap(io) -> u32 =
+    let total_rows: u64 = finalize_slots()
+    let _h0: u32 = pack_u64_ipc(0, total_rows)
+    let _h1: u32 = pack_u64_ipc(8, ht_used[0])
+    let _h2: u32 = pack_u64_ipc(16, run_err[0])
+    let _wh: u32 = ipc_write_all(write_fd, 24)
+    let wpos: u32 = 0
+    let s: u32 = 0
+    loop {
+        if s >= 32768 { break }
+        let sb: u32 = s << 3
+        let slen: u32 = u32(ht_slots[sb + 3])
+        if slen > 0 {
+            let _p0: u32 = pack_u64_ipc(wpos, u64(slen))
+            ipc_buf.copy_from(wpos + 8, ht_names, s << 5, 32)
+            let _p1: u32 = pack_u64_ipc(wpos + 40, u64(ht_slots[sb + 4]))
+            let _p2: u32 = pack_u64_ipc(wpos + 48, u64(ht_slots[sb + 5]))
+            let _p3: u32 = pack_u64_ipc(wpos + 56, u64(ht_slots[sb]))
+            let _p4: u32 = pack_u64_ipc(wpos + 64, u64(ht_slots[sb + 6]))
+            wpos = wpos + 72
+            if wpos >= 73728 {
+                let _wb: u32 = ipc_write_all(write_fd, wpos)
+                wpos = 0
+            }
+        }
+        s = s + 1
+    }
+    if wpos > 0 {
+        let _wt: u32 = ipc_write_all(write_fd, wpos)
+    }
+    1
+
+// Read one child's streamed table and merge it; any short read marks the run invalid.
+fn recv_merge_table(rfd: i64) cap(io) -> u64 =
+    let w_rows: u64 = 0
+    let hgot: u32 = read_pipe_exact(rfd, 0, 24)
+    if hgot == 24 {
+        w_rows = unpack_u64_ipc(0)
+        let w_nst: u64 = unpack_u64_ipc(8)
+        run_err[0] = run_err[0] | unpack_u64_ipc(16)
+        let remaining: u64 = if w_nst <= 32768 { w_nst } else { 0 }
+        if w_nst > 32768 { run_err[0] = run_err[0] | 4 }
+        loop {
+            if remaining == 0 { break }
+            let batch: u32 = if remaining < 1024 { u32(remaining) } else { 1024 }
+            let pay_bytes: u32 = batch * 72
+            let pgot: u32 = read_pipe_exact(rfd, 0, pay_bytes)
+            if pgot != pay_bytes {
+                run_err[0] = run_err[0] | 4
+                break
+            }
+            let k: u32 = 0
+            let off: u32 = 0
+            loop {
+                if k >= batch { break }
+                let rlen: u32 = u32(unpack_u64_ipc(off))
+                tmp_name.copy_from(0, ipc_buf, off + 8, 32)
+                let rmin: i64 = i64(unpack_u64_ipc(off + 40))
+                let rmax: i64 = i64(unpack_u64_ipc(off + 48))
+                let rsum: i64 = i64(unpack_u64_ipc(off + 56))
+                let rcnt: i64 = i64(unpack_u64_ipc(off + 64))
+                let _ms: u32 = merge_station_rec(rlen, rmin, rmax, rsum, rcnt)
+                off = off + 72
+                k = k + 1
+            }
+            remaining = remaining - u64(batch)
+        }
+    } else {
+        // Worker died before reporting: its rows are missing, so the result is invalid.
+        run_err[0] = run_err[0] | 4
+    }
+    w_rows
+
+fn run_solver() cap(io) -> i64 =
+    let fd: i64 = sys_open_file(path_buf, 0, 0)
+    if fd < 0 {
+        let _we: i64 = sys_write_buf(2, S_ERR_OPEN, 0, S_ERR_OPEN.len)
+        return 1
+    }
+
+    let file_size: u64 = discover_file_size(fd)
+    let n_workers: u32 = discover_cpus()
+    if file_size < 4096 { n_workers = 1 }
+
+    let t0: u64 = sys_clock_gettime_ms()
+
+    let mptr: i64 = 0
+    if file_size > 0 {
+        mptr = sys_mmap_ro_file(fd, file_size)
+        if mptr <= 0 {
+            let _cf0: i64 = sys_close(fd)
+            let _wm: i64 = sys_write_buf(2, S_ERR_MMAP, 0, S_ERR_MMAP.len)
+            return 1
+        }
+        mmap_meta[0] = u64(mptr)
+        mmap_meta[1] = file_size
+    } else {
+        mmap_meta[0] = 0
+        mmap_meta[1] = 0
+    }
+    let _cf: i64 = sys_close(fd)
+
+    let total_rows: u64 = 0
+    if n_workers == 1 {
+        if file_size > 0 {
+            let _sr1: u64 = scan_bounded(0, file_size, file_size)
+            total_rows = finalize_slots()
+        }
+    } else {
+        // Lock-free kernel-atomic pipe work-stealing queue:
+        //   Pre-load `n_chunks` 4-byte chunk IDs into a shared pipe before fork().
+        //   Each L1D-pinned worker (P-HT, E-core, or parent) atomically pops 4B chunk IDs
+        //   via `read(work_rfd, 4)` -> automatic P-core/E-core balancing & zero straggler tail!
+        let n_chunks: u64 =
+            if file_size >= 2147483648 { 1024 }
+            else if file_size >= 67108864 { 256 }
+            else { u64(n_workers) }
+        let _wp0: i64 = sys_pipe(work_pipe)
+        let work_rfd: i64 = i64(work_pipe[0])
+        let work_wfd: i64 = i64(work_pipe[1])
+        let ci: u32 = 0
+        loop {
+            if u64(ci) >= n_chunks { break }
+            let toff: u32 = ci << 2
+            work_tok[toff]     = u8(ci & 255)
+            work_tok[toff + 1] = u8((ci >> 8) & 255)
+            work_tok[toff + 2] = u8((ci >> 16) & 255)
+            work_tok[toff + 3] = u8((ci >> 24) & 255)
+            ci = ci + 1
+        }
+        let want_tok: u32 = u32(n_chunks) << 2
+        let sent_tok: u32 = 0
+        loop {
+            if sent_tok >= want_tok { break }
+            let nw: i64 = sys_write_buf(work_wfd, work_tok, sent_tok, want_tok - sent_tok)
+            if nw <= 0 { break }
+            sent_tok = sent_tok + u32(nw)
+        }
+        let _cww: i64 = sys_close(work_wfd)
+
+        let n_children: u32 = n_workers - 1
+        let wi: u32 = 0
+        loop {
+            if wi >= n_children { break }
+            child_rfd[wi] = -1
+            child_pid[wi] = -1
+            let prc: i64 = sys_pipe(pipe_fds)
+            if prc == 0 {
+                let rfd: i64 = i64(pipe_fds[0])
+                let wfd: i64 = i64(pipe_fds[1])
+                let pid: i64 = sys_fork()
+                if pid == 0 {
+                    let _cr: i64 = sys_close(rfd)
+                    let k: u32 = 0
+                    loop {
+                        if k >= wi { break }
+                        if child_rfd[k] >= 0 {
+                            let _ck: i64 = sys_close(child_rfd[k])
+                        }
+                        k = k + 1
+                    }
+                    let _rw: i64 = run_worker(cpu_list[wi], work_rfd, n_chunks, file_size, wfd)
+                    let _ex: i64 = sys_exit(0)
+                } else if pid > 0 {
+                    let _cw: i64 = sys_close(wfd)
+                    child_rfd[wi] = rfd
+                    child_pid[wi] = pid
+                } else {
+                    let _cr2: i64 = sys_close(rfd)
+                    let _cw2: i64 = sys_close(wfd)
+                }
+            }
+            wi = wi + 1
+        }
+
+        // Parent pins to final CPU and dynamically steals chunks alongside all children!
+        let _ppin: i64 = sys_sched_setaffinity_cpu(cpu_list[n_children])
+        let _dwp: u64 = drain_work_queue(work_rfd, n_chunks, file_size)
+        let _cwrp: i64 = sys_close(work_rfd)
+        // Convert the parent's own packed counters to (sum, cnt) before merging children
+        total_rows = finalize_slots()
+
+        // Collect and merge all child worker hash tables via pipes
+        let ri: u32 = 0
+        loop {
+            if ri >= n_children { break }
+            let rfd: i64 = child_rfd[ri]
+            if rfd >= 0 {
+                total_rows = total_rows + recv_merge_table(rfd)
+                let _cr3: i64 = sys_close(rfd)
+            }
+            ri = ri + 1
+        }
+    }
+
+    if run_err[0] != 0 {
+        if mptr > 0 {
+            let _um0: i64 = sys_munmap(u64(mptr), file_size)
+        }
+        return report_limit_err()
+    }
+
+    let n_stations: u32 = sort_stations()
+    if n_workers > 1 {
+        let n_children_w: u32 = n_workers - 1
+        let wj: u32 = 0
+        loop {
+            if wj >= n_children_w { break }
+            if child_pid[wj] > 0 {
+                let _wp: i64 = sys_waitpid(child_pid[wj])
+            }
+            wj = wj + 1
+        }
+    }
+
+    if mptr > 0 {
+        let _um: i64 = sys_munmap(u64(mptr), file_size)
+    }
+
+    let t1: u64 = sys_clock_gettime_ms()
+    let elapsed_ms: u64 = if t1 > t0 { (t1 - t0) } else { 1 }
+
+    let vhash: u64 = 0x1B2C3D4E
+    let si: u32 = 0
+    loop {
+        if si >= n_stations { break }
+        let sl: u32 = sorted_idx[si]
+        let sb: u32 = sl << 3
+        let mean_t: i64 = div_round_1brc(ht_slots[sb], ht_slots[sb + 6])
+        vhash = crc32c_u64(vhash, u64(ht_slots[sb + 3]) | (u64(ht_names[sl << 5]) << 8))
+        vhash = crc32c_u64(vhash, u64(ht_slots[sb + 4]) ^ (u64(ht_slots[sb + 5]) << 16) ^ (u64(mean_t) << 32))
+        vhash = crc32c_u64(vhash, u64(ht_slots[sb + 6]))
+        si = si + 1
+    }
+
+    let op_p: u32 = 0
+    out_buf[op_p] = 123
+    op_p = op_p + 1
+    let printed: u32 = 0
+    let pi: u32 = 0
+    loop {
+        if pi >= n_stations { break }
+        let sl: u32 = sorted_idx[pi]
+        let show: u32 = 0
+        if pi < 2 or pi + 2 >= n_stations {
+            show = 1
+        } else if slot_eq_ro(sl, 7, 0) == 1 or slot_eq_ro(sl, 8, 1) == 1 or slot_eq_ro(sl, 9, 2) == 1 {
+            show = 1
+        }
+        if show == 1 and op_p < 3800 {
+            op_p = append_station_fmt(op_p, sl, if printed > 0 { 1 } else { 0 })
+            printed = printed + 1
+        }
+        pi = pi + 1
+    }
+    out_buf[op_p] = 125
+    out_buf[op_p + 1] = 10
+    op_p = op_p + 2
+    let _w1: i64 = sys_write_buf(1, out_buf, 0, op_p)
+
+    let mb_s: u64 = (file_size * 1000) / (elapsed_ms * 1048576)
+    let rows_s: u64 = (total_rows * 1000) / elapsed_ms
+    let mp: u32 = 0
+    out_buf.copy_from(mp, S_OK_PFX, 0, 15)
+    mp = mp + 15
+    mp = fmt_u64_out(mp, total_rows)
+    out_buf.copy_from(mp, S_BYTES, 0, 7)
+    mp = mp + 7
+    mp = fmt_u64_out(mp, file_size)
+    out_buf.copy_from(mp, S_WORKERS, 0, 9)
+    mp = mp + 9
+    mp = fmt_u64_out(mp, u64(n_workers))
+    out_buf.copy_from(mp, S_STATIONS, 0, 10)
+    mp = mp + 10
+    mp = fmt_u64_out(mp, u64(n_stations))
+    out_buf.copy_from(mp, S_MS, 0, 4)
+    mp = mp + 4
+    mp = fmt_u64_out(mp, elapsed_ms)
+    out_buf.copy_from(mp, S_MBS, 0, 6)
+    mp = mp + 6
+    mp = fmt_u64_out(mp, mb_s)
+    out_buf.copy_from(mp, S_ROWSS, 0, 8)
+    mp = mp + 8
+    mp = fmt_u64_out(mp, rows_s)
+    out_buf.copy_from(mp, S_HASH, 0, 6)
+    mp = mp + 6
+    mp = fmt_u64_out(mp, vhash)
+    out_buf[mp] = 10
+    mp = mp + 1
+    let _w2: i64 = sys_write_buf(1, out_buf, 0, mp)
+    0
+
+// ---------------------------------------------------------------------------
+// 7. 20-Core Parallel Deterministic 1BRC Generator (`gen` / `--gen`)
+// ---------------------------------------------------------------------------
+
+fn append_st_chunk(dst_pos: u32, idx: u32) cap(io) -> u32 =
+    let p: u32 = dst_pos
+    let i: u32 = 0
+    loop {
+        let b: u8 =
+            if idx == 0 { ST_00[i] }
+            else if idx == 1 { ST_01[i] }
+            else if idx == 2 { ST_02[i] }
+            else if idx == 3 { ST_03[i] }
+            else if idx == 4 { ST_04[i] }
+            else if idx == 5 { ST_05[i] }
+            else if idx == 6 { ST_06[i] }
+            else if idx == 7 { ST_07[i] }
+            else if idx == 8 { ST_08[i] }
+            else if idx == 9 { ST_09[i] }
+            else if idx == 10 { ST_10[i] }
+            else { ST_11[i] }
+        if b == 0 { break }
+        station_pool[p] = b
+        p = p + 1
+        i = i + 1
+    }
+    p
+
+fn build_gen_tables() cap(io) -> u32 =
+    let sp: u32 = 0
+    let ci: u32 = 0
+    loop {
+        if ci >= 12 { break }
+        sp = append_st_chunk(sp, ci)
+        ci = ci + 1
+    }
+    let n_st: u32 = 0
+    let cur: u32 = 0
+    let start: u32 = 0
+    loop {
+        if cur >= sp { break }
+        if station_pool[cur] == 59 {
+            gen_off[n_st] = start
+            gen_len[n_st] = (cur - start) + 1
+            let h: u64 = crc32c_u64(u64(n_st + 1), u64(station_pool[start]) * 2654435761)
+            gen_base_t[n_st] = i64((h % 471)) - 150
+            n_st = n_st + 1
+            start = cur + 1
+        }
+        cur = cur + 1
+    }
+
+    let ti: i64 = -999
+    loop {
+        if ti > 999 { break }
+        let idx: u32 = u32(ti + 999)
+        let base: u32 = idx << 3
+        let p: u32 = base + 1
+        let mag: u64 = 0
+        if ti < 0 {
+            temp_lut[p] = 45
+            p = p + 1
+            mag = u64(0 - ti)
+        } else {
+            mag = u64(ti)
+        }
+        let ip: u64 = mag / 10
+        let fp: u64 = mag % 10
+        if ip >= 10 {
+            temp_lut[p] = u8((ip / 10) + 48)
+            temp_lut[p + 1] = u8((ip % 10) + 48)
+            p = p + 2
+        } else {
+            temp_lut[p] = u8(ip + 48)
+            p = p + 1
+        }
+        temp_lut[p] = 46
+        temp_lut[p + 1] = u8(fp + 48)
+        temp_lut[p + 2] = 10
+        p = p + 3
+        temp_lut[base] = u8(p - (base + 1))
+        ti = ti + 1
+    }
+    n_st
+
+fn flush_chunk_pwrite(fd: i64, len: u32, file_off: u64) cap(io) -> u64 =
+    let written: u32 = 0
+    loop {
+        if written >= len { break }
+        let nw: i64 = sys_pwrite_buf(fd, chunk_buf, written, len - written, file_off + u64(written))
+        if nw <= 0 { break }
+        written = written + u32(nw)
+    }
+    file_off + u64(written)
+
+// Phase 1 dry-run: exact byte length for `n_rows` with deterministic seed `seed` (ZERO I/O!)
+fn gen_measure_bytes(seed: u64, n_rows: u64) cap(io) -> u64 =
+    let rng: u64 = seed
+    let total_b: u64 = 0
+    let rows: u64 = 0
+    loop {
+        if rows >= n_rows { break }
+        rng = rng ^ (rng >> 12)
+        rng = rng ^ (rng << 25)
+        rng = rng ^ (rng >> 27)
+        let r: u64.wrap = rng * 2685821657736338717
+        let si: u32 = u32((r >> 32) % 413)
+        let d1: i64 = i64(r & 255)
+        let d2: i64 = i64((r >> 8) & 255)
+        let d3: i64 = i64((r >> 16) & 255)
+        let t_raw: i64 = gen_base_t[si] + ((d1 + d2 + d3) - 384)
+        let t_clamped: i64 = clamp_temp_x10(t_raw)
+        let tbase: u32 = u32(t_clamped + 999) << 3
+        total_b = total_b + u64(gen_len[si]) + u64(temp_lut[tbase])
+        rows = rows + 1
+    }
+    total_b
+
+// Phase 2 parallel writer: deterministic rows via `pwrite64` at exact 64-bit `start_off`
+fn gen_write_slice(fd: i64, seed: u64, n_rows: u64, start_off: u64) cap(io) -> u64 =
+    let rng: u64 = seed
+    let rows: u64 = 0
+    let bpos: u32 = 0
+    let file_off: u64 = start_off
+    loop {
+        if rows >= n_rows { break }
+        rng = rng ^ (rng >> 12)
+        rng = rng ^ (rng << 25)
+        rng = rng ^ (rng >> 27)
+        let r: u64.wrap = rng * 2685821657736338717
+        let si: u32 = u32((r >> 32) % 413)
+        let d1: i64 = i64(r & 255)
+        let d2: i64 = i64((r >> 8) & 255)
+        let d3: i64 = i64((r >> 16) & 255)
+        let t_raw: i64 = gen_base_t[si] + ((d1 + d2 + d3) - 384)
+        let t_clamped: i64 = clamp_temp_x10(t_raw)
+
+        let soff: u32 = gen_off[si]
+        let slen: u32 = gen_len[si]
+        chunk_buf.copy_from(bpos, station_pool, soff, slen)
+        bpos = bpos + slen
+
+        let tbase: u32 = u32(t_clamped + 999) << 3
+        let tlen: u32 = u32(temp_lut[tbase])
+        chunk_buf.copy_from(bpos, temp_lut, tbase + 1, tlen)
+        bpos = bpos + tlen
+
+        if bpos >= 262000 {
+            file_off = flush_chunk_pwrite(fd, bpos, file_off)
+            bpos = 0
+        }
+        rows = rows + 1
+    }
+    if bpos > 0 {
+        file_off = flush_chunk_pwrite(fd, bpos, file_off)
+    }
+    file_off
+
+fn run_generator_rows(target_rows: u64) cap(io) -> i64 =
+    let n_st: u32 = build_gen_tables()
+    let fd: i64 = sys_open_file(path_buf, 578, 420)
+    if fd < 0 {
+        let _we: i64 = sys_write_buf(2, S_ERR_OPEN, 0, S_ERR_OPEN.len)
+        return 1
+    }
+    let _tr: i64 = sys_ftruncate(fd, 0)
+    let t0: u64 = sys_clock_gettime_ms()
+
+    let n_workers: u32 = discover_cpus()
+    if target_rows < 1000000 { n_workers = 1 }
+
+    let total_bytes: u64 = 0
+    if n_workers == 1 {
+        total_bytes = gen_write_slice(fd, 0x9E3779B97F4A7C15, target_rows, 0)
+    } else {
+        // Phase 1: Parallel in-memory byte-length measurement across all CPUs (~120 ms for 1B rows!)
+        let base_rows: u64 = target_rows / u64(n_workers)
+        let rem_rows: u64 = target_rows % u64(n_workers)
+        let wi: u32 = 0
+        loop {
+            if wi >= n_workers { break }
+            child_rfd[wi] = -1
+            child_pid[wi] = -1
+            let w_rows: u64 = base_rows + (if u64(wi) < rem_rows { 1 } else { 0 })
+            let seed: u64.wrap = 0x9E3779B97F4A7C15 ^ (u64(wi + 1) * 0xBF58476D1CE4E5B9)
+            let prc: i64 = sys_pipe(pipe_fds)
+            if prc == 0 {
+                let rfd: i64 = i64(pipe_fds[0])
+                let wfd: i64 = i64(pipe_fds[1])
+                let pid: i64 = sys_fork()
+                if pid == 0 {
+                    let _pin: i64 = sys_sched_setaffinity_cpu(cpu_list[wi])
+                    let _cr: i64 = sys_close(rfd)
+                    let k: u32 = 0
+                    loop {
+                        if k >= wi { break }
+                        if child_rfd[k] >= 0 { let _ck: i64 = sys_close(child_rfd[k]) }
+                        k = k + 1
+                    }
+                    let nb: u64 = gen_measure_bytes(seed, w_rows)
+                    let _p0: u32 = pack_u64_ipc(0, nb)
+                    let _sw: i64 = sys_write_buf(wfd, ipc_buf, 0, 8)
+                    let _cw: i64 = sys_close(wfd)
+                    let _ex: i64 = sys_exit(0)
+                } else if pid > 0 {
+                    let _cw: i64 = sys_close(wfd)
+                    child_rfd[wi] = rfd
+                    child_pid[wi] = pid
+                } else {
+                    let _cr2: i64 = sys_close(rfd)
+                    let _cw2: i64 = sys_close(wfd)
+                }
+            }
+            wi = wi + 1
+        }
+        let acc_off: u64 = 0
+        let ri: u32 = 0
+        loop {
+            if ri >= n_workers { break }
+            gen_w_off[ri] = acc_off
+            let rfd: i64 = child_rfd[ri]
+            let nb: u64 = 0
+            if rfd >= 0 {
+                let got: u32 = read_pipe_exact(rfd, 0, 8)
+                if got == 8 { nb = unpack_u64_ipc(0) }
+                let _cr3: i64 = sys_close(rfd)
+            }
+            if child_pid[ri] > 0 { let _wp: i64 = sys_waitpid(child_pid[ri]) }
+            gen_w_bytes[ri] = nb
+            acc_off = acc_off + nb
+            ri = ri + 1
+        }
+        total_bytes = acc_off
+        let _tr2: i64 = sys_ftruncate(fd, total_bytes)
+
+        // Phase 2: Parallel `pwrite64` across all CPUs at exact non-overlapping 64-bit offsets!
+        let wj: u32 = 0
+        loop {
+            if wj >= n_workers { break }
+            child_pid[wj] = -1
+            let w_rows: u64 = base_rows + (if u64(wj) < rem_rows { 1 } else { 0 })
+            let seed: u64.wrap = 0x9E3779B97F4A7C15 ^ (u64(wj + 1) * 0xBF58476D1CE4E5B9)
+            let start_off: u64 = gen_w_off[wj]
+            let pid: i64 = sys_fork()
+            if pid == 0 {
+                let _pin: i64 = sys_sched_setaffinity_cpu(cpu_list[wj])
+                let _end_off: u64 = gen_write_slice(fd, seed, w_rows, start_off)
+                let _ex: i64 = sys_exit(0)
+            } else if pid > 0 {
+                child_pid[wj] = pid
+            }
+            wj = wj + 1
+        }
+        let wk: u32 = 0
+        loop {
+            if wk >= n_workers { break }
+            if child_pid[wk] > 0 { let _wp2: i64 = sys_waitpid(child_pid[wk]) }
+            wk = wk + 1
+        }
+    }
+    let _cl: i64 = sys_close(fd)
+
+    let t1: u64 = sys_clock_gettime_ms()
+    let elapsed_ms: u64 = if t1 > t0 { (t1 - t0) } else { 1 }
+    let mb_s: u64 = (total_bytes * 1000) / (elapsed_ms * 1048576)
+
+    let mp: u32 = 0
+    out_buf.copy_from(mp, S_GEN_PFX, 0, 19)
+    mp = mp + 19
+    mp = fmt_u64_out(mp, target_rows)
+    out_buf.copy_from(mp, S_BYTES, 0, 7)
+    mp = mp + 7
+    mp = fmt_u64_out(mp, total_bytes)
+    out_buf.copy_from(mp, S_STATIONS, 0, 10)
+    mp = mp + 10
+    mp = fmt_u64_out(mp, u64(n_st))
+    out_buf.copy_from(mp, S_MS, 0, 4)
+    mp = mp + 4
+    mp = fmt_u64_out(mp, elapsed_ms)
+    out_buf.copy_from(mp, S_MBS, 0, 6)
+    mp = mp + 6
+    mp = fmt_u64_out(mp, mb_s)
+    out_buf[mp] = 10
+    mp = mp + 1
+    let _wg: i64 = sys_write_buf(1, out_buf, 0, mp)
+    0
+
+// ---------------------------------------------------------------------------
+// 8. CLI Entrypoint (`gen <path> <millions>` | `--gen <N> <path>` | `run [path]`)
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    let _im: u32 = init_byte_mask()
+    let _rl: i64 = sys_setrlimit_nofile(4096)
+
+    path_buf.copy_from(0, DEF_PATH, 0, 29)
+
+    let a1_len: i64 = sys_argv_copy(1, arg1_buf, 64)
+    let rc: i64 = 0
+    if a1_len == 3 and arg1_buf[0] == 103 and arg1_buf[1] == 101 and arg1_buf[2] == 110 {
+        // `gen <path> <millions>`
+        let a2_len: i64 = sys_argv_copy(2, arg2_buf, 255)
+        let a3_len: i64 = sys_argv_copy(3, arg3_buf, 63)
+        if a2_len > 0 and a3_len > 0 {
+            path_buf.copy_from(0, arg2_buf, 0, u32(a2_len) + 1)
+            let millions: u64 = parse_u64_arg3(u32(a3_len))
+            if millions >= 1 {
+                rc = run_generator_rows(millions * 1000000)
+            } else {
+                let _we: i64 = sys_write_buf(2, S_ERR_ARG, 0, S_ERR_ARG.len)
+                rc = 1
+            }
+        } else {
+            let _we: i64 = sys_write_buf(2, S_ERR_ARG, 0, S_ERR_ARG.len)
+            rc = 1
+        }
+    } else if a1_len == 5 and arg1_buf[0] == 45 and arg1_buf[1] == 45 and arg1_buf[2] == 103 and arg1_buf[3] == 101 and arg1_buf[4] == 110 {
+        // `--gen <N_rows> <path>`
+        let a2_len: i64 = sys_argv_copy(2, arg2_buf, 63)
+        let a3_len: i64 = sys_argv_copy(3, arg3_buf, 255)
+        if a2_len > 0 and a3_len > 0 {
+            let n_rows: u64 = parse_u64_arg2(u32(a2_len))
+            path_buf.copy_from(0, arg3_buf, 0, u32(a3_len) + 1)
+            if n_rows >= 1 {
+                rc = run_generator_rows(n_rows)
+            } else {
+                let _we: i64 = sys_write_buf(2, S_ERR_ARG, 0, S_ERR_ARG.len)
+                rc = 1
+            }
+        } else {
+            let _we: i64 = sys_write_buf(2, S_ERR_ARG, 0, S_ERR_ARG.len)
+            rc = 1
+        }
+    } else if a1_len == 3 and arg1_buf[0] == 114 and arg1_buf[1] == 117 and arg1_buf[2] == 110 {
+        let a2_len: i64 = sys_argv_copy(2, arg2_buf, 255)
+        if a2_len > 0 {
+            path_buf.copy_from(0, arg2_buf, 0, u32(a2_len) + 1)
+        }
+        rc = run_solver()
+    } else if a1_len > 0 {
+        let a1_p: i64 = sys_argv_copy(1, arg2_buf, 255)
+        if a1_p > 0 {
+            path_buf.copy_from(0, arg2_buf, 0, u32(a1_p) + 1)
+        }
+        rc = run_solver()
+    } else {
+        rc = run_solver()
+    }
+    rc

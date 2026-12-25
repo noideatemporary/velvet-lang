@@ -1,0 +1,1356 @@
+// ===========================================================================
+// Velvet Phase 3B: Direct x86_64 -> Velvet Math-IR SSA Lifter & VC Collector
+// (`velvet/prover/prover_x86_lift.vlv`) — 100% Pure Velvet!
+// ===========================================================================
+// Lifts recovered x86_64 basic blocks straight into `expr_arena` (zero JSON!),
+// models System V AMD64 ABI registers (`rdi..r9`, `xmm0..1`), lazy exact flags
+// (`cmp`/`test`/`ucomisd` -> `jcc`/`setcc`/`cmovcc`), stack slots, `.rodata`
+// RIP-relative loads, and automatically collects path-guarded safety VCs for:
+//   - integer div/idiv by zero & signed INT_MIN / -1 overflow
+//   - shift-amount >= bitwidth UB
+//   - SSE2 f64 div-by-zero, sqrt(<0), non-finite NaN/Inf
+//   - unreachable trap (`ud2` / `int3`)
+//   - null-pointer dereference & stack-frame escape
+// ===========================================================================
+
+enum VcKind {
+    None = 0,
+    DivZero = 1,
+    IdivOverflow = 2,
+    ShiftUb = 3,
+    F64DivZero = 4,
+    F64SqrtNeg = 5,
+    F64NonFinite = 6,
+    TrapReachable = 7,
+    NullDeref = 8,
+    StackOob = 9,
+    PostCond = 10,
+    BufOob = 11
+}
+
+// Canonical stack base (high non-zero user-space canonical address, 64 KB frame)
+//   STACK_BASE = 0x700000000000 = 123145302310912
+//   STACK_MIN  = 0x6FFFFFFF0000 = 123145302245376
+// Parameter name slab stored in `in_arena` at fixed offsets so `out_emit_disproved`
+// prints clean ABI register names (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`, `xmm0`, `xmm1`)!
+const ABI_REG_NAMES: [u8; 32] = "rdi rsi rdx rcx r8  r9  xmm0xmm1"
+
+// Symbolic machine state (copied per DFS path frame, up to 32 frames)
+//   Each frame has:
+//     16 GPR ExprNode IDs
+//     8 XMM ExprNode IDs
+//     6 flag fields: [0]=fl_op, [1]=fl_lhs, [2]=fl_rhs, [3]=fl_w, [4]=fl_is_f64, [5]=path_cond
+//     16 stack-slot pairs (disp, expr_id) + slot count
+state lf_gpr:  [u64; 512]   // 32 * 16
+state lf_xmm:  [u64; 256]   // 32 * 8
+state lf_fl:   [u64; 192]   // 32 * 6
+state lf_sdisp: [u64; 512]  // 32 * 16 (signed stack offset relative to entry rsp)
+state lf_sval:  [u64; 512]  // 32 * 16 (ExprNode ID stored at that stack offset)
+state lf_scnt:  [u64; 32]   // active stack slots per frame
+
+// Collected safety VCs for the current function (up to 64, parallel with `q_asserts`)
+state vc_va:   [u64; 64]
+state vc_kind: [u64; 64]
+// Lifter metadata:
+//   lf_m[0] = n_vcs_emitted
+//   lf_m[1] = n_paths_lifted
+//   lf_m[2] = lift_incomplete (1 if indirect jmp / invalid op / unsupported mem / path cap)
+//   lf_m[3] = ret_expr (lifted return `rax` expression on single/merged exit)
+//   lf_m[4] = ret_is_f64 (1 if `xmm0` modified without `rax` return)
+//   lf_m[5] = has_ret (1 if >=1 Ret path reached)
+//   lf_m[6] = loop_widened (1 if Phase 3C loop widening ran)
+//   lf_m[7] = n_calls_summarized
+state lf_m: [u64; 16]
+
+// Symbolic Composed-Claim hooks (`x86_sym_claim.vlv`):
+//   sym_claim_m[0] = active (1 if lifting linked VPB5/native claim)
+//   sym_claim_m[1] = harness_capture (1 if capturing first Subject `call` from `velvet_q`)
+//   sym_claim_m[2] = captured_callee_va
+//   sym_claim_m[3] = captured_valid (1 if captured)
+state sym_claim_m: [u64; 8]
+state univ_v_ri:   [u64; 32]
+state univ_v_off:  [u64; 32]
+state univ_v_w:    [u64; 32]
+state univ_v_set:  [u8; 32]
+
+// DFS worklist for symbolic CFG lifting
+state lf_dfs_blk: [u64; 64]
+state lf_dfs_frm: [u64; 64]
+state lf_blk_vis: [u64; 512]  // visit count per block along current path (for bounded/loop handling)
+
+// ---------------------------------------------------------------------------
+// Wall-1 Verified Pure Helper: x86 Condition Code -> Math-IR Comparison & Signedness
+// ---------------------------------------------------------------------------
+
+// Returns (opk, is_signed):
+//   cc: 4=e(Eq), 5=ne(Ne), 2=b(Lt u), 3=ae(Ge u), 6=be(Le u), 7=a(Gt u),
+//       12=l(Lt s), 13=ge(Ge s), 14=le(Le s), 15=g(Gt s), 8=s(Lt 0), 9=ns(Ge 0)
+fn x86_cc_to_op(cc: u64) with BoundedU64(0, 14) -> u64 =
+    let c: u64 = cc & 15
+    if c == 4 { OpKind.Eq }
+    else if c == 5 { OpKind.Ne }
+    else if c == 2 or c == 12 { OpKind.Lt }
+    else if c == 3 or c == 13 { OpKind.Ge }
+    else if c == 6 or c == 14 { OpKind.Le }
+    else if c == 7 or c == 15 { OpKind.Gt }
+    else { OpKind.None }
+
+fn x86_cc_is_signed(cc: u64) with TotalBool -> u64 =
+    let c: u64 = cc & 15
+    if c >= 12 and c <= 15 { 1 } else { 0 }
+
+fn x86_width_to_ty(w: u64, is_sig: u64) -> u64
+    ensures result <= 7
+=
+    if w == 1 { TyKind.U8 }
+    else if w == 2 { TyKind.U16 }
+    else if w == 4 { (if is_sig == 1 { TyKind.I32 } else { TyKind.U32 }) }
+    else { (if is_sig == 1 { TyKind.I64 } else { TyKind.U64 }) }
+
+fn x86_stack_addr_ok(addr: u64) with TotalBool -> u64 =
+    if addr >= 123145302245376 and addr <= 123145302310912 { 1 } else { 0 }
+
+law x86_stack_null_never_ok():
+    not (x86_stack_addr_ok(0) == 1)
+
+// ---------------------------------------------------------------------------
+// Direct `expr_arena` Constructors & Frame Helpers
+// ---------------------------------------------------------------------------
+
+fn lf_cint(v: u64, ty: u64) cap(io) -> u64 =
+    expr_alloc(OpKind.ConstInt, ty, ArithMode.Wrap, 0, 0, 0, v, 0)
+
+fn lf_cbool(v: u64) cap(io) -> u64 =
+    expr_alloc(OpKind.ConstBool, TyKind.Bool, ArithMode.Wrap, 0, 0, 0, if v != 0 { 1 } else { 0 }, 0)
+
+fn lf_cflt(bits: u64) cap(io) -> u64 =
+    expr_alloc(OpKind.ConstFloat, TyKind.F64, ArithMode.Wrap, 0, 0, 0, bits, 0)
+
+fn lf_un(opk: u64, ty: u64, a: u64) cap(io) -> u64 =
+    expr_alloc(opk, ty, ArithMode.Wrap, a, 0, 0, 0, 0)
+
+fn lf_bin(opk: u64, ty: u64, a: u64, b: u64) cap(io) -> u64 =
+    // Immediate O(1) constant folding (keeps rsp/stack/imm64 expressions depth-1!)
+    if a != 0 and b != 0 and ExprNode.get(expr_arena, a, op) == OpKind.ConstInt and ExprNode.get(expr_arena, b, op) == OpKind.ConstInt {
+        let va: u64 = ExprNode.get(expr_arena, a, val)
+        let vb: u64 = ExprNode.get(expr_arena, b, val)
+        if opk == OpKind.Add { return lf_cint(va + vb, ty) }
+        if opk == OpKind.Sub { return lf_cint(va - vb, ty) }
+        if opk == OpKind.Mul { return lf_cint(va * vb, ty) }
+        if opk == OpKind.BitAnd { return lf_cint(va & vb, ty) }
+        if opk == OpKind.BitOr { return lf_cint(va | vb, ty) }
+        if opk == OpKind.BitXor { return lf_cint(va ^ vb, ty) }
+        if opk == OpKind.Shl and vb < 64 { return lf_cint(va << vb, ty) }
+        if opk == OpKind.Shr and vb < 64 { return lf_cint(va >> vb, ty) }
+    }
+    expr_alloc(opk, ty, ArithMode.Wrap, a, b, 0, 0, 0)
+
+fn lf_if(ty: u64, cond: u64, t: u64, e: u64) cap(io) -> u64 =
+    expr_alloc(OpKind.If, ty, ArithMode.Wrap, cond, t, e, 0, 0)
+
+// Allocate a bounded/unbounded fresh symbolic variable (capped at var 24 to keep DBM O(1) fast!)
+fn lf_fresh_var(ty: u64, hi_bound: u64) cap(io) -> u64 =
+    let nv: u64 = qm[1]
+    if nv < 24 {
+        VarSlot.set(var_arena, nv, name_off, if ty == TyKind.F64 { 24 } else { 0 })
+        VarSlot.set(var_arena, nv, name_len, if ty == TyKind.F64 { 4 } else { 3 })
+        VarSlot.set(var_arena, nv, ty, ty)
+        VarSlot.set(var_arena, nv, is_param, 1)
+        VarSlot.set(var_arena, nv, let_expr, 0)
+        qm[1] = nv + 1; qm[2] = nv + 1
+        let vnd: u64 = expr_alloc(OpKind.Var, ty, 0, nv, 0, 0, 0, 0)
+        if ty == TyKind.U64 and hi_bound > 0 and qm[3] < 64 {
+            q_assumes[qm[3]] = lf_bin(OpKind.Le, TyKind.U64, vnd, lf_cint(hi_bound, TyKind.U64))
+            qm[3] = qm[3] + 1
+        }
+        vnd
+    } else if ty == TyKind.F64 {
+        lf_cflt(0)
+    } else {
+        // Reuse shared unconstrained slot 8 (allocated by ABI / call summary)
+        expr_alloc(OpKind.Var, TyKind.U64, 0, 8, 0, 0, 0, 0)
+    }
+
+// Check safety of a bulk pointer `addr_nd` (`rdi` or `rsi` in `rep stos/movs` or `syscall read/write`)
+fn lf_check_bulk_ptr(f: u64, va: u64, addr_nd: u64, byte_len: u64) cap(io) -> u64 =
+    let w_chk: u64 = if byte_len > 0 and byte_len <= 1048576 { byte_len } else { 1 }
+    if lf_check_ptr_bounds(f, va, addr_nd, w_chk) == 1 { return 1 }
+    let (is_c, cval) = lf_try_const(addr_nd)
+    if is_c == 1 {
+        if x86_stack_addr_ok(cval) == 1 or elf_vaddr_is_mapped(cval) == 1 { return 1 }
+        if cval < 4096 {
+            let _vc: u64 = lf_emit_vc(f, va, VcKind.NullDeref, lf_cbool(0))
+        }
+        return 1
+    }
+    let nn: u64 = lf_bin(OpKind.Ne, TyKind.U64, addr_nd, lf_cint(0, TyKind.U64))
+    let _vc: u64 = lf_emit_vc(f, va, VcKind.NullDeref, nn)
+    1
+
+// Register ABI parameter variable `slot` (`0..7`) in `var_arena` and return its `Var` ExprNode
+fn lf_init_abi_vars() cap(io) -> u64 =
+    // Copy ABI_REG_NAMES into `in_arena[0..32]` so `prover_json` witness printer prints exact reg names!
+    let k: u64 = 0
+    loop {
+        if k >= 32 { break }
+        let _s: u64 = mmap_store_u8(in_arena, k, u64(ABI_REG_NAMES[k]))
+        k = k + 1
+    }
+    // 0=rdi, 1=rsi, 2=rdx, 3=rcx, 4=r8, 5=r9 (u64), 6=xmm0, 7=xmm1 (f64)
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        let noff: u64 = i * 4
+        let nlen: u64 = if i == 4 or i == 5 { 2 } else if i >= 6 { 4 } else { 3 }
+        let ty: u64 = if i >= 6 { TyKind.F64 } else { TyKind.U64 }
+        VarSlot.set(var_arena, i, name_off, noff)
+        VarSlot.set(var_arena, i, name_len, nlen)
+        VarSlot.set(var_arena, i, ty, ty)
+        VarSlot.set(var_arena, i, is_param, 1)
+        VarSlot.set(var_arena, i, let_expr, 0)
+        i = i + 1
+    }
+    qm[1] = 8
+    qm[2] = 8
+    1
+
+fn lf_copy_frame(dst: u64, src: u64) cap(io) -> u64 =
+    if dst >= 32 or src >= 32 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        lf_gpr[dst * 16 + i] = lf_gpr[src * 16 + i]
+        lf_sdisp[dst * 16 + i] = lf_sdisp[src * 16 + i]
+        lf_sval[dst * 16 + i] = lf_sval[src * 16 + i]
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 8 { break }
+        lf_xmm[dst * 8 + j] = lf_xmm[src * 8 + j]
+        j = j + 1
+    }
+    let f: u64 = 0
+    loop {
+        if f >= 6 { break }
+        lf_fl[dst * 6 + f] = lf_fl[src * 6 + f]
+        f = f + 1
+    }
+    lf_scnt[dst] = lf_scnt[src]
+    1
+
+// Initialize entry frame 0 according to System V AMD64 ABI:
+//   GPR indices: 0=rax, 1=rcx, 2=rdx, 3=rbx, 4=rsp, 5=rbp, 6=rsi, 7=rdi, 8..15=r8..r15
+fn lf_init_entry_frame() cap(io) -> u64 =
+    let _av: u64 = lf_init_abi_vars()
+    let zero: u64 = lf_cint(0, TyKind.U64)
+    let fzero: u64 = lf_cflt(0)
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        lf_gpr[i] = zero
+        lf_sdisp[i] = 0
+        lf_sval[i] = zero
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 8 { break }
+        lf_xmm[j] = fzero
+        j = j + 1
+    }
+    // Bind ABI argument registers to parameter Var nodes 0..7
+    lf_gpr[7] = expr_alloc(OpKind.Var, TyKind.U64, 0, 0, 0, 0, 0, 0) // rdi -> var 0
+    lf_gpr[6] = expr_alloc(OpKind.Var, TyKind.U64, 0, 1, 0, 0, 0, 0) // rsi -> var 1
+    lf_gpr[2] = expr_alloc(OpKind.Var, TyKind.U64, 0, 2, 0, 0, 0, 0) // rdx -> var 2
+    lf_gpr[1] = expr_alloc(OpKind.Var, TyKind.U64, 0, 3, 0, 0, 0, 0) // rcx -> var 3
+    lf_gpr[8] = expr_alloc(OpKind.Var, TyKind.U64, 0, 4, 0, 0, 0, 0) // r8  -> var 4
+    lf_gpr[9] = expr_alloc(OpKind.Var, TyKind.U64, 0, 5, 0, 0, 0, 0) // r9  -> var 5
+    lf_xmm[0] = expr_alloc(OpKind.Var, TyKind.F64, 0, 6, 0, 0, 0, 0) // xmm0 -> var 6
+    lf_xmm[1] = expr_alloc(OpKind.Var, TyKind.F64, 0, 7, 0, 0, 0, 0) // xmm1 -> var 7
+
+    // Canonical stack pointer rsp = STACK_BASE = 0x700000000000, rbp = STACK_BASE
+    let sbase: u64 = lf_cint(123145302310912, TyKind.U64)
+    lf_gpr[4] = sbase
+    lf_gpr[5] = sbase
+    lf_scnt[0] = 0
+
+    // Flags cleared, path_cond = true
+    lf_fl[0] = 0; lf_fl[1] = 0; lf_fl[2] = 0; lf_fl[3] = 8; lf_fl[4] = 0
+    lf_fl[5] = lf_cbool(1)
+    1
+
+// Add a path-guarded safety VC `Implies(path_cond, pred)` to `q_asserts`
+fn lf_emit_vc(f: u64, va: u64, kind: u64, pred: u64) cap(io) -> u64 =
+    let na: u64 = qm[5]
+    if na >= 64 { return 0 }
+    let pc: u64 = lf_fl[f * 6 + 5]
+    let guarded: u64 =
+        if ExprNode.get(expr_arena, pc, op) == OpKind.ConstBool and ExprNode.get(expr_arena, pc, val) == 1
+        { pred }
+        else { lf_bin(OpKind.Implies, TyKind.Bool, pc, pred) }
+    q_asserts[na] = guarded
+    vc_va[na] = va
+    vc_kind[na] = kind
+    qm[5] = na + 1
+    lf_m[0] = lf_m[0] + 1
+    1
+
+// Try evaluating an ExprNode to a concrete constant u64 (depth-bounded O(1)!)
+// Returns (is_const, val)
+fn lf_try_const_d(nd: u64, depth: u64) cap(io) -> (u64, u64) =
+    if nd == 0 or depth >= 6 { return (0, 0) }
+    let opk: u64 = ExprNode.get(expr_arena, nd, op)
+    if opk == OpKind.ConstInt { return (1, ExprNode.get(expr_arena, nd, val)) }
+    if opk == OpKind.Add {
+        let (ok1, v1) = lf_try_const_d(ExprNode.get(expr_arena, nd, a), depth + 1)
+        let (ok2, v2) = lf_try_const_d(ExprNode.get(expr_arena, nd, b), depth + 1)
+        if ok1 == 1 and ok2 == 1 { return (1, v1 + v2) }
+    } else if opk == OpKind.Sub {
+        let (ok1, v1) = lf_try_const_d(ExprNode.get(expr_arena, nd, a), depth + 1)
+        let (ok2, v2) = lf_try_const_d(ExprNode.get(expr_arena, nd, b), depth + 1)
+        if ok1 == 1 and ok2 == 1 { return (1, v1 - v2) }
+    } else if opk == OpKind.BitAnd {
+        let (ok1, v1) = lf_try_const_d(ExprNode.get(expr_arena, nd, a), depth + 1)
+        let (ok2, v2) = lf_try_const_d(ExprNode.get(expr_arena, nd, b), depth + 1)
+        if ok1 == 1 and ok2 == 1 { return (1, v1 & v2) }
+    } else if opk == OpKind.BitOr {
+        let (ok1, v1) = lf_try_const_d(ExprNode.get(expr_arena, nd, a), depth + 1)
+        let (ok2, v2) = lf_try_const_d(ExprNode.get(expr_arena, nd, b), depth + 1)
+        if ok1 == 1 and ok2 == 1 { return (1, v1 | v2) }
+    } else if opk == OpKind.BitXor {
+        let (ok1, v1) = lf_try_const_d(ExprNode.get(expr_arena, nd, a), depth + 1)
+        let (ok2, v2) = lf_try_const_d(ExprNode.get(expr_arena, nd, b), depth + 1)
+        if ok1 == 1 and ok2 == 1 { return (1, v1 ^ v2) }
+    } else if opk == OpKind.Shl {
+        let (ok1, v1) = lf_try_const_d(ExprNode.get(expr_arena, nd, a), depth + 1)
+        let (ok2, v2) = lf_try_const_d(ExprNode.get(expr_arena, nd, b), depth + 1)
+        if ok1 == 1 and ok2 == 1 and v2 < 64 { return (1, v1 << v2) }
+    } else if opk == OpKind.Shr {
+        let (ok1, v1) = lf_try_const_d(ExprNode.get(expr_arena, nd, a), depth + 1)
+        let (ok2, v2) = lf_try_const_d(ExprNode.get(expr_arena, nd, b), depth + 1)
+        if ok1 == 1 and ok2 == 1 and v2 < 64 { return (1, v1 >> v2) }
+    }
+    return (0, 0)
+
+fn lf_try_const(nd: u64) cap(io) -> (u64, u64) =
+    return lf_try_const_d(nd, 0)
+
+// Stack-slot store & load (indexed by concrete canonical stack address `addr`)
+fn lf_stack_store(f: u64, addr: u64, val_nd: u64) cap(io) -> u64 =
+    let base: u64 = f * 16
+    let cnt: u64 = lf_scnt[f]
+    let i: u64 = 0
+    loop {
+        if i >= cnt or i >= 16 { break }
+        if lf_sdisp[base + i] == addr {
+            lf_sval[base + i] = val_nd
+            return 1
+        }
+        i = i + 1
+    }
+    if cnt < 16 {
+        lf_sdisp[base + cnt] = addr
+        lf_sval[base + cnt] = val_nd
+        lf_scnt[f] = cnt + 1
+        1
+    } else {
+        mssa_store(7, addr, val_nd)
+    }
+
+fn lf_stack_load(f: u64, addr: u64) cap(io) -> u64 =
+    let base: u64 = f * 16
+    let cnt: u64 = lf_scnt[f]
+    let i: u64 = 0
+    loop {
+        if i >= cnt or i >= 16 { break }
+        if lf_sdisp[base + i] == addr { return lf_sval[base + i] }
+        i = i + 1
+    }
+    mssa_load(7, addr)
+
+// Compute effective memory address expression for instruction at `slot`
+fn lf_compute_mem_addr(f: u64, slot: u64) cap(io) -> u64 =
+    let va: u64 = X86Insn.get(dec_arena, slot, vaddr)
+    let ilen: u64 = X86Insn.get(dec_arena, slot, len)
+    let mb: u64 = X86Insn.get(dec_arena, slot, mem_base)
+    let mi: u64 = X86Insn.get(dec_arena, slot, mem_idx)
+    let ms: u64 = X86Insn.get(dec_arena, slot, mem_scale)
+    let md: u64 = X86Insn.get(dec_arena, slot, mem_disp)
+
+    // RIP-relative address: exact constant `va + ilen + disp`
+    if mb == 16 {
+        return lf_cint(va + ilen + md, TyKind.U64)
+    }
+    // FS/GS TLS segment address: canonical non-null TLS base `0x600000000000 + disp`
+    if mb == 18 {
+        return lf_cint(105553116266496 + md, TyKind.U64)
+    }
+
+    let acc: u64 = 0
+    if mb < 16 {
+        acc = lf_gpr[f * 16 + mb]
+    }
+    if mi < 16 {
+        let idx_e: u64 = lf_gpr[f * 16 + mi]
+        let scaled: u64 =
+            if ms == 1 { idx_e }
+            else { lf_bin(OpKind.Mul, TyKind.U64, idx_e, lf_cint(ms, TyKind.U64)) }
+        acc = if acc == 0 { scaled } else { lf_bin(OpKind.Add, TyKind.U64, acc, scaled) }
+    }
+    if md != 0 {
+        if acc == 0 {
+            acc = lf_cint(md, TyKind.U64)
+        } else if md >= 9223372036854775808 {
+            // Negative displacement: emit Sub(acc, -md) for clean linear/DBM arithmetic!
+            acc = lf_bin(OpKind.Sub, TyKind.U64, acc, lf_cint(0 - md, TyKind.U64))
+        } else {
+            acc = lf_bin(OpKind.Add, TyKind.U64, acc, lf_cint(md, TyKind.U64))
+        }
+    }
+    if acc == 0 { lf_cint(0, TyKind.U64) } else { acc }
+
+// Read operand (GPR / XMM / Imm / Mem) and check memory safety if Mem!
+fn lf_read_operand(f: u64, slot: u64, kind: u64, reg: u64, is_xmm: u64, w: u64) cap(io) -> u64 =
+    if kind == X86Kind.Reg {
+        let raw: u64 = lf_gpr[f * 16 + (reg & 15)]
+        if w == 4 { lf_bin(OpKind.BitAnd, TyKind.U64, raw, lf_cint(4294967295, TyKind.U64)) }
+        else if w == 2 { lf_bin(OpKind.BitAnd, TyKind.U64, raw, lf_cint(65535, TyKind.U64)) }
+        else if w == 1 { lf_bin(OpKind.BitAnd, TyKind.U64, raw, lf_cint(255, TyKind.U64)) }
+        else { raw }
+    } else if kind == X86Kind.Xmm {
+        lf_xmm[f * 8 + (reg & 7)]
+    } else if kind == X86Kind.Imm {
+        let iv: u64 = X86Insn.get(dec_arena, slot, imm)
+        let masked: u64 =
+            if w == 1 { (iv & 255) }
+            else if w == 2 { (iv & 65535) }
+            else if w == 4 { (iv & 4294967295) }
+            else { iv }
+        lf_cint(masked, TyKind.U64)
+    } else if kind == X86Kind.Mem {
+        let va: u64 = X86Insn.get(dec_arena, slot, vaddr)
+        let mb_raw: u64 = X86Insn.get(dec_arena, slot, mem_base)
+        let mi_raw: u64 = X86Insn.get(dec_arena, slot, mem_idx)
+        let ms_raw: u64 = X86Insn.get(dec_arena, slot, mem_scale)
+        let md_raw: u64 = X86Insn.get(dec_arena, slot, mem_disp)
+        // FS/GS TLS read (e.g., `mov rax, fs:[0x28]` / `sub rdx, fs:[0x28]` stack canary):
+        // consistent per-offset TLS value via Memory-SSA region 5 (never a null-page deref!)
+        if mb_raw == 18 {
+            let tv: u64 = mssa_load(5, md_raw)
+            if tv != 0 { return tv }
+            let fv: u64 = lf_fresh_var(TyKind.U64, 0)
+            let _ms: u64 = mssa_store(5, md_raw, fv)
+            return fv
+        }
+        // Indexed `.rodata` constant lookup table (`mov r, [rodata_va + idx * scale]`):
+        // lift exact constant table entries via `OpKind.If` chain (handles gcc -O2 switch value tables!)
+        if mb_raw == 17 and mi_raw < 16 and (ms_raw == 1 or ms_raw == 2 or ms_raw == 4 or ms_raw == 8) and elf_vaddr_is_ro(md_raw) == 1 {
+            let idx_nd: u64 = lf_gpr[f * 16 + mi_raw]
+            let n_ent: u64 = 0
+            loop {
+                if n_ent >= 16 { break }
+                if elf_vaddr_is_ro(md_raw + n_ent * ms_raw) == 0 { break }
+                n_ent = n_ent + 1
+            }
+            if n_ent >= 2 {
+                let lim_ok: u64 = lf_bin(OpKind.Lt, TyKind.U64, idx_nd, lf_cint(n_ent, TyKind.U64))
+                let _vc: u64 = lf_emit_vc(f, va, VcKind.BufOob, lim_ok)
+                let acc: u64 = lf_cint(0, TyKind.U64)
+                let ti: u64 = n_ent
+                loop {
+                    if ti == 0 { break }
+                    ti = ti - 1
+                    let eva: u64 = md_raw + ti * ms_raw
+                    let ev: u64 =
+                        if w == 1 { elf_read_va_u8(eva) }
+                        else if w == 4 { elf_read_va_u32(eva) }
+                        else { elf_read_va_u64(eva) }
+                    let eq_k: u64 = lf_bin(OpKind.Eq, TyKind.U64, idx_nd, lf_cint(ti, TyKind.U64))
+                    let ev_nd: u64 = if is_xmm == 1 { lf_cflt(ev) } else { lf_cint(ev, TyKind.U64) }
+                    acc = lf_if(if is_xmm == 1 { TyKind.F64 } else { TyKind.U64 }, eq_k, ev_nd, acc)
+                }
+                return acc
+            }
+        }
+        let addr: u64 = lf_compute_mem_addr(f, slot)
+        // Check contracted symbolic buffer region FIRST (handles both constant & symbolic offsets!)
+        let pb_hit: u64 = lf_check_ptr_bounds(f, va, addr, w)
+        let (is_c, cval) = lf_try_const(addr)
+        if pb_hit == 1 {
+            if is_c == 1 {
+                let (mreg, moff) = mssa_classify_ptr_addr(cval)
+                if mreg > 0 {
+                    let mv: u64 = mssa_load(mreg, moff)
+                    if mv != 0 { return mv }
+                }
+            }
+            return if is_xmm == 1 { lf_cflt(0) } else { lf_cint(0, TyKind.U64) }
+        }
+        if is_c == 1 {
+            // 0. Universal symbolic input resource (`SourceInitializer.universal` / `--univ`)!
+            if sym_claim_m[0] == 1 {
+                let (u_hit, u_ri, u_off) = lnk_find_univ_addr(cval)
+                if u_hit == 1 {
+                    let ukey: u64 = u_ri * 65536 + u_off
+                    let cached: u64 = mssa_load(6, ukey)
+                    if cached != 0 { return cached }
+                    let nv: u64 = qm[1]
+                    let uty: u64 = if is_xmm == 1 { TyKind.F64 } else { TyKind.U64 }
+                    if nv < 24 {
+                        let vnd: u64 = lf_fresh_var(uty, if w == 1 { 255 } else if w == 2 { 65535 } else if w == 4 { 4294967295 } else { 0 })
+                        univ_v_ri[nv] = u_ri
+                        univ_v_off[nv] = u_off
+                        univ_v_w[nv] = w
+                        univ_v_set[nv] = 1
+                        let _ms: u64 = mssa_store(6, ukey, vnd)
+                        return vnd
+                    }
+                    return lf_fresh_var(uty, 0)
+                }
+            }
+            // 1. Canonical stack frame slot
+            if x86_stack_addr_ok(cval) == 1 {
+                // Soundness: in composed claim mode, cannot read above caller frame or uninitialized stack!
+                if sym_claim_m[0] == 1 and cval + w > 123145302310912 {
+                    let _vc: u64 = lf_emit_vc(f, va, VcKind.StackOob, lf_cbool(0))
+                    return lf_fresh_var(if is_xmm == 1 { TyKind.F64 } else { TyKind.U64 }, 0)
+                }
+                let sv: u64 = lf_stack_load(f, cval)
+                if sv != 0 { return sv }
+                // Check aligned 8-byte parent slot for sub-word reads from stack buffers!
+                let sv8: u64 = lf_stack_load(f, cval & 18446744073709551608)
+                if sv8 != 0 and is_xmm == 0 {
+                    let sh: u64 = (cval & 7) * 8
+                    let shifted: u64 = if sh == 0 { sv8 } else { lf_bin(OpKind.Shr, TyKind.U64, sv8, lf_cint(sh, TyKind.U64)) }
+                    let msk: u64 = if w == 1 { 255 } else if w == 2 { 65535 } else if w == 4 { 4294967295 } else { 18446744073709551615 }
+                    return if w == 8 { shifted } else { lf_bin(OpKind.BitAnd, TyKind.U64, shifted, lf_cint(msk, TyKind.U64)) }
+                }
+                if sym_claim_m[0] == 1 {
+                    // Uninitialized stack read in composed claim -> unconstrained symbolic value (NEVER constant 0!)
+                    return lf_fresh_var(if is_xmm == 1 { TyKind.F64 } else { TyKind.U64 }, 0)
+                }
+                return if is_xmm == 1 { lf_cflt(0) } else { lf_cint(0, TyKind.U64) }
+            }
+            // 2. Read-only ELF segment (.rodata / .text constant!)
+            if elf_vaddr_is_ro(cval) == 1 {
+                let rv: u64 =
+                    if w == 1 { elf_read_va_u8(cval) }
+                    else if w == 4 { elf_read_va_u32(cval) }
+                    else { elf_read_va_u64(cval) }
+                return if is_xmm == 1 { lf_cflt(rv) } else { lf_cint(rv, TyKind.U64) }
+            }
+            // 3. Writable mapped ELF segment (.data / .bss global -> Memory-SSA region 0!)
+            if elf_vaddr_is_mapped(cval) == 1 {
+                let gv: u64 = mssa_load(0, cval)
+                if gv != 0 { return gv }
+                return if is_xmm == 1 { lf_cflt(0) } else { lf_cint(0, TyKind.U64) }
+            }
+            // 4. Explicit null/low-page constant deref -> emit failing NullDeref VC!
+            if cval < 4096 {
+                let _vc: u64 = lf_emit_vc(f, va, VcKind.NullDeref, lf_cbool(0))
+            }
+            return if is_xmm == 1 { lf_cflt(0) } else { lf_cint(0, TyKind.U64) }
+        }
+        // Uncontracted symbolic memory address: emit NullDeref safety obligation (`addr != 0`)!
+        let nn: u64 = lf_bin(OpKind.Ne, TyKind.U64, addr, lf_cint(0, TyKind.U64))
+        let _vc: u64 = lf_emit_vc(f, va, VcKind.NullDeref, nn)
+        // Soundness: in composed claim mode, arbitrary uncontracted symbolic pointer != 0 is NOT enough
+        // to prove memory safety (could still point outside any mapped object -> mark incomplete!)
+        if sym_claim_m[0] == 1 { lf_m[2] = 1 }
+        // Return fresh symbolic value (or 0 if var pool full)
+        if is_xmm == 1 { lf_cflt(0) } else {
+            let nv: u64 = qm[1]
+            if nv < 30 {
+                VarSlot.set(var_arena, nv, name_off, 0)
+                VarSlot.set(var_arena, nv, name_len, 3)
+                VarSlot.set(var_arena, nv, ty, TyKind.U64)
+                VarSlot.set(var_arena, nv, is_param, 1)
+                VarSlot.set(var_arena, nv, let_expr, 0)
+                qm[1] = nv + 1; qm[2] = nv + 1
+                expr_alloc(OpKind.Var, TyKind.U64, 0, nv, 0, 0, 0, 0)
+            } else { lf_cint(0, TyKind.U64) }
+        }
+    } else {
+        lf_cint(0, TyKind.U64)
+    }
+
+// Write destination operand (handles x86_64 32-bit zero-extension rule!)
+fn lf_write_operand(f: u64, slot: u64, kind: u64, reg: u64, is_xmm: u64, w: u64, val_nd: u64) cap(io) -> u64 =
+    if kind == X86Kind.Reg {
+        let r: u64 = reg & 15
+        let out_nd: u64 =
+            if w == 4 { lf_bin(OpKind.BitAnd, TyKind.U64, val_nd, lf_cint(4294967295, TyKind.U64)) }
+            else { val_nd }
+        lf_gpr[f * 16 + r] = out_nd
+        1
+    } else if kind == X86Kind.Xmm {
+        lf_xmm[f * 8 + (reg & 7)] = val_nd
+        1
+    } else if kind == X86Kind.Mem {
+        let va: u64 = X86Insn.get(dec_arena, slot, vaddr)
+        if X86Insn.get(dec_arena, slot, mem_base) == 18 {
+            let _ms: u64 = mssa_store(5, X86Insn.get(dec_arena, slot, mem_disp), val_nd)
+            return 1
+        }
+        let addr: u64 = lf_compute_mem_addr(f, slot)
+        let pb_hit: u64 = lf_check_ptr_bounds(f, va, addr, w)
+        let (is_c, cval) = lf_try_const(addr)
+        if pb_hit == 1 {
+            if is_c == 1 {
+                let (mreg, moff) = mssa_classify_ptr_addr(cval)
+                if mreg > 0 { let _ms: u64 = mssa_store(mreg, moff, val_nd) }
+            } else {
+                let preg: u64 = mssa_find_ptr_region(addr)
+                if preg > 0 { let _mi: u64 = mssa_invalidate_region(preg) }
+            }
+            return 1
+        }
+        if is_c == 1 {
+            if x86_stack_addr_ok(cval) == 1 {
+                let _st: u64 = lf_stack_store(f, cval, val_nd)
+                return 1
+            }
+            if elf_vaddr_is_mapped(cval) == 1 {
+                let _ms: u64 = mssa_store(0, cval, val_nd)
+                return 1
+            }
+            if cval < 4096 {
+                let _vc: u64 = lf_emit_vc(f, va, VcKind.NullDeref, lf_cbool(0))
+            }
+            return 1
+        }
+        let nn: u64 = lf_bin(OpKind.Ne, TyKind.U64, addr, lf_cint(0, TyKind.U64))
+        let _vc: u64 = lf_emit_vc(f, va, VcKind.NullDeref, nn)
+        if sym_claim_m[0] == 1 { lf_m[2] = 1 }
+        // Uncontracted symbolic store may alias global .data/.bss -> soundly invalidate region 0
+        let _mi0: u64 = mssa_invalidate_region(0)
+        1
+    } else { 0 }
+
+// Build exact boolean Math-IR predicate for x86 condition code `cc` from current frame flags
+fn lf_build_cc_pred(f: u64, cc: u64) cap(io) -> u64 =
+    let fop: u64 = lf_fl[f * 6]
+    let flhs: u64 = lf_fl[f * 6 + 1]
+    let frhs: u64 = lf_fl[f * 6 + 2]
+    let fw: u64 = lf_fl[f * 6 + 3]
+    let fis_f64: u64 = lf_fl[f * 6 + 4]
+    if fop == 0 or flhs == 0 { return lf_cbool(1) }
+
+    if fis_f64 == 1 {
+        let cf: u64 = cc & 15
+        if cf == 10 {
+            // jp (PF=1): unordered (either operand is NaN!)
+            let n1: u64 = lf_un(OpKind.IsNan, TyKind.Bool, flhs)
+            let n2: u64 = lf_un(OpKind.IsNan, TyKind.Bool, frhs)
+            return lf_bin(OpKind.BOr, TyKind.Bool, n1, n2)
+        }
+        if cf == 11 {
+            let n1: u64 = lf_un(OpKind.IsNan, TyKind.Bool, flhs)
+            let n2: u64 = lf_un(OpKind.IsNan, TyKind.Bool, frhs)
+            return lf_un(OpKind.BNot, TyKind.Bool, lf_bin(OpKind.BOr, TyKind.Bool, n1, n2))
+        }
+        let cop: u64 = x86_cc_to_op(cc)
+        if cop != OpKind.None {
+            return lf_bin(cop, TyKind.F64, flhs, frhs)
+        }
+        return lf_cbool(1)
+    }
+
+    let c: u64 = cc & 15
+    if fop == X86Op.Test {
+        // test a, b sets ZF = ((a & b) == 0), SF = ((a & b) <s 0)
+        let band: u64 = if flhs == frhs { flhs } else { lf_bin(OpKind.BitAnd, TyKind.U64, flhs, frhs) }
+        let z: u64 = lf_cint(0, TyKind.U64)
+        if c == 4 { return lf_bin(OpKind.Eq, TyKind.U64, band, z) }
+        if c == 5 { return lf_bin(OpKind.Ne, TyKind.U64, band, z) }
+        if c == 8 or c == 12 { return lf_bin(OpKind.Lt, x86_width_to_ty(fw, 1), band, z) }
+        if c == 9 or c == 13 { return lf_bin(OpKind.Ge, x86_width_to_ty(fw, 1), band, z) }
+        if c == 14 { return lf_bin(OpKind.Le, x86_width_to_ty(fw, 1), band, z) }
+        if c == 15 { return lf_bin(OpKind.Gt, x86_width_to_ty(fw, 1), band, z) }
+    }
+
+    let cop: u64 = x86_cc_to_op(cc)
+    let is_sig: u64 = x86_cc_is_signed(cc)
+    if cop != OpKind.None {
+        let ty: u64 = x86_width_to_ty(fw, is_sig)
+        return lf_bin(cop, ty, flhs, frhs)
+    }
+    lf_cbool(1)
+
+// Lift a single x86_64 instruction at `dec_arena[slot]` on symbolic frame `f`
+fn lf_lift_insn(f: u64, slot: u64) cap(io) -> u64 =
+    let va: u64 = X86Insn.get(dec_arena, slot, vaddr)
+    let opk: u64 = X86Insn.get(dec_arena, slot, op)
+    let cc: u64 = X86Insn.get(dec_arena, slot, cc)
+    let w: u64 = X86Insn.get(dec_arena, slot, width)
+    let dk: u64 = X86Insn.get(dec_arena, slot, dst_kind)
+    let dr: u64 = X86Insn.get(dec_arena, slot, dst_reg)
+    let sk: u64 = X86Insn.get(dec_arena, slot, src_kind)
+    let sr: u64 = X86Insn.get(dec_arena, slot, src_reg)
+
+    if opk == X86Op.Nop or opk == X86Op.Endbr64 {
+        return 1
+    } else if opk == X86Op.Ud2 or opk == X86Op.Int3 {
+        if sym_claim_m[0] == 1 and va == 4194336 {
+            // Reached UNRESOLVED_STUB_VA (0x400020) -> soundly mark incomplete (UNKNOWN)!
+            lf_m[2] = 1
+            return 1
+        }
+        // Reaching a trap instruction is a safety violation (`Implies(path_cond, false)`)!
+        let _vc: u64 = lf_emit_vc(f, va, VcKind.TrapReachable, lf_cbool(0))
+        return 1
+    } else if opk == X86Op.Mov or opk == X86Op.Movzx or opk == X86Op.Movsx or opk == X86Op.Movsxd {
+        let sv: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, if opk == X86Op.Mov { w } else { 8 }, sv)
+        return 1
+    } else if opk == X86Op.Lea {
+        let addr: u64 = lf_compute_mem_addr(f, slot)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, addr)
+        return 1
+    } else if opk == X86Op.Push {
+        let sv: u64 = lf_read_operand(f, slot, dk, dr, 0, 8)
+        let new_rsp: u64 = lf_bin(OpKind.Sub, TyKind.U64, lf_gpr[f * 16 + 4], lf_cint(8, TyKind.U64))
+        lf_gpr[f * 16 + 4] = new_rsp
+        let (is_c, cval) = lf_try_const(new_rsp)
+        if is_c == 1 and x86_stack_addr_ok(cval) == 1 {
+            let _st: u64 = lf_stack_store(f, cval, sv)
+        }
+        return 1
+    } else if opk == X86Op.Pop {
+        let old_rsp: u64 = lf_gpr[f * 16 + 4]
+        let (is_c, cval) = lf_try_const(old_rsp)
+        let pv: u64 = if is_c == 1 and x86_stack_addr_ok(cval) == 1 { lf_stack_load(f, cval) } else { 0 }
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, 8, if pv != 0 { pv } else { lf_cint(0, TyKind.U64) })
+        lf_gpr[f * 16 + 4] = lf_bin(OpKind.Add, TyKind.U64, old_rsp, lf_cint(8, TyKind.U64))
+        return 1
+    } else if opk == X86Op.Leave {
+        let old_rbp: u64 = lf_gpr[f * 16 + 5]
+        let (is_c, cval) = lf_try_const(old_rbp)
+        let pv: u64 = if is_c == 1 and x86_stack_addr_ok(cval) == 1 { lf_stack_load(f, cval) } else { 0 }
+        lf_gpr[f * 16 + 5] = if pv != 0 { pv } else { lf_cint(123145302310912, TyKind.U64) }
+        lf_gpr[f * 16 + 4] = lf_bin(OpKind.Add, TyKind.U64, old_rbp, lf_cint(8, TyKind.U64))
+        return 1
+    } else if opk == X86Op.Xchg {
+        let v1: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let v2: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+        let _w1: u64 = lf_write_operand(f, slot, dk, dr, 0, w, v2)
+        let _w2: u64 = lf_write_operand(f, slot, sk, sr, 0, w, v1)
+        return 1
+    } else if opk == X86Op.Add or opk == X86Op.Sub or opk == X86Op.And or opk == X86Op.Or or opk == X86Op.Xor {
+        // Common x86 idiom: `xor r, r` == 0!
+        if opk == X86Op.Xor and dk == X86Kind.Reg and sk == X86Kind.Reg and dr == sr {
+            let z: u64 = lf_cint(0, TyKind.U64)
+            let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, z)
+            lf_fl[f * 6] = X86Op.Cmp; lf_fl[f * 6 + 1] = z; lf_fl[f * 6 + 2] = z; lf_fl[f * 6 + 3] = w; lf_fl[f * 6 + 4] = 0
+            return 1
+        }
+        let lhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let rhs: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+        let mop: u64 =
+            if opk == X86Op.Add { OpKind.Add }
+            else if opk == X86Op.Sub { OpKind.Sub }
+            else if opk == X86Op.And { OpKind.BitAnd }
+            else if opk == X86Op.Or { OpKind.BitOr }
+            else { OpKind.BitXor }
+        let res: u64 = lf_bin(mop, TyKind.U64, lhs, rhs)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, res)
+        // Check stack-pointer bounds on `sub rsp, imm`
+        if dk == X86Kind.Reg and dr == 4 {
+            let (is_c, cval) = lf_try_const(res)
+            if is_c == 1 and x86_stack_addr_ok(cval) == 0 {
+                let _vc: u64 = lf_emit_vc(f, va, VcKind.StackOob, lf_cbool(0))
+            }
+        }
+        lf_fl[f * 6] = X86Op.Cmp
+        lf_fl[f * 6 + 1] = res
+        lf_fl[f * 6 + 2] = lf_cint(0, TyKind.U64)
+        lf_fl[f * 6 + 3] = w
+        lf_fl[f * 6 + 4] = 0
+        return 1
+    } else if opk == X86Op.Cmp {
+        let lhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let rhs: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+        lf_fl[f * 6] = X86Op.Cmp; lf_fl[f * 6 + 1] = lhs; lf_fl[f * 6 + 2] = rhs; lf_fl[f * 6 + 3] = w; lf_fl[f * 6 + 4] = 0
+        return 1
+    } else if opk == X86Op.Test {
+        let lhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let rhs: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+        lf_fl[f * 6] = X86Op.Test; lf_fl[f * 6 + 1] = lhs; lf_fl[f * 6 + 2] = rhs; lf_fl[f * 6 + 3] = w; lf_fl[f * 6 + 4] = 0
+        return 1
+    } else if opk == X86Op.Inc or opk == X86Op.Dec {
+        let lhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let res: u64 = lf_bin(if opk == X86Op.Inc { OpKind.Add } else { OpKind.Sub }, TyKind.U64, lhs, lf_cint(1, TyKind.U64))
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, res)
+        lf_fl[f * 6] = X86Op.Cmp; lf_fl[f * 6 + 1] = res; lf_fl[f * 6 + 2] = lf_cint(0, TyKind.U64); lf_fl[f * 6 + 3] = w; lf_fl[f * 6 + 4] = 0
+        return 1
+    } else if opk == X86Op.Neg {
+        let v: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let res: u64 = lf_bin(OpKind.Sub, TyKind.U64, lf_cint(0, TyKind.U64), v)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, res)
+        return 1
+    } else if opk == X86Op.Not {
+        let v: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let res: u64 = lf_un(OpKind.Not, TyKind.U64, v)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, res)
+        return 1
+    } else if opk == X86Op.Imul {
+        if cc == 1 {
+            // 3-op IMUL dst, src, imm
+            let sv: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+            let iv: u64 = lf_cint(X86Insn.get(dec_arena, slot, imm), TyKind.U64)
+            let res: u64 = lf_bin(OpKind.Mul, TyKind.U64, sv, iv)
+            let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, res)
+        } else if sk != X86Kind.None {
+            let lhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+            let rhs: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+            let res: u64 = lf_bin(OpKind.Mul, TyKind.U64, lhs, rhs)
+            let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, res)
+        } else {
+            let rhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+            let res: u64 = lf_bin(OpKind.Mul, TyKind.U64, lf_gpr[f * 16], rhs)
+            lf_gpr[f * 16] = res
+        }
+        return 1
+    } else if opk == X86Op.Mul {
+        let rhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        lf_gpr[f * 16] = lf_bin(OpKind.Mul, TyKind.U64, lf_gpr[f * 16], rhs)
+        return 1
+    } else if opk == X86Op.Div or opk == X86Op.Idiv {
+        // SAFETY OBLIGATION: divisor != 0 (and for idiv, non-INT_MIN / -1)!
+        let dv: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let nz: u64 = lf_bin(OpKind.Ne, TyKind.U64, dv, lf_cint(0, TyKind.U64))
+        let _vc: u64 = lf_emit_vc(f, va, VcKind.DivZero, nz)
+        let dty: u64 = x86_width_to_ty(w, if opk == X86Op.Idiv { 1 } else { 0 })
+        let num: u64 = lf_gpr[f * 16]
+        if opk == X86Op.Idiv {
+            // Check !(num == INT_MIN and dv == -1)
+            let imin: u64 = if w == 4 { 2147483648 } else { 9223372036854775808 }
+            let m1: u64 = if w == 4 { 4294967295 } else { 18446744073709551615 }
+            let is_min: u64 = lf_bin(OpKind.Eq, TyKind.U64, num, lf_cint(imin, TyKind.U64))
+            let is_m1: u64 = lf_bin(OpKind.Eq, TyKind.U64, dv, lf_cint(m1, TyKind.U64))
+            let ovf_safe: u64 = lf_un(OpKind.BNot, TyKind.Bool, lf_bin(OpKind.BAnd, TyKind.Bool, is_min, is_m1))
+            let _vc2: u64 = lf_emit_vc(f, va, VcKind.IdivOverflow, ovf_safe)
+        }
+        lf_gpr[f * 16] = lf_bin(OpKind.Div, dty, num, dv)
+        lf_gpr[f * 16 + 2] = lf_bin(OpKind.Rem, dty, num, dv)
+        return 1
+    } else if opk == X86Op.Cdq or opk == X86Op.Cqo or opk == X86Op.Cdqe {
+        // Sign-extension into rdx/rax — safe pure register op
+        return 1
+    } else if opk == X86Op.Adc or opk == X86Op.Sbb or opk == X86Op.Rol or opk == X86Op.Ror or opk == X86Op.Shld {
+        let _lhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        if sk != X86Kind.None { let _rhs: u64 = lf_read_operand(f, slot, sk, sr, 0, w) }
+        let fv: u64 = lf_fresh_var(TyKind.U64, 0)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, fv)
+        lf_fl[f * 6] = X86Op.Cmp; lf_fl[f * 6 + 1] = fv; lf_fl[f * 6 + 2] = lf_cint(0, TyKind.U64); lf_fl[f * 6 + 3] = w; lf_fl[f * 6 + 4] = 0
+        return 1
+    } else if opk == X86Op.Bswap or opk == X86Op.Crc32 {
+        let _src: u64 = lf_read_operand(f, slot, if sk != X86Kind.None { sk } else { dk }, if sk != X86Kind.None { sr } else { dr }, 0, w)
+        let fv: u64 = lf_fresh_var(TyKind.U64, 0)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, fv)
+        return 1
+    } else if opk == X86Op.Popcnt or opk == X86Op.Tzcnt or opk == X86Op.Lzcnt {
+        let src_nd: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+        // Result is strictly bounded in `[0, w * 8]` — and if `src` is non-zero (e.g. `x | 1`),
+        // `tzcnt`/`lzcnt` is strictly `<= w * 8 - 1` (enables exact shift safety proofs!)
+        let hi_b: u64 = w * 8
+        if (opk == X86Op.Tzcnt or opk == X86Op.Lzcnt) and src_nd != 0 and ExprNode.get(expr_arena, src_nd, op) == OpKind.BitOr {
+            let rhs_b: u64 = ExprNode.get(expr_arena, src_nd, b)
+            if rhs_b != 0 and ExprNode.get(expr_arena, rhs_b, op) == OpKind.ConstInt and ExprNode.get(expr_arena, rhs_b, val) != 0 {
+                hi_b = w * 8 - 1
+            }
+        }
+        let fv: u64 = lf_fresh_var(TyKind.U64, hi_b)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, fv)
+        lf_fl[f * 6] = X86Op.Cmp; lf_fl[f * 6 + 1] = fv; lf_fl[f * 6 + 2] = lf_cint(0, TyKind.U64); lf_fl[f * 6 + 3] = w; lf_fl[f * 6 + 4] = 0
+        return 1
+    } else if opk == X86Op.Bt {
+        let _lhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let _rhs: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+        if cc == 1 {
+            let fv: u64 = lf_fresh_var(TyKind.U64, 0)
+            let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, fv)
+        }
+        return 1
+    } else if opk == X86Op.Cmpxchg or opk == X86Op.Xadd {
+        let old_d: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let sv: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+        let res: u64 = if opk == X86Op.Xadd { lf_bin(OpKind.Add, TyKind.U64, old_d, sv) } else { lf_fresh_var(TyKind.U64, 0) }
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, res)
+        if opk == X86Op.Xadd { let _w2: u64 = lf_write_operand(f, slot, sk, sr, 0, w, old_d) }
+        else { lf_gpr[f * 16] = old_d }
+        let _mi: u64 = mssa_invalidate_region(0)
+        return 1
+    } else if opk == X86Op.Rdtsc {
+        lf_gpr[f * 16] = lf_fresh_var(TyKind.U64, 4294967295)
+        lf_gpr[f * 16 + 2] = lf_fresh_var(TyKind.U64, 4294967295)
+        return 1
+    } else if opk == X86Op.Stos or opk == X86Op.Movs {
+        // Bulk memory fill/copy: check `rdi` (and `rsi` for Movs) bounds/non-null, invalidate Memory-SSA!
+        let dst_p: u64 = lf_gpr[f * 16 + 7]
+        let cnt_nd: u64 = if cc == 1 { lf_gpr[f * 16 + 1] } else { lf_cint(1, TyKind.U64) }
+        let (is_cnt, cnt_v) = lf_try_const(cnt_nd)
+        let span: u64 = if is_cnt == 1 { cnt_v * w } else { w }
+        if is_cnt == 0 or cnt_v > 0 {
+            let _cd: u64 = lf_check_bulk_ptr(f, va, dst_p, span)
+            if opk == X86Op.Movs {
+                let _cs: u64 = lf_check_bulk_ptr(f, va, lf_gpr[f * 16 + 6], span)
+            }
+        }
+        let step_nd: u64 = lf_bin(OpKind.Mul, TyKind.U64, cnt_nd, lf_cint(w, TyKind.U64))
+        lf_gpr[f * 16 + 7] = lf_bin(OpKind.Add, TyKind.U64, dst_p, step_nd)
+        if opk == X86Op.Movs {
+            lf_gpr[f * 16 + 6] = lf_bin(OpKind.Add, TyKind.U64, lf_gpr[f * 16 + 6], step_nd)
+        }
+        if cc == 1 { lf_gpr[f * 16 + 1] = lf_cint(0, TyKind.U64) }
+        let _mr: u64 = mssa_reset()
+        return 1
+    } else if opk == X86Op.Shl or opk == X86Op.Shr or opk == X86Op.Sar {
+        let lhs: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let amt: u64 = lf_read_operand(f, slot, sk, sr, 0, 1)
+        let bw: u64 = w * 8
+        // SAFETY OBLIGATION: shift amount < bit_width (skip trivial imm < bw)!
+        if sk != X86Kind.Imm or X86Insn.get(dec_arena, slot, imm) >= bw {
+            let sh_ok: u64 = lf_bin(OpKind.Lt, TyKind.U64, amt, lf_cint(bw, TyKind.U64))
+            let _vc: u64 = lf_emit_vc(f, va, VcKind.ShiftUb, sh_ok)
+        }
+        let mop: u64 = if opk == X86Op.Shl { OpKind.Shl } else { OpKind.Shr }
+        let sty: u64 = x86_width_to_ty(w, if opk == X86Op.Sar { 1 } else { 0 })
+        let res: u64 = lf_bin(mop, sty, lhs, amt)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, res)
+        return 1
+    } else if opk == X86Op.Setcc {
+        let p: u64 = lf_build_cc_pred(f, cc)
+        let sel: u64 = lf_if(TyKind.U64, p, lf_cint(1, TyKind.U64), lf_cint(0, TyKind.U64))
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, 1, sel)
+        return 1
+    } else if opk == X86Op.Cmovcc {
+        let p: u64 = lf_build_cc_pred(f, cc)
+        let old_d: u64 = lf_read_operand(f, slot, dk, dr, 0, w)
+        let sv: u64 = lf_read_operand(f, slot, sk, sr, 0, w)
+        let sel: u64 = lf_if(TyKind.U64, p, sv, old_d)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, sel)
+        return 1
+    } else if opk == X86Op.Movsd or opk == X86Op.Movaps {
+        let is_dst_xmm: u64 = if dk == X86Kind.Xmm { 1 } else { 0 }
+        let sv: u64 = lf_read_operand(f, slot, sk, sr, 1, 8)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, is_dst_xmm, 8, sv)
+        return 1
+    } else if opk == X86Op.Movq {
+        let s_xmm: u64 = if sk == X86Kind.Xmm { 1 } else { 0 }
+        let d_xmm: u64 = if dk == X86Kind.Xmm { 1 } else { 0 }
+        let sv: u64 = lf_read_operand(f, slot, sk, sr, s_xmm, 8)
+        let out_v: u64 = sv
+        if d_xmm == 1 and s_xmm == 0 {
+            let (is_c, cv) = lf_try_const(sv)
+            if is_c == 1 {
+                out_v = lf_cflt(cv)
+            } else if ExprNode.get(expr_arena, sv, op) == OpKind.Var {
+                let vid: u64 = ExprNode.get(expr_arena, sv, a)
+                if vid < 32 {
+                    VarSlot.set(var_arena, vid, ty, TyKind.F64)
+                    ExprNode.set(expr_arena, sv, ty, TyKind.F64)
+                    out_v = sv
+                }
+            } else {
+                let nv: u64 = qm[1]
+                if nv < 30 {
+                    VarSlot.set(var_arena, nv, name_off, 24)
+                    VarSlot.set(var_arena, nv, name_len, 4)
+                    VarSlot.set(var_arena, nv, ty, TyKind.F64)
+                    VarSlot.set(var_arena, nv, is_param, 1)
+                    VarSlot.set(var_arena, nv, let_expr, 0)
+                    qm[1] = nv + 1; qm[2] = nv + 1
+                    out_v = expr_alloc(OpKind.Var, TyKind.F64, 0, nv, 0, 0, 0, 0)
+                }
+            }
+        }
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, d_xmm, 8, out_v)
+        return 1
+    } else if opk == X86Op.Addsd or opk == X86Op.Subsd or opk == X86Op.Mulsd or opk == X86Op.Divsd {
+        let lhs: u64 = lf_read_operand(f, slot, dk, dr, 1, 8)
+        let rhs: u64 = lf_read_operand(f, slot, sk, sr, 1, 8)
+        if opk == X86Op.Divsd {
+            let nz: u64 = lf_bin(OpKind.Ne, TyKind.F64, rhs, lf_cflt(0))
+            let _vc: u64 = lf_emit_vc(f, va, VcKind.F64DivZero, nz)
+        }
+        let mop: u64 =
+            if opk == X86Op.Addsd { OpKind.FAdd }
+            else if opk == X86Op.Subsd { OpKind.FSub }
+            else if opk == X86Op.Mulsd { OpKind.FMul }
+            else { OpKind.FDiv }
+        let res: u64 = lf_bin(mop, TyKind.F64, lhs, rhs)
+        let fin: u64 = lf_un(OpKind.Finite, TyKind.Bool, res)
+        let _vc2: u64 = lf_emit_vc(f, va, VcKind.F64NonFinite, fin)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 1, 8, res)
+        return 1
+    } else if opk == X86Op.Sqrtsd {
+        let sv: u64 = lf_read_operand(f, slot, sk, sr, 1, 8)
+        let ge0: u64 = lf_bin(OpKind.Ge, TyKind.F64, sv, lf_cflt(0))
+        let _vc: u64 = lf_emit_vc(f, va, VcKind.F64SqrtNeg, ge0)
+        let res: u64 = lf_un(OpKind.FSqrt, TyKind.F64, sv)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 1, 8, res)
+        return 1
+    } else if opk == X86Op.Ucomisd {
+        let lhs: u64 = lf_read_operand(f, slot, dk, dr, 1, 8)
+        let rhs: u64 = lf_read_operand(f, slot, sk, sr, 1, 8)
+        lf_fl[f * 6] = X86Op.Cmp; lf_fl[f * 6 + 1] = lhs; lf_fl[f * 6 + 2] = rhs; lf_fl[f * 6 + 3] = 8; lf_fl[f * 6 + 4] = 1
+        return 1
+    } else if opk == X86Op.Xorpd {
+        if dk == X86Kind.Xmm and sk == X86Kind.Xmm and dr == sr {
+            lf_xmm[f * 8 + (dr & 7)] = lf_cflt(0)
+        } else {
+            let lhs: u64 = lf_read_operand(f, slot, dk, dr, 1, 8)
+            lf_xmm[f * 8 + (dr & 7)] = lf_un(OpKind.FNeg, TyKind.F64, lhs)
+        }
+        return 1
+    } else if opk == X86Op.Andpd {
+        let lhs: u64 = lf_read_operand(f, slot, dk, dr, 1, 8)
+        lf_xmm[f * 8 + (dr & 7)] = lf_un(OpKind.FAbs, TyKind.F64, lhs)
+        return 1
+    } else if opk == X86Op.Cvtsi2sd or opk == X86Op.Cvtss2sd {
+        let _sv: u64 = lf_read_operand(f, slot, sk, sr, if opk == X86Op.Cvtss2sd { 1 } else { 0 }, w)
+        let fv: u64 = lf_fresh_var(TyKind.F64, 0)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 1, 8, fv)
+        return 1
+    } else if opk == X86Op.Cvttsd2si {
+        let _sv: u64 = lf_read_operand(f, slot, sk, sr, 1, 8)
+        let fv: u64 = lf_fresh_var(TyKind.U64, 0)
+        let _wr: u64 = lf_write_operand(f, slot, dk, dr, 0, w, fv)
+        return 1
+    } else if opk == X86Op.Pxor {
+        if cc == 1 and dk == X86Kind.Xmm and sk == X86Kind.Xmm and dr == sr {
+            lf_xmm[f * 8 + (dr & 7)] = lf_cflt(0)
+        } else {
+            let _sv: u64 = lf_read_operand(f, slot, sk, sr, 1, 8)
+            lf_xmm[f * 8 + (dr & 7)] = lf_fresh_var(TyKind.F64, 0)
+        }
+        return 1
+    } else if opk == X86Op.Syscall {
+        // Linux x86_64 syscall model: check read(0)/write(1) buffer `rsi`, clobber `rax`, reset Memory-SSA!
+        let (is_sn, sn) = lf_try_const(lf_gpr[f * 16])
+        if is_sn == 1 and (sn == 0 or sn == 1) {
+            let (is_len, lenv) = lf_try_const(lf_gpr[f * 16 + 2])
+            let _cb: u64 = lf_check_bulk_ptr(f, va, lf_gpr[f * 16 + 6], if is_len == 1 { lenv } else { 1 })
+        }
+        lf_gpr[f * 16] = lf_fresh_var(TyKind.U64, 0)
+        let _mr: u64 = mssa_reset()
+        return 1
+    } else if opk == X86Op.Call {
+        if sym_claim_m[0] == 1 {
+            let ctgt: u64 = X86Insn.get(dec_arena, slot, imm)
+            if dk == X86Kind.Rel and ctgt == lnk_m[6] {
+                // Direct call to `velvet_test_failure` / `FAIL_STUB_VA`!
+                let _vc: u64 = lf_emit_vc(f, va, VcKind.TrapReachable, lf_cbool(0))
+                return 1
+            }
+            if sym_claim_m[1] == 1 and sym_claim_m[3] == 0 and dk == X86Kind.Rel and ctgt >= 4259840 {
+                // Capture first Subject call from `velvet_q` harness for composed lifting!
+                sym_claim_m[2] = ctgt
+                sym_claim_m[3] = 1
+                return 1
+            }
+            // Inside Subject: if callee is not verified in `sum_arena`, soundly mark incomplete!
+            if dk != X86Kind.Rel or sum_find_by_va(ctgt) >= 2048 {
+                lf_m[2] = 1
+            }
+        }
+        // Phase 3D hook: apply interprocedural summary if available, else clobber volatile rax
+        let _cs: u64 = lf_apply_call_summary(f, slot)
+        // Soundly invalidate cached global/buffer Memory-SSA across external/callee calls
+        let _mc: u64 = mssa_invalidate_region(0)
+        return 1
+    } else if opk == X86Op.Ret or opk == X86Op.Jmp or opk == X86Op.Jcc {
+        return 1
+    } else {
+        lf_m[2] = 1
+        return 0
+    }
+
+// ---------------------------------------------------------------------------
+// Phase 4A: RPO Block-Merge SSA Lifter (Phi-Join, O(|B|) linear — zero path explosion!)
+// ---------------------------------------------------------------------------
+// Per-block incoming state stored in RW mmap arena `lf_blk_arena` (max 256 blocks):
+//   Stride = 64 u64s (512 bytes) per block:
+//     [0]     = has_state (0/1)
+//     [1]     = in_pc (merged path condition ExprNode)
+//     [2..7]  = fl[0..5] (flags carried into block if single-pred)
+//     [8..23] = gpr[0..15]
+//     [24..31]= xmm[0..7]
+//     [32]    = scnt (max 15)
+//     [33..47]= sdisp[0..14]
+//     [48..62]= sval[0..14]
+state lf_blk_arena: [u64; 4]
+
+fn lf_blk_init_arena() cap(io) -> u64 =
+    if lf_blk_arena[0] == 0 {
+        let p: u64 = sys_mmap_anon_rw(262144) // 512 blocks * 512 bytes
+        lf_blk_arena[0] = p; lf_blk_arena[1] = 262144
+        if p != 0 { 1 } else { 0 }
+    } else {
+        1
+    }
+
+fn lf_blk_get(b: u64, slot: u64) cap(io) -> u64 =
+    mmap_load_u64(lf_blk_arena, (b * 64 + slot) * 8)
+
+fn lf_blk_set(b: u64, slot: u64, v: u64) cap(io) -> u64 =
+    mmap_store_u64(lf_blk_arena, (b * 64 + slot) * 8, v)
+
+fn lf_is_true_nd(nd: u64) cap(io) -> u64 =
+    if nd != 0 and ExprNode.get(expr_arena, nd, op) == OpKind.ConstBool and ExprNode.get(expr_arena, nd, val) == 1
+    { 1 } else { 0 }
+
+fn lf_pc_and(a: u64, b: u64) cap(io) -> u64 =
+    if lf_is_true_nd(a) == 1 { b }
+    else if lf_is_true_nd(b) == 1 { a }
+    else if a == b { a }
+    else { lf_bin(OpKind.BAnd, TyKind.Bool, a, b) }
+
+// Simplify `BOr(old_pc, edge_pc)` across diamond joins:
+//   - `Or(True, x)` / `Or(x, True)` -> `True`
+//   - `Or(c, Not(c))` / `Or(Not(c), c)` -> `True`
+//   - `Or(And(p, c), And(p, Not(c)))` -> `p` (collapses sequential diamonds cleanly!)
+fn lf_pc_or(a: u64, b: u64) cap(io) -> u64 =
+    if lf_is_true_nd(a) == 1 or lf_is_true_nd(b) == 1 { return lf_cbool(1) }
+    if a == b { return a }
+    let oa: u64 = ExprNode.get(expr_arena, a, op)
+    let ob: u64 = ExprNode.get(expr_arena, b, op)
+    if oa == OpKind.BNot and ExprNode.get(expr_arena, a, a) == b { return lf_cbool(1) }
+    if ob == OpKind.BNot and ExprNode.get(expr_arena, b, a) == a { return lf_cbool(1) }
+    if oa == OpKind.BAnd and ob == OpKind.BAnd {
+        let pa: u64 = ExprNode.get(expr_arena, a, a)
+        let pb: u64 = ExprNode.get(expr_arena, b, a)
+        if pa == pb {
+            let ca: u64 = ExprNode.get(expr_arena, a, b)
+            let cb: u64 = ExprNode.get(expr_arena, b, b)
+            if (ExprNode.get(expr_arena, ca, op) == OpKind.BNot and ExprNode.get(expr_arena, ca, a) == cb)
+               or (ExprNode.get(expr_arena, cb, op) == OpKind.BNot and ExprNode.get(expr_arena, cb, a) == ca) {
+                return pa
+            }
+        }
+    }
+    // Sound over-approximation on nested BOr chains (prevents exponential DAG growth;
+    // `Implies(true, P) => Implies(pc, P)` is 100% sound!)
+    if oa == OpKind.BOr or ob == OpKind.BOr { return lf_cbool(1) }
+    lf_bin(OpKind.BOr, TyKind.Bool, a, b)
+
+// Save active frame 0 into block `dst` (initializing or Phi-joining via `OpKind.If`!)
+fn lf_merge_frame0_into_blk(dst: u64, edge_pc: u64) cap(io) -> u64 =
+    if dst >= 512 { return 0 }
+    if lf_blk_get(dst, 0) == 0 {
+        let _s0: u64 = lf_blk_set(dst, 0, 1)
+        let _s1: u64 = lf_blk_set(dst, 1, edge_pc)
+        let fi: u64 = 0
+        loop { if fi >= 5 { break }; let _f: u64 = lf_blk_set(dst, 2 + fi, lf_fl[fi]); fi = fi + 1 }
+        let ri: u64 = 0
+        loop { if ri >= 16 { break }; let _r: u64 = lf_blk_set(dst, 8 + ri, lf_gpr[ri]); ri = ri + 1 }
+        let xi: u64 = 0
+        loop { if xi >= 8 { break }; let _x: u64 = lf_blk_set(dst, 24 + xi, lf_xmm[xi]); xi = xi + 1 }
+        let sc: u64 = if lf_scnt[0] <= 15 { lf_scnt[0] } else { 15 }
+        let _sc: u64 = lf_blk_set(dst, 32, sc)
+        let si: u64 = 0
+        loop {
+            if si >= sc { break }
+            let _sd: u64 = lf_blk_set(dst, 33 + si, lf_sdisp[si])
+            let _sv: u64 = lf_blk_set(dst, 48 + si, lf_sval[si])
+            si = si + 1
+        }
+        return 1
+    }
+
+    // Phi-Join with existing incoming state in block `dst`!
+    let old_pc: u64 = lf_blk_get(dst, 1)
+    let joined_pc: u64 = lf_pc_or(old_pc, edge_pc)
+    let _sp: u64 = lf_blk_set(dst, 1, joined_pc)
+    let ri: u64 = 0
+    loop {
+        if ri >= 16 { break }
+        let ov: u64 = lf_blk_get(dst, 8 + ri)
+        let nv: u64 = lf_gpr[ri]
+        if nv != ov {
+            // Preserve constant stack pointer if both agree on concrete value
+            let (oc, ocv) = lf_try_const(ov)
+            let (nc, ncv) = lf_try_const(nv)
+            if oc == 1 and nc == 1 and ocv == ncv {
+                let _k: u64 = 0
+            } else {
+                let phi: u64 = lf_if(TyKind.U64, edge_pc, nv, ov)
+                let _s: u64 = lf_blk_set(dst, 8 + ri, phi)
+            }
+        }
+        ri = ri + 1
+    }
+    let xi: u64 = 0
+    loop {
+        if xi >= 8 { break }
+        let ov: u64 = lf_blk_get(dst, 24 + xi)
+        let nv: u64 = lf_xmm[xi]
+        if nv != ov {
+            let phi: u64 = lf_if(TyKind.F64, edge_pc, nv, ov)
+            let _s: u64 = lf_blk_set(dst, 24 + xi, phi)
+        }
+        xi = xi + 1
+    }
+    // Phi-join matching stack slots
+    let dsc: u64 = lf_blk_get(dst, 32)
+    let sc0: u64 = if lf_scnt[0] <= 15 { lf_scnt[0] } else { 15 }
+    let si: u64 = 0
+    loop {
+        if si >= sc0 { break }
+        let d_addr: u64 = lf_sdisp[si]
+        let n_val: u64 = lf_sval[si]
+        let k: u64 = 0
+        let found: u64 = 0
+        loop {
+            if k >= dsc or k >= 15 { break }
+            if lf_blk_get(dst, 33 + k) == d_addr {
+                let o_val: u64 = lf_blk_get(dst, 48 + k)
+                if o_val != n_val {
+                    let _s: u64 = lf_blk_set(dst, 48 + k, lf_if(TyKind.U64, edge_pc, n_val, o_val))
+                }
+                found = 1
+                break
+            }
+            k = k + 1
+        }
+        if found == 0 and dsc < 15 {
+            let _sd: u64 = lf_blk_set(dst, 33 + dsc, d_addr)
+            let _sv: u64 = lf_blk_set(dst, 48 + dsc, n_val)
+            dsc = dsc + 1
+            let _sc: u64 = lf_blk_set(dst, 32, dsc)
+        }
+        si = si + 1
+    }
+    1
+
+// Load block `b`'s merged incoming state into active frame 0
+fn lf_load_blk_into_frame0(b: u64) cap(io) -> u64 =
+    let fi: u64 = 0
+    loop { if fi >= 5 { break }; lf_fl[fi] = lf_blk_get(b, 2 + fi); fi = fi + 1 }
+    lf_fl[5] = lf_blk_get(b, 1)
+    let ri: u64 = 0
+    loop { if ri >= 16 { break }; lf_gpr[ri] = lf_blk_get(b, 8 + ri); ri = ri + 1 }
+    let xi: u64 = 0
+    loop { if xi >= 8 { break }; lf_xmm[xi] = lf_blk_get(b, 24 + xi); xi = xi + 1 }
+    let sc: u64 = lf_blk_get(b, 32)
+    lf_scnt[0] = if sc <= 15 { sc } else { 15 }
+    let si: u64 = 0
+    loop {
+        if si >= lf_scnt[0] { break }
+        lf_sdisp[si] = lf_blk_get(b, 33 + si)
+        lf_sval[si] = lf_blk_get(b, 48 + si)
+        si = si + 1
+    }
+    1
+
+fn lf_lift_current_cfg() cap(io) -> u64 =
+    let _rst: u64 = prover_reset_query()
+    if lf_blk_init_arena() == 0 { return 0 }
+    lf_m[0] = 0; lf_m[1] = 0; lf_m[2] = 0; lf_m[3] = 0
+    lf_m[4] = 0; lf_m[5] = 0; lf_m[6] = 0; lf_m[7] = 0
+    if cfg_m[6] != 0 or cfg_m[7] != 0 { lf_m[2] = 1 }
+    let nb: u64 = cfg_m[0]
+    if nb == 0 { return 0 }
+    if nb > 512 { lf_m[2] = 1; nb = 512 }
+
+    // Clear per-block reach flags
+    let bi: u64 = 0
+    loop {
+        if bi >= nb { break }
+        let _c: u64 = lf_blk_set(bi, 0, 0)
+        bi = bi + 1
+    }
+
+    // Seed entry block 0 with ABI entry state (and optional Phase 4B pointer contracts!)
+    let _in: u64 = lf_init_entry_frame()
+    let _mr0: u64 = mssa_reset()
+    let _pc0: u64 = lf_apply_ptr_contracts()
+    let _m0: u64 = lf_merge_frame0_into_blk(0, lf_cbool(1))
+
+    // Linear RPO sweep `b = 0 .. nb - 1` with Phi-Join at every merge block!
+    let prev_chain_tgt: u64 = 0
+    let b: u64 = 0
+    loop {
+        if b >= nb { break }
+        if qm[0] >= 16384 { lf_m[2] = 1; break }
+        if lf_blk_get(b, 0) != 0 {
+            // Keep mutable Memory-SSA only along straight-line single-edge chains; invalidate 0..4 at splits/merges!
+            if b != prev_chain_tgt {
+                let _mrb: u64 = mssa_invalidate_mutable()
+            }
+            let _ld: u64 = lf_load_blk_into_frame0(b)
+            // If `b` is a loop header, widen modified loop registers before lifting loop body!
+            if CfgBlock.get(cfg_blk_arena, b, is_loop_hdr) == 1 {
+                let _lw: u64 = lf_widen_loop_header(0, b)
+                lf_m[6] = 1
+            }
+
+            let is_st: u64 = CfgBlock.get(cfg_blk_arena, b, insn_start)
+            let is_cnt: u64 = CfgBlock.get(cfg_blk_arena, b, insn_count)
+            let k: u64 = 0
+            loop {
+                if k >= is_cnt { break }
+                let _li: u64 = lf_lift_insn(0, is_st + k)
+                k = k + 1
+            }
+
+            let top: u64 = CfgBlock.get(cfg_blk_arena, b, term_op)
+            let tcc: u64 = CfgBlock.get(cfg_blk_arena, b, term_cc)
+            let s0: u64 = CfgBlock.get(cfg_blk_arena, b, succ0)
+            let s1: u64 = CfgBlock.get(cfg_blk_arena, b, succ1)
+            let cur_pc: u64 = lf_fl[5]
+
+            if top == X86Op.Ret {
+                prev_chain_tgt = 999999
+                lf_m[1] = lf_m[1] + 1
+                if lf_m[5] == 0 {
+                    lf_m[3] = lf_gpr[0]
+                } else if lf_gpr[0] != lf_m[3] {
+                    lf_m[3] = lf_if(TyKind.U64, cur_pc, lf_gpr[0], lf_m[3])
+                }
+                lf_m[5] = 1
+            } else if top == X86Op.Jcc {
+                prev_chain_tgt = 999999
+                let cond: u64 = lf_build_cc_pred(0, tcc)
+                let not_c: u64 = lf_un(OpKind.BNot, TyKind.Bool, cond)
+                let pc_take: u64 = lf_pc_and(cur_pc, cond)
+                let pc_fall: u64 = lf_pc_and(cur_pc, not_c)
+                if s1 < nb and s1 > b {
+                    let _mt: u64 = lf_merge_frame0_into_blk(s1, pc_take)
+                }
+                if s0 < nb and s0 > b {
+                    let _mf: u64 = lf_merge_frame0_into_blk(s0, pc_fall)
+                }
+            } else if top == X86Op.Jmp and s0 >= nb and cfg_m[9] > 0 {
+                prev_chain_tgt = 999999
+                // Propagate into all resolved switch jump-table case blocks!
+                let ji: u64 = 0
+                loop {
+                    if ji >= cfg_m[9] or ji >= 32 { break }
+                    let jb: u64 = cfg_find_block_by_va(cfg_jtbl_tgts[ji])
+                    if jb < nb and jb > b {
+                        let _mj: u64 = lf_merge_frame0_into_blk(jb, cur_pc)
+                    }
+                    ji = ji + 1
+                }
+            } else if s0 < nb and s0 > b {
+                prev_chain_tgt = if s0 == b + 1 and lf_blk_get(s0, 0) == 0 { s0 } else { 999999 }
+                let _mf: u64 = lf_merge_frame0_into_blk(s0, cur_pc)
+            } else {
+                prev_chain_tgt = 999999
+            }
+        }
+        b = b + 1
+    }
+
+    // If a pure function had zero dangerous ops (or recognized .plt stub), add trivial `true` VC
+    // so the TCB checker seals a valid CheckedVerdict(Proved) cleanly!
+    if qm[5] == 0 and lf_m[2] == 0 {
+        q_asserts[0] = lf_cbool(1)
+        vc_va[0] = cfg_m[2]
+        vc_kind[0] = VcKind.None
+        qm[5] = 1
+    }
+    1

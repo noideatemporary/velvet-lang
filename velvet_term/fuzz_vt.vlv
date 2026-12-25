@@ -1,0 +1,576 @@
+// ===========================================================================
+// VelvetTerm VT Core Differential Fuzzer (`velvet_term/fuzz_vt.vlv`)
+// ---------------------------------------------------------------------------
+// Oracle 1 (chunking differential): the same byte stream fed as ONE `vt_feed`
+//   call (run A) and split at random boundaries down to 1 byte (run B) must
+//   produce identical cursor, modes, visible grid, scrollback, replies, title.
+//   Catches fast-path overreads past `len`, truncated escape / UTF-8 state
+//   carried across calls, and SIMD vs scalar path divergence.
+// Oracle 3 (stale memory): before each run the per-cell backing stores are filled with DIFFERENT junk
+//   for run A and run B, so any read of a cell/attr/glyph that the logical state does not cover shows up
+//   as a divergence (this is what a real terminal exposes after RIS or a resize).
+// Oracle 2 (invariants): after every chunk all index-like scalars stay in
+//   range (cursor, margins, ring head, scrollback, stack pointers, lengths).
+// Usage: fuzz_vt [base_seed] [iterations] [mode]   (defaults: 1, 200, 0)
+//   mode bit0 = dump the failing stream to stderr, bit1 = run B on the scalar (non-AVX2) fallback
+//        fuzz_vt 0 <cols> <rows> <chunk_seed|0=bytewise|1=split only at resize_at> [resize_at cols rows [scalar [scramble_seed [split2]]]] < stream
+//        (replay one raw stream, optional single resize; prints code, for test-case minimization)
+// Exit 0 = clean; otherwise prints every failing seed + code and exits 1.
+// ===========================================================================
+
+include "std/linux.vlv"
+include "vt_core.vlv"
+
+const F_HDR:  [u8] = "=== VelvetTerm VT differential fuzzer ===\n"
+const F_FAIL: [u8] = "FAIL seed="
+const F_CODE: [u8] = " code="
+const F_AUX:  [u8] = " aux="
+const F_ITER: [u8] = "iterations="
+const F_BYT:  [u8] = " bytes="
+const F_BAD:  [u8] = " failures="
+const F_NL:   [u8] = "\n"
+const F_VAL:  [u8] = " whole/chunked="
+const F_VS:   [u8] = "/"
+const F_GEO:  [u8] = " geo(cols,rows,segs/resizes)="
+const F_FIN:  [u8] = "ABCDEFGHIJKLMPSTXZ@`abcdefghlmnpqrstuxz{|}~"
+const F_ESC:  [u8] = "78DEMHc=><NOZ\\_^"
+const F_INT:  [u8] = " !\"$'*#+&"
+const F_SP0:  [u8] = "\u001b[?1049h"
+const F_SP1:  [u8] = "\u001b[?1049l"
+const F_SP2:  [u8] = "\u001b[?69h\u001b[3;17s"
+const F_SP3:  [u8] = "\u001b[3;10r"
+const F_SP4:  [u8] = "\u001b[?6h"
+const F_SP5:  [u8] = "\u001b[?7l"
+const F_SP6:  [u8] = "\u001b[4h"
+const F_SP7:  [u8] = "\u001b[?45h"
+const F_SP8:  [u8] = "\u001b#8"
+const F_SP9:  [u8] = "\u001b[99;999H"
+const F_SPA:  [u8] = "\u001b[22;0t\u001b[23;0t"
+const F_SPB:  [u8] = "\u001b[>1u\u001b[<1u\u001b[=1;2u"
+const F_SPC:  [u8] = "\u001bc"
+const F_SPD:  [u8] = "\u001b[!p"
+const F_SPE:  [u8] = "\u001b[1;1;5;5$z\u001b[1;1;5;5;1;3;3$v\u001b[65;1;1;5;5$x"
+const F_SPF:  [u8] = "\u001b[1\"q"
+const F_SPG:  [u8] = "\u001b[?3h"
+const F_SPH:  [u8] = "\u001b[?69l\u001b[r\u001b[?6l\u001b[?7h\u001b[4l\u001b[0\"q"
+
+state gen:      [u8; 65536]
+state fz:       [u32; 16]    // [0]=gen_len, [1]=failures, [2]=total bytes, [3]=cur seed
+state rng_s:    [u64; 1]
+state segs:     [u32; 16]    // segment end offsets
+state seg_rz:   [u32; 16]    // resize (cols<<8|rows) after segment, 0 = none
+state snap_s:   [u32; 88]
+state snap_c:   [u64; 32768] // 64 visible rows + 64 scrollback rows x 256
+state snap_a:   [u8; 32768]
+state snap_rp:  [u8; 512]
+state snap_t:   [u8; 256]
+state nb:       [u8; 32]
+
+fn pr_u64(v: u64) cap(io) -> u32 =
+    let n: u64 = v
+    let d: u32 = 0
+    if n == 0 { nb[0] = 48; d = 1 }
+    else {
+        loop { if n == 0 or d >= 24 { break }; nb[d] = u8(48 + (n % 10)); n = n / 10; d = d + 1 }
+        let i: u32 = 0; let j: u32 = d - 1
+        loop { if i >= j { break }; let t: u8 = nb[i]; nb[i] = nb[j]; nb[j] = t; i = i + 1; j = j - 1 }
+    }
+    let _w: i64 = sys_write_buf(1, nb, 0, d)
+    0
+
+fn rnd() cap(io) -> u64 =
+    let x: u64 = rng_s[0]
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    rng_s[0] = x
+    let r: u64.wrap = x * 2685821657736338717
+    u64(r) >> 16
+
+fn rn(n: u32) cap(io) -> u32 =
+    if n == 0 { return 0 }
+    u32(rnd() % u64(n))
+
+fn emit(b: u32) cap(io) -> u32 =
+    let l: u32 = fz[0]
+    if l < 65536 { gen[l] = u8(b & 255); fz[0] = l + 1 }
+    0
+
+fn emit_dec(v: u64) cap(io) -> u32 =
+    let d: [u8; 24]
+    let n: u64 = v
+    let k: u32 = 0
+    if n == 0 { return emit(48) }
+    loop { if n == 0 or k >= 20 { break }; d[k] = u8(48 + (n % 10)); n = n / 10; k = k + 1 }
+    loop { if k == 0 { break }; k = k - 1; _ = emit(u32(d[k])) }
+    0
+
+fn emit_const(s: u32) cap(io) -> u32 =
+    if s == 0 { for i in 0..F_SP0.len max 64 { _ = emit(u32(F_SP0[i])) } }
+    else if s == 1 { for i in 0..F_SP1.len max 64 { _ = emit(u32(F_SP1[i])) } }
+    else if s == 2 { for i in 0..F_SP2.len max 64 { _ = emit(u32(F_SP2[i])) } }
+    else if s == 3 { for i in 0..F_SP3.len max 64 { _ = emit(u32(F_SP3[i])) } }
+    else if s == 4 { for i in 0..F_SP4.len max 64 { _ = emit(u32(F_SP4[i])) } }
+    else if s == 5 { for i in 0..F_SP5.len max 64 { _ = emit(u32(F_SP5[i])) } }
+    else if s == 6 { for i in 0..F_SP6.len max 64 { _ = emit(u32(F_SP6[i])) } }
+    else if s == 7 { for i in 0..F_SP7.len max 64 { _ = emit(u32(F_SP7[i])) } }
+    else if s == 8 { for i in 0..F_SP8.len max 64 { _ = emit(u32(F_SP8[i])) } }
+    else if s == 9 { for i in 0..F_SP9.len max 64 { _ = emit(u32(F_SP9[i])) } }
+    else if s == 10 { for i in 0..F_SPA.len max 64 { _ = emit(u32(F_SPA[i])) } }
+    else if s == 11 { for i in 0..F_SPB.len max 64 { _ = emit(u32(F_SPB[i])) } }
+    else if s == 12 { for i in 0..F_SPC.len max 64 { _ = emit(u32(F_SPC[i])) } }
+    else if s == 13 { for i in 0..F_SPD.len max 64 { _ = emit(u32(F_SPD[i])) } }
+    else if s == 14 { for i in 0..F_SPE.len max 64 { _ = emit(u32(F_SPE[i])) } }
+    else if s == 15 { for i in 0..F_SPF.len max 64 { _ = emit(u32(F_SPF[i])) } }
+    else if s == 16 { for i in 0..F_SPG.len max 64 { _ = emit(u32(F_SPG[i])) } }
+    else { for i in 0..F_SPH.len max 64 { _ = emit(u32(F_SPH[i])) } }
+    0
+
+fn emit_param() cap(io) -> u32 =
+    let k: u32 = rn(16)
+    if k < 3 { return 0 }                          // omitted
+    if k < 9 { return emit_dec(u64(rn(10))) }
+    if k < 12 { return emit_dec(u64(rn(300))) }
+    if k == 12 { return emit_dec(u64(65530 + rn(12))) }
+    if k == 13 { return emit_dec(4294967295 + u64(rn(3))) }
+    if k == 14 { for i in 0..24 max 24 { _ = emit(57) }; return 0 } // 24 x '9'
+    emit_dec(u64(rn(2000)))
+
+fn emit_utf8(cp: u32) cap(io) -> u32 =
+    if cp < 0x80 { return emit(cp) }
+    if cp < 0x800 { _ = emit(0xC0 | (cp >> 6)); return emit(0x80 | (cp & 63)) }
+    if cp < 0x10000 { _ = emit(0xE0 | (cp >> 12)); _ = emit(0x80 | ((cp >> 6) & 63)); return emit(0x80 | (cp & 63)) }
+    _ = emit(0xF0 | ((cp >> 18) & 7)); _ = emit(0x80 | ((cp >> 12) & 63)); _ = emit(0x80 | ((cp >> 6) & 63))
+    emit(0x80 | (cp & 63))
+
+fn tok_utf8() cap(io) -> u32 =
+    let k: u32 = rn(24)
+    if k == 0 { return emit_utf8(0x80 + rn(0x780)) }
+    if k == 1 { return emit_utf8(0x0300 + rn(0x70)) }       // combining
+    if k == 2 { return emit_utf8(0x200D) }                   // ZWJ
+    if k == 3 { return emit_utf8(0xFE0F) }                   // VS16
+    if k == 4 { return emit_utf8(0x1F1E6 + rn(26)) }         // regional indicator
+    if k == 5 { return emit_utf8(0x1F300 + rn(0x700)) }      // emoji (wide)
+    if k == 6 { return emit_utf8(0x1F3FB + rn(5)) }          // skin tone
+    if k == 7 { return emit_utf8(0x4E00 + rn(0x5000)) }      // CJK wide
+    if k == 8 { return emit_utf8(0x2500 + rn(0xA0)) }        // box drawing
+    if k == 9 { return emit_utf8(0x800 + rn(0xF800)) }       // any BMP incl. surrogates, PUA, F000..FFFF
+    if k == 10 { return emit_utf8(0x10000 + rn(0x100000)) }  // any supplementary
+    if k == 11 { return emit(0x80 + rn(64)) }                // stray continuation
+    if k == 12 { _ = emit(0xC0 + rn(2)); return emit(0x80 + rn(64)) } // overlong 2-byte
+    if k == 13 { _ = emit(0xE0); _ = emit(0x80 + rn(32)); return emit(0x80 + rn(64)) } // overlong 3-byte
+    if k == 14 { _ = emit(0xED); _ = emit(0xA0 + rn(32)); return emit(0x80 + rn(64)) } // surrogate
+    if k == 15 { _ = emit(0xF4); _ = emit(0x90 + rn(48)); _ = emit(0x80); return emit(0x80) } // > 0x10FFFF
+    if k == 16 { return emit(0xF5 + rn(11)) }                // never-valid lead
+    if k == 17 { _ = emit(0xC2 + rn(30)); return emit(65) }  // truncated 2-byte then ASCII
+    if k == 18 { _ = emit(0xE2); _ = emit(0x94); return emit(27) } // truncated 3-byte then ESC
+    if k == 19 { _ = emit(0xF0); _ = emit(0x9F); return emit(10) } // truncated 4-byte then LF
+    if k == 20 { _ = emit(0xF0); _ = emit(0x80 + rn(16)); _ = emit(0x80); return emit(0x80) } // overlong 4-byte
+    if k == 21 { return emit_utf8(0xFFFC + rn(4)) }          // collides with internal glyph sentinels
+    if k == 22 { return emit_utf8(0xF000 + rn(0x1000)) }     // collides with internal grapheme ids
+    emit_utf8(0xE0000 + rn(0x200))                           // tags / VS supplement
+
+fn tok_csi() cap(io) -> u32 =
+    _ = emit(27); _ = emit(91)
+    let pk: u32 = rn(10)
+    if pk == 0 { _ = emit(63) } else if pk == 1 { _ = emit(62) } else if pk == 2 { _ = emit(60) } else if pk == 3 { _ = emit(61) }
+    let np: u32 = if rn(6) == 0 { rn(48) } else { rn(6) }
+    let i: u32 = 0
+    loop {
+        if i >= np { break }
+        if i > 0 { _ = emit(if rn(9) == 0 { 58 } else { 59 }) }
+        _ = emit_param()
+        i = i + 1
+    }
+    let ik: u32 = rn(8)
+    if ik == 0 { _ = emit(u32(F_INT[rn(F_INT.len)])) }
+    let fk: u32 = rn(40)
+    if fk == 0 { return 0 }                                   // truncated
+    if fk == 1 { return emit(u32(rn(32))) }                   // C0 in the middle
+    if fk == 2 { return emit(0x40 + rn(63)) }                 // any final
+    if fk == 3 { return emit(0x20 + rn(0xE0)) }               // anything
+    emit(u32(F_FIN[rn(F_FIN.len)]))
+
+fn tok_sgr() cap(io) -> u32 =
+    _ = emit(27); _ = emit(91)
+    let n: u32 = 1 + rn(5)
+    for i in 0..n max 8 {
+        if i > 0 { _ = emit(59) }
+        let k: u32 = rn(8)
+        if k == 0 { _ = emit_dec(38); _ = emit(59); _ = emit(50); _ = emit(59); _ = emit_param(); _ = emit(59); _ = emit_param(); _ = emit(59); _ = emit_param() }
+        else if k == 1 { _ = emit_dec(48); _ = emit(58); _ = emit(50); _ = emit(58); _ = emit(58); _ = emit_param(); _ = emit(58); _ = emit_param(); _ = emit(58); _ = emit_param() }
+        else if k == 2 { _ = emit_dec(38); _ = emit(59); _ = emit(53); _ = emit(59); _ = emit_param() }
+        else if k == 3 { _ = emit_dec(u64(38 + rn(2) * 10)) }   // truncated extended color
+        else if k == 4 { _ = emit_dec(u64(90 + rn(20))) }
+        else { _ = emit_dec(u64(rn(110))) }
+    }
+    emit(109)
+
+fn tok_osc() cap(io) -> u32 =
+    _ = emit(27); _ = emit(93)
+    let ck: u32 = rn(12)
+    if ck == 0 { _ = emit_dec(0) } else if ck == 1 { _ = emit_dec(2) } else if ck == 2 { _ = emit_dec(4) }
+    else if ck == 3 { _ = emit_dec(u64(10 + rn(10))) } else if ck == 4 { _ = emit_dec(52) }
+    else if ck == 5 { _ = emit_dec(104) } else if ck == 6 { _ = emit_dec(u64(110 + rn(10))) }
+    else if ck == 7 { _ = emit_dec(5) } else if ck == 8 { _ = emit_param() } else { _ = emit_dec(u64(rn(3))) }
+    _ = emit(59)
+    let pl: u32 = if rn(5) == 0 { rn(1400) } else { rn(48) }
+    for i in 0..pl max 1400 {
+        let k: u32 = rn(20)
+        if k == 0 { _ = emit(59) } else if k == 1 { _ = emit(63) } else if k == 2 { _ = emit(0x80 + rn(0x80)) }
+        else if k == 3 { _ = emit(114); _ = emit(103); _ = emit(98); _ = emit(58) }   // "rgb:"
+        else if k == 4 { _ = emit(47) } else if k == 5 { _ = emit(35) }
+        else if k == 6 { _ = emit(48 + rn(10)) } else { _ = emit(0x20 + rn(0x5F)) }
+    }
+    let tk: u32 = rn(8)
+    if tk == 0 { return 0 }
+    if tk == 1 { return emit(0x9C) }
+    if tk == 2 { return emit(24) }                            // CAN aborts
+    if tk < 5 { _ = emit(27); return emit(92) }
+    emit(7)
+
+fn tok_dcs() cap(io) -> u32 =
+    _ = emit(27); _ = emit(80)
+    let k: u32 = rn(6)
+    if k == 0 { _ = emit(36); _ = emit(113); _ = emit(u32(F_FIN[rn(F_FIN.len)])) }      // DECRQSS
+    else if k == 1 { _ = emit(43); _ = emit(113) }                                     // XTGETTCAP
+    else if k == 2 { _ = emit_param(); _ = emit(59); _ = emit_param(); _ = emit(113) } // sixel-ish
+    let pl: u32 = if rn(4) == 0 { rn(700) } else { rn(24) }
+    for i in 0..pl max 700 { _ = emit(0x20 + rn(0x60)) }
+    let tk: u32 = rn(6)
+    if tk == 0 { return 0 }
+    if tk == 1 { return emit(0x9C) }
+    _ = emit(27); emit(92)
+
+fn tok_esc() cap(io) -> u32 =
+    _ = emit(27)
+    let k: u32 = rn(8)
+    if k < 3 { return emit(u32(F_ESC[rn(F_ESC.len)])) }
+    if k == 3 { _ = emit(40 + rn(4)); return emit(0x30 + rn(0x4F)) }   // charset designation
+    if k == 4 { _ = emit(35); return emit(51 + rn(6)) }                // ESC # 3..8
+    if k == 5 { _ = emit(32); return emit(70 + rn(2)) }                // S7C1T/S8C1T
+    if k == 6 { return emit(27) }                                      // ESC ESC
+    emit(rn(256))
+
+fn tok_ascii() cap(io) -> u32 =
+    let n: u32 = if rn(4) == 0 { rn(700) } else { rn(40) }
+    for i in 0..n max 700 { _ = emit(32 + rn(95)) }
+    if rn(2) == 0 { _ = emit(13); _ = emit(10) }
+    0
+
+fn tok_c0() cap(io) -> u32 =
+    let k: u32 = rn(10)
+    if k == 0 { _ = emit(13); return emit(10) }
+    if k == 1 { return emit(10) }
+    if k == 2 { return emit(8) }
+    if k == 3 { return emit(9) }
+    if k == 4 { return emit(rn(32)) }
+    if k == 5 { return emit(127) }
+    if k == 6 { return emit(0x80 + rn(32)) }       // raw C1 / continuation
+    if k == 7 { return emit(11 + rn(2)) }
+    if k == 8 { return emit(14 + rn(2)) }
+    emit(24 + rn(3))
+
+fn gen_stream(target: u32) cap(io) -> u32 =
+    fz[0] = 0
+    loop {
+        if fz[0] >= target { break }
+        let k: u32 = rn(100)
+        if k < 22 { _ = tok_ascii() }
+        else if k < 36 { _ = tok_utf8() }
+        else if k < 50 { _ = tok_csi() }
+        else if k < 58 { _ = tok_sgr() }
+        else if k < 64 { _ = tok_osc() }
+        else if k < 67 { _ = tok_dcs() }
+        else if k < 74 { _ = tok_esc() }
+        else if k < 88 { _ = tok_c0() }
+        else { _ = emit_const(rn(18)) }
+    }
+    fz[0]
+
+fn scramble(k: u64) cap(io) -> u32 =
+    let x: u64.wrap = k * 0x9E3779B97F4A7C15 + 0x632BE59BD9B4E019
+    for i in 0..1048576 max 1048576 {
+        x = x * 6364136223846793005 + 1442695040888963407
+        let v: u64 = u64(x)
+        vt_cells[i] = v
+        vt_attrs[i] = u8((v >> 32) & 255)
+        vt_ascii_rows[i] = u8((v >> 40) & 127)
+        vt_u16_rows[i] = u16((v >> 44) & 0xFFFF)
+    }
+    for i in 0..4096 max 4096 { x = x * 6364136223846793005 + 1442695040888963407; vt_row_style[i] = u64(x) & 0xFFFFFFFFFFFF0000 }
+    for i in 0..16384 max 16384 { x = x * 6364136223846793005 + 1442695040888963407; vt_alt_cells[i] = u64(x); vt_alt_attrs[i] = u8((u64(x) >> 32) & 255) }
+    for i in 0..32768 max 32768 { x = x * 6364136223846793005 + 1442695040888963407; vt_gpool[i] = u32((u64(x) >> 33) & 0x1FFFFF) }
+    0
+
+fn feed_bytes(off: u32, n: u32) cap(io) -> u32 =
+    for i in 0..n max 65536 { vt_in[i] = gen[off + i] }
+    vt_feed(n)
+
+// Oracle 2: every index-like scalar in range. Returns 0 or a code.
+fn check_inv() cap(io) -> u32 =
+    let cols: u32 = vt_s[0]
+    let rows: u32 = vt_s[1]
+    if cols < 1 or cols > 256 { return 100 }
+    if rows < 1 or rows > 64 { return 101 }
+    if vt_s[2] >= cols { return 102 }
+    if vt_s[3] >= rows { return 103 }
+    if vt_s[4] > 4095 { return 104 }
+    if vt_s[5] > 8 { return 105 }
+    if vt_s[12] > vt_s[13] or vt_s[13] >= rows { return 106 }
+    if vt_s[15] > 16 or vt_s[16] > 65535 + 9 { return 107 }
+    if vt_reply_len[0] > 512 { return 108 }
+    if vt_s[25] > 4096 - rows { return 109 }
+    if vt_s[26] > vt_s[25] { return 110 }
+    if vt_s[52] > 512 or vt_s[53] > 128 { return 111 }
+    if vt_s[34] > 8 or vt_s[68] > 8 or vt_s[69] > 8 { return 112 }
+    if vt_s[44] > vt_s[45] or vt_s[45] >= cols { return 113 }
+    if vt_title_s[0] > 256 or vt_s[70] > 256 { return 114 }
+    if vt_s[18] > 3 { return 115 }
+    if vt_gmeta[0] >= 4092 { return 116 }
+    for i in 0..4096 max 4096 {
+        if vt_row_len[i] > 256 { return 117 }
+        if vt_row_start[i] > 256 { return 118 }
+    }
+    let head: u32 = vt_s[4] & 4095
+    for r in 0..rows max 64 {
+        let rr: u32 = (head + r) & 4095
+        let fl: u8 = vt_row_flags[rr]
+        if (fl & 40) == 0 {
+            let rl: u32 = u32(vt_row_len[rr])
+            let rs0: u32 = u32(vt_row_start[rr])   // cells below row_start are a lazy (virtual) blank gap
+            for c in 0..rl max 256 {
+                let g: u32 = if c >= rs0 and c < cols { u32(vt_cells[(rr << 8) + c] & 0xFFFF) } else { 32 }
+                if g >= 0xF000 and g < 0xFFFC {
+                    let cnt: u32 = vt_gpool[(g - 0xF000) << 3]
+                    if g - 0xF000 >= 4092 { return 119 }
+                    if cnt < 1 or cnt > 7 { return 120 }
+                }
+            }
+        }
+    }
+    0
+
+fn snap_take() cap(io) -> u32 =
+    for i in 0..88 max 88 { snap_s[i] = vt_s[i] }
+    let rows: u32 = vt_s[1]; let cols: u32 = vt_s[0]
+    for r in 0..rows max 64 {
+        for c in 0..cols max 256 {
+            snap_c[(r << 8) + c] = vt_get_visible_cell(r, c)
+            snap_a[(r << 8) + c] = vt_get_visible_attr(r, c)
+        }
+    }
+    let vo: u32 = vt_s[26]
+    vt_s[26] = vt_s[25]
+    for r in 0..rows max 64 {
+        for c in 0..cols max 256 {
+            snap_c[16384 + (r << 8) + c] = vt_get_visible_cell(r, c)
+            snap_a[16384 + (r << 8) + c] = vt_get_visible_attr(r, c)
+        }
+    }
+    vt_s[26] = vo
+    for i in 0..512 max 512 { snap_rp[i] = vt_reply[i] }
+    for i in 0..256 max 256 { snap_t[i] = vt_title[i] }
+    0
+
+// Oracle 1: compare live state (run B) against snapshot (run A). Returns 0 or code; aux in fz[4].
+fn snap_cmp() cap(io) -> u32 =
+    let st: u32 = vt_s[5]
+    for i in 0..88 max 88 {
+        // [17] dirty_gen and [86]/[87] lazy-materialization hints legitimately depend on chunking;
+        // parser scratch registers only carry meaning while their parser state is active.
+        // [4]/[21] ring head is representation: region-copy and head-advance scrolls are both correct.
+        let scratch: u32 = if i == 17 or i == 86 or i == 87 or i == 4 or i == 21 { 1 }
+            else if (i == 18 or i == 19 or i == 83) and st != 4 { 1 }
+            else if (i == 14 or i == 15 or i == 16 or i == 40 or i == 82) and st != 2 { 1 }
+            else if i == 52 and st != 3 { 1 }
+            else if i == 53 and st != 6 { 1 }
+            else if i == 56 and st != 3 and st != 6 and st != 8 { 1 }
+            else { 0 }
+        if scratch == 0 and snap_s[i] != vt_s[i] { fz[4] = i; fz[7] = snap_s[i]; fz[8] = vt_s[i]; return 200 }
+    }
+    let rows: u32 = vt_s[1]; let cols: u32 = vt_s[0]
+    for r in 0..rows max 64 {
+        for c in 0..cols max 256 {
+            if snap_c[(r << 8) + c] != vt_get_visible_cell(r, c) { fz[4] = (r << 8) + c; return 201 }
+            if snap_a[(r << 8) + c] != vt_get_visible_attr(r, c) { fz[4] = (r << 8) + c; return 202 }
+        }
+    }
+    let vo: u32 = vt_s[26]
+    vt_s[26] = vt_s[25]
+    for r in 0..rows max 64 {
+        for c in 0..cols max 256 {
+            if snap_c[16384 + (r << 8) + c] != vt_get_visible_cell(r, c) { vt_s[26] = vo; fz[4] = (r << 8) + c; return 203 }
+            if snap_a[16384 + (r << 8) + c] != vt_get_visible_attr(r, c) { vt_s[26] = vo; fz[4] = (r << 8) + c; return 204 }
+        }
+    }
+    vt_s[26] = vo
+    if snap_s[0] == vt_s[0] {
+        for i in 0..vt_reply_len[0] max 512 { if snap_rp[i] != vt_reply[i] { fz[4] = i; return 205 } }
+        for i in 0..vt_title_s[0] max 256 { if snap_t[i] != vt_title[i] { fz[4] = i; return 206 } }
+    }
+    0
+
+fn pick_cols() cap(io) -> u32 =
+    let k: u32 = rn(8)
+    if k == 0 { return 1 + rn(3) }
+    if k == 1 { return 254 + rn(3) }
+    if k == 2 { return 80 }
+    1 + rn(256)
+
+fn pick_rows() cap(io) -> u32 =
+    let k: u32 = rn(6)
+    if k == 0 { return 1 + rn(3) }
+    if k == 1 { return 62 + rn(3) }
+    1 + rn(64)
+
+fn report(seed: u64, code: u32) cap(io) -> u32 =
+    let _a: i64 = sys_write_buf(1, F_FAIL, 0, F_FAIL.len); _ = pr_u64(seed)
+    let _b: i64 = sys_write_buf(1, F_CODE, 0, F_CODE.len); _ = pr_u64(u64(code))
+    let _c: i64 = sys_write_buf(1, F_AUX, 0, F_AUX.len); _ = pr_u64(u64(fz[4]))
+    if code == 200 { let _v: i64 = sys_write_buf(1, F_VAL, 0, F_VAL.len); _ = pr_u64(u64(fz[7])); let _v2: i64 = sys_write_buf(1, F_VS, 0, 1); _ = pr_u64(u64(fz[8])) }
+    let _g: i64 = sys_write_buf(1, F_GEO, 0, F_GEO.len); _ = pr_u64(u64(fz[5])); _ = pr_u64(u64(fz[6]))
+    let _d: i64 = sys_write_buf(1, F_NL, 0, 1)
+    fz[1] = fz[1] + 1
+    0
+
+fn run_seed(seed: u64) cap(io) -> u32 =
+    rng_s[0] = seed * 0x9E3779B97F4A7C15 + 0x2545F4914F6CDD1D
+    if rng_s[0] == 0 { rng_s[0] = 1 }
+    let c0: u32 = pick_cols()
+    let r0: u32 = pick_rows()
+    fz[5] = c0 * 1000 + r0
+    let target: u32 = 2000 + rn(30000)
+    let total: u32 = gen_stream(target)
+    fz[2] = fz[2] + total
+    // Up to 4 segments with optional resize between them
+    let nseg: u32 = 1 + rn(4)
+    for s in 0..nseg max 4 {
+        segs[s] = if s + 1 == nseg { total } else { (total / nseg) * (s + 1) }
+        seg_rz[s] = if s + 1 < nseg and rn(2) == 0 { (pick_cols() << 8) | pick_rows() } else { 0 }
+    }
+    fz[6] = 0
+    for s2 in 0..nseg max 4 { if seg_rz[s2] != 0 { fz[6] = fz[6] + 1 } }
+    fz[6] = 1000 + nseg * 10 + fz[6]
+    // Run A: whole segments (real CPU dispatch: re-probe CPUID)
+    hw_cpu_caps[0] = 0
+    let _ia: u32 = vt_init(c0, r0)
+    let _sa: u32 = scramble(seed * 2 + 1)
+    let off: u32 = 0
+    for s in 0..nseg max 4 {
+        let _fa: u32 = feed_bytes(off, segs[s] - off)
+        let ca: u32 = check_inv()
+        if ca != 0 { fz[4] = s; return ca }
+        if seg_rz[s] != 0 { let _ra: u32 = vt_resize(seg_rz[s] >> 8, seg_rz[s] & 255) }
+        let cr: u32 = check_inv()
+        if cr != 0 { fz[4] = 1000 + s; return cr + 50 }
+        off = segs[s]
+    }
+    let _sn: u32 = snap_take()
+    // Run B: random chunks (1 byte .. large); fz[9] == 1 forces the non-AVX2 scalar/SWAR paths
+    if fz[9] == 1 { hw_cpu_caps[0] = 1; hw_cpu_caps[1] = 0 }
+    let _ib: u32 = vt_init(c0, r0)
+    let _sb: u32 = scramble(seed * 2 + 2)
+    // Chunk RNG reseeded exactly like replay(cseed = seed + 7777) so any failure replays bit-for-bit:
+    //   fuzz_vt 0 <cols> <rows> <seed+7777> <resize_at> <rc> <rr> <scalar> <seed> < stream
+    rng_s[0] = (seed + 7777) * 0x9E3779B97F4A7C15 + 0x2545F4914F6CDD1D
+    if rng_s[0] == 0 { rng_s[0] = 1 }
+    off = 0
+    for s in 0..nseg max 4 {
+        let end: u32 = segs[s]
+        loop {
+            if off >= end { break }
+            let mk: u32 = rn(4)
+            let want: u32 = if mk == 0 { 1 } else if mk == 1 { 1 + rn(8) } else if mk == 2 { 1 + rn(300) } else { 1 + rn(5000) }
+            let n: u32 = if off + want > end { end - off } else { want }
+            let _fb: u32 = feed_bytes(off, n)
+            let cb: u32 = check_inv()
+            if cb != 0 { fz[4] = off; return cb + 20 }
+            off = off + n
+        }
+        if seg_rz[s] != 0 { let _rb: u32 = vt_resize(seg_rz[s] >> 8, seg_rz[s] & 255) }
+    }
+    snap_cmp()
+
+fn parse_arg(i: u32, dflt: u64) cap(io) -> u64 =
+    let a: [u8; 32]
+    let n: i64 = sys_argv_copy(i, a, 32)
+    if n <= 0 { return dflt }
+    let v: u64 = 0
+    for k in 0..u32(n) max 32 {
+        let ch: u8 = a[k]
+        if ch < 48 or ch > 57 { break }
+        v = v * 10 + u64(ch - 48)
+    }
+    v
+
+fn replay(c0: u32, r0: u32, cseed: u64, rz_at: u32, rz_c: u32, rz_r: u32) cap(io) -> u32 =
+    let total: u32 = 0
+    loop {
+        if total >= 65536 { break }
+        let n: i64 = sys_read_buf(0, gen, u64(total), u64(65536 - total))
+        if n <= 0 { break }
+        total = total + u32(n)
+    }
+    rng_s[0] = cseed * 0x9E3779B97F4A7C15 + 0x2545F4914F6CDD1D
+    if rng_s[0] == 0 { rng_s[0] = 1 }
+    let _ia: u32 = vt_init(c0, r0)
+    let _sa: u32 = scramble(fz[10] * 2 + 1)
+    let cut: u32 = if rz_c != 0 and rz_at < total { rz_at } else { total }
+    let _fa: u32 = feed_bytes(0, cut)
+    if cut < total { let _ra: u32 = vt_resize(rz_c, rz_r); let _fa2: u32 = feed_bytes(cut, total - cut) }
+    let ca: u32 = check_inv()
+    if ca != 0 { return ca }
+    let _sn: u32 = snap_take()
+    if fz[9] == 1 { hw_cpu_caps[0] = 1; hw_cpu_caps[1] = 0 }
+    let _ib: u32 = vt_init(c0, r0)
+    let _sb: u32 = scramble(fz[10] * 2 + 2)
+    let off: u32 = 0
+    loop {
+        if off >= total { break }
+        let mk: u32 = rn(4)
+        let want0: u32 = if mk == 0 { 1 } else if mk == 1 { 1 + rn(8) } else if mk == 2 { 1 + rn(300) } else { 1 + rn(5000) }
+        let want: u32 = if cseed == 0 { 1 } else if cseed == 1 { 0x7FFFFFFF } else { want0 }   // chunk seed 0 = byte-at-a-time, 1 = whole halves split only at resize_at
+        let lim0: u32 = if off < cut { cut } else { total }
+        let lim: u32 = if fz[11] > off and fz[11] < lim0 { fz[11] } else { lim0 }   // optional extra split point
+        let n2: u32 = if off + want > lim { lim - off } else { want }
+        let _fb: u32 = feed_bytes(off, n2)
+        let cb: u32 = check_inv()
+        if cb != 0 { fz[4] = off; return cb + 20 }
+        off = off + n2
+        if off == cut and cut < total { let _rb: u32 = vt_resize(rz_c, rz_r) }
+    }
+    snap_cmp()
+
+fn main() cap(io) -> i64 =
+    let _h: i64 = sys_write_buf(1, F_HDR, 0, F_HDR.len)
+    let base: u64 = parse_arg(1, 1)
+    if base == 0 {
+        fz[4] = 0; fz[5] = 0; fz[6] = 0
+        fz[9] = if parse_arg(8, 0) == 1 { 1 } else { 0 }
+        fz[10] = u32(parse_arg(9, 0))   // stale-memory scramble seed (run_seed uses the fuzz seed)
+        fz[11] = u32(parse_arg(10, 0))  // extra run-B split offset (0 = none)
+        let rc0: u32 = replay(u32(parse_arg(2, 80)), u32(parse_arg(3, 24)), parse_arg(4, 1), u32(parse_arg(5, 0)), u32(parse_arg(6, 0)), u32(parse_arg(7, 0)))
+        if rc0 != 0 { _ = report(0, rc0); return 1 }
+        return 0
+    }
+    let iters: u64 = parse_arg(2, 200)
+    fz[9] = if (parse_arg(3, 0) & 2) != 0 { 1 } else { 0 }   // mode bit1: run B on the scalar fallback
+    let it: u64 = 0
+    loop {
+        if it >= iters { break }
+        let seed: u64 = base + it
+        fz[4] = 0
+        let rc: u32 = run_seed(seed)
+        if rc != 0 { _ = report(seed, rc) }
+        if rc != 0 and (parse_arg(3, 0) & 1) != 0 {
+            let _dw: i64 = sys_write_buf(2, gen, 0, u64(fz[0]))
+            for s3 in 0..4 max 4 { _ = pr_u64(u64(segs[s3])); let _c1: i64 = sys_write_buf(1, F_VS, 0, 1); _ = pr_u64(u64(seg_rz[s3] >> 8)); let _c2: i64 = sys_write_buf(1, F_VS, 0, 1); _ = pr_u64(u64(seg_rz[s3] & 255)); let _c3: i64 = sys_write_buf(1, F_NL, 0, 1) }
+        }
+        it = it + 1
+    }
+    let _i: i64 = sys_write_buf(1, F_ITER, 0, F_ITER.len); _ = pr_u64(iters)
+    let _y: i64 = sys_write_buf(1, F_BYT, 0, F_BYT.len); _ = pr_u64(u64(fz[2]))
+    let _f: i64 = sys_write_buf(1, F_BAD, 0, F_BAD.len); _ = pr_u64(u64(fz[1]))
+    let _n: i64 = sys_write_buf(1, F_NL, 0, 1)
+    if fz[1] != 0 { 1 } else { 0 }

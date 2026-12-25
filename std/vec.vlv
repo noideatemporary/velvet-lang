@@ -1,0 +1,265 @@
+// ===========================================================================
+// Velvet Standard Library: Dynamic Growable Vector (`std/vec.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet mmap/mremap-backed dynamic array / struct arena.
+//
+// Handle ABI: `h` points at 4 x u64 (32 bytes, e.g. `state v: [u64; 4]`):
+//   [h +  0] base     : mmap base address (0 when uninitialized / freed)
+//   [h +  8] len      : live element count
+//   [h + 16] capacity : allocated element capacity
+//   [h + 24] stride   : element size in bytes (>= 1)
+//
+// Error policy:
+//   - Zero silent truncation or unchecked overflow.
+//   - Fallible mutators/init return 1 on success, 0 on failure/OOM/bad arg.
+//   - Pointer accessors return 0 on out-of-bounds, uninit, or OOM.
+//   - Typed accessors (`vec_*_u64/u32/u8`) require exact matching stride.
+//   - Stride-safe field helpers (`vec_field_*`) check `idx < len` AND
+//     `field_off + sizeof(T) <= stride`.
+// ===========================================================================
+
+include "std/linux.vlv"
+
+fn vec_zero_bytes(dst: u64, cnt: u64) with Inline cap(io) -> u32 =
+    let i: u64 = 0
+    if cnt >= 8 {
+        let lim8: u64 = cnt - 8
+        loop {
+            if i > lim8 { break }
+            _ = ptr_write_u64(dst + i, 0)
+            i = i + 8
+        }
+    }
+    loop {
+        if i >= cnt { break }
+        _ = ptr_write_u8(dst + i, 0)
+        i = i + 1
+    }
+    1
+
+fn vec_init(h: u64, stride: u64, init_cap: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    _ = ptr_write_u64(h, 0)
+    _ = ptr_write_u64(h + 8, 0)
+    _ = ptr_write_u64(h + 16, 0)
+    _ = ptr_write_u64(h + 24, 0)
+    if stride == 0 { return 0 }
+    let c: u64 = if init_cap == 0 { 1 } else { init_cap }
+    if c > 0xFFFFFFFFFFFFFFFF / stride { return 0 }
+    let map_bytes: u64 = page_align_up(c * stride)
+    if map_bytes == 0 { return 0 }
+    let p: u64 = mmap_alloc_pages(map_bytes)
+    if p == 0 { return 0 }
+    _ = ptr_write_u64(h, p)
+    _ = ptr_write_u64(h + 8, 0)
+    _ = ptr_write_u64(h + 16, c)
+    _ = ptr_write_u64(h + 24, stride)
+    1
+
+fn vec_free(h: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 16)
+    let stride: u64 = ptr_read_u64(h + 24)
+    _ = ptr_write_u64(h, 0)
+    _ = ptr_write_u64(h + 8, 0)
+    _ = ptr_write_u64(h + 16, 0)
+    _ = ptr_write_u64(h + 24, 0)
+    if mmap_ptr_ok(base) == 0 { return 1 }
+    if capacity == 0 or stride == 0 { return 0 }
+    if capacity > 0xFFFFFFFFFFFFFFFF / stride { return 0 }
+    mmap_free_pages(base, capacity * stride)
+
+fn vec_len(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 8)
+
+fn vec_cap(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 16)
+
+fn vec_stride(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    ptr_read_u64(h + 24)
+
+fn vec_reserve(h: u64, need: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let capacity: u64 = ptr_read_u64(h + 16)
+    let stride: u64 = ptr_read_u64(h + 24)
+    if mmap_ptr_ok(base) == 0 or capacity == 0 or stride == 0 { return 0 }
+    if need <= capacity { return 1 }
+    if capacity > 0xFFFFFFFFFFFFFFFF / stride { return 0 }
+    let new_cap: u64 = capacity
+    loop {
+        if new_cap >= need { break }
+        if new_cap > 0x7FFFFFFFFFFFFFFF {
+            new_cap = need
+            break
+        }
+        new_cap = new_cap * 2
+    }
+    if new_cap < need { return 0 }
+    if new_cap > 0xFFFFFFFFFFFFFFFF / stride { return 0 }
+    let old_map: u64 = page_align_up(capacity * stride)
+    let new_map: u64 = page_align_up(new_cap * stride)
+    if old_map == 0 or new_map == 0 { return 0 }
+    if new_map > old_map {
+        let np: u64 = mmap_grow_pages(base, old_map, new_map)
+        if np == 0 { return 0 }
+        _ = ptr_write_u64(h, np)
+    }
+    _ = ptr_write_u64(h + 16, new_cap)
+    1
+
+fn vec_elem_ptr(h: u64, idx: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    let len: u64 = ptr_read_u64(h + 8)
+    if idx >= len { return 0 }
+    let capacity: u64 = ptr_read_u64(h + 16)
+    let stride: u64 = ptr_read_u64(h + 24)
+    if idx >= capacity or stride == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    if mmap_ptr_ok(base) == 0 { return 0 }
+    if capacity > 0xFFFFFFFFFFFFFFFF / stride { return 0 }
+    base + (idx * stride)
+
+fn vec_push_slot(h: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    let len: u64 = ptr_read_u64(h + 8)
+    if len == 0xFFFFFFFFFFFFFFFF { return 0 }
+    let need: u64 = len + 1
+    if vec_reserve(h, need) == 0 { return 0 }
+    let base: u64 = ptr_read_u64(h)
+    let stride: u64 = ptr_read_u64(h + 24)
+    let slot: u64 = base + (len * stride)
+    _ = vec_zero_bytes(slot, stride)
+    _ = ptr_write_u64(h + 8, need)
+    slot
+
+fn vec_pop(h: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let len: u64 = ptr_read_u64(h + 8)
+    if len == 0 { return 0 }
+    _ = ptr_write_u64(h + 8, len - 1)
+    1
+
+fn vec_clear(h: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    _ = ptr_write_u64(h + 8, 0)
+    1
+
+// --- Typed convenience wrappers (require exact stride match) ---
+
+fn vec_push_u64(h: u64, val: u64) with Inline cap(io) -> u32 =
+    if h == 0 or ptr_read_u64(h + 24) != 8 { return 0 }
+    let slot: u64 = vec_push_slot(h)
+    if slot == 0 { return 0 }
+    _ = ptr_write_u64(slot, val)
+    1
+
+fn vec_get_u64(h: u64, idx: u64) with Inline cap(io) -> u64 =
+    if h == 0 or ptr_read_u64(h + 24) != 8 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    ptr_read_u64(slot)
+
+fn vec_set_u64(h: u64, idx: u64, val: u64) with Inline cap(io) -> u32 =
+    if h == 0 or ptr_read_u64(h + 24) != 8 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    _ = ptr_write_u64(slot, val)
+    1
+
+fn vec_push_u32(h: u64, val: u32) with Inline cap(io) -> u32 =
+    if h == 0 or ptr_read_u64(h + 24) != 4 { return 0 }
+    let slot: u64 = vec_push_slot(h)
+    if slot == 0 { return 0 }
+    _ = ptr_write_u32(slot, u64(val))
+    1
+
+fn vec_get_u32(h: u64, idx: u64) with Inline cap(io) -> u32 =
+    if h == 0 or ptr_read_u64(h + 24) != 4 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    ptr_read_u32(slot)
+
+fn vec_set_u32(h: u64, idx: u64, val: u32) with Inline cap(io) -> u32 =
+    if h == 0 or ptr_read_u64(h + 24) != 4 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    _ = ptr_write_u32(slot, u64(val))
+    1
+
+fn vec_push_u8(h: u64, val: u8) with Inline cap(io) -> u32 =
+    if h == 0 or ptr_read_u64(h + 24) != 1 { return 0 }
+    let slot: u64 = vec_push_slot(h)
+    if slot == 0 { return 0 }
+    _ = ptr_write_u8(slot, u64(val))
+    1
+
+fn vec_get_u8(h: u64, idx: u64) with Inline cap(io) -> u8 =
+    if h == 0 or ptr_read_u64(h + 24) != 1 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    ptr_read_u8(slot)
+
+fn vec_set_u8(h: u64, idx: u64, val: u8) with Inline cap(io) -> u32 =
+    if h == 0 or ptr_read_u64(h + 24) != 1 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    _ = ptr_write_u8(slot, u64(val))
+    1
+
+// --- Stride-safe struct field helpers ---
+
+fn vec_field_get_u64(h: u64, idx: u64, field_off: u64) with Inline cap(io) -> u64 =
+    if h == 0 { return 0 }
+    let stride: u64 = ptr_read_u64(h + 24)
+    if stride < 8 or field_off > stride - 8 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    ptr_read_u64(slot + field_off)
+
+fn vec_field_set_u64(h: u64, idx: u64, field_off: u64, val: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let stride: u64 = ptr_read_u64(h + 24)
+    if stride < 8 or field_off > stride - 8 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    _ = ptr_write_u64(slot + field_off, val)
+    1
+
+fn vec_field_get_u32(h: u64, idx: u64, field_off: u64) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let stride: u64 = ptr_read_u64(h + 24)
+    if stride < 4 or field_off > stride - 4 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    ptr_read_u32(slot + field_off)
+
+fn vec_field_set_u32(h: u64, idx: u64, field_off: u64, val: u32) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let stride: u64 = ptr_read_u64(h + 24)
+    if stride < 4 or field_off > stride - 4 { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    _ = ptr_write_u32(slot + field_off, u64(val))
+    1
+
+fn vec_field_get_u8(h: u64, idx: u64, field_off: u64) with Inline cap(io) -> u8 =
+    if h == 0 { return 0 }
+    let stride: u64 = ptr_read_u64(h + 24)
+    if field_off >= stride { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    ptr_read_u8(slot + field_off)
+
+fn vec_field_set_u8(h: u64, idx: u64, field_off: u64, val: u8) with Inline cap(io) -> u32 =
+    if h == 0 { return 0 }
+    let stride: u64 = ptr_read_u64(h + 24)
+    if field_off >= stride { return 0 }
+    let slot: u64 = vec_elem_ptr(h, idx)
+    if slot == 0 { return 0 }
+    _ = ptr_write_u8(slot + field_off, u64(val))
+    1

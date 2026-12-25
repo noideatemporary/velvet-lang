@@ -1,0 +1,113 @@
+// ===========================================================================
+// Proved HTTP/1.1 request framing kernels (`httpd_frame.vlv`)
+// ---------------------------------------------------------------------------
+// Shared by velvet_httpd / velvet_httpd_v2 / velvet_httpd_v3 / velvet_httpd_te.
+// The including file must declare `state rx_buf: [u8; 8256]` BEFORE this include
+// (valid request bytes live in rx_buf[0..8192); the 64 B tail is guard padding).
+//
+// A request is `<header block ending in \r\n\r\n>` + `<Content-Length body>`.
+// Body bytes are never parsed as a request (no request smuggling / desync), and
+// framing the servers cannot represent (Transfer-Encoding, duplicate or
+// malformed Content-Length) is reported as HF_BAD so the caller can answer and
+// close instead of guessing where the next request starts.
+// ===========================================================================
+
+// 2 x 18-byte lowercase header-name patterns (content-length: is zero-padded).
+const HF_NAMES: [u8; 36] = "content-length:\u0000\u0000\u0000transfer-encoding:"
+
+// Index just past the first "\r\n\r\n" lying entirely in [pos, rlen), or 0 if the
+// header block is not complete yet.
+fn hf_hdr_end(pos: u32 in 0..=8192, rlen: u32 in 0..=8192) -> u32
+    ensures result <= rlen
+=
+    for k in 0..8192 max 8192
+        with (ep: u32 = 0)
+        invariant ep <= rlen
+    {
+        let i: u32 = pos + k
+        if i + 4 > rlen { break }
+        if ep == 0 and i + 4 <= rlen {
+            if rx_buf[i] == 13 and rx_buf[i + 1] == 10 and rx_buf[i + 2] == 13 and rx_buf[i + 3] == 10 {
+                ep = i + 4
+                break
+            }
+        }
+    }
+    ep
+
+// Body length announced by the header block [pos, ep) (ep from hf_hdr_end):
+// the Content-Length value (0 if absent), or 65536 (HF_BAD) if framing is
+// ambiguous: any Transfer-Encoding, a duplicate, malformed (non-digit, empty,
+// > 65535, bare-LF terminated) Content-Length.
+// Single-pass byte state machine (pure `for` bodies cannot call or nest loops):
+//   col  = column in the current header line (saturates at 64)
+//   mcl  = 1 while the line still matches "content-length:" (case-insensitive)
+//   mte  = 1 while the line still matches "transfer-encoding:"
+//   vm   = value mode: 0 off, 1 leading OWS, 2 digits, 3 trailing OWS
+fn hf_body_len(pos: u32 in 0..=8192, ep: u32 in 0..=8192) -> u32
+    ensures result <= 65536
+=
+    for k in 0..8192 max 8192
+        with (col: u32 = 0, mcl: u32 = 0, mte: u32 = 0, vm: u32 = 0, v: u32 = 0, cl: u32 = 0, seen: u32 = 0, bad: u32 = 0)
+        invariant col <= 64 and mcl <= 1 and mte <= 1 and vm <= 3 and v <= 65535 and cl <= 65535 and seen <= 1 and bad <= 1
+    {
+        let i: u32 = pos + k
+        if i >= ep { break }
+        if bad == 0 and i < ep {
+            let b: u8 = rx_buf[i]
+            if b == 10 {
+                // A Content-Length value must end in CR LF; a bare LF is ambiguous.
+                if vm != 0 { bad = 1 }
+                col = 0
+                mcl = 1
+                mte = 1
+                vm = 0
+            } else if vm != 0 {
+                if b == 13 {
+                    if vm >= 2 {
+                        if seen == 1 { bad = 1 } else {
+                            cl = v
+                            seen = 1
+                        }
+                    } else {
+                        bad = 1
+                    }
+                    vm = 0
+                } else if b == 32 or b == 9 {
+                    if vm == 2 { vm = 3 }
+                } else if b >= 48 and b <= 57 {
+                    let nv: u32 = v * 10 + (u32(b) - 48)
+                    if vm == 3 or nv > 65535 { bad = 1 } else {
+                        v = nv
+                        vm = 2
+                    }
+                } else {
+                    bad = 1
+                }
+            } else {
+                let lb: u8 = if b >= 65 and b <= 90 { b | 32 } else { b }
+                let ci: u32 = if col < 18 { col } else { 0 }
+                let pcl: u8 = HF_NAMES[ci]
+                let pte: u8 = HF_NAMES[18 + ci]
+                if col < 18 {
+                    if mcl == 1 {
+                        if col >= 15 { mcl = 0 } else if lb != pcl { mcl = 0 }
+                    }
+                    if mte == 1 {
+                        if lb != pte { mte = 0 }
+                    }
+                } else {
+                    mcl = 0
+                    mte = 0
+                }
+                if mte == 1 and col == 17 { bad = 1 }
+                if mcl == 1 and col == 14 {
+                    vm = 1
+                    v = 0
+                    mcl = 0
+                }
+                if col < 64 { col = col + 1 }
+            }
+        }
+    }
+    if bad == 1 or vm != 0 { 65536 } else { cl }

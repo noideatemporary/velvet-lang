@@ -1,0 +1,2542 @@
+// ===========================================================================
+// VelvetDB ClickBench v2 — 100% Velvet 10-Query 20-Core Zero-Copy `mmap`
+// Analytical Engine (`velvetdb_clickbench_v2.vlv`)
+// ===========================================================================
+// Compiled 100% natively via Stage 7.3 `/home/jan/.local/lib/velvetc/velvetc 1`
+// (ZERO Python, ZERO C, ZERO libc, ZERO `(bad)` insns, ZERO inner `call`s,
+// ZERO hardware `div`s inside every hot query kernel!).
+//
+// Schema (6 official ClickHouse/ClickBench `hits` numeric columns):
+//   col 0: adv_engine_id    (u32)  0 for 85% of rows, 1..50 for 15% of rows
+//   col 1: resolution_width (u32)  800..3840
+//   col 2: region_id        (u32)  0..1023 (Zipf-like skew across 1,024 regions)
+//   col 3: counter_id       (u32)  1..50000
+//   col 4: event_time       (u32)  July 2013 Unix timestamp (30-day window)
+//   col 5: user_id          (u64)  63-bit distinct IDs across ~200,000 users
+//
+// Durable NVMe Columnar File (`/tmp/velvet_cb_v2.vcb`, up to 100M rows / 2.8 GB):
+//   - 64 B header (magic "VCB2", n_rows, 6x SSE4.2 CRC32C column checksums,
+//     vpag2_page_idx, total_file_bytes, header CRC32C)
+//   - 6 contiguous column stripes (28 bytes/row -> 1.40 GB at 50M rows),
+//     written in parallel across 6 P-cores via `sys_pwrite_buf`
+//   - Trailing 4 KB VPAG2 integrity manifest page verified by fused hardware
+//     SSE4.2 CRC32C + AVX2 `vpaddq` (`mmap_verify_sum_page4k`) + `sys_fdatasync`
+//
+// 10 Official ClickBench Analytical Queries across 20 P-Core/E-Core Pinned
+// Persistent Workers (pre-fork single `mmap` + parent scans final slice!):
+//   Q0: SELECT COUNT(*) FROM hits
+//   Q1: SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0
+//   Q2: SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits
+//   Q3: SELECT MIN(EventTime), MAX(EventTime), SUM(ResolutionWidth)
+//       FROM hits WHERE RegionID = 42
+//   Q4: SELECT COUNT(*) FROM hits
+//       WHERE RegionID = 42 AND AdvEngineID <> 0 AND ResolutionWidth >= 1920
+//   Q5: SELECT COUNT(DISTINCT UserID) FROM hits
+//   Q6: SELECT ResolutionWidth, COUNT(*), SUM(AdvEngineID)
+//       FROM hits GROUP BY ResolutionWidth ORDER BY COUNT(*) DESC LIMIT 10
+//   Q7: SELECT RegionID, COUNT(*) AS c
+//       FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 5
+//   Q8: SELECT CounterID, COUNT(*), SUM(ResolutionWidth)
+//       FROM hits WHERE AdvEngineID <> 0 GROUP BY CounterID
+//       ORDER BY SUM(ResolutionWidth) DESC LIMIT 10
+//   Q9: SELECT EventTime / 86400 AS day, COUNT(*), COUNT(DISTINCT RegionID)
+//       FROM hits GROUP BY day ORDER BY day ASC
+//       (Stage 7 Granlund-Montgomery reciprocal divide -> ZERO hardware `div`s!)
+//
+// CLI Modes:
+//   bench [N] [--verify-crc]     : parallel write .vcb + fdatasync + Q0..Q9
+//   query [--verify-crc]         : open existing .vcb + Q0..Q9
+//   verify                       : alias for `query --verify-crc`
+//   export_csv [N] / gen_csv [N] : export exact rows to `/tmp/cb_v2_rows.csv`
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Immutable `.rodata` Paths & Output Labels
+// ---------------------------------------------------------------------------
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+
+const DB_PATH:     [u8; 22] = "/tmp/velvet_cb_v2.vcb\u0000"
+const CSV_PATH:    [u8; 20] = "/tmp/cb_v2_rows.csv\u0000"
+
+const LBL_OK:      [u8; 23] = "VELVETDB_CB_V2_OK rows="
+const LBL_ERR:     [u8; 24] = "VELVETDB_CB_V2_ERR rows="
+const LBL_BYTES:   [u8; 7]  = " bytes="
+const LBL_WRK:     [u8; 9]  = " workers="
+const LBL_WR:      [u8; 10] = " write_ms="
+const LBL_POOL:    [u8; 9]  = " pool_ms="
+const LBL_CRC:     [u8; 11] = " verify_ms="
+const LBL_CRCOK:   [u8; 11] = " verify_ok="
+const LBL_TOT:     [u8; 10] = " total_ms="
+const LBL_Q0MS:    [u8; 7]  = " q0_ms="
+const LBL_Q1MS:    [u8; 7]  = " q1_ms="
+const LBL_Q2MS:    [u8; 7]  = " q2_ms="
+const LBL_Q3MS:    [u8; 7]  = " q3_ms="
+const LBL_Q4MS:    [u8; 7]  = " q4_ms="
+const LBL_Q5MS:    [u8; 7]  = " q5_ms="
+const LBL_Q6MS:    [u8; 7]  = " q6_ms="
+const LBL_Q7MS:    [u8; 7]  = " q7_ms="
+const LBL_Q8MS:    [u8; 7]  = " q8_ms="
+const LBL_Q9MS:    [u8; 7]  = " q9_ms="
+
+const LBL_Q0:      [u8; 9]  = "Q0 count="
+const LBL_Q1:      [u8; 9]  = "Q1 count="
+const LBL_Q2A:     [u8; 11] = "Q2 sum_adv="
+const LBL_Q2C:     [u8; 7]  = " count="
+const LBL_Q2AVG:   [u8; 9]  = " avg_res="
+const LBL_Q2SR:    [u8; 9]  = " sum_res="
+const LBL_Q3MN:    [u8; 10] = "Q3 min_et="
+const LBL_Q3MX:    [u8; 8]  = " max_et="
+const LBL_Q3SR:    [u8; 9]  = " sum_res="
+const LBL_Q3MC:    [u8; 7]  = " match="
+const LBL_Q4:      [u8; 9]  = "Q4 count="
+const LBL_Q5:      [u8; 12] = "Q5 distinct="
+const LBL_Q6P:     [u8; 3]  = "Q6["
+const LBL_Q6W:     [u8; 6]  = "] res="
+const LBL_Q6S:     [u8; 9]  = " sum_adv="
+const LBL_Q7P:     [u8; 3]  = "Q7["
+const LBL_Q7R:     [u8; 9]  = "] region="
+const LBL_Q8P:     [u8; 3]  = "Q8["
+const LBL_Q8ID:    [u8; 10] = "] counter="
+const LBL_Q9P:     [u8; 3]  = "Q9["
+const LBL_Q9D:     [u8; 6]  = "] day="
+const LBL_Q9DR:    [u8; 10] = " dist_reg="
+const LBL_CSVOK:   [u8; 24] = "VELVETDB_V2_CSV_OK rows="
+const LBL_CSVMS:   [u8; 11] = " export_ms="
+
+// ---------------------------------------------------------------------------
+// 1. Global `.bss` Buffers (0 bytes on disk, 64 B cache-line aligned)
+// ---------------------------------------------------------------------------
+
+// 256 KB reusable columnar write batch (32,768 u64s = 65,536 u32s)
+state batch_u64:   [u64; 32768].align(64)
+// 256 KB buffered CSV output for exact 1-to-1 SQLite 3 WAL import
+state csv_buf:     [u8; 262144].align(64)
+// 64 B file header + 4 KB VPAG2 integrity manifest page + AVX2 output pair
+state hdr_buf:     [u64; 8].align(64)
+state vpag_buf:    [u64; 512].align(64)
+state vpag_pair:   [u64; 4].align(64)
+state col_crcs:    [u64; 8].align(64)
+// Zero-copy mmap descriptor [base_ptr, byte_len, 0, 0]
+state mmap_meta:   [u64; 4].align(64)
+// CPU affinity discovery & weighted P-core/E-core row slice bounds
+state cpu_mask:    [u64; 2].align(64)
+state cpu_list:    [u32; 64].align(64)
+state slice_bounds:[u64; 65].align(64)
+// Persistent worker pool IPC descriptors & PIDs
+state tmp_pipe:    [u64; 2].align(64)
+state cmd_wfd:     [i64; 64].align(64)
+state res_rfd:     [i64; 64].align(64)
+state worker_pids: [i64; 64].align(64)
+// Small scalar & large IPC transfer buffers
+state pipe_msg:    [u64; 16].align(64)
+state pipe_xfer:   [u64; 4096].align(64)
+state pipe_q8:     [u32; 50008].align(64)
+// Q5 per-worker 131,072-slot L2-resident open-addressed hash table (1 MB; 12x = 1.57M slots -> >1M distinct!)
+state q5_ht:       [u64; 131072].align(64)
+// Q6 L1D-resident 4,096-slot packed `(sum_adv<<32)|cnt` (32 KB) + Top-10
+state q6_agg:      [u64; 4096].align(64)
+state q6_used:     [u8; 4096].align(64)
+state q6_top_id:   [u64; 16].align(64)
+state q6_top_cnt:  [u64; 16].align(64)
+state q6_top_sum:  [u64; 16].align(64)
+// Q7 L1D-resident 1,024-region GROUP BY counts (8 KB) + Top-5
+state q7_cnt:      [u64; 1024].align(64)
+state q7_used:     [u8; 1024].align(64)
+state q7_top_id:   [u64; 8].align(64)
+state q7_top_cnt:  [u64; 8].align(64)
+// Q8 L2-resident 50,001-counter compact u32 `(sum_rw<<10)|cnt` (200 KB/worker) + u64 parent merge + Top-10
+state q8_w_agg:    [u32; 50008].align(64)
+state q8_agg:      [u64; 50008].align(64)
+state q8_used:     [u8; 50008].align(64)
+state q8_top_id:   [u64; 16].align(64)
+state q8_top_cnt:  [u64; 16].align(64)
+state q8_top_sum:  [u64; 16].align(64)
+// Q9 L1D-resident 64-day counts (512 B) + 64 x 16 u64 RegionID bitsets (8 KB) + L1D bit LUT
+state q9_cnt:      [u64; 64].align(64)
+state q9_bits:     [u64; 1024].align(64)
+state q9_dist:     [u64; 64].align(64)
+state bit_lut:     [u64; 64].align(64)
+// Query results & timings
+state q_res:       [u64; 32].align(64)
+state q_ms:        [u64; 16].align(64)
+// CLI argv & stdout formatting buffers
+state argv1_buf:   [u8; 64].align(64)
+state argv2_buf:   [u8; 64].align(64)
+state argv3_buf:   [u8; 64].align(64)
+state out_buf:     [u8; 8192].align(64)
+state rev_digits:  [u8; 32].align(64)
+
+// ---------------------------------------------------------------------------
+// 2. Wall 1 Formally Proved Pure Column-Layout, Shard, SWAR & Bitset Helpers
+//    (100% Proved via `prove-cli math -` — ALL `forbid` theorems proved!)
+// ---------------------------------------------------------------------------
+
+fn cb_col_off_u32(col: u64 in 0..=4, n_rows: u64 in 1..=100000000) with Summary -> u64
+    requires col <= 4 and n_rows >= 1 and n_rows <= 100000000
+    ensures result >= 64 and result <= 64 + (n_rows * 16) and (result & 3) == 0
+=
+    64 + ((col * n_rows) << 2)
+
+fn cb_col_off_u64(n_rows: u64 in 1..=100000000) with Summary -> u64
+    requires n_rows >= 1 and n_rows <= 100000000
+    ensures result >= 84 and result == 64 + (n_rows * 20) and (result & 3) == 0
+=
+    64 + (n_rows * 20)
+
+fn cb_data_bytes(n_rows: u64 in 1..=100000000) with Summary -> u64
+    requires n_rows >= 1 and n_rows <= 100000000
+    ensures result >= 92 and result == 64 + (n_rows * 28)
+=
+    64 + (n_rows * 28)
+
+fn cb_vpag2_page_idx(n_rows: u64 in 1..=100000000) with Summary -> u64
+    requires n_rows >= 1 and n_rows <= 100000000
+    ensures result >= 1 and result <= 683594 and (result << 12) >= 64 + (n_rows * 28)
+=
+    ((64 + (n_rows * 28)) + 4095) >> 12
+
+fn cb_file_bytes(n_rows: u64 in 1..=100000000) with Summary -> u64
+    requires n_rows >= 1 and n_rows <= 100000000
+    ensures result >= 4096 and result <= 2800005120 and result >= 64 + (n_rows * 28) + 4096 and (result & 4095) == 0
+=
+    (cb_vpag2_page_idx(n_rows) + 1) << 12
+
+fn cb_row_byte_u32(col: u64 in 0..=4, n_rows: u64 in 1..=100000000, r: u64 in 0..=99999999) with Summary -> u64
+    requires col <= 4 and n_rows >= 1 and n_rows <= 100000000
+    ensures result >= 64 and result <= 60 + (n_rows * 20)
+=
+    let rc: u64 = if r < n_rows { r } else { (n_rows - 1) }
+    cb_col_off_u32(col, n_rows) + (rc << 2)
+
+fn cb_row_byte_u64(n_rows: u64 in 1..=100000000, r: u64 in 0..=99999999) with Summary -> u64
+    requires n_rows >= 1 and n_rows <= 100000000
+    ensures result >= 64 + (n_rows * 20) and result <= 56 + (n_rows * 28)
+=
+    let rc: u64 = if r < n_rows { r } else { (n_rows - 1) }
+    cb_col_off_u64(n_rows) + (rc << 3)
+
+fn cb_weighted_slice(n_rows: u64 in 1..=100000000, cum_w: u64 in 0..=10000, tot_w: u64 in 1..=10000) with Summary -> u64
+    requires n_rows >= 1 and n_rows <= 100000000 and tot_w >= 1 and tot_w <= 10000
+    ensures result <= n_rows
+=
+    let raw: u64 = (n_rows * cum_w) / tot_w
+    if raw > n_rows { n_rows } else { raw }
+
+// Proves branchless SWAR u32 non-zero indicator is in 0..1 (and exact via forbids below!)
+fn cb_u32_nonzero_bit(x: u64 in 0..=0xFFFFFFFF) with Summary -> u64
+    requires x <= 0xFFFFFFFF
+    ensures result <= 1
+=
+    (x + 0xFFFFFFFF) >> 32
+
+fn cb_q5_part_n(h32: u64 in 0..=0xFFFFFFFF, nw: u64 in 1..=64) with Summary -> u64
+    requires h32 <= 0xFFFFFFFF and nw >= 1 and nw <= 64
+    ensures result < nw
+=
+    (h32 * nw) >> 32
+
+fn cb_q5_slot(h: u64) with Summary -> u64
+    ensures result <= 131071
+=
+    h & 131071
+
+fn cb_q6_bucket(rw: u64) with Summary -> u64
+    ensures result <= 4095
+=
+    rw & 4095
+
+fn cb_q6_pack_row(adv: u64 in 0..=50) with Summary -> u64
+    requires adv <= 50
+    ensures (result & 0xFFFFFFFF) == 1 and (result >> 32) == adv
+=
+    (adv << 32) | 1
+
+fn cb_q7_bucket(reg: u64) with Summary -> u64
+    ensures result <= 1023
+=
+    reg & 1023
+
+fn cb_q8_bucket(cid: u64) with Summary -> u64
+    ensures result <= 50000
+=
+    if cid <= 50000 { cid } else { 0 }
+
+fn cb_q8_pack_row(rw: u64 in 0..=4095) with Summary -> u64
+    requires rw <= 4095
+    ensures (result & 1023) == 1 and (result >> 10) == rw and result <= 0xFFFFFFFF
+=
+    (rw << 10) | 1
+
+fn cb_q9_day(et: u64 in 1372636800..=1375228799) with Summary -> u64
+    requires et >= 1372636800 and et <= 1375228799
+    ensures result >= 15887 and result <= 15916
+=
+    et / 86400
+
+fn cb_q9_bit_idx(day_off: u64 in 0..=63, reg: u64 in 0..=1023) with Summary -> u64
+    requires day_off <= 63 and reg <= 1023
+    ensures result <= 1023
+=
+    (day_off << 4) | (reg >> 6)
+
+fn cb_pack_crc_pair(c_lo: u64 in 0..=0xFFFFFFFF, c_hi: u64 in 0..=0xFFFFFFFF) with Summary -> u64
+    requires c_lo <= 0xFFFFFFFF and c_hi <= 0xFFFFFFFF
+    ensures (result >> 32) <= 0xFFFFFFFF
+=
+    (c_hi << 32) | c_lo
+
+fn cb_crc_finalize(acc: u64) with Summary -> u64
+    ensures result <= 0xFFFFFFFF
+=
+    (acc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+fn cb_batch_u32_bytes(cnt: u64 in 1..=65536) with Summary -> u64
+    requires cnt >= 1 and cnt <= 65536
+    ensures result >= 4 and result <= 262144 and (result & 3) == 0
+=
+    cnt << 2
+
+fn cb_batch_u64_bytes(cnt: u64 in 1..=32768) with Summary -> u64
+    requires cnt >= 1 and cnt <= 32768
+    ensures result >= 8 and result <= 262144 and (result & 7) == 0
+=
+    cnt << 3
+
+// Wall 1 Formal Proof Obligations (`forbid` OOB, Alignment, SWAR & Non-Overlap Theorems)
+
+law col_u32_off_lo_oob(col: u64 in 0..=4, n: u64 in 1..=100000000):
+    not (cb_col_off_u32(col, n) < 64)
+
+law col_u32_off_hi_oob(col: u64 in 0..=4, n: u64 in 1..=100000000):
+    not (cb_col_off_u32(col, n) > 64 + (n * 16))
+
+law col_u32_unaligned(col: u64 in 0..=4, n: u64 in 1..=100000000):
+    not (((64 + ((col * n) << 2)) & 3) != 0)
+
+law col_u64_overlaps_u32(n: u64 in 1..=100000000):
+    not (cb_col_off_u64(n) < cb_col_off_u32(4, n) + (n << 2))
+
+law vpag2_overlaps_data(n: u64 in 1..=100000000):
+    not (((((64 + (n * 28)) + 4095) >> 12) << 12) < cb_data_bytes(n))
+
+law file_bytes_unaligned(n: u64 in 1..=100000000):
+    not (((((((64 + (n * 28)) + 4095) >> 12) + 1) << 12) & 4095) != 0)
+
+law file_bytes_too_small(n: u64 in 1..=100000000):
+    not (cb_file_bytes(n) < 64 + (n * 28) + 4096)
+
+law row_u32_oob(col: u64 in 0..=4, n: u64 in 1..=100000000, r: u64 in 0..=99999999):
+    not (cb_row_byte_u32(col, n, r) + 4 > cb_col_off_u64(n) or cb_row_byte_u32(col, n, r) < 64)
+
+law row_u64_hi_oob(n: u64 in 1..=100000000, r: u64 in 0..=99999999):
+    not (cb_row_byte_u64(n, r) + 8 > cb_data_bytes(n))
+
+law row_u64_lo_oob(n: u64 in 1..=100000000, r: u64 in 0..=99999999):
+    not (cb_row_byte_u64(n, r) < cb_col_off_u64(n))
+
+law weighted_slice_oob(n: u64 in 1..=100000000, cw: u64 in 0..=10000, tw: u64 in 1..=10000):
+    not (cb_weighted_slice(n, cw, tw) > n)
+
+law swar_nonzero_wrong_zero():
+    not (((u64(0) + 0xFFFFFFFF) >> 32) != 0)
+
+law swar_nonzero_wrong_pos(x: u64 in 1..=0xFFFFFFFF):
+    not (((x + 0xFFFFFFFF) >> 32) != 1)
+
+law q5_part_oob(h32: u64 in 0..=0xFFFFFFFF, nw: u64 in 1..=64):
+    not (cb_q5_part_n(h32, nw) >= nw)
+
+law q5_slot_oob(h: u64):
+    not (cb_q5_slot(h) >= 131072)
+
+law q6_bucket_oob(rw: u64):
+    not (cb_q6_bucket(rw) >= 4096)
+
+law q6_pack_corrupt(adv: u64 in 0..=50):
+    not ((((adv << 32) | 1) & 0xFFFFFFFF) != 1 or (((adv << 32) | 1) >> 32) != adv)
+
+law q7_bucket_oob(reg: u64):
+    not (cb_q7_bucket(reg) >= 1024)
+
+law q8_bucket_oob(cid: u64):
+    not (cb_q8_bucket(cid) > 50000)
+
+law q8_pack_corrupt(rw: u64 in 0..=4095):
+    not ((((rw << 10) | 1) & 1023) != 1 or (((rw << 10) | 1) >> 10) != rw)
+
+law q9_day_oob(et: u64 in 1372636800..=1375228799):
+    not (cb_q9_day(et) < 15887 or cb_q9_day(et) > 15916)
+
+law q9_bit_idx_oob(d: u64 in 0..=63, reg: u64 in 0..=1023):
+    not (cb_q9_bit_idx(d, reg) >= 1024)
+
+law crc_pair_hi_oob(lo: u64 in 0..=0xFFFFFFFF, hi: u64 in 0..=0xFFFFFFFF):
+    not ((cb_pack_crc_pair(lo, hi) >> 32) > 0xFFFFFFFF)
+
+law crc_final_oob(acc: u64):
+    not (cb_crc_finalize(acc) > 0xFFFFFFFF)
+
+law batch_u32_oob(cnt: u64 in 1..=65536):
+    not (cb_batch_u32_bytes(cnt) > 262144 or cb_batch_u32_bytes(cnt) < 4)
+
+law batch_u64_oob(cnt: u64 in 1..=32768):
+    not (cb_batch_u64_bytes(cnt) > 262144 or cb_batch_u64_bytes(cnt) < 8)
+
+// ---------------------------------------------------------------------------
+// 3. Stage 7.2 `inline op` Deterministic Generators & Header Helpers (0 `call`s!)
+// ---------------------------------------------------------------------------
+
+fn vcb_magic_v2() with Inline -> u64 =
+    (u64(0x00000002) << 32) | u64(0x32424356)
+
+fn gen_adv_engine(r: u64) with Inline -> u64 =
+    let h: u64 = crc32c_u64(0x11111111, r)
+    if (h & 65535) < 9830 { ((((h >> 16) * 50) >> 16) + 1) } else { 0 }
+
+fn gen_res_width(r: u64) with Inline -> u64 =
+    let h: u64 = crc32c_u64(0x22222222, (r * 3) + 17)
+    800 + (((h & 65535) * 3041) >> 16)
+
+fn gen_region_id(r: u64) with Inline -> u64 =
+    let h: u64 = crc32c_u64(0x33333333, (r * 5) + 31)
+    let u: u64 = h & 65535
+    (((u * u) >> 22) ^ 229) & 1023
+
+fn gen_counter_id(r: u64) with Inline -> u64 =
+    let h: u64 = crc32c_u64(0x44444444, (r * 7) + 53)
+    ((h * 50000) >> 32) + 1
+
+fn gen_event_time(r: u64) with Inline -> u64 =
+    let h: u64 = crc32c_u64(0x55555555, (r * 11) + 97)
+    1372636800 + ((h * 2592000) >> 32)
+
+fn gen_user_id(r: u64) with Inline -> u64 =
+    let h: u64 = crc32c_u64(0x66666666, (r * 13) + 131)
+    let uid_idx: u64 = ((h * 200000) >> 32) + 1
+    let u_lo: u64 = crc32c_u64(0x77777777, uid_idx)
+    let u_hi: u64 = crc32c_u64(0x88888888, (uid_idx * 3) + 7) & 0x7FFFFFFF
+    ((u_hi << 32) | u_lo) | 1
+
+// ---------------------------------------------------------------------------
+// 4. Capability-Gated I/O, Formatting, CPU Discovery & Weighted Slices
+//    (Wall 2 Default-Deny under `./velvetc 0`; Allowed under `./velvetc 1`)
+// ---------------------------------------------------------------------------
+
+fn now_ms() cap(io) -> u64 =
+    sys_clock_gettime_ms()
+
+fn init_bit_lut() cap(io) -> u32 =
+    let b: u64 = 1
+    let i: u32 = 0
+    loop {
+        if i >= 64 { break }
+        bit_lut[i] = b
+        b = b + b
+        i = i + 1
+    }
+    1
+
+fn parse_u64_argv(which: u32, alen: i64) cap(io) -> u64 =
+    let acc: u64 = 0
+    let valid_d: u32 = 0
+    if alen > 0 {
+        let i: u32 = 0
+        let lim: u32 = u32(alen)
+        loop {
+            if i >= lim { break }
+            let ch: u8 =
+                if which == 1 { argv1_buf[i] }
+                else if which == 2 { argv2_buf[i] }
+                else { argv3_buf[i] }
+            if ch >= 48 and ch <= 57 {
+                acc = (acc * 10) + u64(ch - 48)
+                valid_d = 1
+                if acc > 100000000 { valid_d = 0; break }
+            } else {
+                valid_d = 0
+                break
+            }
+            i = i + 1
+        }
+    }
+    if valid_d == 1 and acc >= 1 and acc <= 100000000 { acc } else { 0 }
+
+fn is_verify_flag(which: u32, alen: i64) cap(io) -> u32 =
+    let ok: u32 = 0
+    if alen >= 6 {
+        let c0: u8 = if which == 1 { argv1_buf[0] } else if which == 2 { argv2_buf[0] } else { argv3_buf[0] }
+        let c1: u8 = if which == 1 { argv1_buf[1] } else if which == 2 { argv2_buf[1] } else { argv3_buf[1] }
+        let c2: u8 = if which == 1 { argv1_buf[2] } else if which == 2 { argv2_buf[2] } else { argv3_buf[2] }
+        // "--verify-crc" (45,45,118) or "verify" (118,101,114)
+        if (c0 == 45 and c1 == 45 and c2 == 118) or (c0 == 118 and c1 == 101 and c2 == 114) {
+            ok = 1
+        }
+    }
+    ok
+
+fn fmt_u64_out(pos: u32, val: u64) cap(io) -> u32 =
+    let cur: u64 = val
+    let n: u32 = 0
+    loop {
+        if n >= 20 { break }
+        if n == 0 or cur > 0 {
+            let q: u64 = cur / 10
+            let rem: u64 = cur % 10
+            rev_digits[n] = u8(rem + 48)
+            cur = q
+            n = n + 1
+        } else {
+            break
+        }
+    }
+    let j: u32 = 0
+    loop {
+        if j >= n { break }
+        out_buf[pos + j] = rev_digits[(n - 1) - j]
+        j = j + 1
+    }
+    pos + n
+
+fn fmt_frac4_out(pos: u32, val: u64) cap(io) -> u32 =
+    let d0: u64 = val / 1000
+    let r0: u64 = val % 1000
+    let d1: u64 = r0 / 100
+    let r1: u64 = r0 % 100
+    let d2: u64 = r1 / 10
+    let d3: u64 = r1 % 10
+    out_buf[pos]     = u8(d0 + 48)
+    out_buf[pos + 1] = u8(d1 + 48)
+    out_buf[pos + 2] = u8(d2 + 48)
+    out_buf[pos + 3] = u8(d3 + 48)
+    pos + 4
+
+fn fmt_u64_csv(pos: u32, val: u64) cap(io) -> u32 =
+    let cur: u64 = val
+    let n: u32 = 0
+    loop {
+        if n >= 20 { break }
+        if n == 0 or cur > 0 {
+            let q: u64 = cur / 10
+            let rem: u64 = cur % 10
+            rev_digits[n] = u8(rem + 48)
+            cur = q
+            n = n + 1
+        } else {
+            break
+        }
+    }
+    let j: u32 = 0
+    loop {
+        if j >= n { break }
+        csv_buf[pos + j] = rev_digits[(n - 1) - j]
+        j = j + 1
+    }
+    pos + n
+
+fn pwrite_batch_exact(fd: i64, byte_len: u64, file_off: u64) cap(io) -> u32 =
+    let done: u64 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= byte_len { break }
+        let nw: i64 = sys_pwrite_buf(fd, batch_u64, done, byte_len - done, file_off + done)
+        if nw <= 0 {
+            ok = 0
+            break
+        }
+        done = done + u64(nw)
+    }
+    ok
+
+fn write_csv_exact(fd: i64, byte_len: u32) cap(io) -> u32 =
+    let done: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= byte_len { break }
+        let nw: i64 = sys_write_buf(fd, csv_buf, done, byte_len - done)
+        if nw <= 0 {
+            ok = 0
+            break
+        }
+        done = done + u32(nw)
+    }
+    ok
+
+fn write_pipe_msg(fd: i64, n_bytes: u32) cap(io) -> u32 =
+    let done: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= n_bytes { break }
+        let nw: i64 = sys_write_buf(fd, pipe_msg, done, n_bytes - done)
+        if nw <= 0 { ok = 0; break }
+        done = done + u32(nw)
+    }
+    ok
+
+fn read_pipe_msg(fd: i64, n_bytes: u32) cap(io) -> u32 =
+    let done: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= n_bytes { break }
+        let nr: i64 = sys_read_buf(fd, pipe_msg, done, n_bytes - done)
+        if nr <= 0 { ok = 0; break }
+        done = done + u32(nr)
+    }
+    ok
+
+fn write_pipe_q6(fd: i64, n_bytes: u32) cap(io) -> u32 =
+    let done: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= n_bytes { break }
+        let nw: i64 = sys_write_buf(fd, q6_agg, done, n_bytes - done)
+        if nw <= 0 { ok = 0; break }
+        done = done + u32(nw)
+    }
+    ok
+
+fn write_pipe_q7(fd: i64, n_bytes: u32) cap(io) -> u32 =
+    let done: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= n_bytes { break }
+        let nw: i64 = sys_write_buf(fd, q7_cnt, done, n_bytes - done)
+        if nw <= 0 { ok = 0; break }
+        done = done + u32(nw)
+    }
+    ok
+
+fn write_pipe_q8(fd: i64, n_bytes: u32) cap(io) -> u32 =
+    let done: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= n_bytes { break }
+        let nw: i64 = sys_write_buf(fd, q8_w_agg, done, n_bytes - done)
+        if nw <= 0 { ok = 0; break }
+        done = done + u32(nw)
+    }
+    ok
+
+fn read_pipe_q8(fd: i64, n_bytes: u32) cap(io) -> u32 =
+    let done: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= n_bytes { break }
+        let nr: i64 = sys_read_buf(fd, pipe_q8, done, n_bytes - done)
+        if nr <= 0 { ok = 0; break }
+        done = done + u32(nr)
+    }
+    ok
+
+fn write_pipe_xfer(fd: i64, n_bytes: u32) cap(io) -> u32 =
+    let done: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= n_bytes { break }
+        let nw: i64 = sys_write_buf(fd, pipe_xfer, done, n_bytes - done)
+        if nw <= 0 { ok = 0; break }
+        done = done + u32(nw)
+    }
+    ok
+
+fn read_pipe_xfer(fd: i64, n_bytes: u32) cap(io) -> u32 =
+    let done: u32 = 0
+    let ok: u32 = 1
+    loop {
+        if done >= n_bytes { break }
+        let nr: i64 = sys_read_buf(fd, pipe_xfer, done, n_bytes - done)
+        if nr <= 0 { ok = 0; break }
+        done = done + u32(nr)
+    }
+    ok
+
+fn discover_cpus() cap(io) -> u32 =
+    cpu_mask[0] = 0
+    cpu_mask[1] = 0
+    let _ga: i64 = sys_sched_getaffinity_mask(cpu_mask)
+    let m0: u64 = cpu_mask[0]
+    let m1: u64 = cpu_mask[1]
+    let n_avail: u32 = 0
+    let c: u32 = 0
+    loop {
+        if c >= 128 or n_avail >= 64 { break }
+        let bit_set: u64 = if c < 64 { ((m0 >> u64(c)) & 1) } else { ((m1 >> u64(c - 64)) & 1) }
+        if bit_set != 0 {
+            cpu_list[n_avail] = c
+            // Place CPU 0 (5.1 GHz P-core) at `cpu_list[n_avail - 1]` so the parent process
+    // (which runs final slice + all parallel merges & Top-K selections) executes on a P-core!
+    if n_avail >= 2 {
+        let tmp_c: u32 = cpu_list[0]
+        cpu_list[0] = cpu_list[n_avail - 1]
+        cpu_list[n_avail - 1] = tmp_c
+    }
+    n_avail = n_avail + 1
+        }
+        c = c + 1
+    }
+    if n_avail == 0 {
+        cpu_list[0] = 0
+        // Place CPU 0 (5.1 GHz P-core) at `cpu_list[n_avail - 1]` so the parent process
+    // (which runs final slice + all parallel merges & Top-K selections) executes on a P-core!
+    if n_avail >= 2 {
+        let tmp_c: u32 = cpu_list[0]
+        cpu_list[0] = cpu_list[n_avail - 1]
+        cpu_list[n_avail - 1] = tmp_c
+    }
+    n_avail = 1
+    }
+    // Place CPU 0 (5.1 GHz P-core) at `cpu_list[n_avail - 1]` so the parent process
+    // (which runs final slice + all parallel merges & Top-K selections) executes on a P-core!
+    if n_avail >= 2 {
+        let tmp_c: u32 = cpu_list[0]
+        cpu_list[0] = cpu_list[n_avail - 1]
+        cpu_list[n_avail - 1] = tmp_c
+    }
+    n_avail
+
+// Hybrid P-core / E-core weighted row slice boundaries across `n_workers`
+// On 20-thread hybrid topology (CPUs 0..11 = 6P/12HT, CPUs 12..19 = 8E):
+// E-cores receive 105 weight vs P-HT 100 to balance hybrid scan completion.
+fn build_weighted_slices(n_rows: u64, n_workers: u32) cap(io) -> u32 =
+    let tot_w: u64 = 0
+    let i: u32 = 0
+    loop {
+        if i >= n_workers { break }
+        let w: u64 = if n_workers == 20 and cpu_list[i] >= 12 { 105 } else { 100 }
+        tot_w = tot_w + w
+        i = i + 1
+    }
+    slice_bounds[0] = 0
+    let cum_w: u64 = 0
+    let j: u32 = 0
+    loop {
+        if j >= n_workers { break }
+        let w: u64 = if n_workers == 20 and cpu_list[j] >= 12 { 105 } else { 100 }
+        cum_w = cum_w + w
+        slice_bounds[j + 1] = cb_weighted_slice(n_rows, cum_w, tot_w)
+        j = j + 1
+    }
+    slice_bounds[n_workers] = n_rows
+    n_workers
+
+// ---------------------------------------------------------------------------
+// 5. 6-Core Parallel Batched 256 KB Columnar NVMe Writer + VPAG2 Manifest
+// ---------------------------------------------------------------------------
+
+fn write_u32_col(fd: i64, col_id: u64, n_rows: u64) cap(io) -> u64 =
+    let base_off: u64 = cb_col_off_u32(col_id, n_rows)
+    let crc: u64 = 0xFFFFFFFF
+    let r: u64 = 0
+    let ok: u32 = 1
+    loop {
+        if r >= n_rows or ok == 0 { break }
+        let rem: u64 = n_rows - r
+        let cnt: u64 = if rem > 65536 { 65536 } else { rem }
+        let pairs: u32 = u32(cnt >> 1)
+        let k: u32 = 0
+        if col_id == 0 {
+            loop {
+                if k >= pairs { break }
+                let row0: u64 = r + (u64(k) << 1)
+                let v0: u64 = gen_adv_engine(row0)
+                let v1: u64 = gen_adv_engine(row0 + 1)
+                let w: u64 = (v1 << 32) | v0
+                batch_u64[k] = w
+                crc = crc32c_u64(crc, w)
+                k = k + 1
+            }
+            if (cnt & 1) == 1 {
+                let vl: u64 = gen_adv_engine(r + cnt - 1)
+                batch_u64[pairs] = vl
+                crc = crc32c_u64(crc, vl)
+            }
+        } else if col_id == 1 {
+            loop {
+                if k >= pairs { break }
+                let row0: u64 = r + (u64(k) << 1)
+                let v0: u64 = gen_res_width(row0)
+                let v1: u64 = gen_res_width(row0 + 1)
+                let w: u64 = (v1 << 32) | v0
+                batch_u64[k] = w
+                crc = crc32c_u64(crc, w)
+                k = k + 1
+            }
+            if (cnt & 1) == 1 {
+                let vl: u64 = gen_res_width(r + cnt - 1)
+                batch_u64[pairs] = vl
+                crc = crc32c_u64(crc, vl)
+            }
+        } else if col_id == 2 {
+            loop {
+                if k >= pairs { break }
+                let row0: u64 = r + (u64(k) << 1)
+                let v0: u64 = gen_region_id(row0)
+                let v1: u64 = gen_region_id(row0 + 1)
+                let w: u64 = (v1 << 32) | v0
+                batch_u64[k] = w
+                crc = crc32c_u64(crc, w)
+                k = k + 1
+            }
+            if (cnt & 1) == 1 {
+                let vl: u64 = gen_region_id(r + cnt - 1)
+                batch_u64[pairs] = vl
+                crc = crc32c_u64(crc, vl)
+            }
+        } else if col_id == 3 {
+            loop {
+                if k >= pairs { break }
+                let row0: u64 = r + (u64(k) << 1)
+                let v0: u64 = gen_counter_id(row0)
+                let v1: u64 = gen_counter_id(row0 + 1)
+                let w: u64 = (v1 << 32) | v0
+                batch_u64[k] = w
+                crc = crc32c_u64(crc, w)
+                k = k + 1
+            }
+            if (cnt & 1) == 1 {
+                let vl: u64 = gen_counter_id(r + cnt - 1)
+                batch_u64[pairs] = vl
+                crc = crc32c_u64(crc, vl)
+            }
+        } else {
+            loop {
+                if k >= pairs { break }
+                let row0: u64 = r + (u64(k) << 1)
+                let v0: u64 = gen_event_time(row0)
+                let v1: u64 = gen_event_time(row0 + 1)
+                let w: u64 = (v1 << 32) | v0
+                batch_u64[k] = w
+                crc = crc32c_u64(crc, w)
+                k = k + 1
+            }
+            if (cnt & 1) == 1 {
+                let vl: u64 = gen_event_time(r + cnt - 1)
+                batch_u64[pairs] = vl
+                crc = crc32c_u64(crc, vl)
+            }
+        }
+        let bw: u32 = pwrite_batch_exact(fd, cnt << 2, base_off + (r << 2))
+        if bw == 0 { ok = 0 }
+        r = r + cnt
+    }
+    if ok == 1 { ((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF) } else { 0x100000000 }
+
+fn write_u64_col(fd: i64, n_rows: u64) cap(io) -> u64 =
+    let base_off: u64 = cb_col_off_u64(n_rows)
+    let crc: u64 = 0xFFFFFFFF
+    let r: u64 = 0
+    let ok: u32 = 1
+    loop {
+        if r >= n_rows or ok == 0 { break }
+        let rem: u64 = n_rows - r
+        let cnt: u64 = if rem > 32768 { 32768 } else { rem }
+        let n_u32: u32 = u32(cnt)
+        let k: u32 = 0
+        loop {
+            if k >= n_u32 { break }
+            let u: u64 = gen_user_id(r + u64(k))
+            batch_u64[k] = u
+            crc = crc32c_u64(crc, u)
+            k = k + 1
+        }
+        let bw: u32 = pwrite_batch_exact(fd, cnt << 3, base_off + (r << 3))
+        if bw == 0 { ok = 0 }
+        r = r + cnt
+    }
+    if ok == 1 { ((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF) } else { 0x100000000 }
+
+// Write all 6 columns in parallel across 6 cores (5 children cols 0..4, parent col 5)
+// + 64 B header + 4 KB VPAG2 integrity manifest page + `sys_fdatasync`.
+fn write_vcb_dataset(fd: i64, n_rows: u64) cap(io) -> u32 =
+    let vpag_idx: u64 = cb_vpag2_page_idx(n_rows)
+    let total_bytes: u64 = cb_file_bytes(n_rows)
+    let tr: i64 = sys_ftruncate(fd, total_bytes)
+    let ok: u32 = if tr == 0 { 1 } else { 0 }
+    if ok == 1 {
+        let spawned: u32 = 0
+        let w: u32 = 0
+        loop {
+            if w >= 5 { break }
+            if sys_pipe(tmp_pipe) != 0 { ok = 0; break }
+            let rfd: i64 = i64(tmp_pipe[0])
+            let wfd: i64 = i64(tmp_pipe[1])
+            let pid: i64 = sys_fork()
+            if pid < 0 {
+                let _c0: i64 = sys_close(rfd)
+                let _c1: i64 = sys_close(wfd)
+                ok = 0
+                break
+            } else if pid == 0 {
+                let _pin: i64 = sys_sched_setaffinity_cpu(cpu_list[w])
+                let _cr: i64 = sys_close(rfd)
+                let k: u32 = 0
+                loop {
+                    if k >= w { break }
+                    let _ck: i64 = sys_close(res_rfd[k])
+                    k = k + 1
+                }
+                pipe_msg[0] = write_u32_col(fd, u64(w), n_rows)
+                let _pw: u32 = write_pipe_msg(wfd, 8)
+                let _cw: i64 = sys_close(wfd)
+                let _ex: i64 = sys_exit(0)
+            } else {
+                let _cw: i64 = sys_close(wfd)
+                res_rfd[w] = rfd
+                worker_pids[w] = pid
+                spawned = spawned + 1
+            }
+            w = w + 1
+        }
+        // Parent writes largest u64 column (col 5) concurrently!
+        let c5: u64 = write_u64_col(fd, n_rows)
+        col_crcs[5] = c5
+        let c: u32 = 0
+        loop {
+            if c >= spawned { break }
+            let r_ok: u32 = read_pipe_msg(res_rfd[c], 8)
+            let _cr: i64 = sys_close(res_rfd[c])
+            if r_ok == 1 { col_crcs[c] = pipe_msg[0] } else { col_crcs[c] = 0x100000000; ok = 0 }
+            c = c + 1
+        }
+        let j: u32 = 0
+        loop {
+            if j >= spawned { break }
+            let _wp: i64 = sys_waitpid(worker_pids[j])
+            j = j + 1
+        }
+        if spawned != 5 { ok = 0 }
+        let ci: u32 = 0
+        loop {
+            if ci >= 6 { break }
+            if col_crcs[ci] > 0xFFFFFFFF { ok = 0 }
+            ci = ci + 1
+        }
+        // Barrier: every column stripe durable BEFORE the header + manifest commit it
+        if ok == 1 {
+            let ds: i64 = sys_fdatasync(fd)
+            if ds != 0 { ok = 0 }
+        }
+        if ok == 1 {
+            let c0: u64 = col_crcs[0]
+            let c1: u64 = col_crcs[1]
+            let c2: u64 = col_crcs[2]
+            let c3: u64 = col_crcs[3]
+            let c4: u64 = col_crcs[4]
+            hdr_buf[0] = vcb_magic_v2()
+            hdr_buf[1] = n_rows
+            hdr_buf[2] = (c1 << 32) | c0
+            hdr_buf[3] = (c3 << 32) | c2
+            hdr_buf[4] = (c5 << 32) | c4
+            hdr_buf[5] = vpag_idx
+            hdr_buf[6] = total_bytes
+            let hc: u64 = 0xFFFFFFFF
+            hc = crc32c_u64(hc, hdr_buf[0])
+            hc = crc32c_u64(hc, hdr_buf[1])
+            hc = crc32c_u64(hc, hdr_buf[2])
+            hc = crc32c_u64(hc, hdr_buf[3])
+            hc = crc32c_u64(hc, hdr_buf[4])
+            hc = crc32c_u64(hc, hdr_buf[5])
+            hc = crc32c_u64(hc, hdr_buf[6])
+            let h_crc: u64 = (hc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+            hdr_buf[7] = h_crc
+            let hw: i64 = sys_pwrite_buf(fd, hdr_buf, 0, 64, 0)
+            if hw != 64 { ok = 0 }
+
+            // Build & write trailing 4 KB VPAG2 integrity manifest page (for `mmap_verify_sum_page4k`)
+            vpag_buf.fill(0, 512, 0)
+            let hdr1: u64 = (u64(8) << 32) | (vpag_idx & 0xFFFFFFFF)
+            let psum: u64.wrap = c0 + c1 + c2 + c3 + c4 + c5 + h_crc + total_bytes
+            vpag_buf[0]  = 0x0000003247415056
+            vpag_buf[1]  = hdr1
+            vpag_buf[3]  = n_rows
+            vpag_buf[4]  = hdr1
+            vpag_buf[5]  = n_rows
+            vpag_buf[6]  = psum
+            vpag_buf[7]  = 0
+            vpag_buf[8]  = c0
+            vpag_buf[9]  = c1
+            vpag_buf[10] = c2
+            vpag_buf[11] = c3
+            vpag_buf[12] = c4
+            vpag_buf[13] = c5
+            vpag_buf[14] = h_crc
+            vpag_buf[15] = total_bytes
+            let vc: u64 = 0xFFFFFFFF
+            let vi: u32 = 4
+            loop {
+                if vi >= 512 { break }
+                vc = crc32c_u64(vc, vpag_buf[vi])
+                vi = vi + 1
+            }
+            vpag_buf[2] = (vc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+            let vw: i64 = sys_pwrite_buf(fd, vpag_buf, 0, 4096, vpag_idx << 12)
+            if vw != 4096 { ok = 0 }
+        }
+    }
+    let fs: i64 = sys_fdatasync(fd)
+    if fs != 0 { ok = 0 }
+    ok
+
+// Query-mode header gate (header already in hdr_buf): magic, header CRC32C,
+// n_rows range, recorded manifest index & byte size, and that the file really
+// holds every byte that will be mmapped (a short file would SIGBUS the scans).
+fn vcb2_header_ok(fd: i64) cap(io) -> u32 =
+    let hc: u64 = 0xFFFFFFFF
+    hc = crc32c_u64(hc, hdr_buf[0])
+    hc = crc32c_u64(hc, hdr_buf[1])
+    hc = crc32c_u64(hc, hdr_buf[2])
+    hc = crc32c_u64(hc, hdr_buf[3])
+    hc = crc32c_u64(hc, hdr_buf[4])
+    hc = crc32c_u64(hc, hdr_buf[5])
+    hc = crc32c_u64(hc, hdr_buf[6])
+    let cfin: u64 = (hc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    let n: u64 = hdr_buf[1]
+    if hdr_buf[0] != vcb_magic_v2() or cfin != hdr_buf[7] { return 0 }
+    if n < 1 or n > 100000000 { return 0 }
+    let need: u64 = cb_file_bytes(n)
+    if hdr_buf[5] != cb_vpag2_page_idx(n) or hdr_buf[6] != need { return 0 }
+    let fsz: i64 = sys_file_size(fd)
+    if fsz < 0 { return 0 }
+    if u64(fsz) < need { return 0 }
+    1
+
+// Export exact deterministic rows to `/tmp/cb_v2_rows.csv` for 1-to-1 SQLite 3 WAL import
+fn run_export_csv(n_rows: u64) cap(io) -> i64 =
+    let t0: u64 = now_ms()
+    let fd: i64 = sys_open_file(CSV_PATH, 578, 420)
+    let ok: u32 = if fd >= 0 { 1 } else { 0 }
+    if ok == 1 {
+        let pos: u32 = 0
+        let r: u64 = 0
+        loop {
+            if r >= n_rows or ok == 0 { break }
+            pos = fmt_u64_csv(pos, gen_adv_engine(r))
+            csv_buf[pos] = 44; pos = pos + 1
+            pos = fmt_u64_csv(pos, gen_res_width(r))
+            csv_buf[pos] = 44; pos = pos + 1
+            pos = fmt_u64_csv(pos, gen_region_id(r))
+            csv_buf[pos] = 44; pos = pos + 1
+            pos = fmt_u64_csv(pos, gen_counter_id(r))
+            csv_buf[pos] = 44; pos = pos + 1
+            pos = fmt_u64_csv(pos, gen_event_time(r))
+            csv_buf[pos] = 44; pos = pos + 1
+            pos = fmt_u64_csv(pos, gen_user_id(r))
+            csv_buf[pos] = 10; pos = pos + 1
+            if pos >= 260000 {
+                let w_ok: u32 = write_csv_exact(fd, pos)
+                if w_ok == 0 { ok = 0 }
+                pos = 0
+            }
+            r = r + 1
+        }
+        if ok == 1 and pos > 0 {
+            let w_ok: u32 = write_csv_exact(fd, pos)
+            if w_ok == 0 { ok = 0 }
+        }
+        let _cl: i64 = sys_close(fd)
+    }
+    let t1: u64 = now_ms()
+    let ems: u64 = if t1 >= t0 { (t1 - t0) } else { 0 }
+    let p: u32 = 0
+    out_buf.copy_from(p, LBL_CSVOK, 0, 24); p = p + 24
+    p = fmt_u64_out(p, n_rows)
+    out_buf.copy_from(p, LBL_CSVMS, 0, 11); p = p + 11
+    p = fmt_u64_out(p, ems)
+    out_buf[p] = 10; p = p + 1
+    let _w: i64 = sys_write_buf(1, out_buf, 0, p)
+    if ok == 1 { 0 } else { 1 }
+
+// ---------------------------------------------------------------------------
+// 6. Hardware SSE4.2 CRC32C Full-Column Verifiers (`--verify-crc`, 0 `call`s!)
+// ---------------------------------------------------------------------------
+
+fn verify_u32_col_crc(col_id: u64, n_rows: u64) cap(io) -> u64 =
+    let base_off: u64 = 64 + ((col_id * n_rows) << 2)
+    let pairs: u64 = n_rows >> 1
+    let aligned_p: u64 = pairs - (pairs & 3)
+    let off: u64 = base_off
+    let end4: u64 = base_off + (aligned_p << 3)
+    let end_p: u64 = base_off + (pairs << 3)
+    let crc: u64 = 0xFFFFFFFF
+    loop {
+        if off >= end4 { break }
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off))
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off + 8))
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off + 16))
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off + 24))
+        off = off + 32
+    }
+    loop {
+        if off >= end_p { break }
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off))
+        off = off + 8
+    }
+    if (n_rows & 1) == 1 {
+        let vl: u64 = mmap_load_u32(mmap_meta, end_p)
+        crc = crc32c_u64(crc, vl)
+    }
+    (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+fn verify_u64_col_crc(n_rows: u64) cap(io) -> u64 =
+    let base_off: u64 = 64 + (n_rows * 20)
+    let aligned_n: u64 = n_rows - (n_rows & 3)
+    let off: u64 = base_off
+    let end4: u64 = base_off + (aligned_n << 3)
+    let end_all: u64 = base_off + (n_rows << 3)
+    let crc: u64 = 0xFFFFFFFF
+    loop {
+        if off >= end4 { break }
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off))
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off + 8))
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off + 16))
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off + 24))
+        off = off + 32
+    }
+    loop {
+        if off >= end_all { break }
+        crc = crc32c_u64(crc, mmap_load_u64(mmap_meta, off))
+        off = off + 8
+    }
+    (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+// ---------------------------------------------------------------------------
+// 7. Hot Zero-Copy `mmap` Query Kernels (ALL 4x Unrolled, 0 `call`s, 0 `div`s!)
+// ---------------------------------------------------------------------------
+
+// Q0: SELECT COUNT(*) FROM hits (Verified Zero-Copy `mmap` Header Metadata)
+fn run_q0() cap(io) -> u64 =
+    let h0: u64 = mmap_load_u64(mmap_meta, 0)
+    let h1: u64 = mmap_load_u64(mmap_meta, 8)
+    let h2: u64 = mmap_load_u64(mmap_meta, 16)
+    let h3: u64 = mmap_load_u64(mmap_meta, 24)
+    let h4: u64 = mmap_load_u64(mmap_meta, 32)
+    let h5: u64 = mmap_load_u64(mmap_meta, 40)
+    let h6: u64 = mmap_load_u64(mmap_meta, 48)
+    let h7: u64 = mmap_load_u64(mmap_meta, 56)
+    let hc: u64 = 0xFFFFFFFF
+    hc = crc32c_u64(hc, h0)
+    hc = crc32c_u64(hc, h1)
+    hc = crc32c_u64(hc, h2)
+    hc = crc32c_u64(hc, h3)
+    hc = crc32c_u64(hc, h4)
+    hc = crc32c_u64(hc, h5)
+    hc = crc32c_u64(hc, h6)
+    let cfin: u64 = (hc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    if h0 == vcb_magic_v2() and cfin == h7 { h1 } else { 0 }
+
+// Q1: SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0
+//     Branchless SWAR 4-way unrolled 64-bit load (8 rows/iter, 0 branches, 0 calls, 0 divs!)
+fn scan_q1_shard(s_start: u64, s_end: u64) cap(io) -> u64 =
+    let cnt: u64 = 0
+    let n_sh: u64 = s_end - s_start
+    let aligned_n: u64 = n_sh - (n_sh & 7)
+    let off: u64 = 64 + (s_start << 2)
+    let end_off8: u64 = off + (aligned_n << 2)
+    let end_off: u64 = 64 + (s_end << 2)
+    loop {
+        if off >= end_off8 { break }
+        let v0: u64 = mmap_load_u64(mmap_meta, off)
+        let v1: u64 = mmap_load_u64(mmap_meta, off + 8)
+        let v2: u64 = mmap_load_u64(mmap_meta, off + 16)
+        let v3: u64 = mmap_load_u64(mmap_meta, off + 24)
+        cnt = cnt
+            + (((v0 & 0xFFFFFFFF) + 0xFFFFFFFF) >> 32)
+            + (((v0 >> 32) + 0xFFFFFFFF) >> 32)
+            + (((v1 & 0xFFFFFFFF) + 0xFFFFFFFF) >> 32)
+            + (((v1 >> 32) + 0xFFFFFFFF) >> 32)
+            + (((v2 & 0xFFFFFFFF) + 0xFFFFFFFF) >> 32)
+            + (((v2 >> 32) + 0xFFFFFFFF) >> 32)
+            + (((v3 & 0xFFFFFFFF) + 0xFFFFFFFF) >> 32)
+            + (((v3 >> 32) + 0xFFFFFFFF) >> 32)
+        off = off + 32
+    }
+    loop {
+        if off >= end_off { break }
+        let x: u64 = mmap_load_u32(mmap_meta, off)
+        cnt = cnt + ((x + 0xFFFFFFFF) >> 32)
+        off = off + 4
+    }
+    cnt
+
+// Q2: SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits
+//     Branchless 4-way unrolled dual-column scan (8 rows/iter, 0 branches, 0 calls, 0 divs!)
+fn scan_q2_shard(n_rows: u64, s_start: u64, s_end: u64) cap(io) -> u64 =
+    let sum_adv: u64.wrap = 0
+    let sum_res: u64.wrap = 0
+    let n_sh: u64 = s_end - s_start
+    let aligned_n: u64 = n_sh - (n_sh & 7)
+    let off0: u64 = 64 + (s_start << 2)
+    let end0_8: u64 = off0 + (aligned_n << 2)
+    let end0: u64 = 64 + (s_end << 2)
+    let off1: u64 = 64 + (n_rows << 2) + (s_start << 2)
+    loop {
+        if off0 >= end0_8 { break }
+        let a0: u64 = mmap_load_u64(mmap_meta, off0)
+        let a1: u64 = mmap_load_u64(mmap_meta, off0 + 8)
+        let a2: u64 = mmap_load_u64(mmap_meta, off0 + 16)
+        let a3: u64 = mmap_load_u64(mmap_meta, off0 + 24)
+        let r0: u64 = mmap_load_u64(mmap_meta, off1)
+        let r1: u64 = mmap_load_u64(mmap_meta, off1 + 8)
+        let r2: u64 = mmap_load_u64(mmap_meta, off1 + 16)
+        let r3: u64 = mmap_load_u64(mmap_meta, off1 + 24)
+        sum_adv = sum_adv + (a0 & 0xFFFFFFFF) + (a0 >> 32)
+                  + (a1 & 0xFFFFFFFF) + (a1 >> 32)
+                  + (a2 & 0xFFFFFFFF) + (a2 >> 32)
+                  + (a3 & 0xFFFFFFFF) + (a3 >> 32)
+        sum_res = sum_res + (r0 & 0xFFFFFFFF) + (r0 >> 32)
+                  + (r1 & 0xFFFFFFFF) + (r1 >> 32)
+                  + (r2 & 0xFFFFFFFF) + (r2 >> 32)
+                  + (r3 & 0xFFFFFFFF) + (r3 >> 32)
+        off0 = off0 + 32
+        off1 = off1 + 32
+    }
+    loop {
+        if off0 >= end0 { break }
+        sum_adv = sum_adv + mmap_load_u32(mmap_meta, off0)
+        sum_res = sum_res + mmap_load_u32(mmap_meta, off1)
+        off0 = off0 + 4
+        off1 = off1 + 4
+    }
+    pipe_msg[0] = sum_adv
+    pipe_msg[1] = n_sh
+    pipe_msg[2] = sum_res
+    n_sh
+
+// Q3: SELECT MIN(EventTime), MAX(EventTime), SUM(ResolutionWidth) FROM hits WHERE RegionID = 42
+//     4-way unrolled late-materialized scan (8 rows/iter, 0 calls, 0 divs!)
+fn scan_q3_shard(n_rows: u64, s_start: u64, s_end: u64) cap(io) -> u64 =
+    let min_et: u64 = 0xFFFFFFFFFFFFFFFF
+    let max_et: u64 = 0
+    let sum_rw: u64.wrap = 0
+    let mcnt: u64 = 0
+    let c1_base: u64 = 64 + (n_rows << 2)
+    let c2_base: u64 = 64 + (n_rows << 3)
+    let c4_base: u64 = 64 + (n_rows << 4)
+    let n_sh: u64 = s_end - s_start
+    let aligned_n: u64 = n_sh - (n_sh & 7)
+    let r: u64 = s_start
+    let end8: u64 = s_start + aligned_n
+    loop {
+        if r >= end8 { break }
+        let roff: u64 = r << 2
+        let g0: u64 = mmap_load_u64(mmap_meta, c2_base + roff)
+        let g1: u64 = mmap_load_u64(mmap_meta, c2_base + roff + 8)
+        let g2: u64 = mmap_load_u64(mmap_meta, c2_base + roff + 16)
+        let g3: u64 = mmap_load_u64(mmap_meta, c2_base + roff + 24)
+        if (g0 & 0xFFFFFFFF) == 42 {
+            let et: u64 = mmap_load_u32(mmap_meta, c4_base + roff)
+            let rw: u64 = mmap_load_u32(mmap_meta, c1_base + roff)
+            if et < min_et { min_et = et }
+            if et > max_et { max_et = et }
+            sum_rw = sum_rw + rw; mcnt = mcnt + 1
+        }
+        if (g0 >> 32) == 42 {
+            let et: u64 = mmap_load_u32(mmap_meta, c4_base + roff + 4)
+            let rw: u64 = mmap_load_u32(mmap_meta, c1_base + roff + 4)
+            if et < min_et { min_et = et }
+            if et > max_et { max_et = et }
+            sum_rw = sum_rw + rw; mcnt = mcnt + 1
+        }
+        if (g1 & 0xFFFFFFFF) == 42 {
+            let et: u64 = mmap_load_u32(mmap_meta, c4_base + roff + 8)
+            let rw: u64 = mmap_load_u32(mmap_meta, c1_base + roff + 8)
+            if et < min_et { min_et = et }
+            if et > max_et { max_et = et }
+            sum_rw = sum_rw + rw; mcnt = mcnt + 1
+        }
+        if (g1 >> 32) == 42 {
+            let et: u64 = mmap_load_u32(mmap_meta, c4_base + roff + 12)
+            let rw: u64 = mmap_load_u32(mmap_meta, c1_base + roff + 12)
+            if et < min_et { min_et = et }
+            if et > max_et { max_et = et }
+            sum_rw = sum_rw + rw; mcnt = mcnt + 1
+        }
+        if (g2 & 0xFFFFFFFF) == 42 {
+            let et: u64 = mmap_load_u32(mmap_meta, c4_base + roff + 16)
+            let rw: u64 = mmap_load_u32(mmap_meta, c1_base + roff + 16)
+            if et < min_et { min_et = et }
+            if et > max_et { max_et = et }
+            sum_rw = sum_rw + rw; mcnt = mcnt + 1
+        }
+        if (g2 >> 32) == 42 {
+            let et: u64 = mmap_load_u32(mmap_meta, c4_base + roff + 20)
+            let rw: u64 = mmap_load_u32(mmap_meta, c1_base + roff + 20)
+            if et < min_et { min_et = et }
+            if et > max_et { max_et = et }
+            sum_rw = sum_rw + rw; mcnt = mcnt + 1
+        }
+        if (g3 & 0xFFFFFFFF) == 42 {
+            let et: u64 = mmap_load_u32(mmap_meta, c4_base + roff + 24)
+            let rw: u64 = mmap_load_u32(mmap_meta, c1_base + roff + 24)
+            if et < min_et { min_et = et }
+            if et > max_et { max_et = et }
+            sum_rw = sum_rw + rw; mcnt = mcnt + 1
+        }
+        if (g3 >> 32) == 42 {
+            let et: u64 = mmap_load_u32(mmap_meta, c4_base + roff + 28)
+            let rw: u64 = mmap_load_u32(mmap_meta, c1_base + roff + 28)
+            if et < min_et { min_et = et }
+            if et > max_et { max_et = et }
+            sum_rw = sum_rw + rw; mcnt = mcnt + 1
+        }
+        r = r + 8
+    }
+    loop {
+        if r >= s_end { break }
+        let roff: u64 = r << 2
+        if mmap_load_u32(mmap_meta, c2_base + roff) == 42 {
+            let et: u64 = mmap_load_u32(mmap_meta, c4_base + roff)
+            let rw: u64 = mmap_load_u32(mmap_meta, c1_base + roff)
+            if et < min_et { min_et = et }
+            if et > max_et { max_et = et }
+            sum_rw = sum_rw + rw; mcnt = mcnt + 1
+        }
+        r = r + 1
+    }
+    pipe_msg[0] = min_et
+    pipe_msg[1] = max_et
+    pipe_msg[2] = sum_rw
+    pipe_msg[3] = mcnt
+    mcnt
+
+// Q4: SELECT COUNT(*) FROM hits WHERE RegionID = 42 AND AdvEngineID <> 0 AND ResolutionWidth >= 1920
+//     4-way unrolled selectivity-ordered late-materialized filter (8 rows/iter, 0 calls, 0 divs!)
+fn scan_q4_shard(n_rows: u64, s_start: u64, s_end: u64) cap(io) -> u64 =
+    let cnt: u64 = 0
+    let c0_base: u64 = 64
+    let c1_base: u64 = 64 + (n_rows << 2)
+    let c2_base: u64 = 64 + (n_rows << 3)
+    let n_sh: u64 = s_end - s_start
+    let aligned_n: u64 = n_sh - (n_sh & 7)
+    let r: u64 = s_start
+    let end8: u64 = s_start + aligned_n
+    loop {
+        if r >= end8 { break }
+        let roff: u64 = r << 2
+        let g0: u64 = mmap_load_u64(mmap_meta, c2_base + roff)
+        let g1: u64 = mmap_load_u64(mmap_meta, c2_base + roff + 8)
+        let g2: u64 = mmap_load_u64(mmap_meta, c2_base + roff + 16)
+        let g3: u64 = mmap_load_u64(mmap_meta, c2_base + roff + 24)
+        if (g0 & 0xFFFFFFFF) == 42 {
+            if mmap_load_u32(mmap_meta, c0_base + roff) != 0 and mmap_load_u32(mmap_meta, c1_base + roff) >= 1920 { cnt = cnt + 1 }
+        }
+        if (g0 >> 32) == 42 {
+            if mmap_load_u32(mmap_meta, c0_base + roff + 4) != 0 and mmap_load_u32(mmap_meta, c1_base + roff + 4) >= 1920 { cnt = cnt + 1 }
+        }
+        if (g1 & 0xFFFFFFFF) == 42 {
+            if mmap_load_u32(mmap_meta, c0_base + roff + 8) != 0 and mmap_load_u32(mmap_meta, c1_base + roff + 8) >= 1920 { cnt = cnt + 1 }
+        }
+        if (g1 >> 32) == 42 {
+            if mmap_load_u32(mmap_meta, c0_base + roff + 12) != 0 and mmap_load_u32(mmap_meta, c1_base + roff + 12) >= 1920 { cnt = cnt + 1 }
+        }
+        if (g2 & 0xFFFFFFFF) == 42 {
+            if mmap_load_u32(mmap_meta, c0_base + roff + 16) != 0 and mmap_load_u32(mmap_meta, c1_base + roff + 16) >= 1920 { cnt = cnt + 1 }
+        }
+        if (g2 >> 32) == 42 {
+            if mmap_load_u32(mmap_meta, c0_base + roff + 20) != 0 and mmap_load_u32(mmap_meta, c1_base + roff + 20) >= 1920 { cnt = cnt + 1 }
+        }
+        if (g3 & 0xFFFFFFFF) == 42 {
+            if mmap_load_u32(mmap_meta, c0_base + roff + 24) != 0 and mmap_load_u32(mmap_meta, c1_base + roff + 24) >= 1920 { cnt = cnt + 1 }
+        }
+        if (g3 >> 32) == 42 {
+            if mmap_load_u32(mmap_meta, c0_base + roff + 28) != 0 and mmap_load_u32(mmap_meta, c1_base + roff + 28) >= 1920 { cnt = cnt + 1 }
+        }
+        r = r + 8
+    }
+    loop {
+        if r >= s_end { break }
+        let roff: u64 = r << 2
+        if mmap_load_u32(mmap_meta, c2_base + roff) == 42 {
+            if mmap_load_u32(mmap_meta, c0_base + roff) != 0 and mmap_load_u32(mmap_meta, c1_base + roff) >= 1920 { cnt = cnt + 1 }
+        }
+        r = r + 1
+    }
+    cnt
+
+// Q5: SELECT COUNT(DISTINCT UserID) FROM hits
+//     12-P-core-thread hardware SSE4.2 `crc32c_u64` hash-partitioned L2-resident exact hash set
+//     (131,072 slots = 1 MB/worker -> 1.57M aggregate slots, handles >1M distinct, ZERO E-core stragglers, ZERO merge!)
+fn scan_q5_partition12(n_rows: u64, part_id: u64, n_parts: u64) cap(io) -> u64 =
+    q5_ht.fill(0, 131072, 0)
+    let dist: u64 = 0
+    let saw_zero: u64 = 0
+    let c5_base: u64 = 64 + (n_rows * 20)
+    let aligned_n: u64 = n_rows - (n_rows & 3)
+    let off: u64 = c5_base
+    let end4: u64 = c5_base + (aligned_n << 3)
+    let end_all: u64 = c5_base + (n_rows << 3)
+    loop {
+        if off >= end4 { break }
+        let u0: u64 = mmap_load_u64(mmap_meta, off)
+        let u1: u64 = mmap_load_u64(mmap_meta, off + 8)
+        let u2: u64 = mmap_load_u64(mmap_meta, off + 16)
+        let u3: u64 = mmap_load_u64(mmap_meta, off + 24)
+        let h0: u64 = crc32c_u64(0, u0)
+        let h1: u64 = crc32c_u64(0, u1)
+        let h2: u64 = crc32c_u64(0, u2)
+        let h3: u64 = crc32c_u64(0, u3)
+        if ((h0 * n_parts) >> 32) == part_id {
+            if u0 == 0 {
+                saw_zero = 1
+            } else {
+                let sl: u32 = u32(h0 & 131071)
+                let pr: u32 = 0
+                loop {
+                    if pr >= 131072 { break }
+                    let k: u64 = q5_ht[sl]
+                    if k == u0 { break }
+                    if k == 0 { q5_ht[sl] = u0; dist = dist + 1; break }
+                    sl = (sl + 1) & 131071
+                    pr = pr + 1
+                }
+            }
+        }
+        if ((h1 * n_parts) >> 32) == part_id {
+            if u1 == 0 {
+                saw_zero = 1
+            } else {
+                let sl: u32 = u32(h1 & 131071)
+                let pr: u32 = 0
+                loop {
+                    if pr >= 131072 { break }
+                    let k: u64 = q5_ht[sl]
+                    if k == u1 { break }
+                    if k == 0 { q5_ht[sl] = u1; dist = dist + 1; break }
+                    sl = (sl + 1) & 131071
+                    pr = pr + 1
+                }
+            }
+        }
+        if ((h2 * n_parts) >> 32) == part_id {
+            if u2 == 0 {
+                saw_zero = 1
+            } else {
+                let sl: u32 = u32(h2 & 131071)
+                let pr: u32 = 0
+                loop {
+                    if pr >= 131072 { break }
+                    let k: u64 = q5_ht[sl]
+                    if k == u2 { break }
+                    if k == 0 { q5_ht[sl] = u2; dist = dist + 1; break }
+                    sl = (sl + 1) & 131071
+                    pr = pr + 1
+                }
+            }
+        }
+        if ((h3 * n_parts) >> 32) == part_id {
+            if u3 == 0 {
+                saw_zero = 1
+            } else {
+                let sl: u32 = u32(h3 & 131071)
+                let pr: u32 = 0
+                loop {
+                    if pr >= 131072 { break }
+                    let k: u64 = q5_ht[sl]
+                    if k == u3 { break }
+                    if k == 0 { q5_ht[sl] = u3; dist = dist + 1; break }
+                    sl = (sl + 1) & 131071
+                    pr = pr + 1
+                }
+            }
+        }
+        off = off + 32
+    }
+    loop {
+        if off >= end_all { break }
+        let u: u64 = mmap_load_u64(mmap_meta, off)
+        let h: u64 = crc32c_u64(0, u)
+        if ((h * n_parts) >> 32) == part_id {
+            if u == 0 {
+                saw_zero = 1
+            } else {
+                let sl: u32 = u32(h & 131071)
+                let pr: u32 = 0
+                loop {
+                    if pr >= 131072 { break }
+                    let k: u64 = q5_ht[sl]
+                    if k == u { break }
+                    if k == 0 { q5_ht[sl] = u; dist = dist + 1; break }
+                    sl = (sl + 1) & 131071
+                    pr = pr + 1
+                }
+            }
+        }
+        off = off + 8
+    }
+    dist + saw_zero
+
+// Q6: SELECT ResolutionWidth, COUNT(*), SUM(AdvEngineID)
+//     FROM hits GROUP BY ResolutionWidth ORDER BY COUNT(*) DESC LIMIT 10
+//     4-way unrolled L1D-resident packed `(sum_adv<<32)|cnt` (32 KB, 1 RMW/row, 0 calls, 0 divs!)
+fn scan_q6_shard(n_rows: u64, s_start: u64, s_end: u64) cap(io) -> u64 =
+    q6_agg.fill(0, 4096, 0)
+    let n_sh: u64 = s_end - s_start
+    let aligned_n: u64 = n_sh - (n_sh & 7)
+    let off_a: u64 = 64 + (s_start << 2)
+    let off_w: u64 = 64 + (n_rows << 2) + (s_start << 2)
+    let end_w8: u64 = off_w + (aligned_n << 2)
+    let end_w: u64 = 64 + (n_rows << 2) + (s_end << 2)
+    loop {
+        if off_w >= end_w8 { break }
+        let w0: u64 = mmap_load_u64(mmap_meta, off_w)
+        let w1: u64 = mmap_load_u64(mmap_meta, off_w + 8)
+        let w2: u64 = mmap_load_u64(mmap_meta, off_w + 16)
+        let w3: u64 = mmap_load_u64(mmap_meta, off_w + 24)
+        let a0: u64 = mmap_load_u64(mmap_meta, off_a)
+        let a1: u64 = mmap_load_u64(mmap_meta, off_a + 8)
+        let a2: u64 = mmap_load_u64(mmap_meta, off_a + 16)
+        let a3: u64 = mmap_load_u64(mmap_meta, off_a + 24)
+        let k0: u32 = u32(w0 & 4095)
+        let k1: u32 = u32((w0 >> 32) & 4095)
+        let k2: u32 = u32(w1 & 4095)
+        let k3: u32 = u32((w1 >> 32) & 4095)
+        let k4: u32 = u32(w2 & 4095)
+        let k5: u32 = u32((w2 >> 32) & 4095)
+        let k6: u32 = u32(w3 & 4095)
+        let k7: u32 = u32((w3 >> 32) & 4095)
+        q6_agg[k0] = q6_agg[k0] + (((a0 & 0xFFFFFFFF) << 32) | 1)
+        q6_agg[k1] = q6_agg[k1] + (((a0 >> 32) << 32) | 1)
+        q6_agg[k2] = q6_agg[k2] + (((a1 & 0xFFFFFFFF) << 32) | 1)
+        q6_agg[k3] = q6_agg[k3] + (((a1 >> 32) << 32) | 1)
+        q6_agg[k4] = q6_agg[k4] + (((a2 & 0xFFFFFFFF) << 32) | 1)
+        q6_agg[k5] = q6_agg[k5] + (((a2 >> 32) << 32) | 1)
+        q6_agg[k6] = q6_agg[k6] + (((a3 & 0xFFFFFFFF) << 32) | 1)
+        q6_agg[k7] = q6_agg[k7] + (((a3 >> 32) << 32) | 1)
+        off_w = off_w + 32
+        off_a = off_a + 32
+    }
+    loop {
+        if off_w >= end_w { break }
+        let k: u32 = u32(mmap_load_u32(mmap_meta, off_w) & 4095)
+        let av: u64 = mmap_load_u32(mmap_meta, off_a)
+        q6_agg[k] = q6_agg[k] + ((av << 32) | 1)
+        off_w = off_w + 4
+        off_a = off_a + 4
+    }
+    n_sh
+
+// Q7: SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 5
+//     4-way unrolled single-column L1D-resident histogram (8 KB, 8 rows/iter, 0 calls, 0 divs!)
+fn scan_q7_shard(n_rows: u64, s_start: u64, s_end: u64) cap(io) -> u64 =
+    q7_cnt.fill(0, 1024, 0)
+    let n_sh: u64 = s_end - s_start
+    let aligned_n: u64 = n_sh - (n_sh & 7)
+    let off_r: u64 = 64 + (n_rows << 3) + (s_start << 2)
+    let end_r8: u64 = off_r + (aligned_n << 2)
+    let end_r: u64 = 64 + (n_rows << 3) + (s_end << 2)
+    loop {
+        if off_r >= end_r8 { break }
+        let rg0: u64 = mmap_load_u64(mmap_meta, off_r)
+        let rg1: u64 = mmap_load_u64(mmap_meta, off_r + 8)
+        let rg2: u64 = mmap_load_u64(mmap_meta, off_r + 16)
+        let rg3: u64 = mmap_load_u64(mmap_meta, off_r + 24)
+        let k0: u32 = u32(rg0 & 1023)
+        let k1: u32 = u32((rg0 >> 32) & 1023)
+        let k2: u32 = u32(rg1 & 1023)
+        let k3: u32 = u32((rg1 >> 32) & 1023)
+        let k4: u32 = u32(rg2 & 1023)
+        let k5: u32 = u32((rg2 >> 32) & 1023)
+        let k6: u32 = u32(rg3 & 1023)
+        let k7: u32 = u32((rg3 >> 32) & 1023)
+        q7_cnt[k0] = q7_cnt[k0] + 1
+        q7_cnt[k1] = q7_cnt[k1] + 1
+        q7_cnt[k2] = q7_cnt[k2] + 1
+        q7_cnt[k3] = q7_cnt[k3] + 1
+        q7_cnt[k4] = q7_cnt[k4] + 1
+        q7_cnt[k5] = q7_cnt[k5] + 1
+        q7_cnt[k6] = q7_cnt[k6] + 1
+        q7_cnt[k7] = q7_cnt[k7] + 1
+        off_r = off_r + 32
+    }
+    loop {
+        if off_r >= end_r { break }
+        let k: u32 = u32(mmap_load_u32(mmap_meta, off_r) & 1023)
+        q7_cnt[k] = q7_cnt[k] + 1
+        off_r = off_r + 4
+    }
+    n_sh
+
+// Q8: SELECT CounterID, COUNT(*), SUM(ResolutionWidth) FROM hits
+//     WHERE AdvEngineID <> 0 GROUP BY CounterID ORDER BY SUM(ResolutionWidth) DESC LIMIT 10
+//     4-way unrolled late-materialized 64-bit pair-skip + compact u32 `(sum_rw<<10)|cnt` (200 KB L2!)
+fn scan_q8_shard(n_rows: u64, s_start: u64, s_end: u64) cap(io) -> u64 =
+    q8_w_agg.fill(0, 50008, 0)
+    let c0_base: u64 = 64
+    let c1_base: u64 = 64 + (n_rows << 2)
+    let c3_base: u64 = 64 + (n_rows * 12)
+    let n_sh: u64 = s_end - s_start
+    let aligned_n: u64 = n_sh - (n_sh & 7)
+    let r: u64 = s_start
+    let end8: u64 = s_start + aligned_n
+    loop {
+        if r >= end8 { break }
+        let roff: u64 = r << 2
+        let a0: u64 = mmap_load_u64(mmap_meta, c0_base + roff)
+        let a1: u64 = mmap_load_u64(mmap_meta, c0_base + roff + 8)
+        let a2: u64 = mmap_load_u64(mmap_meta, c0_base + roff + 16)
+        let a3: u64 = mmap_load_u64(mmap_meta, c0_base + roff + 24)
+        if a0 != 0 {
+            if (a0 & 0xFFFFFFFF) != 0 {
+                let cid: u32 = u32(mmap_load_u32(mmap_meta, c3_base + roff))
+                let rw: u32 = u32(mmap_load_u32(mmap_meta, c1_base + roff))
+                if cid <= 50000 { q8_w_agg[cid] = q8_w_agg[cid] + ((rw << 10) | 1) }
+            }
+            if (a0 >> 32) != 0 {
+                let cid: u32 = u32(mmap_load_u32(mmap_meta, c3_base + roff + 4))
+                let rw: u32 = u32(mmap_load_u32(mmap_meta, c1_base + roff + 4))
+                if cid <= 50000 { q8_w_agg[cid] = q8_w_agg[cid] + ((rw << 10) | 1) }
+            }
+        }
+        if a1 != 0 {
+            if (a1 & 0xFFFFFFFF) != 0 {
+                let cid: u32 = u32(mmap_load_u32(mmap_meta, c3_base + roff + 8))
+                let rw: u32 = u32(mmap_load_u32(mmap_meta, c1_base + roff + 8))
+                if cid <= 50000 { q8_w_agg[cid] = q8_w_agg[cid] + ((rw << 10) | 1) }
+            }
+            if (a1 >> 32) != 0 {
+                let cid: u32 = u32(mmap_load_u32(mmap_meta, c3_base + roff + 12))
+                let rw: u32 = u32(mmap_load_u32(mmap_meta, c1_base + roff + 12))
+                if cid <= 50000 { q8_w_agg[cid] = q8_w_agg[cid] + ((rw << 10) | 1) }
+            }
+        }
+        if a2 != 0 {
+            if (a2 & 0xFFFFFFFF) != 0 {
+                let cid: u32 = u32(mmap_load_u32(mmap_meta, c3_base + roff + 16))
+                let rw: u32 = u32(mmap_load_u32(mmap_meta, c1_base + roff + 16))
+                if cid <= 50000 { q8_w_agg[cid] = q8_w_agg[cid] + ((rw << 10) | 1) }
+            }
+            if (a2 >> 32) != 0 {
+                let cid: u32 = u32(mmap_load_u32(mmap_meta, c3_base + roff + 20))
+                let rw: u32 = u32(mmap_load_u32(mmap_meta, c1_base + roff + 20))
+                if cid <= 50000 { q8_w_agg[cid] = q8_w_agg[cid] + ((rw << 10) | 1) }
+            }
+        }
+        if a3 != 0 {
+            if (a3 & 0xFFFFFFFF) != 0 {
+                let cid: u32 = u32(mmap_load_u32(mmap_meta, c3_base + roff + 24))
+                let rw: u32 = u32(mmap_load_u32(mmap_meta, c1_base + roff + 24))
+                if cid <= 50000 { q8_w_agg[cid] = q8_w_agg[cid] + ((rw << 10) | 1) }
+            }
+            if (a3 >> 32) != 0 {
+                let cid: u32 = u32(mmap_load_u32(mmap_meta, c3_base + roff + 28))
+                let rw: u32 = u32(mmap_load_u32(mmap_meta, c1_base + roff + 28))
+                if cid <= 50000 { q8_w_agg[cid] = q8_w_agg[cid] + ((rw << 10) | 1) }
+            }
+        }
+        r = r + 8
+    }
+    loop {
+        if r >= s_end { break }
+        let roff: u64 = r << 2
+        if mmap_load_u32(mmap_meta, c0_base + roff) != 0 {
+            let cid: u32 = u32(mmap_load_u32(mmap_meta, c3_base + roff))
+            let rw: u32 = u32(mmap_load_u32(mmap_meta, c1_base + roff))
+            if cid <= 50000 { q8_w_agg[cid] = q8_w_agg[cid] + ((rw << 10) | 1) }
+        }
+        r = r + 1
+    }
+    n_sh
+
+// Q9: SELECT EventTime / 86400 AS day, COUNT(*), COUNT(DISTINCT RegionID)
+//     FROM hits GROUP BY day ORDER BY day ASC
+//     4-way unrolled Stage 7 Granlund-Montgomery `/ 86400` (0 hardware `div`s!)
+//     + L1D-resident 64x1024-bit RegionID bitset (8.5 KB, bit-exact OR + `popcnt` merge!)
+fn scan_q9_shard(n_rows: u64, s_start: u64, s_end: u64) cap(io) -> u64 =
+    q9_cnt.fill(0, 64, 0)
+    q9_bits.fill(0, 1024, 0)
+    let n_sh: u64 = s_end - s_start
+    let aligned_n: u64 = n_sh - (n_sh & 7)
+    let off_r: u64 = 64 + (n_rows << 3) + (s_start << 2)
+    let off_t: u64 = 64 + (n_rows << 4) + (s_start << 2)
+    let end_t8: u64 = off_t + (aligned_n << 2)
+    let end_t: u64 = 64 + (n_rows << 4) + (s_end << 2)
+    loop {
+        if off_t >= end_t8 { break }
+        let t0: u64 = mmap_load_u64(mmap_meta, off_t)
+        let t1: u64 = mmap_load_u64(mmap_meta, off_t + 8)
+        let t2: u64 = mmap_load_u64(mmap_meta, off_t + 16)
+        let t3: u64 = mmap_load_u64(mmap_meta, off_t + 24)
+        let g0: u64 = mmap_load_u64(mmap_meta, off_r)
+        let g1: u64 = mmap_load_u64(mmap_meta, off_r + 8)
+        let g2: u64 = mmap_load_u64(mmap_meta, off_r + 16)
+        let g3: u64 = mmap_load_u64(mmap_meta, off_r + 24)
+
+        let e0: u64 = t0 & 0xFFFFFFFF
+        let d0: u32 = u32(((e0 / 86400) - 15887) & 63)
+        let r0: u32 = u32(g0 & 1023)
+        q9_cnt[d0] = q9_cnt[d0] + 1
+        let bi0: u32 = (d0 << 4) | (r0 >> 6)
+        q9_bits[bi0] = q9_bits[bi0] | bit_lut[r0 & 63]
+
+        let e1: u64 = t0 >> 32
+        let d1: u32 = u32(((e1 / 86400) - 15887) & 63)
+        let r1: u32 = u32((g0 >> 32) & 1023)
+        q9_cnt[d1] = q9_cnt[d1] + 1
+        let bi1: u32 = (d1 << 4) | (r1 >> 6)
+        q9_bits[bi1] = q9_bits[bi1] | bit_lut[r1 & 63]
+
+        let e2: u64 = t1 & 0xFFFFFFFF
+        let d2: u32 = u32(((e2 / 86400) - 15887) & 63)
+        let r2: u32 = u32(g1 & 1023)
+        q9_cnt[d2] = q9_cnt[d2] + 1
+        let bi2: u32 = (d2 << 4) | (r2 >> 6)
+        q9_bits[bi2] = q9_bits[bi2] | bit_lut[r2 & 63]
+
+        let e3: u64 = t1 >> 32
+        let d3: u32 = u32(((e3 / 86400) - 15887) & 63)
+        let r3: u32 = u32((g1 >> 32) & 1023)
+        q9_cnt[d3] = q9_cnt[d3] + 1
+        let bi3: u32 = (d3 << 4) | (r3 >> 6)
+        q9_bits[bi3] = q9_bits[bi3] | bit_lut[r3 & 63]
+
+        let e4: u64 = t2 & 0xFFFFFFFF
+        let d4: u32 = u32(((e4 / 86400) - 15887) & 63)
+        let r4: u32 = u32(g2 & 1023)
+        q9_cnt[d4] = q9_cnt[d4] + 1
+        let bi4: u32 = (d4 << 4) | (r4 >> 6)
+        q9_bits[bi4] = q9_bits[bi4] | bit_lut[r4 & 63]
+
+        let e5: u64 = t2 >> 32
+        let d5: u32 = u32(((e5 / 86400) - 15887) & 63)
+        let r5: u32 = u32((g2 >> 32) & 1023)
+        q9_cnt[d5] = q9_cnt[d5] + 1
+        let bi5: u32 = (d5 << 4) | (r5 >> 6)
+        q9_bits[bi5] = q9_bits[bi5] | bit_lut[r5 & 63]
+
+        let e6: u64 = t3 & 0xFFFFFFFF
+        let d6: u32 = u32(((e6 / 86400) - 15887) & 63)
+        let r6: u32 = u32(g3 & 1023)
+        q9_cnt[d6] = q9_cnt[d6] + 1
+        let bi6: u32 = (d6 << 4) | (r6 >> 6)
+        q9_bits[bi6] = q9_bits[bi6] | bit_lut[r6 & 63]
+
+        let e7: u64 = t3 >> 32
+        let d7: u32 = u32(((e7 / 86400) - 15887) & 63)
+        let r7: u32 = u32((g3 >> 32) & 1023)
+        q9_cnt[d7] = q9_cnt[d7] + 1
+        let bi7: u32 = (d7 << 4) | (r7 >> 6)
+        q9_bits[bi7] = q9_bits[bi7] | bit_lut[r7 & 63]
+
+        off_t = off_t + 32
+        off_r = off_r + 32
+    }
+    loop {
+        if off_t >= end_t { break }
+        let et: u64 = mmap_load_u32(mmap_meta, off_t)
+        let d: u32 = u32(((et / 86400) - 15887) & 63)
+        let rg: u32 = u32(mmap_load_u32(mmap_meta, off_r) & 1023)
+        q9_cnt[d] = q9_cnt[d] + 1
+        let bi: u32 = (d << 4) | (rg >> 6)
+        q9_bits[bi] = q9_bits[bi] | bit_lut[rg & 63]
+        off_t = off_t + 4
+        off_r = off_r + 4
+    }
+    n_sh
+
+// ---------------------------------------------------------------------------
+// 8. Persistent 20-Core P-Core/E-Core Worker Pool & Query Dispatchers
+//    (Pre-fork single `mmap` + Parent scans final slice -> ZERO per-query fork!)
+// ---------------------------------------------------------------------------
+
+fn worker_loop(wid: u64, n_workers: u64, n_rows: u64, s_start: u64, s_end: u64, rfd: i64, wfd: i64) cap(io) -> i64 =
+    loop {
+        let r_ok: u32 = read_pipe_msg(rfd, 8)
+        if r_ok == 0 { break }
+        let cmd: u64 = pipe_msg[0]
+        if cmd == 0 { break }
+        if cmd == 1 {
+            pipe_msg[0] = scan_q1_shard(s_start, s_end)
+            let _w: u32 = write_pipe_msg(wfd, 8)
+        } else if cmd == 2 {
+            let _n: u64 = scan_q2_shard(n_rows, s_start, s_end)
+            let _w: u32 = write_pipe_msg(wfd, 24)
+        } else if cmd == 3 {
+            let _m: u64 = scan_q3_shard(n_rows, s_start, s_end)
+            let _w: u32 = write_pipe_msg(wfd, 32)
+        } else if cmd == 4 {
+            pipe_msg[0] = scan_q4_shard(n_rows, s_start, s_end)
+            let _w: u32 = write_pipe_msg(wfd, 8)
+        } else if cmd == 5 {
+            let q5_res: u64 = 0
+            if n_workers >= 20 {
+                // All 12 P-core HT threads: children wid 1..11 (CPUs 1..11) + parent (CPU 0) -> ZERO E-core stragglers!
+                if wid >= 1 and wid <= 11 { q5_res = scan_q5_partition12(n_rows, wid, 12) }
+            } else {
+                q5_res = scan_q5_partition12(n_rows, wid, n_workers)
+            }
+            pipe_msg[0] = q5_res
+            let _w: u32 = write_pipe_msg(wfd, 8)
+        } else if cmd == 6 {
+            let _n: u64 = scan_q6_shard(n_rows, s_start, s_end)
+            let _w: u32 = write_pipe_q6(wfd, 32768)
+        } else if cmd == 7 {
+            let _n: u64 = scan_q7_shard(n_rows, s_start, s_end)
+            let _w: u32 = write_pipe_q7(wfd, 8192)
+        } else if cmd == 8 {
+            let _n: u64 = scan_q8_shard(n_rows, s_start, s_end)
+            let _w: u32 = write_pipe_q8(wfd, 200004)
+        } else if cmd == 9 {
+            let _n: u64 = scan_q9_shard(n_rows, s_start, s_end)
+            let d: u32 = 0
+            loop {
+                if d >= 64 { break }
+                pipe_xfer[d] = q9_cnt[d]
+                d = d + 1
+            }
+            let bi: u32 = 0
+            loop {
+                if bi >= 1024 { break }
+                pipe_xfer[64 + bi] = q9_bits[bi]
+                bi = bi + 1
+            }
+            let _w: u32 = write_pipe_xfer(wfd, 8704)
+        } else if cmd == 10 {
+            pipe_msg[0] = if wid < 5 { verify_u32_col_crc(wid, n_rows) } else { 0 }
+            let _w: u32 = write_pipe_msg(wfd, 8)
+        }
+    }
+    let _c0: i64 = sys_close(rfd)
+    let _c1: i64 = sys_close(wfd)
+    0
+
+fn spawn_pool(n_workers: u32, n_rows: u64) cap(io) -> u32 =
+    let n_children: u32 = if n_workers > 1 { (n_workers - 1) } else { 0 }
+    let ok: u32 = 1
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        cmd_wfd[w] = -1
+        res_rfd[w] = -1
+        worker_pids[w] = -1
+        if sys_pipe(tmp_pipe) != 0 { ok = 0; break }
+        let c_rfd: i64 = i64(tmp_pipe[0])
+        let c_wfd: i64 = i64(tmp_pipe[1])
+        if sys_pipe(tmp_pipe) != 0 {
+            let _x0: i64 = sys_close(c_rfd)
+            let _x1: i64 = sys_close(c_wfd)
+            ok = 0
+            break
+        }
+        let r_rfd: i64 = i64(tmp_pipe[0])
+        let r_wfd: i64 = i64(tmp_pipe[1])
+        let s_start: u64 = slice_bounds[w]
+        let s_end: u64 = slice_bounds[w + 1]
+        let pid: i64 = sys_fork()
+        if pid < 0 {
+            let _x0: i64 = sys_close(c_rfd)
+            let _x1: i64 = sys_close(c_wfd)
+            let _x2: i64 = sys_close(r_rfd)
+            let _x3: i64 = sys_close(r_wfd)
+            ok = 0
+            break
+        } else if pid == 0 {
+            let _pin: i64 = sys_sched_setaffinity_cpu(cpu_list[w])
+            let _cw: i64 = sys_close(c_wfd)
+            let _rr: i64 = sys_close(r_rfd)
+            let k: u32 = 0
+            loop {
+                if k >= w { break }
+                if cmd_wfd[k] >= 0 { let _a: i64 = sys_close(cmd_wfd[k]) }
+                if res_rfd[k] >= 0 { let _b: i64 = sys_close(res_rfd[k]) }
+                k = k + 1
+            }
+            let _wl: i64 = worker_loop(u64(w), u64(n_workers), n_rows, s_start, s_end, c_rfd, r_wfd)
+            let _ex: i64 = sys_exit(0)
+        } else {
+            let _cr: i64 = sys_close(c_rfd)
+            let _rw: i64 = sys_close(r_wfd)
+            cmd_wfd[w] = c_wfd
+            res_rfd[w] = r_rfd
+            worker_pids[w] = pid
+        }
+        w = w + 1
+    }
+    // Pin parent to final CPU for final slice execution
+    let _ppin: i64 = sys_sched_setaffinity_cpu(cpu_list[n_children])
+    ok
+
+fn broadcast_cmd(n_children: u32, cmd: u64) cap(io) -> u32 =
+    let ok: u32 = 1
+    pipe_msg[0] = cmd
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if write_pipe_msg(cmd_wfd[w], 8) == 0 { ok = 0 }
+        w = w + 1
+    }
+    ok
+
+fn shutdown_pool(n_children: u32) cap(io) -> u32 =
+    let _bc: u32 = broadcast_cmd(n_children, 0)
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if cmd_wfd[w] >= 0 { let _c0: i64 = sys_close(cmd_wfd[w]) }
+        if res_rfd[w] >= 0 { let _c1: i64 = sys_close(res_rfd[w]) }
+        w = w + 1
+    }
+    let j: u32 = 0
+    loop {
+        if j >= n_children { break }
+        if worker_pids[j] > 0 { let _wp: i64 = sys_waitpid(worker_pids[j]) }
+        j = j + 1
+    }
+    1
+
+// Parallel Q1..Q9 & `--verify-crc` Dispatchers (Parent scans final slice concurrently!)
+
+fn exec_q1(n_children: u32) cap(io) -> u32 =
+    let ok: u32 = broadcast_cmd(n_children, 1)
+    let tot: u64 = scan_q1_shard(slice_bounds[n_children], slice_bounds[n_children + 1])
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if read_pipe_msg(res_rfd[w], 8) == 1 { tot = tot + pipe_msg[0] } else { ok = 0 }
+        w = w + 1
+    }
+    q_res[1] = tot
+    ok
+
+fn exec_q2(n_rows: u64, n_children: u32) cap(io) -> u32 =
+    let ok: u32 = broadcast_cmd(n_children, 2)
+    let _n: u64 = scan_q2_shard(n_rows, slice_bounds[n_children], slice_bounds[n_children + 1])
+    let t_adv: u64.wrap = pipe_msg[0]
+    let t_cnt: u64 = pipe_msg[1]
+    let t_res: u64.wrap = pipe_msg[2]
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if read_pipe_msg(res_rfd[w], 24) == 1 {
+            t_adv = t_adv + pipe_msg[0]
+            t_cnt = t_cnt + pipe_msg[1]
+            t_res = t_res + pipe_msg[2]
+        } else {
+            ok = 0
+        }
+        w = w + 1
+    }
+    q_res[2] = t_adv
+    q_res[3] = t_cnt
+    q_res[4] = t_res
+    ok
+
+fn exec_q3(n_rows: u64, n_children: u32) cap(io) -> u32 =
+    let ok: u32 = broadcast_cmd(n_children, 3)
+    let _m: u64 = scan_q3_shard(n_rows, slice_bounds[n_children], slice_bounds[n_children + 1])
+    let g_min: u64 = 0xFFFFFFFFFFFFFFFF
+    let g_max: u64 = 0
+    let g_sum: u64.wrap = 0
+    let g_cnt: u64 = 0
+    if pipe_msg[3] > 0 {
+        g_min = pipe_msg[0]
+        g_max = pipe_msg[1]
+        g_sum = pipe_msg[2]
+        g_cnt = pipe_msg[3]
+    }
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if read_pipe_msg(res_rfd[w], 32) == 1 {
+            let wc: u64 = pipe_msg[3]
+            if wc > 0 {
+                if pipe_msg[0] < g_min { g_min = pipe_msg[0] }
+                if pipe_msg[1] > g_max { g_max = pipe_msg[1] }
+                g_sum = g_sum + pipe_msg[2]
+                g_cnt = g_cnt + wc
+            }
+        } else {
+            ok = 0
+        }
+        w = w + 1
+    }
+    q_res[5] = if g_cnt > 0 { g_min } else { 0 }
+    q_res[6] = g_max
+    q_res[7] = g_sum
+    q_res[8] = g_cnt
+    ok
+
+fn exec_q4(n_rows: u64, n_children: u32) cap(io) -> u32 =
+    let ok: u32 = broadcast_cmd(n_children, 4)
+    let tot: u64 = scan_q4_shard(n_rows, slice_bounds[n_children], slice_bounds[n_children + 1])
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if read_pipe_msg(res_rfd[w], 8) == 1 { tot = tot + pipe_msg[0] } else { ok = 0 }
+        w = w + 1
+    }
+    q_res[9] = tot
+    ok
+
+fn exec_q5(n_rows: u64, n_workers: u32, n_children: u32) cap(io) -> u32 =
+    let ok: u32 = broadcast_cmd(n_children, 5)
+    let tot: u64 =
+        if n_workers >= 20 { scan_q5_partition12(n_rows, 0, 12) }
+        else { scan_q5_partition12(n_rows, u64(n_children), u64(n_workers)) }
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if read_pipe_msg(res_rfd[w], 8) == 1 { tot = tot + pipe_msg[0] } else { ok = 0 }
+        w = w + 1
+    }
+    q_res[10] = tot
+    ok
+
+fn exec_q6(n_rows: u64, n_children: u32) cap(io) -> u32 =
+    let ok: u32 = broadcast_cmd(n_children, 6)
+    let _n: u64 = scan_q6_shard(n_rows, slice_bounds[n_children], slice_bounds[n_children + 1])
+    q6_used.fill(0, 4096, 0)
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if read_pipe_xfer(res_rfd[w], 32768) == 1 {
+            let b: u32 = 0
+            loop {
+                if b >= 4096 { break }
+                q6_agg[b]     = q6_agg[b]     + pipe_xfer[b]
+                q6_agg[b + 1] = q6_agg[b + 1] + pipe_xfer[b + 1]
+                q6_agg[b + 2] = q6_agg[b + 2] + pipe_xfer[b + 2]
+                q6_agg[b + 3] = q6_agg[b + 3] + pipe_xfer[b + 3]
+                b = b + 4
+            }
+        } else {
+            ok = 0
+        }
+        w = w + 1
+    }
+    // Exact Top-10 selection (`ORDER BY COUNT(*) DESC, ResolutionWidth ASC LIMIT 10`)
+    let t: u32 = 0
+    loop {
+        if t >= 10 { break }
+        let best_id: u32 = 0
+        let best_c: u64 = 0
+        let found: u32 = 0
+        let b: u32 = 0
+        loop {
+            if b >= 4096 { break }
+            if q6_used[b] == 0 {
+                let bc: u64 = q6_agg[b] & 0xFFFFFFFF
+                if bc > 0 and (found == 0 or bc > best_c) {
+                    best_c = bc
+                    best_id = b
+                    found = 1
+                }
+            }
+            b = b + 1
+        }
+        q6_used[best_id] = 1
+        let bv: u64 = q6_agg[best_id]
+        q6_top_id[t] = u64(best_id)
+        q6_top_cnt[t] = bv & 0xFFFFFFFF
+        q6_top_sum[t] = bv >> 32
+        t = t + 1
+    }
+    ok
+
+fn exec_q7(n_rows: u64, n_children: u32) cap(io) -> u32 =
+    let ok: u32 = broadcast_cmd(n_children, 7)
+    let _n: u64 = scan_q7_shard(n_rows, slice_bounds[n_children], slice_bounds[n_children + 1])
+    q7_used.fill(0, 1024, 0)
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if read_pipe_xfer(res_rfd[w], 8192) == 1 {
+            let b: u32 = 0
+            loop {
+                if b >= 1024 { break }
+                q7_cnt[b] = q7_cnt[b] + pipe_xfer[b]
+                b = b + 1
+            }
+        } else {
+            ok = 0
+        }
+        w = w + 1
+    }
+    // Exact Top-5 selection (`ORDER BY c DESC, RegionID ASC LIMIT 5`)
+    let t: u32 = 0
+    loop {
+        if t >= 5 { break }
+        let best_id: u32 = 0
+        let best_c: u64 = 0
+        let found: u32 = 0
+        let b: u32 = 0
+        loop {
+            if b >= 1024 { break }
+            if q7_used[b] == 0 {
+                let bc: u64 = q7_cnt[b]
+                if found == 0 or bc > best_c {
+                    best_c = bc
+                    best_id = b
+                    found = 1
+                }
+            }
+            b = b + 1
+        }
+        q7_used[best_id] = 1
+        q7_top_id[t] = u64(best_id)
+        q7_top_cnt[t] = q7_cnt[best_id]
+        t = t + 1
+    }
+    ok
+
+fn exec_q8(n_rows: u64, n_children: u32) cap(io) -> u32 =
+    let ok: u32 = broadcast_cmd(n_children, 8)
+    let _n: u64 = scan_q8_shard(n_rows, slice_bounds[n_children], slice_bounds[n_children + 1])
+    q8_used.fill(0, 50008, 0)
+    let b0: u32 = 1
+    loop {
+        if b0 >= 50001 { break }
+        let v0: u64 = u64(q8_w_agg[b0])
+        let v1: u64 = u64(q8_w_agg[b0 + 1])
+        let v2: u64 = u64(q8_w_agg[b0 + 2])
+        let v3: u64 = u64(q8_w_agg[b0 + 3])
+        q8_agg[b0]     = ((v0 >> 10) << 24) | (v0 & 1023)
+        q8_agg[b0 + 1] = ((v1 >> 10) << 24) | (v1 & 1023)
+        q8_agg[b0 + 2] = ((v2 >> 10) << 24) | (v2 & 1023)
+        q8_agg[b0 + 3] = ((v3 >> 10) << 24) | (v3 & 1023)
+        b0 = b0 + 4
+    }
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if read_pipe_q8(res_rfd[w], 200004) == 1 {
+            let b: u32 = 1
+            loop {
+                if b >= 50001 { break }
+                let v0: u64 = u64(pipe_q8[b])
+                let v1: u64 = u64(pipe_q8[b + 1])
+                let v2: u64 = u64(pipe_q8[b + 2])
+                let v3: u64 = u64(pipe_q8[b + 3])
+                q8_agg[b]     = q8_agg[b]     + (((v0 >> 10) << 24) | (v0 & 1023))
+                q8_agg[b + 1] = q8_agg[b + 1] + (((v1 >> 10) << 24) | (v1 & 1023))
+                q8_agg[b + 2] = q8_agg[b + 2] + (((v2 >> 10) << 24) | (v2 & 1023))
+                q8_agg[b + 3] = q8_agg[b + 3] + (((v3 >> 10) << 24) | (v3 & 1023))
+                b = b + 4
+            }
+        } else {
+            ok = 0
+        }
+        w = w + 1
+    }
+    // Exact Top-10 selection (`ORDER BY SUM(ResolutionWidth) DESC, CounterID ASC LIMIT 10`)
+    let t: u32 = 0
+    loop {
+        if t >= 10 { break }
+        let best_id: u32 = 0
+        let best_s: u64 = 0
+        let found: u32 = 0
+        let b: u32 = 1
+        loop {
+            if b >= 50001 { break }
+            if q8_used[b] == 0 {
+                let bs: u64 = q8_agg[b] >> 24
+                if bs > 0 and (found == 0 or bs > best_s) {
+                    best_s = bs
+                    best_id = b
+                    found = 1
+                }
+            }
+            b = b + 1
+        }
+        q8_used[best_id] = 1
+        let bv: u64 = q8_agg[best_id]
+        q8_top_id[t] = u64(best_id)
+        q8_top_cnt[t] = bv & 0xFFFFFF
+        q8_top_sum[t] = bv >> 24
+        t = t + 1
+    }
+    ok
+
+fn exec_q9(n_rows: u64, n_children: u32) cap(io) -> u32 =
+    let ok: u32 = broadcast_cmd(n_children, 9)
+    let _n: u64 = scan_q9_shard(n_rows, slice_bounds[n_children], slice_bounds[n_children + 1])
+    let w: u32 = 0
+    loop {
+        if w >= n_children { break }
+        if read_pipe_xfer(res_rfd[w], 8704) == 1 {
+            let d: u32 = 0
+            loop {
+                if d >= 64 { break }
+                q9_cnt[d] = q9_cnt[d] + pipe_xfer[d]
+                d = d + 1
+            }
+            let bi: u32 = 0
+            loop {
+                if bi >= 1024 { break }
+                q9_bits[bi] = q9_bits[bi] | pipe_xfer[64 + bi]
+                bi = bi + 1
+            }
+        } else {
+            ok = 0
+        }
+        w = w + 1
+    }
+    // Exact hardware POPCNT over 16 x u64 bitset per day -> exact COUNT(DISTINCT RegionID)!
+    let d: u32 = 0
+    loop {
+        if d >= 64 { break }
+        let dc: u64 = 0
+        let base: u32 = d << 4
+        let k: u32 = 0
+        loop {
+            if k >= 16 { break }
+            dc = dc + popcnt_u64(q9_bits[base + k])
+            k = k + 1
+        }
+        q9_dist[d] = dc
+        d = d + 1
+    }
+    ok
+
+// Full hardware SSE4.2 CRC32C (6 columns in parallel) + AVX2 `vpaddq` `mmap_verify_sum_page4k`
+fn exec_verify_crc(n_rows: u64, n_children: u32) cap(io) -> u32 =
+    let ok: u32 = 1
+    let h2: u64 = mmap_load_u64(mmap_meta, 16)
+    let h3: u64 = mmap_load_u64(mmap_meta, 24)
+    let h4: u64 = mmap_load_u64(mmap_meta, 32)
+    let vpag_idx: u64 = mmap_load_u64(mmap_meta, 40)
+    let tot_b: u64 = mmap_load_u64(mmap_meta, 48)
+    let h7: u64 = mmap_load_u64(mmap_meta, 56)
+    let exp0: u64 = h2 & 0xFFFFFFFF
+    let exp1: u64 = h2 >> 32
+    let exp2: u64 = h3 & 0xFFFFFFFF
+    let exp3: u64 = h3 >> 32
+    let exp4: u64 = h4 & 0xFFFFFFFF
+    let exp5: u64 = h4 >> 32
+
+    // 1. Hardware SSE4.2 CRC32C + AVX2 `vpaddq` VPAG2 integrity manifest verification
+    vpag_pair[0] = 0
+    vpag_pair[1] = 0
+    let vrc: i64 = mmap_verify_sum_page4k(mmap_meta, vpag_idx, vpag_pair)
+    let exp_vsum: u64.wrap = exp0 + exp1 + exp2 + exp3 + exp4 + exp5 + h7 + tot_b
+    if vrc != 1 or vpag_pair[1] != 8 or vpag_pair[0] != exp_vsum { ok = 0 }
+
+    // 2. Parallel full-column hardware SSE4.2 CRC32C scan across ALL 6 columns
+    if n_children >= 5 {
+        if broadcast_cmd(n_children, 10) == 0 { ok = 0 }
+        let got5: u64 = verify_u64_col_crc(n_rows)
+        if got5 != exp5 { ok = 0 }
+        let w: u32 = 0
+        loop {
+            if w >= n_children { break }
+            if read_pipe_msg(res_rfd[w], 8) == 1 {
+                let g: u64 = pipe_msg[0]
+                if w == 0 and g != exp0 { ok = 0 }
+                if w == 1 and g != exp1 { ok = 0 }
+                if w == 2 and g != exp2 { ok = 0 }
+                if w == 3 and g != exp3 { ok = 0 }
+                if w == 4 and g != exp4 { ok = 0 }
+            } else {
+                ok = 0
+            }
+            w = w + 1
+        }
+    } else {
+        if verify_u32_col_crc(0, n_rows) != exp0 { ok = 0 }
+        if verify_u32_col_crc(1, n_rows) != exp1 { ok = 0 }
+        if verify_u32_col_crc(2, n_rows) != exp2 { ok = 0 }
+        if verify_u32_col_crc(3, n_rows) != exp3 { ok = 0 }
+        if verify_u32_col_crc(4, n_rows) != exp4 { ok = 0 }
+        if verify_u64_col_crc(n_rows) != exp5 { ok = 0 }
+    }
+    ok
+
+// ---------------------------------------------------------------------------
+// 9. Main Entrypoint (`bench [N] [--verify-crc]`, `query [--verify-crc]`, `verify`, `export_csv [N]`)
+// ---------------------------------------------------------------------------
+
+fn main() cap(io) -> i64 =
+    let _ib: u32 = init_bit_lut()
+    let n_workers: u32 = discover_cpus()
+    let a1len: i64 = sys_argv_copy(1, argv1_buf, 64)
+    let a2len: i64 = sys_argv_copy(2, argv2_buf, 64)
+    let a3len: i64 = sys_argv_copy(3, argv3_buf, 64)
+    let mode: u32 = 0
+    let verify_crc: u32 = 0
+    let n_rows: u64 = 10000000
+
+    if a1len > 0 {
+        let ch0: u8 = argv1_buf[0]
+        if ch0 == 101 or ch0 == 103 {
+            // export_csv / gen_csv
+            mode = 2
+            let p2: u64 = parse_u64_argv(2, a2len)
+            if p2 > 0 { n_rows = p2 }
+        } else if ch0 == 113 {
+            // query [--verify-crc]
+            mode = 1
+            if is_verify_flag(2, a2len) == 1 { verify_crc = 1 }
+        } else if ch0 == 118 {
+            // verify (alias for query --verify-crc)
+            mode = 1
+            verify_crc = 1
+        } else if ch0 == 98 {
+            // bench [N] [--verify-crc]
+            mode = 0
+            let p2: u64 = parse_u64_argv(2, a2len)
+            if p2 > 0 { n_rows = p2 }
+            if is_verify_flag(2, a2len) == 1 or is_verify_flag(3, a3len) == 1 { verify_crc = 1 }
+        } else if ch0 >= 48 and ch0 <= 57 {
+            let p1: u64 = parse_u64_argv(1, a1len)
+            if p1 > 0 { n_rows = p1 }
+            if is_verify_flag(2, a2len) == 1 { verify_crc = 1 }
+        }
+    }
+
+    let exit_rc: i64 = 0
+    if mode == 2 {
+        exit_rc = run_export_csv(n_rows)
+    } else {
+        let ok: u32 = 1
+        let verify_ok: u32 = 1
+        q_ms.fill(0, 16, 0)
+        let fd: i64 = -1
+
+        if mode == 0 {
+            let tw0: u64 = now_ms()
+            fd = sys_open_file(DB_PATH, 578, 420)
+            if fd < 0 {
+                ok = 0
+            } else {
+                let wr_ok: u32 = write_vcb_dataset(fd, n_rows)
+                if wr_ok != 1 { ok = 0 }
+            }
+            let tw1: u64 = now_ms()
+            q_ms[10] = if tw1 >= tw0 { (tw1 - tw0) } else { 0 }
+        } else {
+            fd = sys_open_file(DB_PATH, 0, 0)
+            if fd < 0 {
+                ok = 0
+            } else {
+                let nr: i64 = sys_pread_buf(fd, hdr_buf, 0, 64, 0)
+                if nr == 64 and vcb2_header_ok(fd) == 1 {
+                    n_rows = hdr_buf[1]
+                } else {
+                    ok = 0
+                }
+            }
+        }
+
+        let total_bytes: u64 = cb_file_bytes(n_rows)
+        if n_rows < u64(n_workers) { n_workers = 1 }
+        let n_children: u32 = if n_workers > 1 { (n_workers - 1) } else { 0 }
+
+        if ok == 1 {
+            let map_ptr: u64 = u64(sys_mmap_ro_file(fd, total_bytes))
+            if map_ptr >= 0xFFFFFFFFFFFFF000 {
+                ok = 0
+            } else {
+                mmap_meta[0] = map_ptr
+                mmap_meta[1] = total_bytes
+
+                let tp0: u64 = now_ms()
+                let _bw: u32 = build_weighted_slices(n_rows, n_workers)
+                if spawn_pool(n_workers, n_rows) != 1 { ok = 0 }
+                let tp1: u64 = now_ms()
+                q_ms[11] = if tp1 >= tp0 { (tp1 - tp0) } else { 0 }
+
+                if verify_crc == 1 and ok == 1 {
+                    let tv0: u64 = now_ms()
+                    verify_ok = exec_verify_crc(n_rows, n_children)
+                    let tv1: u64 = now_ms()
+                    q_ms[12] = if tv1 >= tv0 { (tv1 - tv0) } else { 0 }
+                    if verify_ok != 1 { ok = 0 }
+                }
+
+                let t_all0: u64 = now_ms()
+
+                // Q0: SELECT COUNT(*) FROM hits
+                let t0: u64 = now_ms()
+                let c0: u64 = run_q0()
+                let t1: u64 = now_ms()
+                q_ms[0] = if t1 >= t0 { (t1 - t0) } else { 0 }
+                q_res[0] = c0
+                if c0 != n_rows { ok = 0 }
+
+                // Q1: SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0
+                let t2: u64 = now_ms()
+                if exec_q1(n_children) != 1 { ok = 0 }
+                let t3: u64 = now_ms()
+                q_ms[1] = if t3 >= t2 { (t3 - t2) } else { 0 }
+
+                // Q2: SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits
+                let t4: u64 = now_ms()
+                if exec_q2(n_rows, n_children) != 1 or q_res[3] != n_rows { ok = 0 }
+                let t5: u64 = now_ms()
+                q_ms[2] = if t5 >= t4 { (t5 - t4) } else { 0 }
+
+                // Q3: SELECT MIN(EventTime), MAX(EventTime), SUM(ResolutionWidth) WHERE RegionID = 42
+                let t6: u64 = now_ms()
+                if exec_q3(n_rows, n_children) != 1 { ok = 0 }
+                let t7: u64 = now_ms()
+                q_ms[3] = if t7 >= t6 { (t7 - t6) } else { 0 }
+
+                // Q4: SELECT COUNT(*) WHERE RegionID = 42 AND AdvEngineID <> 0 AND ResolutionWidth >= 1920
+                let t8: u64 = now_ms()
+                if exec_q4(n_rows, n_children) != 1 { ok = 0 }
+                let t9: u64 = now_ms()
+                q_ms[4] = if t9 >= t8 { (t9 - t8) } else { 0 }
+
+                // Q5: SELECT COUNT(DISTINCT UserID) FROM hits
+                let t10: u64 = now_ms()
+                if exec_q5(n_rows, n_workers, n_children) != 1 { ok = 0 }
+                let t11: u64 = now_ms()
+                q_ms[5] = if t11 >= t10 { (t11 - t10) } else { 0 }
+
+                // Q6: SELECT ResolutionWidth, COUNT(*), SUM(AdvEngineID) GROUP BY ResolutionWidth ORDER BY COUNT(*) DESC LIMIT 10
+                let t12: u64 = now_ms()
+                if exec_q6(n_rows, n_children) != 1 { ok = 0 }
+                let t13: u64 = now_ms()
+                q_ms[6] = if t13 >= t12 { (t13 - t12) } else { 0 }
+
+                // Q7: SELECT RegionID, COUNT(*) AS c GROUP BY RegionID ORDER BY c DESC LIMIT 5
+                let t14: u64 = now_ms()
+                if exec_q7(n_rows, n_children) != 1 { ok = 0 }
+                let t15: u64 = now_ms()
+                q_ms[7] = if t15 >= t14 { (t15 - t14) } else { 0 }
+
+                // Q8: SELECT CounterID, COUNT(*), SUM(ResolutionWidth) WHERE AdvEngineID <> 0 GROUP BY CounterID ORDER BY SUM(ResolutionWidth) DESC LIMIT 10
+                let t16: u64 = now_ms()
+                if exec_q8(n_rows, n_children) != 1 { ok = 0 }
+                let t17: u64 = now_ms()
+                q_ms[8] = if t17 >= t16 { (t17 - t16) } else { 0 }
+
+                // Q9: SELECT EventTime / 86400 AS day, COUNT(*), COUNT(DISTINCT RegionID) GROUP BY day ORDER BY day ASC
+                let t18: u64 = now_ms()
+                if exec_q9(n_rows, n_children) != 1 { ok = 0 }
+                let t19: u64 = now_ms()
+                q_ms[9] = if t19 >= t18 { (t19 - t18) } else { 0 }
+
+                let t_all1: u64 = now_ms()
+                q_ms[13] = if t_all1 >= t_all0 { (t_all1 - t_all0) } else { 0 }
+
+                let _sd: u32 = shutdown_pool(n_children)
+                let um: i64 = sys_munmap(map_ptr, total_bytes)
+                if um != 0 { ok = 0 }
+            }
+        }
+        if fd >= 0 {
+            let _cl: i64 = sys_close(fd)
+        }
+
+        // Format summary + exact 10-query output
+        let p: u32 = 0
+        if ok == 1 {
+            out_buf.copy_from(p, LBL_OK, 0, 23); p = p + 23
+        } else {
+            out_buf.copy_from(p, LBL_ERR, 0, 24); p = p + 24
+        }
+        p = fmt_u64_out(p, n_rows)
+        out_buf.copy_from(p, LBL_BYTES, 0, 7);  p = p + 7;  p = fmt_u64_out(p, total_bytes)
+        out_buf.copy_from(p, LBL_WRK, 0, 9);    p = p + 9;  p = fmt_u64_out(p, u64(n_workers))
+        out_buf.copy_from(p, LBL_WR, 0, 10);    p = p + 10; p = fmt_u64_out(p, q_ms[10])
+        out_buf.copy_from(p, LBL_POOL, 0, 9);   p = p + 9;  p = fmt_u64_out(p, q_ms[11])
+        if verify_crc == 1 {
+            out_buf.copy_from(p, LBL_CRC, 0, 11);   p = p + 11; p = fmt_u64_out(p, q_ms[12])
+            out_buf.copy_from(p, LBL_CRCOK, 0, 11); p = p + 11; p = fmt_u64_out(p, u64(verify_ok))
+        }
+        out_buf.copy_from(p, LBL_TOT, 0, 10);   p = p + 10; p = fmt_u64_out(p, q_ms[13])
+        out_buf.copy_from(p, LBL_Q0MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[0])
+        out_buf.copy_from(p, LBL_Q1MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[1])
+        out_buf.copy_from(p, LBL_Q2MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[2])
+        out_buf.copy_from(p, LBL_Q3MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[3])
+        out_buf.copy_from(p, LBL_Q4MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[4])
+        out_buf.copy_from(p, LBL_Q5MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[5])
+        out_buf.copy_from(p, LBL_Q6MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[6])
+        out_buf.copy_from(p, LBL_Q7MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[7])
+        out_buf.copy_from(p, LBL_Q8MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[8])
+        out_buf.copy_from(p, LBL_Q9MS, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_ms[9])
+        out_buf[p] = 10; p = p + 1
+
+        // Q0
+        out_buf.copy_from(p, LBL_Q0, 0, 9); p = p + 9; p = fmt_u64_out(p, q_res[0])
+        out_buf[p] = 10; p = p + 1
+
+        // Q1
+        out_buf.copy_from(p, LBL_Q1, 0, 9); p = p + 9; p = fmt_u64_out(p, q_res[1])
+        out_buf[p] = 10; p = p + 1
+
+        // Q2
+        let q2_cnt: u64 = if q_res[3] > 0 { q_res[3] } else { 1 }
+        let avg_scaled: u64 = ((q_res[4] * 10000) + (q2_cnt >> 1)) / q2_cnt
+        let avg_int: u64 = avg_scaled / 10000
+        let avg_f4: u64 = avg_scaled % 10000
+        out_buf.copy_from(p, LBL_Q2A, 0, 11);  p = p + 11; p = fmt_u64_out(p, q_res[2])
+        out_buf.copy_from(p, LBL_Q2C, 0, 7);   p = p + 7;  p = fmt_u64_out(p, q_res[3])
+        out_buf.copy_from(p, LBL_Q2AVG, 0, 9); p = p + 9;  p = fmt_u64_out(p, avg_int)
+        out_buf[p] = 46; p = p + 1
+        p = fmt_frac4_out(p, avg_f4)
+        out_buf.copy_from(p, LBL_Q2SR, 0, 9);  p = p + 9;  p = fmt_u64_out(p, q_res[4])
+        out_buf[p] = 10; p = p + 1
+
+        // Q3
+        out_buf.copy_from(p, LBL_Q3MN, 0, 10); p = p + 10; p = fmt_u64_out(p, q_res[5])
+        out_buf.copy_from(p, LBL_Q3MX, 0, 8);  p = p + 8;  p = fmt_u64_out(p, q_res[6])
+        out_buf.copy_from(p, LBL_Q3SR, 0, 9);  p = p + 9;  p = fmt_u64_out(p, q_res[7])
+        out_buf.copy_from(p, LBL_Q3MC, 0, 7);  p = p + 7;  p = fmt_u64_out(p, q_res[8])
+        out_buf[p] = 10; p = p + 1
+
+        // Q4
+        out_buf.copy_from(p, LBL_Q4, 0, 9); p = p + 9; p = fmt_u64_out(p, q_res[9])
+        out_buf[p] = 10; p = p + 1
+
+        // Q5
+        out_buf.copy_from(p, LBL_Q5, 0, 12); p = p + 12; p = fmt_u64_out(p, q_res[10])
+        out_buf[p] = 10; p = p + 1
+
+        // Q6 Top-10
+        let i6: u32 = 0
+        loop {
+            if i6 >= 10 { break }
+            out_buf.copy_from(p, LBL_Q6P, 0, 3); p = p + 3; p = fmt_u64_out(p, u64(i6))
+            out_buf.copy_from(p, LBL_Q6W, 0, 6); p = p + 6; p = fmt_u64_out(p, q6_top_id[i6])
+            out_buf.copy_from(p, LBL_Q2C, 0, 7); p = p + 7; p = fmt_u64_out(p, q6_top_cnt[i6])
+            out_buf.copy_from(p, LBL_Q6S, 0, 9); p = p + 9; p = fmt_u64_out(p, q6_top_sum[i6])
+            out_buf[p] = 10; p = p + 1
+            i6 = i6 + 1
+        }
+
+        // Q7 Top-5
+        let i7: u32 = 0
+        loop {
+            if i7 >= 5 { break }
+            out_buf.copy_from(p, LBL_Q7P, 0, 3); p = p + 3; p = fmt_u64_out(p, u64(i7))
+            out_buf.copy_from(p, LBL_Q7R, 0, 9); p = p + 9; p = fmt_u64_out(p, q7_top_id[i7])
+            out_buf.copy_from(p, LBL_Q2C, 0, 7); p = p + 7; p = fmt_u64_out(p, q7_top_cnt[i7])
+            out_buf[p] = 10; p = p + 1
+            i7 = i7 + 1
+        }
+
+        // Q8 Top-10
+        let i8: u32 = 0
+        loop {
+            if i8 >= 10 { break }
+            out_buf.copy_from(p, LBL_Q8P, 0, 3);  p = p + 3;  p = fmt_u64_out(p, u64(i8))
+            out_buf.copy_from(p, LBL_Q8ID, 0, 10); p = p + 10; p = fmt_u64_out(p, q8_top_id[i8])
+            out_buf.copy_from(p, LBL_Q2C, 0, 7);  p = p + 7;  p = fmt_u64_out(p, q8_top_cnt[i8])
+            out_buf.copy_from(p, LBL_Q2SR, 0, 9); p = p + 9;  p = fmt_u64_out(p, q8_top_sum[i8])
+            out_buf[p] = 10; p = p + 1
+            i8 = i8 + 1
+        }
+
+        // Q9 Daily Rollup (`ORDER BY day ASC`)
+        let i9: u32 = 0
+        let d9_idx: u32 = 0
+        loop {
+            if i9 >= 64 { break }
+            if q9_cnt[i9] > 0 {
+                out_buf.copy_from(p, LBL_Q9P, 0, 3);  p = p + 3;  p = fmt_u64_out(p, u64(d9_idx))
+                out_buf.copy_from(p, LBL_Q9D, 0, 6);  p = p + 6;  p = fmt_u64_out(p, 15887 + u64(i9))
+                out_buf.copy_from(p, LBL_Q2C, 0, 7);  p = p + 7;  p = fmt_u64_out(p, q9_cnt[i9])
+                out_buf.copy_from(p, LBL_Q9DR, 0, 10); p = p + 10; p = fmt_u64_out(p, q9_dist[i9])
+                out_buf[p] = 10; p = p + 1
+                d9_idx = d9_idx + 1
+            }
+            i9 = i9 + 1
+        }
+
+        let _w: i64 = sys_write_buf(1, out_buf, 0, p)
+        exit_rc = if ok == 1 { 0 } else { 1 }
+    }
+    exit_rc

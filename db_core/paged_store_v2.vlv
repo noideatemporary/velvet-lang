@@ -1,0 +1,861 @@
+// ===========================================================================
+// VelvetDB Turbo — Zero-Pack VPAG2 Columnar Storage Engine (`paged_store_v2.vlv`)
+// ===========================================================================
+// 100% Velvet-written, zero-libc standalone x86_64 ELF64 storage engine:
+//   - Zero-pack native little-endian 4 KB `VPAG2` pages (64 B header + 504 x u64)
+//   - 64-page (256 KB, 32,256 rows) `.align(64)` batch buffer -> 1 `pwrite64` per 256 KB
+//   - Hardware SSE4.2 Castagnoli CRC32C (`crc32q`) over 4,064 B page body & 64 B `VWAL2` WAL
+//   - Zero-copy `mmap` verified read + fused single-pass CRC32C + 256-bit AVX2 SUM
+//   - 4-core parallel `mmap` + `sys_fork` + `sys_pipe` verifier & AVX2 aggregator
+//   - Hardware `lock`-prefixed atomic superblock commits (`cap.mem`)
+//   - Wall 2 default-deny capability gate (`cap(io)`)
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+include "std/simd.vlv"
+
+const DB_PATH:      [u8]     = "/tmp/velvet_paged_v2.vdb\u0000"
+const WAL_PATH:     [u8]     = "/tmp/velvet_paged_v2.wal\u0000"
+const SEP_ROWS:     [u8; 8]  = ",\"rows\":"
+const SEP_VALID:    [u8; 9]  = ",\"valid\":"
+const SEP_CORRUPT:  [u8; 11] = ",\"corrupt\":"
+const SEP_SUM:      [u8; 7]  = ",\"sum\":"
+const SEP_WRITE_MS: [u8; 12] = ",\"write_ms\":"
+const SEP_READ_MS:  [u8; 11] = ",\"read_ms\":"
+const SEP_EPOCH:    [u8; 9]  = ",\"epoch\":"
+const SEP_WORKERS:  [u8; 11] = ",\"workers\":"
+
+// 64 contiguous 4 KB VPAG2 pages = 32,768 u64s = 256 KB (64 B cache-line aligned)
+// JSON literals (named consts: copy_from needs a const array source)
+const LIT_0: [u8] = "{\"ok\":true,\"pages\":"
+const LIT_1: [u8] = "{\"ok\":false,\"pages\":"
+const LIT_2: [u8] = "{\"valid\":"
+
+state batch_pages:  [u64; 32768].align(64)
+// 64-byte hardware CRC32C WAL commit frame (`VWAL2`)
+state wal_words:    [u64; 8].align(64)
+// Hardware atomic superblock:
+//   atomic_meta[0] = committed_epoch (atomic_cas_u64)
+//   atomic_meta[1] = committed_pages (atomic_store_u64)
+//   atomic_meta[2] = total_rows      (atomic_fetch_add_u64)
+//   atomic_meta[3] = total_sum       (atomic_store_u64)
+state atomic_meta:  [u64; 8].align(64)
+// Arena handle [ptr_of(atomic_meta), 64] for the lock-prefixed atomic builtins
+state atomic_h:     [u64; 2]
+// Committed snapshot being verified: [wal_epoch, wal_num_pages, 0, 0]
+state commit_info:  [u64; 4]
+// Zero-copy mmap descriptor [ptr, size, 0, 0], per-page output [page_sum, row_count],
+// and range-scan accumulator [valid_cnt, corrupt_cnt, total_sum, verified_rows]
+state mmap_meta:    [u64; 4].align(64)
+state out_pair:     [u64; 2].align(64)
+state scan_out:     [u64; 4].align(64)
+// 4-core parallel worker pipes & child PIDs
+state tmp_pipe:     [u64; 2]
+state pipe_r:       [u64; 4]
+state worker_pids:  [u64; 4]
+state pipe_msg:     [u8; 32]
+// Decimal & JSON output buffers
+state out_buf:      [u8; 1024]
+state rev_digits:   [u8; 20]
+
+// ---------------------------------------------------------------------------
+// 0. CRC32C Span, u64x4 Lane Sum, Atomic Superblock & mmap Helpers
+// ---------------------------------------------------------------------------
+
+// crc32c_span_u64(batch_pages, start, n): Castagnoli CRC32C over n LE u64 words,
+// init/xorout 0xFFFFFFFF (bit-identical to std `mmap_verify_sum_page4k`)
+fn crc32c_span_batch(start: u32 in 0..=32260, n: u32 in 0..=508) -> u64 =
+    for i in 0..508 max 508 with (crc: u64 = 0xFFFFFFFF) {
+        if i < n {
+            crc = crc32c_u64(crc, batch_pages[start + i]) & 0xFFFFFFFF
+        }
+    }
+    (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+// crc32c_span_u64(wal_words, 0, 7)
+fn crc32c_span_wal7() -> u64 =
+    for i in 0..7 max 7 with (crc: u64 = 0xFFFFFFFF) {
+        crc = crc32c_u64(crc, wal_words[i]) & 0xFFFFFFFF
+    }
+    (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+// Wrapping horizontal sum of the u64x4 lane group batch_pages[off..off+4)
+fn batch_sum4(off: u32 in 0..=32764) -> u64.wrap =
+    let a0: u64.wrap = batch_pages[off]
+    let a1: u64.wrap = batch_pages[off + 1]
+    let a2: u64.wrap = batch_pages[off + 2]
+    let a3: u64.wrap = batch_pages[off + 3]
+    ((a0 + a1) + a2) + a3
+
+fn atomic_meta_init() cap(io) -> u32 =
+    atomic_h[0] = ptr_of(atomic_meta)
+    atomic_h[1] = 64
+    1
+
+fn atomic_load_u64(idx: u64 in 0..=7) cap(io) -> u64 =
+    atomic_meta[idx]
+
+// x86-64 aligned 8-byte stores are single-copy atomic
+fn atomic_store_u64(idx: u64 in 0..=7, v: u64) cap(io) -> u32 =
+    atomic_meta[idx] = v
+    1
+
+// lock cmpxchg: returns the previous value
+fn atomic_cas_u64(idx: u64 in 0..=7, expected: u64, desired: u64) cap(io) -> u64 =
+    atomic_cmpxchg_u64(atomic_h, idx * 8, expected, desired)
+
+// lock xadd: returns the previous value
+fn atomic_fetch_add_u64(idx: u64 in 0..=7, delta: u64) cap(io) -> u64 =
+    atomic_xadd_u64(atomic_h, idx * 8, delta)
+
+// pread/pwrite of whole u64 words: arr[word_off .. word_off + nwords) <-> file @ foff.
+// Returns bytes transferred or -errno.
+fn sys_pread_u64_buf(fd: i64, arr: u64, word_off: u64, nwords: u64, foff: u64) cap(io) -> i64 =
+    sys_pread_buf(fd, arr, word_off * 8, nwords * 8, foff)
+
+fn sys_pwrite_u64_buf(fd: i64, arr: u64, word_off: u64, nwords: u64, foff: u64) cap(io) -> i64 =
+    sys_pwrite_buf(fd, arr, word_off * 8, nwords * 8, foff)
+
+// Read + CRC-validate the 64-byte VWAL2 commit record into wal_words.
+// Returns 1 if a valid record is loaded, else 0 (wal_words zeroed).
+fn wal_load_v2() cap(io) -> u32 =
+    let ok: u32 = 0
+    let wfd: i64 = sys_open_file(WAL_PATH, 0, 0)
+    if wfd >= 0 {
+        let wnr: i64 = sys_pread_u64_buf(wfd, wal_words, 0, 8, 0)
+        let _wc: i64 = sys_close(wfd)
+        if wnr == 64 and wal_is_valid_v2() == 1 { ok = 1 }
+    }
+    if ok == 0 {
+        for i in 0..8 max 8 { wal_words[i] = 0 }
+    }
+    ok
+
+// Map the committed DB read-only: mmap_meta = [base, mapped_bytes].
+// Only the whole 4 KB pages that actually exist in the file are mapped, so a
+// truncated/short DB can never SIGBUS the scanner: pages past EOF are reported
+// corrupt by `mmap_verify_sum_page4k` (-22). Returns 0, or -errno / -22.
+fn map_db_pages(fd: i64, num_pages: u64) cap(io) -> i64 =
+    mmap_meta[0] = 0
+    mmap_meta[1] = 0
+    let fsz: i64 = sys_file_size(fd)
+    if fsz < 0 { return fsz }
+    let file_pages: u64 = u64(fsz) >> 12
+    let map_pages: u64 = if file_pages < num_pages { file_pages } else { num_pages }
+    if map_pages == 0 { return 0 }
+    let base: i64 = sys_mmap_ro_file(fd, map_pages << 12)
+    if base < 0 { return base }
+    mmap_meta[0] = u64(base)
+    mmap_meta[1] = map_pages << 12
+    0
+
+fn unmap_db_pages() cap(io) -> i64 =
+    let r: i64 = if mmap_meta[1] != 0 { sys_munmap(mmap_meta[0], mmap_meta[1]) } else { 0 }
+    mmap_meta[0] = 0
+    mmap_meta[1] = 0
+    r
+
+// ---------------------------------------------------------------------------
+// 1. Pure Proved Zero-Pack VPAG2 Page Builder, Verifier & AVX2 Aggregator
+// ---------------------------------------------------------------------------
+// Exact 4 KB VPAG2 layout (512 x u64, matches `mmap_verify_sum_page4k` 100%):
+//   word[0]:      0x0000003247415056 ("VPAG2\0\0\0")
+//   word[1]:      (u64(row_count) << 32) | u64(page_id)  (row_count <= 504)
+//   word[2]:      crc32c_span_u64(batch_pages, b + 4, 508)
+//   word[3]:      epoch (u64)
+//   word[4]:      mirrored word[1] (covered by CRC32C)
+//   word[5]:      mirrored word[3] (covered by CRC32C)
+//   word[6]:      page_sum (covered by CRC32C)
+//   word[7]:      0 (reserved, covered by CRC32C)
+//   word[8..512]: 504 x u64 column values in native little-endian (zero pack/unpack)
+
+fn slot_base(slot: u32 in 0..=63) with Summary -> u32
+    ensures result <= 32256
+=
+    slot * 512
+
+fn vpag2_fill_rows(b: u32 in 0..=32256, page_id: u32, row_count: u32 in 0..=504) -> u64.wrap =
+    let data_base: u32 = b + 8
+    let row_base: u64.wrap = u64(page_id) * 1000
+    for r in 0..504 max 504 with (psum: u64.wrap = 0) {
+        if r < row_count {
+            let v: u64.wrap = row_base + u64(r) + 1
+            batch_pages[data_base + r] = v
+            psum = psum + v
+        } else {
+            batch_pages[data_base + r] = 0
+        }
+    }
+    psum
+
+fn vpag2_write_hdr(b: u32 in 0..=32256, page_id: u32, row_count: u32 in 0..=504, epoch: u64, psum: u64) -> u64 =
+    let hdr1: u64 = (u64(row_count) << 32) | u64(page_id)
+    batch_pages[b]     = 0x0000003247415056
+    batch_pages[b + 1] = hdr1
+    batch_pages[b + 3] = epoch
+    batch_pages[b + 4] = hdr1
+    batch_pages[b + 5] = epoch
+    batch_pages[b + 6] = psum
+    batch_pages[b + 7] = 0
+    hdr1
+
+fn vpag2_seal_crc(b: u32 in 0..=32256) -> u64 =
+    let csum: u64 = crc32c_span_batch(b + 4, 508)
+    batch_pages[b + 2] = csum
+    csum
+
+fn vpag2_slot_avx2_sum(b: u32 in 0..=32256) -> u64.wrap =
+    let data_base: u32 = b + 8
+    for i in 0..126 max 126 with (acc: u64.wrap = 0) {
+        let off: u32 = data_base + (i * 4)
+        // Inline batch_pages[off..off+4) directly: emit_for_loop_math_json does not
+        // register summary variables for array-reading helper calls inside `for` bodies.
+        let a0: u64.wrap = batch_pages[off]
+        let a1: u64.wrap = batch_pages[off + 1]
+        let a2: u64.wrap = batch_pages[off + 2]
+        let a3: u64.wrap = batch_pages[off + 3]
+        let chunk: u64.wrap = ((a0 + a1) + a2) + a3
+        acc = acc + chunk
+    }
+    acc
+
+fn vpag2_slot_valid(b: u32 in 0..=32256) -> u32
+    ensures result <= 1
+=
+    let magic_ok: bool = batch_pages[b] == 0x0000003247415056
+    let hdr1: u64 = batch_pages[b + 1]
+    let mirror1_ok: bool = hdr1 == batch_pages[b + 4]
+    let mirror3_ok: bool = batch_pages[b + 3] == batch_pages[b + 5]
+    let rc: u32 = u32(hdr1 >> 32)
+    let rc_ok: bool = rc <= 504
+    let stored_csum: u64 = batch_pages[b + 2]
+    let calc_csum: u64 = crc32c_span_batch(b + 4, 508)
+    if magic_ok and mirror1_ok and mirror3_ok and rc_ok and stored_csum == calc_csum { 1 } else { 0 }
+
+fn vpag2_slot_row_count(b: u32 in 0..=32256) -> u32
+    ensures result <= 504
+=
+    let magic_ok: bool = batch_pages[b] == 0x0000003247415056
+    let hdr1: u64 = batch_pages[b + 1]
+    let mirror1_ok: bool = hdr1 == batch_pages[b + 4]
+    let rc: u32 = u32(hdr1 >> 32)
+    if magic_ok and mirror1_ok and rc <= 504 { rc } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 2. Pure Proved Hardware CRC32C 64-Byte WAL Commit Frame (`VWAL2`)
+// ---------------------------------------------------------------------------
+
+fn wal_pack_commit_v2(epoch: u64, num_pages: u64, total_rows: u64, sum_val: u64) -> u64 =
+    wal_words[0] = 0x000000324C415756
+    wal_words[1] = epoch
+    wal_words[2] = num_pages
+    wal_words[3] = total_rows
+    wal_words[4] = sum_val
+    wal_words[5] = 0
+    wal_words[6] = 0
+    let csum: u64 = crc32c_span_wal7()
+    wal_words[7] = csum
+    csum
+
+fn wal_is_valid_v2() -> u32
+    ensures result <= 1
+=
+    let magic_ok: bool = wal_words[0] == 0x000000324C415756
+    let calc: u64 = crc32c_span_wal7()
+    if magic_ok and wal_words[7] == calc { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 3. Pure Proved Pipe Result Codec (24-byte LE Triple: valid, corrupt, sum)
+// ---------------------------------------------------------------------------
+
+fn pack_pipe_msg(a: u64, b: u64, c: u64) -> u32
+    ensures result == 24
+=
+    pipe_msg[0]  = u8(a)
+    pipe_msg[1]  = u8(a >> 8)
+    pipe_msg[2]  = u8(a >> 16)
+    pipe_msg[3]  = u8(a >> 24)
+    pipe_msg[4]  = u8(a >> 32)
+    pipe_msg[5]  = u8(a >> 40)
+    pipe_msg[6]  = u8(a >> 48)
+    pipe_msg[7]  = u8(a >> 56)
+
+    pipe_msg[8]  = u8(b)
+    pipe_msg[9]  = u8(b >> 8)
+    pipe_msg[10] = u8(b >> 16)
+    pipe_msg[11] = u8(b >> 24)
+    pipe_msg[12] = u8(b >> 32)
+    pipe_msg[13] = u8(b >> 40)
+    pipe_msg[14] = u8(b >> 48)
+    pipe_msg[15] = u8(b >> 56)
+
+    pipe_msg[16] = u8(c)
+    pipe_msg[17] = u8(c >> 8)
+    pipe_msg[18] = u8(c >> 16)
+    pipe_msg[19] = u8(c >> 24)
+    pipe_msg[20] = u8(c >> 32)
+    pipe_msg[21] = u8(c >> 40)
+    pipe_msg[22] = u8(c >> 48)
+    pipe_msg[23] = u8(c >> 56)
+    24
+
+fn unpack_pipe_u64(off: u32 in 0..=16) -> u64.wrap =
+    u64(pipe_msg[off])
+    | (u64(pipe_msg[off + 1]) << 8)
+    | (u64(pipe_msg[off + 2]) << 16)
+    | (u64(pipe_msg[off + 3]) << 24)
+    | (u64(pipe_msg[off + 4]) << 32)
+    | (u64(pipe_msg[off + 5]) << 40)
+    | (u64(pipe_msg[off + 6]) << 48)
+    | (u64(pipe_msg[off + 7]) << 56)
+
+// ---------------------------------------------------------------------------
+// 4. Pure Proved Decimal & JSON Output Formatters (Granlund-Montgomery /10)
+// ---------------------------------------------------------------------------
+
+fn fmt_u64_extract(val: u64) -> u32
+    ensures result >= 1 and result <= 20
+=
+    for k in 0..20 max 20
+        with (cur: u64 = val, n: u32 = 0)
+        invariant n <= k and n <= 20
+    {
+        if k == 0 or cur > 0 {
+            let q: u64 = cur / 10
+            let rem: u64 = cur % 10
+            let dig: u64.wrap = rem + 48
+            rev_digits[n] = u8(dig)
+            cur = q
+            n = n + 1
+        }
+    }
+    if n == 0 { 1 } else { n }
+
+fn fmt_u64_flush(pos: u32 in 0..=960, nsafe: u32 in 1..=20) -> u32
+    ensures result == pos + nsafe
+=
+    for j in 0..20 max 20 {
+        if j < nsafe {
+            let src_idx: u32 = (nsafe - 1) - j
+            out_buf[pos + j] = rev_digits[src_idx]
+        }
+    }
+    pos + nsafe
+
+fn json_bench_prefix(ok: u32 in 0..=1) -> u32
+    ensures result <= 32
+=
+    let p: u32 = 20
+    if ok == 1 {
+        out_buf.copy_from(0, LIT_0, 0, 19)
+        p = 19
+    } else {
+        out_buf.copy_from(0, LIT_1, 0, 20)
+        p = 20
+    }
+    p
+
+fn json_verify_prefix() -> u32
+    ensures result == 9
+=
+    out_buf.copy_from(0, LIT_2, 0, 9)
+    9
+
+fn json_sep_rows(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 8
+=
+    out_buf.copy_from(pos, SEP_ROWS, 0, 8)
+    pos + 8
+
+fn json_sep_valid(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 9
+=
+    out_buf.copy_from(pos, SEP_VALID, 0, 9)
+    pos + 9
+
+fn json_sep_corrupt(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 11
+=
+    out_buf.copy_from(pos, SEP_CORRUPT, 0, 11)
+    pos + 11
+
+fn json_sep_sum(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 7
+=
+    out_buf.copy_from(pos, SEP_SUM, 0, 7)
+    pos + 7
+
+fn json_sep_write_ms(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 12
+=
+    out_buf.copy_from(pos, SEP_WRITE_MS, 0, 12)
+    pos + 12
+
+fn json_sep_read_ms(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 11
+=
+    out_buf.copy_from(pos, SEP_READ_MS, 0, 11)
+    pos + 11
+
+fn json_sep_epoch(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 9
+=
+    out_buf.copy_from(pos, SEP_EPOCH, 0, 9)
+    pos + 9
+
+fn json_sep_workers(pos: u32 in 0..=900) -> u32
+    ensures result == pos + 11
+=
+    out_buf.copy_from(pos, SEP_WORKERS, 0, 11)
+    pos + 11
+
+fn json_close_nl(pos: u32 in 0..=980) -> u32
+    ensures result == pos + 2
+=
+    out_buf[pos] = 125
+    out_buf[pos + 1] = 10
+    pos + 2
+
+// ---------------------------------------------------------------------------
+// 5. Wall 1 Formal Proof Obligations (Forbids & AVX2 Equivalence Law)
+// ---------------------------------------------------------------------------
+
+law row_count_oob(b: u32 in 0..=32256):
+    not (vpag2_slot_row_count(b) > 504)
+
+law page_valid_oob(b: u32 in 0..=32256):
+    not (vpag2_slot_valid(b) > 1)
+
+law wal_valid_oob():
+    not (wal_is_valid_v2() > 1)
+
+
+// ---------------------------------------------------------------------------
+// 6. Capability-Gated VelvetDB Turbo Disk Engine (Wall 2 Denied by Default!)
+// ---------------------------------------------------------------------------
+
+// Tight leaf scanner: zero syscalls/calls inside loop -> single `vzeroupper` at epilogue!
+fn scan_mmap_range(start_p: u64, end_p: u64) cap(io) -> u64 =
+    let vc: u64 = 0
+    let cc: u64 = 0
+    let sm: u64.wrap = 0
+    let vr: u64 = 0
+    let p: u64 = start_p
+    loop {
+        if p >= end_p {
+            break
+        }
+        let ok_p: i64 = mmap_verify_sum_page4k(mmap_meta, p, out_pair)
+        // CRC-valid pages written at the wrong offset or by another epoch are corrupt
+        let pg_off: u64 = p << 12
+        let id_ok: bool = (mmap_load_u64(mmap_meta, pg_off + 8) & 0xFFFFFFFF) == p
+        let ep_ok: bool = mmap_load_u64(mmap_meta, pg_off + 24) == commit_info[0]
+        if ok_p == 1 and id_ok and ep_ok {
+            vc = vc + 1
+            sm = sm + out_pair[0]
+            vr = vr + out_pair[1]
+        } else {
+            cc = cc + 1
+        }
+        p = p + 1
+    }
+    scan_out[0] = vc
+    scan_out[1] = cc
+    scan_out[2] = sm
+    scan_out[3] = vr
+    vc
+
+fn main(arg: u32) cap(io) -> i64 =
+    let exit_code: i64 = 0
+    let _ai: u32 = atomic_meta_init()
+
+    if arg == 99999 {
+        // -------------------------------------------------------------------
+        // Mode 99999: Cold-Process 1-Core Zero-Copy `mmap` Verify + AVX2 SUM
+        // -------------------------------------------------------------------
+        let t0: i64 = sys_clock_gettime_ms()
+        let valid_cnt: u64 = 0
+        let corrupt_cnt: u64 = 0
+        let total_sum: u64.wrap = 0
+        let ready: u32 = 0
+        let num_pages: u64 = 0
+
+        if wal_load_v2() == 1 {
+            num_pages = wal_words[2]
+            commit_info[0] = wal_words[1]
+            commit_info[1] = num_pages
+            if num_pages > 0 and num_pages <= 50000 {
+                ready = 1
+            }
+        }
+
+        if ready == 1 {
+            let fd: i64 = sys_open_file(DB_PATH, 0, 0)
+            if fd >= 0 {
+                let mrc: i64 = map_db_pages(fd, num_pages)
+                if mrc == 0 {
+                    let _vc: u64 = scan_mmap_range(0, num_pages)
+                    valid_cnt = scan_out[0]
+                    corrupt_cnt = scan_out[1]
+                    total_sum = scan_out[2]
+                    let _mu = unmap_db_pages()
+                } else {
+                    exit_code = 1
+                }
+                let _cl = sys_close(fd)
+            } else {
+                exit_code = 1
+            }
+        } else {
+            exit_code = 1
+        }
+
+        let t1: i64 = sys_clock_gettime_ms()
+        let read_ms: u64 = if t1 >= t0 { u64(t1 - t0) } else { 0 }
+
+        let p0: u32 = json_verify_prefix()
+        let d1: u32 = fmt_u64_extract(valid_cnt)
+        let p1: u32 = fmt_u64_flush(p0, d1)
+        let p2: u32 = json_sep_corrupt(p1)
+        let d2: u32 = fmt_u64_extract(corrupt_cnt)
+        let p3: u32 = fmt_u64_flush(p2, d2)
+        let p4: u32 = json_sep_sum(p3)
+        let d3: u32 = fmt_u64_extract(total_sum)
+        let p5: u32 = fmt_u64_flush(p4, d3)
+        let p6: u32 = json_sep_read_ms(p5)
+        let d4: u32 = fmt_u64_extract(read_ms)
+        let p7: u32 = fmt_u64_flush(p6, d4)
+        let p8: u32 = json_close_nl(p7)
+        let _w = sys_write_buf(1, out_buf, 0, p8)
+    } else if arg == 99998 {
+        // -------------------------------------------------------------------
+        // Mode 99998: Cold-Process 4-Core Parallel `mmap` Verify + AVX2 SUM
+        // -------------------------------------------------------------------
+        let t0: i64 = sys_clock_gettime_ms()
+        let workers_used: u32 = 0
+        let total_valid: u64 = 0
+        let total_corrupt: u64 = 0
+        let total_sum: u64.wrap = 0
+        let ready: u32 = 0
+        let num_pages: u64 = 0
+
+        if wal_load_v2() == 1 {
+            num_pages = wal_words[2]
+            commit_info[0] = wal_words[1]
+            commit_info[1] = num_pages
+            if num_pages > 0 and num_pages <= 50000 {
+                ready = 1
+            }
+        }
+
+        if ready == 1 {
+            let fd: i64 = sys_open_file(DB_PATH, 0, 0)
+            if fd >= 0 {
+                let mrc: i64 = map_db_pages(fd, num_pages)
+                if mrc == 0 {
+                    let base_chunk: u64 = num_pages >> 2
+                    let rem: u64 = num_pages & 3
+                    let spawned: u32 = 0
+                    let w: u32 = 0
+                    loop {
+                        if w >= 4 {
+                            break
+                        }
+                        let prc: i64 = sys_pipe(tmp_pipe)
+                        if prc != 0 {
+                            exit_code = 1
+                            break
+                        }
+                        let rfd: i64 = i64(tmp_pipe[0])
+                        let p_wfd: i64 = i64(tmp_pipe[1])
+                        let wu: u64 = u64(w)
+                        let extra_before: u64 = if wu < rem { wu } else { rem }
+                        let s_start: u64 = (wu * base_chunk) + extra_before
+                        let s_len: u64 = base_chunk + (if wu < rem { 1 } else { 0 })
+                        let s_end: u64 = s_start + s_len
+
+                        let pid: i64 = sys_fork()
+                        if pid < 0 {
+                            let _cr = sys_close(rfd)
+                            let _cw = sys_close(p_wfd)
+                            exit_code = 1
+                            break
+                        } else if pid == 0 {
+                            // Child worker: close unused pipe read ends, scan shard, send 24 B, exit
+                            let _cr = sys_close(rfd)
+                            let k: u32 = 0
+                            loop {
+                                if k >= w {
+                                    break
+                                }
+                                let _ck = sys_close(i64(pipe_r[k]))
+                                k = k + 1
+                            }
+                            let _vc: u64 = scan_mmap_range(s_start, s_end)
+                            let mlen: u32 = pack_pipe_msg(scan_out[0], scan_out[1], scan_out[2])
+                            let _pw = sys_write_buf(p_wfd, pipe_msg, 0, mlen)
+                            let _cw = sys_close(p_wfd)
+                            let _ex = sys_exit(0)
+                        } else {
+                            // Parent: close child write end, record read end & PID
+                            let _cw = sys_close(p_wfd)
+                            pipe_r[w] = u64(rfd)
+                            worker_pids[w] = u64(pid)
+                            spawned = spawned + 1
+                        }
+                        w = w + 1
+                    }
+
+                    // Collect 24-byte result triples from all spawned workers
+                    let c: u32 = 0
+                    loop {
+                        if c >= spawned {
+                            break
+                        }
+                        let rfd_c: i64 = i64(pipe_r[c])
+                        let got: u32 = 0
+                        loop {
+                            if got >= 24 {
+                                break
+                            }
+                            let nr: i64 = sys_read_buf(rfd_c, pipe_msg, got, 24 - got)
+                            if nr <= 0 {
+                                break
+                            }
+                            got = got + u32(nr)
+                        }
+                        let _cr = sys_close(rfd_c)
+                        if got == 24 {
+                            let wv: u64 = unpack_pipe_u64(0)
+                            let wc: u64 = unpack_pipe_u64(8)
+                            let ws: u64.wrap = unpack_pipe_u64(16)
+                            total_valid = total_valid + wv
+                            total_corrupt = total_corrupt + wc
+                            total_sum = total_sum + ws
+                        } else {
+                            exit_code = 1
+                        }
+                        c = c + 1
+                    }
+
+                    workers_used = spawned
+                    if spawned < 4 { exit_code = 1 }
+                    // Reap all worker children cleanly
+                    let j: u32 = 0
+                    loop {
+                        if j >= spawned {
+                            break
+                        }
+                        let _wp = sys_waitpid(i64(worker_pids[j]))
+                        j = j + 1
+                    }
+
+                    let _mu = unmap_db_pages()
+                } else {
+                    exit_code = 1
+                }
+                let _cl = sys_close(fd)
+            } else {
+                exit_code = 1
+            }
+        } else {
+            exit_code = 1
+        }
+
+        let t1: i64 = sys_clock_gettime_ms()
+        let read_ms: u64 = if t1 >= t0 { u64(t1 - t0) } else { 0 }
+
+        let p0: u32 = json_verify_prefix()
+        let d1: u32 = fmt_u64_extract(total_valid)
+        let p1: u32 = fmt_u64_flush(p0, d1)
+        let p2: u32 = json_sep_corrupt(p1)
+        let d2: u32 = fmt_u64_extract(total_corrupt)
+        let p3: u32 = fmt_u64_flush(p2, d2)
+        let p4: u32 = json_sep_sum(p3)
+        let d3: u32 = fmt_u64_extract(total_sum)
+        let p5: u32 = fmt_u64_flush(p4, d3)
+        let p6: u32 = json_sep_workers(p5)
+        let d4: u32 = fmt_u64_extract(u64(workers_used))
+        let p7: u32 = fmt_u64_flush(p6, d4)
+        let p8: u32 = json_sep_read_ms(p7)
+        let d5: u32 = fmt_u64_extract(read_ms)
+        let p9: u32 = fmt_u64_flush(p8, d5)
+        let p10: u32 = json_close_nl(p9)
+        let _w = sys_write_buf(1, out_buf, 0, p10)
+    } else {
+        // -------------------------------------------------------------------
+        // Write + Durable Sync + WAL + Atomic Commit + Zero-Copy mmap Verify
+        // -------------------------------------------------------------------
+        let num_pages: u32 = if arg == 0 { 2000 } else if arg > 50000 { 50000 } else { arg }
+        // Epochs are monotonic across processes: resume from the durable WAL record
+        let had_wal: u32 = wal_load_v2()
+        let _se: u32 = atomic_store_u64(0, if had_wal == 1 { wal_words[1] } else { 0 })
+        let prev_epoch: u64 = atomic_load_u64(0)
+        let next_epoch: u64.wrap = prev_epoch + 1
+        let _as = atomic_store_u64(1, 0)
+        let _as = atomic_store_u64(2, 0)
+        let _as = atomic_store_u64(3, 0)
+
+        let t0: i64 = sys_clock_gettime_ms()
+        // O_RDWR(2) | O_CREAT(64) | O_TRUNC(512) = 578, mode 0644 = 420
+        // Invalidate the old commit record BEFORE the DB is truncated/rewritten:
+        // a crash mid-rewrite then leaves "no commit" instead of an old WAL
+        // pointing at new/partial pages.
+        let ifd: i64 = sys_open_file(WAL_PATH, 578, 420)
+        if ifd < 0 {
+            let _e0 = sys_exit(1)
+        }
+        let ifs: i64 = sys_fdatasync(ifd)
+        let _ic: i64 = sys_close(ifd)
+        if ifs < 0 {
+            let _e1 = sys_exit(1)
+        }
+        let fd: i64 = sys_open_file(DB_PATH, 578, 420)
+        if fd < 0 {
+            let _e = sys_exit(1)
+        }
+
+        let ok_flag: u32 = 1
+        let written_sum: u64.wrap = 0
+        let p: u32 = 0
+        loop {
+            if p >= num_pages {
+                break
+            }
+            let rem_p: u32 = num_pages - p
+            let cnt: u32 = if rem_p > 64 { 64 } else { rem_p }
+            let s: u32 = 0
+            loop {
+                if s >= cnt {
+                    break
+                }
+                let b: u32 = slot_base(s)
+                let psum: u64.wrap = vpag2_fill_rows(b, p + s, 504)
+                let _h: u64 = vpag2_write_hdr(b, p + s, 504, next_epoch, psum)
+                let _c: u64 = vpag2_seal_crc(b)
+                written_sum = written_sum + psum
+                s = s + 1
+            }
+
+            // Issue ONE 256 KB (64-page) `sys_pwrite_u64_buf` syscall (handling partial writes)
+            let words_total: u32 = cnt << 9
+            let word_off: u32 = 0
+            let file_off: i64 = i64(u64(p) << 12)
+            loop {
+                if word_off >= words_total {
+                    break
+                }
+                let rem_words: u32 = words_total - word_off
+                let nw: i64 = sys_pwrite_u64_buf(fd, batch_pages, word_off, rem_words, file_off)
+                if nw <= 0 or (nw & 7) != 0 {
+                    ok_flag = 0
+                    break
+                }
+                let adv_words: u32 = u32(nw >> 3)
+                if adv_words > rem_words {
+                    ok_flag = 0
+                    break
+                }
+                word_off = word_off + adv_words
+                file_off = file_off + nw
+            }
+            if ok_flag == 0 {
+                break
+            }
+            let _prev_r: u64 = atomic_fetch_add_u64(2, u64(cnt) * 504)
+            p = p + cnt
+        }
+
+        let fs_rc: i64 = sys_fdatasync(fd)
+        if fs_rc < 0 {
+            ok_flag = 0
+        }
+
+        // Write & sync crash-safe 64-byte hardware CRC32C WAL commit record (`VWAL2`)
+        let expected_rows: u64 = u64(num_pages) * 504
+        let _wcsum: u64 = wal_pack_commit_v2(next_epoch, u64(num_pages), expected_rows, written_sum)
+        // Commit record is published only if every page was written and synced
+        let wfd: i64 = if ok_flag == 1 { sys_open_file(WAL_PATH, 578, 420) } else { -1 }
+        if wfd >= 0 {
+            let wnw: i64 = sys_pwrite_u64_buf(wfd, wal_words, 0, 8, 0)
+            let wfs: i64 = sys_fdatasync(wfd)
+            let _wc = sys_close(wfd)
+            if wnw != 64 or wfs < 0 {
+                ok_flag = 0
+            }
+        } else {
+            ok_flag = 0
+        }
+
+        // Hardware lock-free atomic superblock commit (lock cmpxchg + xchg)
+        if ok_flag == 1 {
+            let _as1 = atomic_store_u64(1, u64(num_pages))
+            let _as3 = atomic_store_u64(3, written_sum)
+            let cas_prev: u64 = atomic_cas_u64(0, prev_epoch, next_epoch)
+            if cas_prev != prev_epoch {
+                ok_flag = 0
+            }
+        }
+        commit_info[0] = next_epoch
+        commit_info[1] = u64(num_pages)
+        let t1: i64 = sys_clock_gettime_ms()
+        let write_ms: u64 = if t1 >= t0 { u64(t1 - t0) } else { 0 }
+
+        // Zero-copy mmap verified read + single-pass hardware CRC32C + 256-bit AVX2 SUM
+        let valid_cnt: u64 = 0
+        let corrupt_cnt: u64 = 0
+        let total_sum: u64.wrap = 0
+        let verified_rows: u64 = 0
+        let mrc: i64 = map_db_pages(fd, u64(num_pages))
+        if mrc == 0 {
+            let _vc: u64 = scan_mmap_range(0, u64(num_pages))
+            valid_cnt = scan_out[0]
+            corrupt_cnt = scan_out[1]
+            total_sum = scan_out[2]
+            verified_rows = scan_out[3]
+            if corrupt_cnt != 0 {
+                ok_flag = 0
+            }
+            let _mu = unmap_db_pages()
+        } else {
+            ok_flag = 0
+        }
+        let t2: i64 = sys_clock_gettime_ms()
+        let read_ms: u64 = if t2 >= t1 { u64(t2 - t1) } else { 0 }
+        let _cl = sys_close(fd)
+
+        let committed_epoch: u64 = atomic_load_u64(0)
+        let committed_rows: u64 = atomic_load_u64(2)
+        if committed_rows != verified_rows or verified_rows != expected_rows or total_sum != written_sum or corrupt_cnt != 0 {
+            ok_flag = 0
+        }
+
+        let b0: u32 = json_bench_prefix(ok_flag)
+        let n1: u32 = fmt_u64_extract(u64(num_pages))
+        let b1: u32 = fmt_u64_flush(b0, n1)
+        let b2: u32 = json_sep_rows(b1)
+        let n2: u32 = fmt_u64_extract(verified_rows)
+        let b3: u32 = fmt_u64_flush(b2, n2)
+        let b4: u32 = json_sep_valid(b3)
+        let n3: u32 = fmt_u64_extract(valid_cnt)
+        let b5: u32 = fmt_u64_flush(b4, n3)
+        let b6: u32 = json_sep_corrupt(b5)
+        let n4: u32 = fmt_u64_extract(corrupt_cnt)
+        let b7: u32 = fmt_u64_flush(b6, n4)
+        let b8: u32 = json_sep_sum(b7)
+        let n5: u32 = fmt_u64_extract(total_sum)
+        let b9: u32 = fmt_u64_flush(b8, n5)
+        let b10: u32 = json_sep_write_ms(b9)
+        let n6: u32 = fmt_u64_extract(write_ms)
+        let b11: u32 = fmt_u64_flush(b10, n6)
+        let b12: u32 = json_sep_read_ms(b11)
+        let n7: u32 = fmt_u64_extract(read_ms)
+        let b13: u32 = fmt_u64_flush(b12, n7)
+        let b14: u32 = json_sep_epoch(b13)
+        let n8: u32 = fmt_u64_extract(committed_epoch)
+        let b15: u32 = fmt_u64_flush(b14, n8)
+        let b16: u32 = json_close_nl(b15)
+        let _w = sys_write_buf(1, out_buf, 0, b16)
+        exit_code = if ok_flag == 1 { 0 } else { 1 }
+    }
+    exit_code

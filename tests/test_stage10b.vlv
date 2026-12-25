@@ -1,0 +1,108 @@
+// ===========================================================================
+// Stage 10B Comprehensive Compiler & Tooling Verification Suite
+// ===========================================================================
+// Verifies:
+//   1. Variadic-safe ffi_invoke (al=0 -> libc snprintf with %ld,%ld!)
+//   2. 16-bit raw ptr_read_u16 / ptr_write_u16 + Struct.read / Struct.write u16
+//   3. ctz_u64 & popcnt_u64 intrinsics
+//   4. Extended AVX2: simd_store_nt, simd_add_u8, simd_sub_u8, simd_shr_u16,
+//      simd_shl_u16, simd_shr_u32, simd_shl_u32, simd_maddubs
+//   5. Inline string literal .rodata interning/deduplication
+//   6. Full ELF64 .symtab/.strtab/.shstrtab on dynamic ELFs (checked with nm/objdump)
+// ===========================================================================
+
+struct Cell16 {
+    lo: u16,
+    hi: u16,
+    tag: u32
+}
+
+state aligned_buf: [u8; 256]
+state out_str:     [u8; 128]
+state cell_mem:    [u8; 32]
+
+fn check_pure_bits(x: u64) -> u64 =
+    let c: u64 = ctz_u64(x)
+    let p: u64 = popcnt_u64(x)
+    (c << 8) | p
+
+fn check_u16_struct() cap(io) -> u64 =
+    let base: u64 = ptr_of(cell_mem)
+    _ = Cell16.write(base, lo, 0x1234)
+    _ = Cell16.write(base, hi, 0xBEEF)
+    _ = Cell16.write(base, tag, 0xCAFEBABE)
+    let a: u64 = Cell16.read(base, lo)
+    let b: u64 = Cell16.read(base, hi)
+    let c: u64 = Cell16.read(base, tag)
+    _ = ptr_write_u16(base + 8, 0x4242)
+    let d: u64 = ptr_read_u16(base + 8)
+    if a == 0x1234 and b == 0xBEEF and c == 0xCAFEBABE and d == 0x4242 { 0 } else { 1 }
+
+fn check_str_intern() cap(io) -> u64 =
+    let p1: u64 = "velvet_intern_magic"
+    let p2: u64 = "velvet_intern_magic"
+    let p3: u64 = "velvet_other_string"
+    if p1 == p2 and p1 != p3 { 0 } else { 2 }
+
+fn check_variadic_ffi() cap(io) -> u64 =
+    let libc: u64 = ffi_dlopen("libc.so.6", 1)
+    if libc == 0 { return 10 }
+    let fn_sn: u64 = ffi_dlsym(libc, "snprintf")
+    if fn_sn == 0 { return 11 }
+    let dst: u64 = ptr_of(out_str)
+    let n: u64 = ffi_invoke(fn_sn, dst, 128, "ok=%ld,%ld", 42, 99)
+    // Expect "ok=42,99" (len 8)
+    if n != 8 { return 12 }
+    if out_str[0] != 111 or out_str[3] != 52 or out_str[4] != 50 or out_str[6] != 57 or out_str[7] != 57 { return 13 }
+    0
+
+fn check_avx2_ext() cap(io) -> u64 =
+    let raw: u64 = ptr_of(aligned_buf)
+    let p: u64 = (raw + 31) & 0xFFFFFFFFFFFFFFE0
+    // Test simd_add_u8 & simd_sub_u8 & simd_store_nt
+    _ = simd_splat_u8(0, 10)
+    _ = simd_splat_u8(1, 3)
+    _ = simd_add_u8(2, 0, 1)
+    _ = simd_sub_u8(3, 2, 1)
+    _ = simd_store_nt(2, p)
+    _ = simd_store(3, p + 32)
+    // Test simd_shl_u16 / simd_shr_u16 (10 << 4 = 160 -> >> 2 = 40)
+    _ = simd_splat_u64(4, 0x000A000A000A000A)
+    _ = simd_shl_u16(4, 4, 4)
+    _ = simd_shr_u16(4, 4, 2)
+    _ = simd_store(4, p + 64)
+    // Test simd_shl_u32 / simd_shr_u32 (0x1234 << 8 = 0x123400 -> >> 4 = 0x12340)
+    _ = simd_splat_u64(5, 0x0000123400001234)
+    _ = simd_shl_u32(5, 5, 8)
+    _ = simd_shr_u32(5, 5, 4)
+    _ = simd_store(5, p + 96)
+    // Test simd_maddubs: unsigned 10 * signed 3 + unsigned 10 * signed 3 = 60 in each i16 lane
+    _ = simd_maddubs(6, 0, 1)
+    _ = simd_store(6, p + 128)
+    _ = simd_end()
+
+    let v_add: u64 = ptr_read_u8(p)
+    let v_sub: u64 = ptr_read_u8(p + 32)
+    let v_u16: u64 = ptr_read_u16(p + 64)
+    let v_u32: u64 = ptr_read_u32(p + 96)
+    let v_mad: u64 = ptr_read_u16(p + 128)
+    if v_add != 13 { return 20 }
+    if v_sub != 10 { return 21 }
+    if v_u16 != 40 { return 22 }
+    if v_u32 != 0x12340 { return 23 }
+    if v_mad != 60 { return 24 }
+    0
+
+fn main() cap(io) -> i64 =
+    let b: u64 = check_pure_bits(0x0000000000000150)
+    // ctz(0x150 = 0b101010000) = 4, popcnt = 3 -> (4<<8)|3 = 1027
+    if b != 1027 { return 1 }
+    let r1: u64 = check_u16_struct()
+    if r1 != 0 { return i64(r1) }
+    let r2: u64 = check_str_intern()
+    if r2 != 0 { return i64(r2) }
+    let r3: u64 = check_variadic_ffi()
+    if r3 != 0 { return i64(r3) }
+    let r4: u64 = check_avx2_ext()
+    if r4 != 0 { return i64(r4) }
+    0

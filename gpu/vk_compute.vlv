@@ -1,0 +1,726 @@
+// ===========================================================================
+// Velvet Stage 20: Pure-Velvet Headless Vulkan 1.3 Compute Runtime
+// (`gpu/vk_compute.vlv`) — Zero C, Zero GLSL, Zero WSI!
+// ===========================================================================
+// Requires caller to include `std/linux.vlv` and `platform/hw_gpu.vlv` first.
+//
+// Features:
+//   - Dynamic `libvulkan.so.1` FFI (`ffi_dlopen(..., 1)`, `vk_ok(r)` checks
+//     32-bit signed `VkResult == 0`).
+//   - Discrete-preferring device selector (`DISCRETE_GPU > INTEGRATED_GPU > ...`)
+//     paired with hybrid-safe `hw_gpu_prepare_env`.
+//   - UMA zero-copy `HOST_VISIBLE | DEVICE_LOCAL | HOST_COHERENT` fast path
+//     (Intel UHD 770 / Apple / AMD APU) + discrete VRAM staging upload/download
+//     path via `vkCmdCopyBuffer`.
+//   - Sharded `<= 2 GiB` SSBO allocator (`VKC_MAX_SHARD = 0x80000000`).
+//   - Unified 6-SSBO (bindings 0..5) + 64-byte PushConstant pipeline layout.
+//   - Single-command-buffer batched dispatch + compute barrier + fence wait.
+// ===========================================================================
+
+const VKC_MAX_SHARD: u64 = 0x80000000 // 2 GiB max single SSBO shard
+const VKC_MAX_BUFS:  u32 = 64
+const VKC_BUF_NONE:  u32 = 0xFFFFFFFF
+
+// Wall-1 proved 32-bit VkResult check & 2 GiB shard bounds helpers
+fn vk_ok(r: u64) -> u32
+    ensures result <= 1
+=
+    if i32(r & 0xFFFFFFFF) == 0 { 1 } else { 0 }
+
+fn vkc_shard_ok(sz: u64) -> u32
+    ensures result <= 1
+=
+    if sz >= 4 and sz <= 0x80000000 { 1 } else { 0 }
+
+law vkc_oversized_shard_rejected(sz: u64 in 0x80000001..0x100000000):
+    not (vkc_shard_ok(sz) != 0)
+
+// Vulkan symbol names
+const VKC_S_LIBC:     [u8] = "libc.so.6\u0000"
+const VKC_S_LIBVK:    [u8] = "libvulkan.so.1\u0000"
+const VKC_S_MEMCPY:   [u8] = "memcpy\u0000"
+const VKC_S_MAIN:     [u8] = "main\u0000"
+const VKC_S_APP:      [u8] = "velvet-llm\u0000"
+
+const VKC_SYM_00: [u8] = "vkCreateInstance\u0000"
+const VKC_SYM_01: [u8] = "vkDestroyInstance\u0000"
+const VKC_SYM_02: [u8] = "vkEnumeratePhysicalDevices\u0000"
+const VKC_SYM_03: [u8] = "vkGetPhysicalDeviceProperties\u0000"
+const VKC_SYM_04: [u8] = "vkGetPhysicalDeviceQueueFamilyProperties\u0000"
+const VKC_SYM_05: [u8] = "vkGetPhysicalDeviceMemoryProperties\u0000"
+const VKC_SYM_06: [u8] = "vkCreateDevice\u0000"
+const VKC_SYM_07: [u8] = "vkDestroyDevice\u0000"
+const VKC_SYM_08: [u8] = "vkGetDeviceQueue\u0000"
+const VKC_SYM_09: [u8] = "vkCreateBuffer\u0000"
+const VKC_SYM_10: [u8] = "vkDestroyBuffer\u0000"
+const VKC_SYM_11: [u8] = "vkGetBufferMemoryRequirements\u0000"
+const VKC_SYM_12: [u8] = "vkAllocateMemory\u0000"
+const VKC_SYM_13: [u8] = "vkFreeMemory\u0000"
+const VKC_SYM_14: [u8] = "vkBindBufferMemory\u0000"
+const VKC_SYM_15: [u8] = "vkMapMemory\u0000"
+const VKC_SYM_16: [u8] = "vkUnmapMemory\u0000"
+const VKC_SYM_17: [u8] = "vkCreateShaderModule\u0000"
+const VKC_SYM_18: [u8] = "vkDestroyShaderModule\u0000"
+const VKC_SYM_19: [u8] = "vkCreateDescriptorSetLayout\u0000"
+const VKC_SYM_20: [u8] = "vkDestroyDescriptorSetLayout\u0000"
+const VKC_SYM_21: [u8] = "vkCreatePipelineLayout\u0000"
+const VKC_SYM_22: [u8] = "vkDestroyPipelineLayout\u0000"
+const VKC_SYM_23: [u8] = "vkCreateComputePipelines\u0000"
+const VKC_SYM_24: [u8] = "vkDestroyPipeline\u0000"
+const VKC_SYM_25: [u8] = "vkCreateDescriptorPool\u0000"
+const VKC_SYM_26: [u8] = "vkDestroyDescriptorPool\u0000"
+const VKC_SYM_27: [u8] = "vkAllocateDescriptorSets\u0000"
+const VKC_SYM_28: [u8] = "vkUpdateDescriptorSets\u0000"
+const VKC_SYM_29: [u8] = "vkCreateCommandPool\u0000"
+const VKC_SYM_30: [u8] = "vkDestroyCommandPool\u0000"
+const VKC_SYM_31: [u8] = "vkAllocateCommandBuffers\u0000"
+const VKC_SYM_32: [u8] = "vkBeginCommandBuffer\u0000"
+const VKC_SYM_33: [u8] = "vkEndCommandBuffer\u0000"
+const VKC_SYM_34: [u8] = "vkResetCommandBuffer\u0000"
+const VKC_SYM_35: [u8] = "vkCmdBindPipeline\u0000"
+const VKC_SYM_36: [u8] = "vkCmdBindDescriptorSets\u0000"
+const VKC_SYM_37: [u8] = "vkCmdPushConstants\u0000"
+const VKC_SYM_38: [u8] = "vkCmdDispatch\u0000"
+const VKC_SYM_39: [u8] = "vkCmdPipelineBarrier\u0000"
+const VKC_SYM_40: [u8] = "vkCmdCopyBuffer\u0000"
+const VKC_SYM_41: [u8] = "vkQueueSubmit\u0000"
+const VKC_SYM_42: [u8] = "vkQueueWaitIdle\u0000"
+const VKC_SYM_43: [u8] = "vkCreateFence\u0000"
+const VKC_SYM_44: [u8] = "vkDestroyFence\u0000"
+const VKC_SYM_45: [u8] = "vkWaitForFences\u0000"
+const VKC_SYM_46: [u8] = "vkResetFences\u0000"
+
+// Runtime state
+// vkc_fp[0..46]: Vulkan function pointers; vkc_fp[47]: libc memcpy
+state vkc_fp:       [u64; 52]
+// vkc_h:
+//  0=lc, 1=libvk, 2=instance, 3=phys_dev, 4=device, 5=queue, 6=dset_layout,
+//  7=pipe_layout, 8=desc_pool, 9=cmd_pool, 10=cmd_buf, 11=fence,
+//  12=qfam_idx, 13=is_uma, 14=dev_type, 15=vendor_id, 16=device_id,
+//  17=api_ver, 18=mem_uma_idx, 19=mem_dev_idx, 20=mem_stg_idx,
+//  21=dummy_buf_id, 22=stg_buf_id, 23=stg_cap, 24=inited
+state vkc_h:        [u64; 32]
+state vkc_dev_name: [u8; 256]
+state vkc_mem_prop: [u8; 528]
+state vkc_sc0:      [u8; 1024]
+state vkc_sc1:      [u8; 1024]
+state vkc_sc2:      [u8; 512]
+state vkc_sc3:      [u8; 512]
+
+// SSBO Buffer Table (up to 64 active shards, each <= 2 GiB)
+state vkc_b_vkbuf:  [u64; 64]
+state vkc_b_vkmem:  [u64; 64]
+state vkc_b_size:   [u64; 64]
+state vkc_b_mapped: [u64; 64]
+state vkc_b_flags:  [u32; 64] // bit 0=active, bit 1=host_visible
+
+fn vkc_zero(p: u64, n: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        if i + 8 > n { break }
+        _ = ptr_write_u64(p + i, 0)
+        i = i + 8
+    }
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(p + i, 0)
+        i = i + 1
+    }
+    0
+
+fn vkc_find_mem_type(type_bits: u32, req_flags: u32, pref_flags: u32) cap(io) -> u32 =
+    let p: u64 = ptr_of(vkc_mem_prop)
+    let cnt: u32 = ptr_read_u32(p)
+    let lim: u32 = if cnt <= 32 { cnt } else { 32 }
+    let fallback: u32 = 0xFFFFFFFF
+    let i: u32 = 0
+    loop {
+        if i >= lim { break }
+        if (type_bits & (u32(1) << i)) != 0 {
+            let fl: u32 = ptr_read_u32(p + 4 + u64(i) * 8)
+            if (fl & req_flags) == req_flags {
+                if (fl & pref_flags) == pref_flags { return i }
+                if fallback == 0xFFFFFFFF { fallback = i }
+            }
+        }
+        i = i + 1
+    }
+    fallback
+
+fn vkc_load_syms(libvk: u64) cap(io) -> u32 =
+    vkc_fp[0]  = ffi_dlsym(libvk, VKC_SYM_00)
+    vkc_fp[1]  = ffi_dlsym(libvk, VKC_SYM_01)
+    vkc_fp[2]  = ffi_dlsym(libvk, VKC_SYM_02)
+    vkc_fp[3]  = ffi_dlsym(libvk, VKC_SYM_03)
+    vkc_fp[4]  = ffi_dlsym(libvk, VKC_SYM_04)
+    vkc_fp[5]  = ffi_dlsym(libvk, VKC_SYM_05)
+    vkc_fp[6]  = ffi_dlsym(libvk, VKC_SYM_06)
+    vkc_fp[7]  = ffi_dlsym(libvk, VKC_SYM_07)
+    vkc_fp[8]  = ffi_dlsym(libvk, VKC_SYM_08)
+    vkc_fp[9]  = ffi_dlsym(libvk, VKC_SYM_09)
+    vkc_fp[10] = ffi_dlsym(libvk, VKC_SYM_10)
+    vkc_fp[11] = ffi_dlsym(libvk, VKC_SYM_11)
+    vkc_fp[12] = ffi_dlsym(libvk, VKC_SYM_12)
+    vkc_fp[13] = ffi_dlsym(libvk, VKC_SYM_13)
+    vkc_fp[14] = ffi_dlsym(libvk, VKC_SYM_14)
+    vkc_fp[15] = ffi_dlsym(libvk, VKC_SYM_15)
+    vkc_fp[16] = ffi_dlsym(libvk, VKC_SYM_16)
+    vkc_fp[17] = ffi_dlsym(libvk, VKC_SYM_17)
+    vkc_fp[18] = ffi_dlsym(libvk, VKC_SYM_18)
+    vkc_fp[19] = ffi_dlsym(libvk, VKC_SYM_19)
+    vkc_fp[20] = ffi_dlsym(libvk, VKC_SYM_20)
+    vkc_fp[21] = ffi_dlsym(libvk, VKC_SYM_21)
+    vkc_fp[22] = ffi_dlsym(libvk, VKC_SYM_22)
+    vkc_fp[23] = ffi_dlsym(libvk, VKC_SYM_23)
+    vkc_fp[24] = ffi_dlsym(libvk, VKC_SYM_24)
+    vkc_fp[25] = ffi_dlsym(libvk, VKC_SYM_25)
+    vkc_fp[26] = ffi_dlsym(libvk, VKC_SYM_26)
+    vkc_fp[27] = ffi_dlsym(libvk, VKC_SYM_27)
+    vkc_fp[28] = ffi_dlsym(libvk, VKC_SYM_28)
+    vkc_fp[29] = ffi_dlsym(libvk, VKC_SYM_29)
+    vkc_fp[30] = ffi_dlsym(libvk, VKC_SYM_30)
+    vkc_fp[31] = ffi_dlsym(libvk, VKC_SYM_31)
+    vkc_fp[32] = ffi_dlsym(libvk, VKC_SYM_32)
+    vkc_fp[33] = ffi_dlsym(libvk, VKC_SYM_33)
+    vkc_fp[34] = ffi_dlsym(libvk, VKC_SYM_34)
+    vkc_fp[35] = ffi_dlsym(libvk, VKC_SYM_35)
+    vkc_fp[36] = ffi_dlsym(libvk, VKC_SYM_36)
+    vkc_fp[37] = ffi_dlsym(libvk, VKC_SYM_37)
+    vkc_fp[38] = ffi_dlsym(libvk, VKC_SYM_38)
+    vkc_fp[39] = ffi_dlsym(libvk, VKC_SYM_39)
+    vkc_fp[40] = ffi_dlsym(libvk, VKC_SYM_40)
+    vkc_fp[41] = ffi_dlsym(libvk, VKC_SYM_41)
+    vkc_fp[42] = ffi_dlsym(libvk, VKC_SYM_42)
+    vkc_fp[43] = ffi_dlsym(libvk, VKC_SYM_43)
+    vkc_fp[44] = ffi_dlsym(libvk, VKC_SYM_44)
+    vkc_fp[45] = ffi_dlsym(libvk, VKC_SYM_45)
+    vkc_fp[46] = ffi_dlsym(libvk, VKC_SYM_46)
+    let i: u32 = 0
+    loop {
+        if i >= 47 { break }
+        if vkc_fp[i] == 0 { return i + 1 }
+        i = i + 1
+    }
+    0
+
+// Allocate a single SSBO shard (`4 <= bytes <= 2 GiB`).
+// Returns buffer slot ID `0..63`, or `0xFFFFFFFF` on failure.
+// `force_host == 1`: always allocate HOST_VISIBLE|HOST_COHERENT (for staging/readback).
+// On UMA (`is_uma == 1`), ALL buffers are zero-copy DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT!
+fn vkc_buf_alloc(bytes: u64, force_host: u32) cap(io) -> u32 =
+    if vkc_h[24] == 0 { return VKC_BUF_NONE }
+    if vkc_shard_ok(bytes) == 0 { return VKC_BUF_NONE }
+    let slot: u32 = VKC_BUF_NONE
+    let i: u32 = 0
+    loop {
+        if i >= VKC_MAX_BUFS { break }
+        if (vkc_b_flags[i] & 1) == 0 { slot = i; break }
+        i = i + 1
+    }
+    if slot == VKC_BUF_NONE { return VKC_BUF_NONE }
+
+    let dev: u64 = vkc_h[4]
+    let p0: u64 = ptr_of(vkc_sc0)
+    let p1: u64 = ptr_of(vkc_sc1)
+    _ = vkc_zero(p0, 64)
+    // VkBufferCreateInfo (sType=12): usage = TRANSFER_SRC(1)|TRANSFER_DST(2)|STORAGE_BUFFER(0x20) = 0x23
+    _ = ptr_write_u32(p0 + 0, 12)
+    _ = ptr_write_u64(p0 + 24, bytes)
+    _ = ptr_write_u32(p0 + 32, 0x23)
+    let out_buf_ptr: u64 = ptr_of(vkc_b_vkbuf) + u64(slot) * 8
+    if vk_ok(ffi_invoke(vkc_fp[9], dev, p0, 0, out_buf_ptr)) == 0 { return VKC_BUF_NONE }
+    let vkbuf: u64 = vkc_b_vkbuf[slot]
+
+    _ = vkc_zero(p1, 32)
+    _ = ffi_invoke(vkc_fp[11], dev, vkbuf, p1)
+    let req_sz: u64 = ptr_read_u64(p1 + 0)
+    let tbits: u32 = ptr_read_u32(p1 + 16)
+
+    let want_host: u32 = if vkc_h[13] == 1 or force_host == 1 { 1 } else { 0 }
+    let mt: u32 = 0xFFFFFFFF
+    if vkc_h[13] == 1 {
+        // UMA zero-copy fast path: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (prefer HOST_CACHED)
+        mt = vkc_find_mem_type(tbits, 7, 15)
+        if mt == 0xFFFFFFFF { mt = vkc_find_mem_type(tbits, 6, 14) }
+    } else if force_host == 1 {
+        mt = vkc_find_mem_type(tbits, 6, 14)
+    } else {
+        // Discrete GPU: pure DEVICE_LOCAL VRAM
+        mt = vkc_find_mem_type(tbits, 1, 1)
+        if mt == 0xFFFFFFFF { mt = vkc_find_mem_type(tbits, 6, 6); want_host = 1 }
+    }
+    if mt == 0xFFFFFFFF {
+        _ = ffi_invoke(vkc_fp[10], dev, vkbuf, 0)
+        vkc_b_vkbuf[slot] = 0
+        return VKC_BUF_NONE
+    }
+
+    _ = vkc_zero(p0, 32)
+    _ = ptr_write_u32(p0 + 0, 5) // VkMemoryAllocateInfo
+    _ = ptr_write_u64(p0 + 16, req_sz)
+    _ = ptr_write_u32(p0 + 24, mt)
+    let out_mem_ptr: u64 = ptr_of(vkc_b_vkmem) + u64(slot) * 8
+    if vk_ok(ffi_invoke(vkc_fp[12], dev, p0, 0, out_mem_ptr)) == 0 {
+        _ = ffi_invoke(vkc_fp[10], dev, vkbuf, 0)
+        vkc_b_vkbuf[slot] = 0
+        return VKC_BUF_NONE
+    }
+    let vkmem: u64 = vkc_b_vkmem[slot]
+    if vk_ok(ffi_invoke(vkc_fp[14], dev, vkbuf, vkmem, 0)) == 0 {
+        _ = ffi_invoke(vkc_fp[13], dev, vkmem, 0)
+        _ = ffi_invoke(vkc_fp[10], dev, vkbuf, 0)
+        vkc_b_vkbuf[slot] = 0; vkc_b_vkmem[slot] = 0
+        return VKC_BUF_NONE
+    }
+
+    vkc_b_mapped[slot] = 0
+    if want_host == 1 {
+        let out_map_ptr: u64 = ptr_of(vkc_b_mapped) + u64(slot) * 8
+        if vk_ok(ffi_invoke(vkc_fp[15], dev, vkmem, 0, bytes, 0, out_map_ptr)) == 0 {
+            _ = ffi_invoke(vkc_fp[13], dev, vkmem, 0)
+            _ = ffi_invoke(vkc_fp[10], dev, vkbuf, 0)
+            vkc_b_vkbuf[slot] = 0; vkc_b_vkmem[slot] = 0
+            return VKC_BUF_NONE
+        }
+    }
+    vkc_b_size[slot] = bytes
+    vkc_b_flags[slot] = 1 | (want_host << 1)
+    slot
+
+fn vkc_buf_free(slot: u32) cap(io) -> u32 =
+    if slot >= VKC_MAX_BUFS or (vkc_b_flags[slot] & 1) == 0 { return 0 }
+    let dev: u64 = vkc_h[4]
+    if vkc_b_mapped[slot] != 0 {
+        _ = ffi_invoke(vkc_fp[16], dev, vkc_b_vkmem[slot])
+        vkc_b_mapped[slot] = 0
+    }
+    if vkc_b_vkbuf[slot] != 0 { _ = ffi_invoke(vkc_fp[10], dev, vkc_b_vkbuf[slot], 0) }
+    if vkc_b_vkmem[slot] != 0 { _ = ffi_invoke(vkc_fp[13], dev, vkc_b_vkmem[slot], 0) }
+    vkc_b_vkbuf[slot] = 0; vkc_b_vkmem[slot] = 0; vkc_b_size[slot] = 0; vkc_b_flags[slot] = 0
+    0
+
+fn vkc_buf_ptr(slot: u32) cap(io) -> u64 =
+    if slot >= VKC_MAX_BUFS or (vkc_b_flags[slot] & 1) == 0 { return 0 }
+    vkc_b_mapped[slot]
+
+fn vkc_buf_vk(slot: u32) cap(io) -> u64 =
+    if slot >= VKC_MAX_BUFS or (vkc_b_flags[slot] & 1) == 0 { return 0 }
+    vkc_b_vkbuf[slot]
+
+fn vkc_ensure_staging(bytes: u64) cap(io) -> u32 =
+    let cur_id: u32 = u32(vkc_h[22])
+    if cur_id != VKC_BUF_NONE and vkc_h[23] >= bytes { return cur_id }
+    if cur_id != VKC_BUF_NONE { _ = vkc_buf_free(cur_id) }
+    let nid: u32 = vkc_buf_alloc(bytes, 1)
+    vkc_h[22] = u64(nid)
+    vkc_h[23] = if nid != VKC_BUF_NONE { bytes } else { 0 }
+    nid
+
+// Single-command-buffer recording & fence wait
+fn vkc_cmd_begin() cap(io) -> u32 =
+    let cb: u64 = vkc_h[10]
+    if vk_ok(ffi_invoke(vkc_fp[34], cb, 0)) == 0 { return 1 }
+    let p0: u64 = ptr_of(vkc_sc0)
+    _ = vkc_zero(p0, 32)
+    _ = ptr_write_u32(p0 + 0, 42) // VkCommandBufferBeginInfo
+    _ = ptr_write_u32(p0 + 16, 1) // ONE_TIME_SUBMIT_BIT
+    if vk_ok(ffi_invoke(vkc_fp[32], cb, p0)) == 0 { return 2 }
+    0
+
+fn vkc_cmd_barrier() cap(io) -> u32 =
+    let cb: u64 = vkc_h[10]
+    let p0: u64 = ptr_of(vkc_sc0)
+    _ = vkc_zero(p0, 32)
+    _ = ptr_write_u32(p0 + 0, 46)   // VkMemoryBarrier
+    _ = ptr_write_u32(p0 + 16, 0x40) // SHADER_WRITE_BIT
+    _ = ptr_write_u32(p0 + 20, 0x60) // SHADER_READ_BIT | SHADER_WRITE_BIT
+    // vkCmdPipelineBarrier(cb, COMPUTE(0x800), COMPUTE(0x800), 0, 1, &mb, 0, 0, 0, 0)
+    _ = ffi_invoke(vkc_fp[39], cb, 0x800, 0x800, 0, 1, p0, 0, 0, 0, 0)
+    0
+
+fn vkc_cmd_dispatch(pipe: u64, dset: u64, pc_ptr: u64, pc_bytes: u32, gx: u32, gy: u32, gz: u32) cap(io) -> u32 =
+    let cb: u64 = vkc_h[10]
+    let pl: u64 = vkc_h[7]
+    let p0: u64 = ptr_of(vkc_sc0)
+    _ = ptr_write_u64(p0, dset)
+    // vkCmdBindPipeline(cb, COMPUTE=1, pipe)
+    _ = ffi_invoke(vkc_fp[35], cb, 1, pipe)
+    // vkCmdBindDescriptorSets(cb, COMPUTE=1, pl, 0, 1, &dset, 0, 0)
+    _ = ffi_invoke(vkc_fp[36], cb, 1, pl, 0, 1, p0, 0, 0)
+    if pc_bytes > 0 and pc_ptr != 0 {
+        // vkCmdPushConstants(cb, pl, COMPUTE_BIT=0x20, 0, pc_bytes, pc_ptr)
+        _ = ffi_invoke(vkc_fp[37], cb, pl, 0x20, 0, u64(pc_bytes), pc_ptr)
+    }
+    // vkCmdDispatch(cb, gx, gy, gz)
+    _ = ffi_invoke(vkc_fp[38], cb, u64(gx), u64(gy), u64(gz))
+    0
+
+fn vkc_cmd_end_and_wait() cap(io) -> u32 =
+    let dev: u64 = vkc_h[4]
+    let q: u64 = vkc_h[5]
+    let cb: u64 = vkc_h[10]
+    let fnc: u64 = vkc_h[11]
+    if vk_ok(ffi_invoke(vkc_fp[33], cb)) == 0 { return 1 }
+    let p0: u64 = ptr_of(vkc_sc0)
+    let p1: u64 = ptr_of(vkc_sc1)
+    _ = ptr_write_u64(p1, fnc)
+    if vk_ok(ffi_invoke(vkc_fp[46], dev, 1, p1)) == 0 { return 2 }
+    _ = ptr_write_u64(p1 + 8, cb)
+    _ = vkc_zero(p0, 72)
+    _ = ptr_write_u32(p0 + 0, 4) // VkSubmitInfo
+    _ = ptr_write_u32(p0 + 40, 1)
+    _ = ptr_write_u64(p0 + 48, p1 + 8)
+    if vk_ok(ffi_invoke(vkc_fp[41], q, 1, p0, fnc)) == 0 { return 3 }
+    if vk_ok(ffi_invoke(vkc_fp[45], dev, 1, p1, 1, 0xFFFFFFFFFFFFFFFF)) == 0 { return 4 }
+    0
+
+fn vkc_buf_upload(slot: u32, src_ptr: u64, bytes: u64) cap(io) -> u32 =
+    if slot >= VKC_MAX_BUFS or (vkc_b_flags[slot] & 1) == 0 { return 1 }
+    if bytes > vkc_b_size[slot] { return 2 }
+    if bytes == 0 { return 0 }
+    if vkc_b_mapped[slot] != 0 {
+        // UMA / host-visible direct zero-copy path
+        _ = ffi_invoke(vkc_fp[47], vkc_b_mapped[slot], src_ptr, bytes)
+        return 0
+    }
+    // Discrete GPU staging copy path
+    let stg: u32 = vkc_ensure_staging(bytes)
+    if stg == VKC_BUF_NONE { return 3 }
+    _ = ffi_invoke(vkc_fp[47], vkc_b_mapped[stg], src_ptr, bytes)
+    if vkc_cmd_begin() != 0 { return 4 }
+    let p2: u64 = ptr_of(vkc_sc2)
+    _ = ptr_write_u64(p2 + 0, 0)
+    _ = ptr_write_u64(p2 + 8, 0)
+    _ = ptr_write_u64(p2 + 16, bytes)
+    _ = ffi_invoke(vkc_fp[40], vkc_h[10], vkc_b_vkbuf[stg], vkc_b_vkbuf[slot], 1, p2)
+    vkc_cmd_end_and_wait()
+
+fn vkc_buf_download(slot: u32, dst_ptr: u64, bytes: u64) cap(io) -> u32 =
+    if slot >= VKC_MAX_BUFS or (vkc_b_flags[slot] & 1) == 0 { return 1 }
+    if bytes > vkc_b_size[slot] { return 2 }
+    if bytes == 0 { return 0 }
+    if vkc_b_mapped[slot] != 0 {
+        _ = ffi_invoke(vkc_fp[47], dst_ptr, vkc_b_mapped[slot], bytes)
+        return 0
+    }
+    let stg: u32 = vkc_ensure_staging(bytes)
+    if stg == VKC_BUF_NONE { return 3 }
+    if vkc_cmd_begin() != 0 { return 4 }
+    let p2: u64 = ptr_of(vkc_sc2)
+    _ = ptr_write_u64(p2 + 0, 0)
+    _ = ptr_write_u64(p2 + 8, 0)
+    _ = ptr_write_u64(p2 + 16, bytes)
+    _ = ffi_invoke(vkc_fp[40], vkc_h[10], vkc_b_vkbuf[slot], vkc_b_vkbuf[stg], 1, p2)
+    let wrc: u32 = vkc_cmd_end_and_wait()
+    if wrc != 0 { return wrc }
+    _ = ffi_invoke(vkc_fp[47], dst_ptr, vkc_b_mapped[stg], bytes)
+    0
+
+// Create a compute pipeline from SPIR-V bytecode using the unified 6-SSBO + 64B PC layout.
+fn vkc_create_pipeline(spv_ptr: u64, spv_bytes: u64) cap(io) -> u64 =
+    if vkc_h[24] == 0 or spv_bytes < 20 { return 0 }
+    let dev: u64 = vkc_h[4]
+    let p0: u64 = ptr_of(vkc_sc0)
+    let p1: u64 = ptr_of(vkc_sc1)
+    _ = vkc_zero(p0, 48)
+    _ = ptr_write_u32(p0 + 0, 16) // VkShaderModuleCreateInfo
+    _ = ptr_write_u64(p0 + 24, spv_bytes)
+    _ = ptr_write_u64(p0 + 32, spv_ptr)
+    _ = ptr_write_u64(p1, 0)
+    if vk_ok(ffi_invoke(vkc_fp[17], dev, p0, 0, p1)) == 0 { return 0 }
+    let smod: u64 = ptr_read_u64(p1)
+
+    // VkComputePipelineCreateInfo (sType=29, size=96)
+    _ = vkc_zero(p0, 96)
+    _ = ptr_write_u32(p0 + 0, 29)
+    // Embedded VkPipelineShaderStageCreateInfo at offset 24 (sType=18)
+    _ = ptr_write_u32(p0 + 24, 18)
+    _ = ptr_write_u32(p0 + 44, 0x20) // VK_SHADER_STAGE_COMPUTE_BIT
+    _ = ptr_write_u64(p0 + 48, smod)
+    _ = ptr_write_u64(p0 + 56, ptr_of(VKC_S_MAIN))
+    _ = ptr_write_u64(p0 + 72, vkc_h[7]) // pipeline layout
+    _ = ptr_write_u32(p0 + 88, 0xFFFFFFFF) // basePipelineIndex = -1
+    _ = ptr_write_u64(p1 + 8, 0)
+    let ok: u32 = vk_ok(ffi_invoke(vkc_fp[23], dev, 0, 1, p0, 0, p1 + 8))
+    _ = ffi_invoke(vkc_fp[18], dev, smod, 0)
+    if ok == 0 { return 0 }
+    ptr_read_u64(p1 + 8)
+
+fn vkc_destroy_pipeline(pipe: u64) cap(io) -> u32 =
+    if pipe != 0 and vkc_h[4] != 0 { _ = ffi_invoke(vkc_fp[24], vkc_h[4], pipe, 0) }
+    0
+
+fn vkc_alloc_dset() cap(io) -> u64 =
+    if vkc_h[24] == 0 { return 0 }
+    let p0: u64 = ptr_of(vkc_sc0)
+    let p1: u64 = ptr_of(vkc_sc1)
+    _ = ptr_write_u64(p1, vkc_h[6]) // setLayout
+    _ = vkc_zero(p0, 48)
+    _ = ptr_write_u32(p0 + 0, 34) // VkDescriptorSetAllocateInfo
+    _ = ptr_write_u64(p0 + 16, vkc_h[8]) // descriptorPool
+    _ = ptr_write_u32(p0 + 24, 1)
+    _ = ptr_write_u64(p0 + 32, p1)
+    _ = ptr_write_u64(p1 + 8, 0)
+    if vk_ok(ffi_invoke(vkc_fp[27], vkc_h[4], p0, p1 + 8)) == 0 { return 0 }
+    ptr_read_u64(p1 + 8)
+
+// Update all 6 SSBO bindings of a descriptor set (VKC_BUF_NONE -> dummy buffer)
+fn vkc_bind_dset6(dset: u64, b0: u32, b1: u32, b2: u32, b3: u32, b4: u32, b5: u32) cap(io) -> u32 =
+    if dset == 0 or vkc_h[24] == 0 { return 1 }
+    let dum: u32 = u32(vkc_h[21])
+    let ids: [u32; 6]
+    ids[0] = if b0 < VKC_MAX_BUFS { b0 } else { dum }
+    ids[1] = if b1 < VKC_MAX_BUFS { b1 } else { dum }
+    ids[2] = if b2 < VKC_MAX_BUFS { b2 } else { dum }
+    ids[3] = if b3 < VKC_MAX_BUFS { b3 } else { dum }
+    ids[4] = if b4 < VKC_MAX_BUFS { b4 } else { dum }
+    ids[5] = if b5 < VKC_MAX_BUFS { b5 } else { dum }
+    let pw: u64 = ptr_of(vkc_sc0) // 6 x 64B = 384B VkWriteDescriptorSet
+    let pb: u64 = ptr_of(vkc_sc1) // 6 x 24B = 144B VkDescriptorBufferInfo
+    _ = vkc_zero(pw, 384)
+    _ = vkc_zero(pb, 144)
+    let k: u32 = 0
+    loop {
+        if k >= 6 { break }
+        let sid: u32 = ids[k]
+        let bi: u64 = pb + u64(k) * 24
+        _ = ptr_write_u64(bi + 0, vkc_b_vkbuf[sid])
+        _ = ptr_write_u64(bi + 8, 0)
+        _ = ptr_write_u64(bi + 16, vkc_b_size[sid])
+        let wi: u64 = pw + u64(k) * 64
+        _ = ptr_write_u32(wi + 0, 35) // VkWriteDescriptorSet
+        _ = ptr_write_u64(wi + 16, dset)
+        _ = ptr_write_u32(wi + 24, k)
+        _ = ptr_write_u32(wi + 32, 1) // descriptorCount
+        _ = ptr_write_u32(wi + 36, 7) // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        _ = ptr_write_u64(wi + 48, bi)
+        k = k + 1
+    }
+    _ = ffi_invoke(vkc_fp[28], vkc_h[4], 6, pw, 0, 0)
+    0
+
+// Initialize headless Vulkan 1.3 compute runtime. Returns 0 on success, >0 error code.
+fn vkc_init() cap(io) -> u32 =
+    let i: u32 = 0
+    loop { if i >= 32 { break }; vkc_h[i] = 0; i = i + 1 }
+    vkc_h[18] = 0xFFFFFFFF; vkc_h[19] = 0xFFFFFFFF; vkc_h[20] = 0xFFFFFFFF
+    vkc_h[21] = u64(VKC_BUF_NONE); vkc_h[22] = u64(VKC_BUF_NONE)
+    i = 0
+    loop {
+        if i >= VKC_MAX_BUFS { break }
+        vkc_b_vkbuf[i] = 0; vkc_b_vkmem[i] = 0; vkc_b_size[i] = 0; vkc_b_mapped[i] = 0; vkc_b_flags[i] = 0
+        i = i + 1
+    }
+
+    let lc: u64 = ffi_dlopen(VKC_S_LIBC, 1)
+    if lc == 0 { return 1 }
+    vkc_h[0] = lc
+    vkc_fp[47] = ffi_dlsym(lc, VKC_S_MEMCPY)
+    if vkc_fp[47] == 0 { return 2 }
+    // Hybrid-safe GPU ICD env prep (only pins on single-GPU machines, never hides renderD129+)
+    _ = hw_gpu_prepare_env(lc)
+
+    let libvk: u64 = ffi_dlopen(VKC_S_LIBVK, 1)
+    if libvk == 0 { return 3 }
+    vkc_h[1] = libvk
+    if vkc_load_syms(libvk) != 0 { return 4 }
+
+    // Create headless VkInstance (API 1.3 = 0x00403000, zero WSI extensions) + fallback retry
+    let p0: u64 = ptr_of(vkc_sc0)
+    let p1: u64 = ptr_of(vkc_sc1)
+    let p2: u64 = ptr_of(vkc_sc2)
+    let dev_cnt: u32 = 0
+    let try_n: u32 = 0
+    loop {
+        _ = vkc_zero(p0, 64)
+        _ = vkc_zero(p1, 64)
+        _ = ptr_write_u32(p1 + 0, 0) // VkApplicationInfo
+        _ = ptr_write_u64(p1 + 16, ptr_of(VKC_S_APP))
+        _ = ptr_write_u32(p1 + 24, 1)
+        _ = ptr_write_u64(p1 + 32, ptr_of(VKC_S_APP))
+        _ = ptr_write_u32(p1 + 40, 1)
+        _ = ptr_write_u32(p1 + 44, 0x00403000) // VK_API_VERSION_1_3
+        _ = ptr_write_u32(p0 + 0, 1) // VkInstanceCreateInfo
+        _ = ptr_write_u64(p0 + 24, p1)
+        if vk_ok(ffi_invoke(vkc_fp[0], p0, 0, ptr_of(vkc_h) + 16)) == 0 { return 5 }
+
+        _ = vkc_zero(p2, 160)
+        _ = ptr_write_u32(p2, 16)
+        let rc_e: u64 = ffi_invoke(vkc_fp[2], vkc_h[2], p2, p2 + 8)
+        dev_cnt = if vk_ok(rc_e) == 1 or i32(rc_e & 0xFFFFFFFF) == 5 { ptr_read_u32(p2) } else { 0 }
+        if dev_cnt > 0 { break }
+        if try_n == 0 and hw_gpu_fallback_unpin(lc, 0) == 1 {
+            _ = ffi_invoke(vkc_fp[1], vkc_h[2], 0)
+            vkc_h[2] = 0
+            try_n = 1
+        } else {
+            return 6
+        }
+    }
+
+    // Select best physical device: DISCRETE_GPU > INTEGRATED_GPU > VIRTUAL_GPU > CPU > OTHER
+    let best_dev: u64 = 0
+    let best_score: u32 = 0
+    let best_type: u32 = 0
+    let dlim: u32 = if dev_cnt <= 16 { dev_cnt } else { 16 }
+    let di: u32 = 0
+    loop {
+        if di >= dlim { break }
+        let pd: u64 = ptr_read_u64(p2 + 8 + u64(di) * 8)
+        _ = vkc_zero(p0, 896)
+        _ = ffi_invoke(vkc_fp[3], pd, p0)
+        let dt_raw: u32 = ptr_read_u32(p0 + 16)
+        let dt: u32 = if dt_raw <= 4 { dt_raw } else { 0 }
+        let sc: u32 = hw_gpu_device_type_score(dt)
+        if best_dev == 0 or sc > best_score {
+            best_dev = pd
+            best_score = sc
+            best_type = dt
+            vkc_h[17] = u64(ptr_read_u32(p0 + 0))
+            vkc_h[15] = u64(ptr_read_u32(p0 + 8))
+            vkc_h[16] = u64(ptr_read_u32(p0 + 12))
+            vkc_h[14] = u64(dt)
+            let k: u32 = 0
+            loop {
+                if k >= 255 { break }
+                let ch: u8 = ptr_read_u8(p0 + 20 + u64(k))
+                vkc_dev_name[k] = ch
+                if ch == 0 { break }
+                k = k + 1
+            }
+            vkc_dev_name[255] = 0
+        }
+        di = di + 1
+    }
+    if best_dev == 0 { return 7 }
+    vkc_h[3] = best_dev
+
+    // Find best compute queue family (prefer dedicated compute, fallback any compute)
+    _ = vkc_zero(p0, 512)
+    _ = ptr_write_u32(p1, 16)
+    _ = ffi_invoke(vkc_fp[4], best_dev, p1, p0)
+    let qcnt: u32 = ptr_read_u32(p1)
+    let qlim: u32 = if qcnt <= 16 { qcnt } else { 16 }
+    let qfam: u32 = 0xFFFFFFFF
+    let qi: u32 = 0
+    loop {
+        if qi >= qlim { break }
+        let qf: u32 = ptr_read_u32(p0 + u64(qi) * 24)
+        if (qf & 2) != 0 {
+            if (qf & 1) == 0 { qfam = qi; break }
+            if qfam == 0xFFFFFFFF { qfam = qi }
+        }
+        qi = qi + 1
+    }
+    if qfam == 0xFFFFFFFF { return 8 }
+    vkc_h[12] = u64(qfam)
+
+    // Query memory properties & detect UMA zero-copy capability
+    _ = vkc_zero(ptr_of(vkc_mem_prop), 528)
+    _ = ffi_invoke(vkc_fp[5], best_dev, ptr_of(vkc_mem_prop))
+    let m_uma: u32 = vkc_find_mem_type(0xFFFFFFFF, 7, 15)
+    let m_dev: u32 = vkc_find_mem_type(0xFFFFFFFF, 1, 1)
+    let m_stg: u32 = vkc_find_mem_type(0xFFFFFFFF, 6, 14)
+    vkc_h[18] = u64(m_uma); vkc_h[19] = u64(m_dev); vkc_h[20] = u64(m_stg)
+    // Integrated GPU (or CPU) with DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT -> UMA zero-copy!
+    vkc_h[13] = if (best_type == 1 or best_type == 4) and m_uma != 0xFFFFFFFF { 1 } else { 0 }
+
+    // Create logical VkDevice (1 compute queue)
+    let p3: u64 = ptr_of(vkc_sc3)
+    _ = vkc_zero(p0, 96); _ = vkc_zero(p1, 64); _ = vkc_zero(p3, 16)
+    _ = ptr_write_u32(p3, 0x3F800000) // priority = 1.0f
+    _ = ptr_write_u32(p1 + 0, 2)      // VkDeviceQueueCreateInfo
+    _ = ptr_write_u32(p1 + 20, qfam)
+    _ = ptr_write_u32(p1 + 24, 1)
+    _ = ptr_write_u64(p1 + 32, p3)
+    _ = ptr_write_u32(p0 + 0, 3)      // VkDeviceCreateInfo
+    _ = ptr_write_u32(p0 + 20, 1)
+    _ = ptr_write_u64(p0 + 24, p1)
+    if vk_ok(ffi_invoke(vkc_fp[6], best_dev, p0, 0, ptr_of(vkc_h) + 32)) == 0 { return 9 }
+    let dev: u64 = vkc_h[4]
+    _ = ffi_invoke(vkc_fp[8], dev, u64(qfam), 0, ptr_of(vkc_h) + 40)
+
+    // Unified 6-SSBO DescriptorSetLayout (bindings 0..5, STORAGE_BUFFER, COMPUTE_BIT)
+    _ = vkc_zero(p0, 64); _ = vkc_zero(p1, 160)
+    let b: u32 = 0
+    loop {
+        if b >= 6 { break }
+        let bo: u64 = p1 + u64(b) * 24
+        _ = ptr_write_u32(bo + 0, b)
+        _ = ptr_write_u32(bo + 4, 7)    // STORAGE_BUFFER
+        _ = ptr_write_u32(bo + 8, 1)
+        _ = ptr_write_u32(bo + 12, 0x20) // COMPUTE_BIT
+        b = b + 1
+    }
+    _ = ptr_write_u32(p0 + 0, 32) // VkDescriptorSetLayoutCreateInfo
+    _ = ptr_write_u32(p0 + 20, 6)
+    _ = ptr_write_u64(p0 + 24, p1)
+    if vk_ok(ffi_invoke(vkc_fp[19], dev, p0, 0, ptr_of(vkc_h) + 48)) == 0 { return 10 }
+
+    // Unified PipelineLayout (1 setLayout + 64B PushConstant range)
+    _ = vkc_zero(p0, 64); _ = vkc_zero(p1, 32)
+    _ = ptr_write_u64(p1 + 0, vkc_h[6])
+    _ = ptr_write_u32(p1 + 16, 0x20) // COMPUTE_BIT
+    _ = ptr_write_u32(p1 + 20, 0)    // offset
+    _ = ptr_write_u32(p1 + 24, 64)   // size = 64 bytes (16 x u32)
+    _ = ptr_write_u32(p0 + 0, 30)    // VkPipelineLayoutCreateInfo
+    _ = ptr_write_u32(p0 + 20, 1)
+    _ = ptr_write_u64(p0 + 24, p1)
+    _ = ptr_write_u32(p0 + 32, 1)
+    _ = ptr_write_u64(p0 + 40, p1 + 16)
+    if vk_ok(ffi_invoke(vkc_fp[21], dev, p0, 0, ptr_of(vkc_h) + 56)) == 0 { return 11 }
+
+    // DescriptorPool (64 sets, 384 SSBO descriptors)
+    _ = vkc_zero(p0, 48); _ = vkc_zero(p1, 16)
+    _ = ptr_write_u32(p1 + 0, 7)
+    _ = ptr_write_u32(p1 + 4, 384)
+    _ = ptr_write_u32(p0 + 0, 33) // VkDescriptorPoolCreateInfo
+    _ = ptr_write_u32(p0 + 20, 64)
+    _ = ptr_write_u32(p0 + 24, 1)
+    _ = ptr_write_u64(p0 + 32, p1)
+    if vk_ok(ffi_invoke(vkc_fp[25], dev, p0, 0, ptr_of(vkc_h) + 64)) == 0 { return 12 }
+
+    // CommandPool + Primary CommandBuffer + Fence
+    _ = vkc_zero(p0, 32)
+    _ = ptr_write_u32(p0 + 0, 39) // VkCommandPoolCreateInfo
+    _ = ptr_write_u32(p0 + 16, 2) // RESET_COMMAND_BUFFER_BIT
+    _ = ptr_write_u32(p0 + 20, qfam)
+    if vk_ok(ffi_invoke(vkc_fp[29], dev, p0, 0, ptr_of(vkc_h) + 72)) == 0 { return 13 }
+
+    _ = vkc_zero(p0, 32)
+    _ = ptr_write_u32(p0 + 0, 40) // VkCommandBufferAllocateInfo
+    _ = ptr_write_u64(p0 + 16, vkc_h[9])
+    _ = ptr_write_u32(p0 + 24, 0) // PRIMARY
+    _ = ptr_write_u32(p0 + 28, 1)
+    if vk_ok(ffi_invoke(vkc_fp[31], dev, p0, ptr_of(vkc_h) + 80)) == 0 { return 14 }
+
+    _ = vkc_zero(p0, 32)
+    _ = ptr_write_u32(p0 + 0, 8) // VkFenceCreateInfo
+    if vk_ok(ffi_invoke(vkc_fp[43], dev, p0, 0, ptr_of(vkc_h) + 88)) == 0 { return 15 }
+
+    vkc_h[24] = 1
+    // Allocate 256-byte dummy SSBO for unbound descriptor slots
+    let dum: u32 = vkc_buf_alloc(256, 1)
+    if dum == VKC_BUF_NONE { vkc_h[24] = 0; return 16 }
+    vkc_h[21] = u64(dum)
+    0
+
+fn vkc_destroy() cap(io) -> u32 =
+    if vkc_h[24] == 0 { return 0 }
+    let dev: u64 = vkc_h[4]
+    if vkc_h[5] != 0 { _ = ffi_invoke(vkc_fp[42], vkc_h[5]) }
+    let i: u32 = 0
+    loop {
+        if i >= VKC_MAX_BUFS { break }
+        if (vkc_b_flags[i] & 1) != 0 { _ = vkc_buf_free(i) }
+        i = i + 1
+    }
+    if vkc_h[11] != 0 { _ = ffi_invoke(vkc_fp[44], dev, vkc_h[11], 0) }
+    if vkc_h[9]  != 0 { _ = ffi_invoke(vkc_fp[30], dev, vkc_h[9], 0) }
+    if vkc_h[8]  != 0 { _ = ffi_invoke(vkc_fp[26], dev, vkc_h[8], 0) }
+    if vkc_h[7]  != 0 { _ = ffi_invoke(vkc_fp[22], dev, vkc_h[7], 0) }
+    if vkc_h[6]  != 0 { _ = ffi_invoke(vkc_fp[20], dev, vkc_h[6], 0) }
+    if dev != 0 { _ = ffi_invoke(vkc_fp[7], dev, 0) }
+    if vkc_h[2] != 0 { _ = ffi_invoke(vkc_fp[1], vkc_h[2], 0) }
+    vkc_h[24] = 0
+    0

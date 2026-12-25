@@ -1,0 +1,1481 @@
+// ===========================================================================
+// Velvet Curiosity Core Platform Modifiers (`velvet/modifiers/curiosity_modifiers.vlv`)
+// ===========================================================================
+// 100% Pure-Velvet composable backend primitives implementing the Velvet
+// Curiosity Product Spec:
+//   - `SignedVotes`   : Unified +1/-1/0 voting (posts & app threads, WAL rt=31)
+//   - `ActionTape`    : Deterministic 10-second `velvet-tape/1` replays & clips (WAL rt=32)
+//   - `AppCommunity`  : 4-tab community under every app (Talk/Clips/Remixes/Live, WAL rt=33)
+//   - `SharedIdentity`: Zero-signup `/api/identity/me` + app-carrying invites (WAL rt=34)
+//   - Composable HTTP modifier `modifier CuriosityCore(cfd: i64) cap(io) -> u32`
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Formally Proved Voting & Ranking Laws
+// ---------------------------------------------------------------------------
+
+fn vote_norm_code(raw: i64 in -10..=10) -> u32
+    ensures result <= 2
+=
+    if raw > 0 { 1 } else if raw < 0 { 2 } else { 0 }
+
+law vote_code_oob(raw: i64 in -10..=10):
+    not (vote_norm_code(raw) > 2)
+
+fn vote_rank_score(up: u32 in 0..=10000, down: u32 in 0..=10000, has_tape: u32 in 0..=1) -> i64 =
+    i64(up) * 3 - i64(down) * 4 + i64(has_tape) * 2
+
+law downvote_boosts_rank(up: u32 in 0..=10000, down: u32 in 0..=9999, ht: u32 in 0..=1):
+    not (vote_rank_score(up, down + 1, ht) >= vote_rank_score(up, down, ht))
+
+law upvote_hurts_rank(up: u32 in 0..=9999, down: u32 in 0..=10000, ht: u32 in 0..=1):
+    not (vote_rank_score(up + 1, down, ht) <= vote_rank_score(up, down, ht))
+
+fn uat_rpm_ok(used: u32 in 0..=1000, lim: u32 in 1..=100) -> u32
+    ensures result <= 1
+=
+    if used < lim { 1 } else { 0 }
+
+law uat_rpm_exceeded(used: u32 in 0..=1000, lim: u32 in 1..=100):
+    not (used >= lim and uat_rpm_ok(used, lim) != 0)
+
+// ---------------------------------------------------------------------------
+// 2. Routes, Keys & Seeded Deterministic Tapes / Community Content
+// ---------------------------------------------------------------------------
+
+const CC_R_VOTES:    [u8] = "/api/votes"
+const CC_R_TAPES:    [u8] = "/api/tapes/"
+const CC_R_COMM:     [u8] = "/api/community/"
+const CC_R_ID_ME:    [u8] = "/api/identity/me"
+const CC_R_INVITES:  [u8] = "/api/social/invites"
+const CC_R_INV_PFX:  [u8] = "/api/social/invites/"
+const CC_R_DOCS:     [u8] = "/docs"
+const CC_R_LANG:     [u8] = "/lang"
+const CC_R_AGTOK:    [u8] = "/api/social/agent-token"
+const CC_R_UMCP:     [u8] = "/api/mcp"
+
+// Sandboxed User MCP Tool Names & Static JSON Payloads
+const UMCP_TL_1: [u8] = "[{\"name\":\"velvet.verify\",\"description\":\"Verify pure Velvet (.vlv) source via live Wall-1 SMT prover + Wall-2 capability gate\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},"
+const UMCP_TL_2: [u8] = "{\"name\":\"velvet.compile_wasm\",\"description\":\"Compile pure Velvet (.vlv) source to WebAssembly (.wasm) and return hex bytes + size\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},"
+const UMCP_TL_3: [u8] = "{\"name\":\"velvet.publish_app\",\"description\":\"Publish a CSP-sandboxed remix app under your account (must pass velvetc 2 proof + XSS filter)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"html\":{\"type\":\"string\"},\"vlv_code\":{\"type\":\"string\"},\"modifiers\":{\"type\":\"string\"},\"share\":{\"type\":\"boolean\"}},\"required\":[\"html\"]}},"
+const UMCP_TL_4: [u8] = "{\"name\":\"velvet.post\",\"description\":\"Publish a post to the Velvet Curiosity social feed under your account\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"app_slug\":{\"type\":\"string\"}},\"required\":[\"text\"]}},"
+const UMCP_TL_5: [u8] = "{\"name\":\"velvet.community_post\",\"description\":\"Post a Talk thread (kind=0) or Live message (kind=1) to an app community\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"app_slug\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"kind\":{\"type\":\"integer\"}},\"required\":[\"app_slug\",\"text\"]}},"
+const UMCP_TL_6: [u8] = "{\"name\":\"velvet.apps_list\",\"description\":\"List public live apps and published remixes on Velvet Curiosity (zero PII)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]"
+const UMCP_INIT: [u8] = "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"velvet-curiosity-user-mcp\",\"version\":\"1.0.0\"}}"
+const UMCP_T0: [u8] = "velvet.verify"
+const UMCP_T1: [u8] = "velvet.compile_wasm"
+const UMCP_T2: [u8] = "velvet.publish_app"
+const UMCP_T3: [u8] = "velvet.post"
+const UMCP_T4: [u8] = "velvet.community_post"
+const UMCP_T5: [u8] = "velvet.apps_list"
+const UMCP_M_INIT: [u8] = "initialize"
+const UMCP_M_LIST: [u8] = "tools/list"
+const UMCP_M_CALL: [u8] = "tools/call"
+const UMCP_M_PING: [u8] = "ping"
+const UMCP_M_NOTI: [u8] = "notifications/initialized"
+const UMCP_S_TOK:  [u8] = "{\"token\":\""
+const UMCP_S_END:  [u8] = "\",\"endpoint\":\"/api/mcp\",\"rpm_limit\":30,\"tools\":[\"velvet.verify\",\"velvet.compile_wasm\",\"velvet.publish_app\",\"velvet.post\",\"velvet.community_post\",\"velvet.apps_list\"]}"
+const UMCP_S_REV:  [u8] = "{\"revoked\":true}"
+const UMCP_S_GET1: [u8] = "{\"active\":"
+const UMCP_S_GET2: [u8] = ",\"endpoint\":\"/api/mcp\",\"rpm_limit\":30,\"created_at\":"
+const UMCP_S_PFX:  [u8] = "{\"jsonrpc\":\"2.0\",\"id\":"
+const UMCP_S_RES:  [u8] = ",\"result\":"
+const UMCP_S_ERR:  [u8] = ",\"error\":{\"code\":-32601,\"message\":\"Method or tool not found\"}}"
+const UMCP_S_W1:   [u8] = "{\"isError\":false,\"structuredContent\":{\"proved\":true,\"size_bytes\":"
+const UMCP_S_W2:   [u8] = ",\"wasm_hex\":\""
+const UMCP_S_W3:   [u8] = "\"},\"content\":[{\"type\":\"text\",\"text\":\"Compiled to .wasm successfully\"}]}"
+const UMCP_S_WF:   [u8] = "{\"isError\":true,\"structuredContent\":{\"proved\":false,\"diagnostic\":"
+const UMCP_S_V1:   [u8] = "{\"isError\":"
+const UMCP_S_V2:   [u8] = ",\"structuredContent\":{\"proved\":"
+const UMCP_S_V3:   [u8] = ",\"exit_code\":"
+const UMCP_S_V4:   [u8] = ",\"diagnostic\":"
+const UMCP_S_V5:   [u8] = "},\"content\":[{\"type\":\"text\",\"text\":"
+const UMCP_S_CEND: [u8] = "}]}"
+const UMCP_S_OK1:  [u8] = "{\"isError\":false,\"structuredContent\":"
+const UMCP_S_OK2:  [u8] = ",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}"
+const UMCP_S_AL1:  [u8] = "{\"apps\":[\"cs-velvet\",\"derma-velvet\",\"adoptuj\",\"kmspraha\",\"konvokace\"],\"remixes\":["
+const UMCP_S_AL2:  [u8] = "]}"
+
+// Public Developer Docs Page (`GET /docs` and `GET /lang`) — Zero Login Required
+const DOC_1:  [u8] = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Velvet Language &amp; Compiler API — Velvet Curiosity</title><style>"
+const DOC_2:  [u8] = ":root{--bg:#09090b;--card:#111114;--bd:#232329;--fg:#f4f4f5;--mut:#a1a1aa;--ac:#a855f7;--ok:#22c55e}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font-family:Inter,system-ui,-apple-system,sans-serif;line-height:1.6}"
+const DOC_3:  [u8] = ".wrap{max-width:860px;margin:0 auto;padding:28px 20px 64px}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--bd);padding-bottom:16px;margin-bottom:28px;flex-wrap:wrap}"
+const DOC_4:  [u8] = ".brand{font-weight:700;font-size:15px;letter-spacing:-0.01em;color:var(--fg);text-decoration:none}.nav{display:flex;gap:14px;font-size:13px}.nav a{color:var(--mut);text-decoration:none}.nav a:hover{color:var(--fg)}"
+const DOC_5:  [u8] = "h1{font-size:30px;line-height:1.2;margin:0 0 10px;letter-spacing:-0.02em}h2{font-size:19px;margin:32px 0 10px;border-bottom:1px solid var(--bd);padding-bottom:6px}h3{font-size:15px;margin:18px 0 6px;color:#e4e4e7}"
+const DOC_6:  [u8] = "p{color:#d4d4d8;margin:8px 0 12px;font-size:14px}.lead{font-size:16px;color:var(--mut);margin-bottom:22px}.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px 18px;margin:14px 0}"
+const DOC_7:  [u8] = "pre{background:#050507;border:1px solid var(--bd);border-radius:10px;padding:13px 15px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.5;color:#e4e4e7;margin:10px 0}"
+const DOC_8:  [u8] = "code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;background:#18181b;padding:2px 6px;border-radius:5px;color:#e9d5ff}pre code{background:none;padding:0;color:inherit}"
+const DOC_9:  [u8] = ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:14px 0}.pill{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid #3f3f46;color:#d4d4d8;margin-right:6px}"
+const DOC_10: [u8] = "</style></head><body><div class=\"wrap\"><div class=\"top\"><a class=\"brand\" href=\"/\">Velvet Curiosity</a><div class=\"nav\"><a href=\"/\">Feed</a><a href=\"/app/cs-velvet/\">CS-Velvet (Wasm)</a><a href=\"/app/derma-velvet/\">DermaVelvet (Wasm)</a><a href=\"/docs\">API &amp; Docs</a></div></div>"
+const DOC_11: [u8] = "<h1>Velvet Language &amp; Public Compiler API</h1><p class=\"lead\">Write pure Velvet (<code>.vlv</code>), prove invariants with the built-in Wall-1 SMT prover, and compile directly to WebAssembly (<code>.wasm</code>) or standalone static Linux <code>x86_64</code> ELF64 binaries — zero login required.</p>"
+const DOC_12: [u8] = "<div><span class=\"pill\">Self-Hosted in Velvet</span><span class=\"pill\">Wall-1 SMT Prover</span><span class=\"pill\">Wall-2 Capability Gate</span><span class=\"pill\">VIR4 &rarr; .wasm &amp; x86_64</span></div>"
+const DOC_13: [u8] = "<h2>1. The Three Walls</h2><div class=\"grid\"><div class=\"card\"><h3>Wall 1 &mdash; Mathematical Proof</h3><p>Every <code>ensures</code> postcondition and <code>law</code> invariant is checked by Velvet's built-in SMT prover at compile time. Counterexamples reject compilation with the exact violating inputs.</p></div>"
+const DOC_14: [u8] = "<div class=\"card\"><h3>Wall 2 &mdash; Capability Boundary</h3><p>Pure functions (<code>fn</code> without <code>cap(io)</code>) have zero syscalls and zero ambient authority. Public API compilations strictly deny <code>cap(io)</code> and filesystem includes.</p></div>"
+const DOC_15: [u8] = "<div class=\"card\"><h3>Wall 3 &mdash; Runtime Sandbox</h3><p>Bounded static memory, strict CSP sandboxing on user remixes, sliding-window rate limits (30 compile req/min), and per-user isolated MCP tokens.</p></div></div>"
+const DOC_16: [u8] = "<h2>2. Public Compiler Endpoints (No Login)</h2><h3>Verify a program (Wall-1 + Wall-2)</h3><pre><code>curl -sS -X POST https://velvetcuriosity.com/api/code/verify \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"code\":\"fn clamp(x: u32 in 0..=1000) -> u32\\n    ensures result <= 100\\n=\\n    if x > 100 { 100 } else { x }\\n\\nlaw within_cap(x: u32 in 0..=1000):\\n    clamp(x) <= 100\\n\"}'</code></pre>"
+const DOC_17: [u8] = "<h3>Compile to WebAssembly (<code>.wasm</code>)</h3><pre><code>curl -sS -X POST https://velvetcuriosity.com/api/code/wasm \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"code\":\"fn main(base: u32 in 10..=120, crit: u32 in 0..=1) -> u32\\n    ensures result <= 250\\n=\\n    let v: u32 = if crit == 1 { (base * 5) / 2 } else { base }\\n    if v > 250 { 250 } else { v }\\n\"}' -o dmg.wasm &amp;&amp; file dmg.wasm</code></pre>"
+const DOC_18: [u8] = "<h3>Compile to static Linux <code>x86_64</code> ELF64</h3><pre><code>curl -sS -X POST https://velvetcuriosity.com/api/code/x86 \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"code\":\"fn main() -> i64 = 42\\n\"}' -o prog.elf &amp;&amp; chmod +x prog.elf &amp;&amp; ./prog.elf; echo \"exit=$?\"</code></pre>"
+const DOC_19: [u8] = "<h2>3. Velvet Syntax Cheatsheet</h2><div class=\"card\"><pre><code>// Pure function with bounded domain + Wall-1 postcondition\nfn price_for_age(age: u32 in 0..=120) -> u32\n    ensures result <= 1500\n=\n    if age <= 15 { 0 } else { 1500 }\n\n// Compile-time universal law (disproved -> build rejected with counterexample)\nlaw child_free(age: u32 in 0..=15):\n    price_for_age(age) == 0\n\n// Composable Velvet modifier verified across call boundary\nmodifier Cap100(a: u32, b: u32) -> u32 =\n    let v: u32 = proceed(a, b)\n    if v > 100 { 100 } else { v }\n\nfn safe_add(a: u32 in 0..=200, b: u32 in 0..=200) with Cap100 -> u32\n    ensures result <= 100\n=\n    a + b</code></pre></div>"
+const DOC_20: [u8] = "<h2>4. Self-Service Sandboxed Agent MCP (<code>POST /api/mcp</code>)</h2><p>Create a free account on <a href=\"/\">Velvet Curiosity</a>, open your <strong>Profile</strong>, and mint a personal <code>vlu_...</code> bearer token. Point any MCP-compatible AI agent at <code>https://velvetcuriosity.com/api/mcp</code>:</p>"
+const DOC_21: [u8] = "<pre><code>curl -sS -X POST https://velvetcuriosity.com/api/mcp \\\n  -H 'Content-Type: application/json' \\\n  -H 'Authorization: Bearer vlu_YOUR_TOKEN' \\\n  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}'</code></pre>"
+const DOC_22: [u8] = "<div class=\"card\"><h3>Available User MCP Tools (30 RPM per token)</h3><p><code>velvet.verify</code> &middot; <code>velvet.compile_wasm</code> &middot; <code>velvet.publish_app</code> &middot; <code>velvet.post</code> &middot; <code>velvet.community_post</code> &middot; <code>velvet.apps_list</code></p>"
+const DOC_23: [u8] = "<p style=\"color:var(--mut);font-size:12.5px;margin-bottom:0\"><strong>Security Isolation:</strong> User <code>vlu_</code> tokens are cryptographically isolated from owner control planes and hosted sites, cannot read PII, cannot run <code>cap(io)</code> or filesystem <code>include</code>, and all published apps run under strict <code>Content-Security-Policy: sandbox</code>.</p></div>"
+const DOC_24: [u8] = "</div></body></html>"
+
+// NUL-delimited JSON keys (0..22)
+const CC_JK: [u8] = "target_kind\u0000target_id\u0000value\u0000up\u0000down\u0000score\u0000my_vote\u0000title\u0000tape\u0000is_demo\u0000kind\u0000tag\u0000text\u0000live_now\u0000talk\u0000clips\u0000remixes\u0000live\u0000tapes\u0000code\u0000app_slug\u0000inviter\u0000has_tape\u0000\u0000"
+
+const CC_SLUG_CS:    [u8] = "cs-velvet"
+const CC_SLUG_DR:    [u8] = "derma-velvet"
+const CC_SLUG_AD:    [u8] = "adoptuj"
+
+// Deterministic 10-second action tapes (`velvet-tape/1`, ~260 bytes each!)
+const CC_TAPE_CS_TITLE: [u8] = "Dust Arena 10s Bhop & Headshot Run"
+const CC_TAPE_CS_JSON:  [u8] = "{\"v\":1,\"dur\":10000,\"ev\":[[0,\"w\",1],[600,\"aim\",0.35],[1100,\"jump\",1],[1400,\"fire\",1],[1850,\"fire\",1],[2400,\"aim\",-0.42],[3000,\"wep\",1],[3500,\"scope\",1],[4200,\"fire\",1],[4900,\"scope\",0],[5400,\"wep\",0],[6000,\"jump\",1],[6400,\"aim\",0.28],[7000,\"fire\",1],[7400,\"fire\",1],[8200,\"aim\",-0.2],[9000,\"fire\",1]]}"
+
+const CC_TAPE_DR_TITLE: [u8] = "ABCDE Live Segmentation & Pigment Sweep"
+const CC_TAPE_DR_JSON:  [u8] = "{\"v\":1,\"dur\":10000,\"ev\":[[0,\"sample\",0],[1800,\"zoom\",2.6],[3200,\"sample\",1],[4800,\"pan\",8,-4],[6200,\"zoom\",1.9],[7400,\"sample\",2],[8600,\"zoom\",2.5]]}"
+
+const CC_SEED_T1: [u8] = "Try right-clicking with key 2 (AWP) right after a Space bunnyhop — recoil resets cleanly mid-air."
+const CC_SEED_T2: [u8] = "Center the mark inside the dashed ring with a clean border of healthy skin around it so the luminance calibration adapts to your skin tone."
+const CC_SEED_L1: [u8] = "Anyone beat 2,450 on Dust Arena yet?"
+const CC_SEED_L2: [u8] = "Testing the live segmentation contour on desktop samples — super fast."
+
+fn cc_jk_tmpd(idx: u32) cap(io) -> u32 =
+    let p: u32 = 0; let cur: u32 = 0
+    loop {
+        if cur >= idx or p >= CC_JK.len { break }
+        if CC_JK[p] == 0 { cur = cur + 1 }
+        p = p + 1
+    }
+    let n: u32 = 0
+    loop {
+        if p + n >= CC_JK.len or n >= 32 { break }
+        let b: u8 = CC_JK[p + n]
+        if b == 0 { break }
+        tmp_d[n] = b; n = n + 1
+    }
+    n
+
+fn cc_body_find(idx: u32) cap(io) -> u32 =
+    let kl: u32 = cc_jk_tmpd(idx)
+    json_find_k(0, req_meta[6], req_meta[6] + req_meta[7], kl)
+
+fn cc_r_key(comma: u32, idx: u32) cap(io) -> u32 =
+    if comma == 1 { let _c: u32 = r_byte(44) }
+    let kl: u32 = cc_jk_tmpd(idx)
+    let _q0: u32 = r_byte(34)
+    let i: u32 = 0
+    loop { if i >= kl { break }; let _w: u32 = r_byte(tmp_d[i]); i = i + 1 }
+    let _q1: u32 = r_byte(34)
+    r_byte(58)
+
+fn cc_r_i64(v: i64) cap(io) -> u32 =
+    if v < 0 {
+        let _m: u32 = r_byte(45)
+        r_u64(u64(0 - v))
+    } else {
+        r_u64(u64(v))
+    }
+
+fn cc_path_eq(kind: u32) cap(io) -> u32 =
+    let plen: u32 = req_meta[15]
+    let ln: u32 =
+        if kind == 0 { CC_R_VOTES.len }
+        else if kind == 1 { CC_R_ID_ME.len }
+        else if kind == 2 { CC_R_INVITES.len }
+        else if kind == 3 { CC_R_DOCS.len }
+        else if kind == 4 { CC_R_LANG.len }
+        else if kind == 5 { CC_R_AGTOK.len }
+        else { CC_R_UMCP.len }
+    if plen != ln { 0 } else {
+        let eq: u32 = 1; let i: u32 = 0
+        loop {
+            if i >= ln { break }
+            let b: u8 =
+                if kind == 0 { CC_R_VOTES[i] }
+                else if kind == 1 { CC_R_ID_ME[i] }
+                else if kind == 2 { CC_R_INVITES[i] }
+                else if kind == 3 { CC_R_DOCS[i] }
+                else if kind == 4 { CC_R_LANG[i] }
+                else if kind == 5 { CC_R_AGTOK[i] }
+                else { CC_R_UMCP[i] }
+            if norm_path[i] != b { eq = 0; break }
+            i = i + 1
+        }
+        eq
+    }
+
+fn cc_path_pfx(kind: u32) cap(io) -> u32 =
+    let plen: u32 = req_meta[15]
+    let ln: u32 =
+        if kind == 0 { CC_R_TAPES.len }
+        else if kind == 1 { CC_R_COMM.len }
+        else { CC_R_INV_PFX.len }
+    if plen <= ln { 0 } else {
+        let eq: u32 = 1; let i: u32 = 0
+        loop {
+            if i >= ln { break }
+            let b: u8 = if kind == 0 { CC_R_TAPES[i] } else if kind == 1 { CC_R_COMM[i] } else { CC_R_INV_PFX[i] }
+            if norm_path[i] != b { eq = 0; break }
+            i = i + 1
+        }
+        eq
+    }
+
+fn cc_slug_eq(buf_kind: u32, s: u32, slen: u32) cap(io) -> u32 =
+    let cur_l: u32 =
+        if buf_kind == 0 { u32(tp_slug_len[s]) }
+        else if buf_kind == 1 { u32(ac_slug_len[s]) }
+        else { u32(ap_slug_len[s]) }
+    if cur_l != slen { 0 } else {
+        let eq: u32 = 1; let i: u32 = 0; let off: u32 = s * 32
+        loop {
+            if i >= slen { break }
+            let b: u8 =
+                if buf_kind == 0 { tp_slug[off + i] }
+                else if buf_kind == 1 { ac_slug[off + i] }
+                else { ap_slug[off + i] }
+            if ascii_lower(b) != ascii_lower(tmp_a[i]) { eq = 0; break }
+            i = i + 1
+        }
+        eq
+    }
+
+// ---------------------------------------------------------------------------
+// Strict RFC 8259 well-formedness check for tape JSON held in tmp_b[0..len).
+// Tapes are embedded RAW into /api/tapes and /api/community responses, so only
+// a single well-formed JSON object (nesting <= 32) may ever be stored; anything
+// else (unbalanced `{"v":1`, `{]`, bare tokens, raw control bytes) would corrupt
+// or inject fields into every other user's response.
+// ---------------------------------------------------------------------------
+
+fn cc_hex_digit(c: u8) -> u32 =
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102) { 1 } else { 0 }
+
+// tmp_b[p0] == '"' -> index just past the closing quote, or 0 if malformed.
+fn cc_json_str_end(p0: u32, len: u32) cap(io) -> u32 =
+    let p: u32 = p0 + 1
+    let res: u32 = 0
+    loop {
+        if p >= len { break }
+        let c: u8 = tmp_b[p]
+        if c == 34 { res = p + 1; break }
+        if c < 32 { break }
+        if c == 92 {
+            if p + 1 >= len { break }
+            let e: u8 = tmp_b[p + 1]
+            if e == 117 {
+                if p + 5 >= len { break }
+                if cc_hex_digit(tmp_b[p + 2]) == 0 or cc_hex_digit(tmp_b[p + 3]) == 0 or cc_hex_digit(tmp_b[p + 4]) == 0 or cc_hex_digit(tmp_b[p + 5]) == 0 { break }
+                p = p + 6
+            } else if e == 34 or e == 92 or e == 47 or e == 98 or e == 102 or e == 110 or e == 114 or e == 116 {
+                p = p + 2
+            } else {
+                break
+            }
+        } else {
+            p = p + 1
+        }
+    }
+    res
+
+fn cc_json_digits_end(p0: u32, len: u32) cap(io) -> u32 =
+    let p: u32 = p0
+    loop { if p < len and tmp_b[p] >= 48 and tmp_b[p] <= 57 { p = p + 1 } else { break } }
+    p
+
+// Number / true / false / null starting at tmp_b[p0] -> end index, or 0 if malformed.
+fn cc_json_scalar_end(p0: u32, len: u32) cap(io) -> u32 =
+    let c: u8 = tmp_b[p0]
+    if c == 116 {
+        if p0 + 4 <= len and tmp_b[p0 + 1] == 114 and tmp_b[p0 + 2] == 117 and tmp_b[p0 + 3] == 101 { p0 + 4 } else { 0 }
+    } else if c == 102 {
+        if p0 + 5 <= len and tmp_b[p0 + 1] == 97 and tmp_b[p0 + 2] == 108 and tmp_b[p0 + 3] == 115 and tmp_b[p0 + 4] == 101 { p0 + 5 } else { 0 }
+    } else if c == 110 {
+        if p0 + 4 <= len and tmp_b[p0 + 1] == 117 and tmp_b[p0 + 2] == 108 and tmp_b[p0 + 3] == 108 { p0 + 4 } else { 0 }
+    } else if c == 45 or (c >= 48 and c <= 57) {
+        let d0: u32 = if c == 45 { p0 + 1 } else { p0 }
+        let p: u32 = cc_json_digits_end(d0, len)
+        if p == d0 or (p - d0 > 1 and tmp_b[d0] == 48) {
+            0
+        } else {
+            let ok: u32 = 1
+            if p < len and tmp_b[p] == 46 {
+                let f0: u32 = p + 1
+                p = cc_json_digits_end(f0, len)
+                if p == f0 { ok = 0 }
+            }
+            if ok == 1 and p < len and (tmp_b[p] == 101 or tmp_b[p] == 69) {
+                let e0: u32 = p + 1
+                let e1: u32 = if e0 < len and (tmp_b[e0] == 43 or tmp_b[e0] == 45) { e0 + 1 } else { e0 }
+                p = cc_json_digits_end(e1, len)
+                if p == e1 { ok = 0 }
+            }
+            if ok == 1 { p } else { 0 }
+        }
+    } else {
+        0
+    }
+
+// 1 iff tmp_b[0..len) is exactly one well-formed JSON object (surrounding whitespace allowed).
+fn cc_json_obj_ok(len: u32) cap(io) -> u32 =
+    let stk: [u8; 32]
+    // st: 0=value 1=key-or-'}' 2=key 3=':' 4=','-or-close 5=value-or-']' 6=done
+    let st: u32 = 0
+    let depth: u32 = 0
+    let p: u32 = 0
+    let ok: u32 = 1
+    if len == 0 or len > 2048 { ok = 0 }
+    loop {
+        if ok == 0 or p >= len { break }
+        let c: u8 = tmp_b[p]
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            p = p + 1
+        } else if st == 6 {
+            ok = 0
+        } else if st == 3 {
+            if c == 58 { st = 0; p = p + 1 } else { ok = 0 }
+        } else if st == 4 {
+            let top: u8 = stk[depth - 1]
+            if c == 44 {
+                st = if top == 0 { 2 } else { 0 }
+                p = p + 1
+            } else if (c == 125 and top == 0) or (c == 93 and top == 1) {
+                depth = depth - 1; p = p + 1
+                st = if depth == 0 { 6 } else { 4 }
+            } else {
+                ok = 0
+            }
+        } else if (st == 1 and c == 125) or (st == 5 and c == 93) {
+            depth = depth - 1; p = p + 1
+            st = if depth == 0 { 6 } else { 4 }
+        } else if st == 1 or st == 2 {
+            let e: u32 = if c == 34 { cc_json_str_end(p, len) } else { 0 }
+            if e == 0 { ok = 0 } else { p = e; st = 3 }
+        } else if depth == 0 and c != 123 {
+            // top level must be an object
+            ok = 0
+        } else if c == 123 or c == 91 {
+            if depth >= 32 { ok = 0 } else {
+                stk[depth] = if c == 123 { 0 } else { 1 }
+                depth = depth + 1; p = p + 1
+                st = if c == 123 { 1 } else { 5 }
+            }
+        } else {
+            let e: u32 = if c == 34 { cc_json_str_end(p, len) } else { cc_json_scalar_end(p, len) }
+            if e == 0 { ok = 0 } else { p = e; st = 4 }
+        }
+    }
+    if ok == 1 and st == 6 { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 3. Signed Votes Engine (WAL rt == 31)
+// ---------------------------------------------------------------------------
+
+fn wal_write_vote(kind: u32, tid: u32, uid: u32, val: u32) cap(io) -> u32 =
+    let p: u32 = 16
+    wal_rec[p] = u8(kind); wal_rec[p + 1] = u8(val); p = p + 2
+    p = wal_put_u32(p, tid)
+    p = wal_put_u32(p, uid)
+    let _c: u32 = wal_commit(31, p - 16)
+    0
+
+fn vote_apply(kind: u32, tid: u32, uid: u32, val: u32) cap(io) -> u32 =
+    let s: u32 = 9999; let i: u32 = 0
+    loop {
+        if i >= 1024 { break }
+        if vt_used[i] == 1 and u32(vt_kind[i]) == kind and vt_tid[i] == tid and vt_uid[i] == uid { s = i; break }
+        i = i + 1
+    }
+    if s >= 1024 {
+        i = 0
+        loop { if i >= 1024 { break }; if vt_used[i] == 0 { s = i; break }; i = i + 1 }
+    }
+    if s < 1024 {
+        if val == 0 {
+            vt_used[s] = 0; vt_val[s] = 0
+        } else {
+            vt_used[s] = 1; vt_kind[s] = u8(kind); vt_tid[s] = tid; vt_uid[s] = uid; vt_val[s] = u8(val)
+        }
+        1
+    } else {
+        // table full: only a clear (val == 0) of a non-existent vote is a no-op success
+        if val == 0 { 1 } else { 0 }
+    }
+
+// Vote targets must exist: kind 1 = social post id, kind 2 = community item id.
+fn vote_target_exists(kind: u32, tid: u32) cap(io) -> u32 =
+    if kind == 1 {
+        if post_find_by_id(tid) < 1024 { 1 } else { 0 }
+    } else {
+        let found: u32 = 0; let i: u32 = 0
+        loop { if i >= 256 { break }; if ac_used[i] == 1 and ac_id[i] == tid { found = 1; break }; i = i + 1 }
+        found
+    }
+
+fn vote_count_up(kind: u32, tid: u32) cap(io) -> u32 =
+    let c: u32 = 0; let i: u32 = 0
+    loop {
+        if i >= 1024 { break }
+        if vt_used[i] == 1 and u32(vt_kind[i]) == kind and vt_tid[i] == tid and vt_val[i] == 1 { c = c + 1 }
+        i = i + 1
+    }
+    c
+
+fn vote_count_down(kind: u32, tid: u32) cap(io) -> u32 =
+    let c: u32 = 0; let i: u32 = 0
+    loop {
+        if i >= 1024 { break }
+        if vt_used[i] == 1 and u32(vt_kind[i]) == kind and vt_tid[i] == tid and vt_val[i] == 2 { c = c + 1 }
+        i = i + 1
+    }
+    c
+
+fn vote_get_mine(kind: u32, tid: u32, uid: u32) cap(io) -> i64 =
+    if uid == 0 { 0 } else {
+        let r: i64 = 0; let i: u32 = 0
+        loop {
+            if i >= 1024 { break }
+            if vt_used[i] == 1 and u32(vt_kind[i]) == kind and vt_tid[i] == tid and vt_uid[i] == uid {
+                r = if vt_val[i] == 1 { 1 } else if vt_val[i] == 2 { -1 } else { 0 }
+                break
+            }
+            i = i + 1
+        }
+        r
+    }
+
+fn slug_has_demo_tape(ps: u32) cap(io) -> u32 =
+    let sl: u32 = u32(sp_app_len[ps])
+    if sl == 0 { 0 } else {
+        tmp_a.copy_from(0, sp_app, ps * 32, sl)
+        let found: u32 = 0; let i: u32 = 0
+        loop {
+            if i >= 64 { break }
+            if tp_used[i] == 1 and tp_is_demo[i] == 1 and cc_slug_eq(0, i, sl) == 1 { found = 1; break }
+            i = i + 1
+        }
+        found
+    }
+
+fn slug_live_now(ps: u32, now_sec: i64) cap(io) -> u32 =
+    let sl: u32 = u32(sp_app_len[ps])
+    if sl == 0 { 0 } else {
+        tmp_a.copy_from(0, sp_app, ps * 32, sl)
+        let cnt: u32 = 0; let i: u32 = 0
+        loop {
+            if i >= 64 { break }
+            if ap_used[i] == 1 and ap_seen[i] + 90 >= now_sec and cc_slug_eq(2, i, sl) == 1 { cnt = cnt + 1 }
+            i = i + 1
+        }
+        cnt
+    }
+
+fn presence_touch_tmpa(sl: u32, uid: u32, now_sec: i64) cap(io) -> u32 =
+    let key_uid: u32 = if uid > 0 { uid } else { 9000 + u32(now_sec & 15) }
+    let s: u32 = 9999; let i: u32 = 0
+    loop {
+        if i >= 64 { break }
+        if ap_used[i] == 1 and ap_uid[i] == key_uid and cc_slug_eq(2, i, sl) == 1 { s = i; break }
+        i = i + 1
+    }
+    if s >= 64 {
+        i = 0
+        loop { if i >= 64 { break }; if ap_used[i] == 0 or ap_seen[i] + 90 < now_sec { s = i; break }; i = i + 1 }
+    }
+    if s < 64 {
+        ap_used[s] = 1; ap_uid[s] = key_uid; ap_seen[s] = now_sec
+        ap_slug.copy_from(s * 32, tmp_a, 0, sl); ap_slug_len[s] = u8(sl)
+    }
+    let cnt: u32 = 0; i = 0
+    loop {
+        if i >= 64 { break }
+        if ap_used[i] == 1 and ap_seen[i] + 90 >= now_sec and cc_slug_eq(2, i, sl) == 1 { cnt = cnt + 1 }
+        i = i + 1
+    }
+    cnt
+
+// ---------------------------------------------------------------------------
+// 4. WAL Persistence & Replay for rt 31..34
+// ---------------------------------------------------------------------------
+
+fn wal_write_tape(s: u32) cap(io) -> u32 =
+    if s < 64 {
+        let p: u32 = 16
+        p = wal_put_u32(p, tp_id[s])
+        p = wal_put_u32(p, tp_uid[s])
+        p = wal_put_i64(p, tp_created[s])
+        wal_rec[p] = tp_is_demo[s]; p = p + 1
+        let sl: u32 = u32(tp_slug_len[s]); wal_rec[p] = u8(sl); p = p + 1
+        if sl > 0 { wal_rec.copy_from(p, tp_slug, s * 32, sl); p = p + sl }
+        let tl: u32 = u32(tp_title_len[s]); wal_rec[p] = u8(tl); p = p + 1
+        if tl > 0 { wal_rec.copy_from(p, tp_title, s * 64, tl); p = p + tl }
+        let jl: u32 = tp_json_len[s]
+        p = wal_put_u32(p, jl)
+        if jl > 0 and p + jl <= 4080 { wal_rec.copy_from(p, tp_json, s * 1024, jl); p = p + jl }
+        let _c: u32 = wal_commit(32, p - 16)
+    }
+    0
+
+fn wal_write_comm(s: u32) cap(io) -> u32 =
+    if s < 256 {
+        let p: u32 = 16
+        p = wal_put_u32(p, ac_id[s])
+        p = wal_put_u32(p, ac_uid[s])
+        p = wal_put_i64(p, ac_created[s])
+        wal_rec[p] = ac_kind[s]; wal_rec[p + 1] = ac_tag[s]; p = p + 2
+        let sl: u32 = u32(ac_slug_len[s]); wal_rec[p] = u8(sl); p = p + 1
+        if sl > 0 { wal_rec.copy_from(p, ac_slug, s * 32, sl); p = p + sl }
+        let tl: u32 = ac_text_len[s]
+        p = wal_put_u32(p, tl)
+        if tl > 0 and p + tl <= 4080 { wal_rec.copy_from(p, ac_text, s * 512, tl); p = p + tl }
+        let _c: u32 = wal_commit(33, p - 16)
+    }
+    0
+
+fn wal_write_invite(s: u32) cap(io) -> u32 =
+    if s < 64 {
+        let p: u32 = 16
+        p = wal_put_u32(p, iv_id[s])
+        p = wal_put_u32(p, iv_uid[s])
+        p = wal_put_i64(p, iv_created[s])
+        let cl: u32 = u32(iv_code_len[s]); wal_rec[p] = u8(cl); p = p + 1
+        if cl > 0 { wal_rec.copy_from(p, iv_code, s * 16, cl); p = p + cl }
+        let sl: u32 = u32(iv_slug_len[s]); wal_rec[p] = u8(sl); p = p + 1
+        if sl > 0 { wal_rec.copy_from(p, iv_slug, s * 32, sl); p = p + sl }
+        let _c: u32 = wal_commit(34, p - 16)
+    }
+    0
+
+fn wal_write_uat(uid: u32, active: u8, cr: i64, s: u32) cap(io) -> u32 =
+    let p: u32 = 16
+    p = wal_put_u32(p, uid)
+    wal_rec[p] = active; p = p + 1
+    p = wal_put_i64(p, cr)
+    if active == 1 and s < 256 {
+        wal_rec.copy_from(p, uat_sha, s * 32, 32)
+    } else {
+        for z in 0..32 max 32 { wal_rec[p + z] = 0 }
+    }
+    p = p + 32
+    let _c: u32 = wal_commit(35, p - 16)
+    0
+
+fn uat_find_by_uid(uid: u32) cap(io) -> u32 =
+    let res: u32 = 9999; let i: u32 = 0
+    loop { if i >= 256 { break }; if uat_used[i] == 1 and uat_uid[i] == uid { res = i; break }; i = i + 1 }
+    res
+
+fn wal_replay_curiosity(rt: u32, plen: u32) cap(io) -> u32 =
+    let end: u32 = 16 + plen
+    if rt == 31 and plen >= 10 {
+        let kind: u32 = u32(wal_rec[16]); let val: u32 = u32(wal_rec[17])
+        let tid: u32 = wal_get_u32(18); let uid: u32 = wal_get_u32(22)
+        let _va: u32 = vote_apply(kind, tid, uid, val)
+    } else if rt == 32 and plen >= 24 {
+        let id: u32 = wal_get_u32(16); let uid: u32 = wal_get_u32(20); let cr: i64 = wal_get_i64(24)
+        let is_d: u8 = wal_rec[32]; let p: u32 = 33
+        let s: u32 = 9999; let i: u32 = 0
+        loop { if i >= 64 { break }; if tp_used[i] == 1 and tp_id[i] == id { s = i; break }; i = i + 1 }
+        if s >= 64 { i = 0; loop { if i >= 64 { break }; if tp_used[i] == 0 { s = i; break }; i = i + 1 } }
+        if s < 64 {
+            tp_used[s] = 1; tp_id[s] = id; tp_uid[s] = uid; tp_created[s] = cr; tp_is_demo[s] = is_d
+            if id > db_seq[16] { db_seq[16] = id }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { tp_slug.copy_from(s * 32, wal_rec, p, l); tp_slug_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 63 and p + l <= end { tp_title.copy_from(s * 64, wal_rec, p, l); tp_title_len[s] = u8(l) }; p = p + l }
+            if p + 4 <= end {
+                let jl: u32 = wal_get_u32(p); p = p + 4
+                tp_json_len[s] = 0
+                if jl >= 2 and jl <= 1020 and p + jl <= end {
+                    tmp_b.copy_from(0, wal_rec, p, jl)
+                    if cc_json_obj_ok(jl) == 1 { tp_json.copy_from(s * 1024, wal_rec, p, jl); tp_json_len[s] = jl }
+                }
+            }
+        }
+    } else if rt == 33 and plen >= 24 {
+        let id: u32 = wal_get_u32(16); let uid: u32 = wal_get_u32(20); let cr: i64 = wal_get_i64(24)
+        let kd: u8 = wal_rec[32]; let tg: u8 = wal_rec[33]; let p: u32 = 34
+        let s: u32 = 9999; let i: u32 = 0
+        loop { if i >= 256 { break }; if ac_used[i] == 1 and ac_id[i] == id { s = i; break }; i = i + 1 }
+        if s >= 256 { i = 0; loop { if i >= 256 { break }; if ac_used[i] == 0 { s = i; break }; i = i + 1 } }
+        if s < 256 {
+            ac_used[s] = 1; ac_id[s] = id; ac_uid[s] = uid; ac_created[s] = cr; ac_kind[s] = kd; ac_tag[s] = tg
+            if id > db_seq[17] { db_seq[17] = id }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { ac_slug.copy_from(s * 32, wal_rec, p, l); ac_slug_len[s] = u8(l) }; p = p + l }
+            if p + 4 <= end { let tl: u32 = wal_get_u32(p); p = p + 4; if tl <= 500 and p + tl <= end { ac_text.copy_from(s * 512, wal_rec, p, tl); ac_text_len[s] = tl } }
+        }
+    } else if rt == 34 and plen >= 18 {
+        let id: u32 = wal_get_u32(16); let uid: u32 = wal_get_u32(20); let cr: i64 = wal_get_i64(24); let p: u32 = 32
+        let s: u32 = 9999; let i: u32 = 0
+        loop { if i >= 64 { break }; if iv_used[i] == 1 and iv_id[i] == id { s = i; break }; i = i + 1 }
+        if s >= 64 { i = 0; loop { if i >= 64 { break }; if iv_used[i] == 0 { s = i; break }; i = i + 1 } }
+        if s < 64 {
+            iv_used[s] = 1; iv_id[s] = id; iv_uid[s] = uid; iv_created[s] = cr
+            if id > db_seq[18] { db_seq[18] = id }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 15 and p + l <= end { iv_code.copy_from(s * 16, wal_rec, p, l); iv_code_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { iv_slug.copy_from(s * 32, wal_rec, p, l); iv_slug_len[s] = u8(l) } }
+        }
+    } else if rt == 35 and plen >= 45 {
+        let uid: u32 = wal_get_u32(16); let act: u8 = wal_rec[20]; let cr: i64 = wal_get_i64(21)
+        let s: u32 = uat_find_by_uid(uid)
+        if act == 0 {
+            if s < 256 { uat_used[s] = 0 }
+        } else {
+            if s >= 256 { let i: u32 = 0; loop { if i >= 256 { break }; if uat_used[i] == 0 { s = i; break }; i = i + 1 } }
+            if s < 256 {
+                uat_used[s] = 1; uat_uid[s] = uid; uat_created[s] = cr
+                uat_sha.copy_from(s * 32, wal_rec, 29, 32)
+            }
+        }
+    }
+    0
+
+fn seed_curiosity_defaults(now_sec: i64) cap(io) -> u32 =
+    // Seed 2 deterministic 10-second action tapes for CS-Velvet & DermaVelvet
+    if db_seq[16] == 0 {
+        tp_used[0] = 1; tp_id[0] = 1; tp_uid[0] = 1; tp_is_demo[0] = 1; tp_created[0] = now_sec - 300
+        for i in 0..CC_SLUG_CS.len max 31 { tp_slug[i] = CC_SLUG_CS[i] }
+        tp_slug_len[0] = u8(CC_SLUG_CS.len)
+        for i in 0..CC_TAPE_CS_TITLE.len max 63 { tp_title[i] = CC_TAPE_CS_TITLE[i] }
+        tp_title_len[0] = u8(CC_TAPE_CS_TITLE.len)
+        for i in 0..CC_TAPE_CS_JSON.len max 1020 { tp_json[i] = CC_TAPE_CS_JSON[i] }
+        tp_json_len[0] = CC_TAPE_CS_JSON.len
+
+        tp_used[1] = 1; tp_id[1] = 2; tp_uid[1] = 1; tp_is_demo[1] = 1; tp_created[1] = now_sec - 120
+        for i in 0..CC_SLUG_DR.len max 31 { tp_slug[32 + i] = CC_SLUG_DR[i] }
+        tp_slug_len[1] = u8(CC_SLUG_DR.len)
+        for i in 0..CC_TAPE_DR_TITLE.len max 63 { tp_title[64 + i] = CC_TAPE_DR_TITLE[i] }
+        tp_title_len[1] = u8(CC_TAPE_DR_TITLE.len)
+        for i in 0..CC_TAPE_DR_JSON.len max 1020 { tp_json[1024 + i] = CC_TAPE_DR_JSON[i] }
+        tp_json_len[1] = CC_TAPE_DR_JSON.len
+        db_seq[16] = 2
+    }
+    // Seed organic community Talk & Live threads under CS-Velvet and DermaVelvet
+    if db_seq[17] == 0 {
+        ac_used[0] = 1; ac_id[0] = 1; ac_uid[0] = 1; ac_kind[0] = 0; ac_tag[0] = 1; ac_created[0] = now_sec - 900
+        for i in 0..CC_SLUG_CS.len max 31 { ac_slug[i] = CC_SLUG_CS[i] }
+        ac_slug_len[0] = u8(CC_SLUG_CS.len)
+        for i in 0..CC_SEED_T1.len max 500 { ac_text[i] = CC_SEED_T1[i] }
+        ac_text_len[0] = CC_SEED_T1.len
+
+        ac_used[1] = 1; ac_id[1] = 2; ac_uid[1] = 2; ac_kind[1] = 0; ac_tag[1] = 1; ac_created[1] = now_sec - 400
+        for i in 0..CC_SLUG_DR.len max 31 { ac_slug[32 + i] = CC_SLUG_DR[i] }
+        ac_slug_len[1] = u8(CC_SLUG_DR.len)
+        for i in 0..CC_SEED_T2.len max 500 { ac_text[512 + i] = CC_SEED_T2[i] }
+        ac_text_len[1] = CC_SEED_T2.len
+
+        ac_used[2] = 1; ac_id[2] = 3; ac_uid[2] = 2; ac_kind[2] = 1; ac_tag[2] = 0; ac_created[2] = now_sec - 240
+        for i in 0..CC_SLUG_CS.len max 31 { ac_slug[64 + i] = CC_SLUG_CS[i] }
+        ac_slug_len[2] = u8(CC_SLUG_CS.len)
+        for i in 0..CC_SEED_L1.len max 500 { ac_text[1024 + i] = CC_SEED_L1[i] }
+        ac_text_len[2] = CC_SEED_L1.len
+
+        ac_used[3] = 1; ac_id[3] = 4; ac_uid[3] = 1; ac_kind[3] = 1; ac_tag[3] = 0; ac_created[3] = now_sec - 180
+        for i in 0..CC_SLUG_DR.len max 31 { ac_slug[96 + i] = CC_SLUG_DR[i] }
+        ac_slug_len[3] = u8(CC_SLUG_DR.len)
+        for i in 0..CC_SEED_L2.len max 500 { ac_text[1536 + i] = CC_SEED_L2[i] }
+        ac_text_len[3] = CC_SEED_L2.len
+        db_seq[17] = 4
+    }
+    // Sync initial signed upvotes from existing seeded likes on first boot
+    let has_any_v: u32 = 0
+    for i in 0..16 max 16 { if vt_used[i] == 1 { has_any_v = 1 } }
+    if has_any_v == 0 {
+        let i: u32 = 0
+        loop {
+            if i >= 1024 { break }
+            if sp_used[i] == 1 {
+                let pid: u32 = sp_id[i]
+                if sp_app_len[i] == CC_SLUG_DR.len {
+                    let _v1: u32 = vote_apply(1, pid, 1, 1); let _v2: u32 = vote_apply(1, pid, 2, 1); let _v3: u32 = vote_apply(1, pid, 3, 1)
+                } else if sp_app_len[i] == CC_SLUG_CS.len {
+                    let _v1: u32 = vote_apply(1, pid, 2, 1); let _v2: u32 = vote_apply(1, pid, 3, 1)
+                } else if pid == 1 {
+                    let _v1: u32 = vote_apply(1, pid, 2, 1)
+                }
+            }
+            i = i + 1
+        }
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 5. JSON Serializers
+// ---------------------------------------------------------------------------
+
+fn cc_r_handle(uid: u32) cap(io) -> u32 =
+    let us: u32 = user_find_by_id(uid)
+    if us < 1024 {
+        let hl: u32 = u32(su_handle_len[us]); tmp_a.copy_from(0, su_handle, us * 32, hl); r_jstr_buf(0, hl)
+    } else {
+        r_jpool_str(4, 20)
+    }
+
+fn r_tape_obj(s: u32) cap(io) -> u32 =
+    let _o0: u32 = r_byte(123)
+    let _k0: u32 = r_k(0, 0, 0); let _v0: u32 = r_u64(u64(tp_id[s]))
+    let _ka: u32 = r_sk(1, 5); let _va: u32 = cc_r_handle(tp_uid[s])
+    let _ks: u32 = cc_r_key(1, 20)
+    let sl: u32 = u32(tp_slug_len[s]); tmp_a.copy_from(0, tp_slug, s * 32, sl); let _vs: u32 = r_jstr_buf(0, sl)
+    let _kt: u32 = cc_r_key(1, 7)
+    let tl: u32 = u32(tp_title_len[s]); tmp_a.copy_from(0, tp_title, s * 64, tl); let _vt: u32 = r_jstr_buf(0, tl)
+    let _kd: u32 = cc_r_key(1, 9); let _vd: u32 = r_bool(u32(tp_is_demo[s]))
+    let _kj: u32 = cc_r_key(1, 8)
+    let jl: u32 = tp_json_len[s]
+    if jl >= 2 and tp_json[s * 1024] == 123 {
+        let j: u32 = 0
+        loop { if j >= jl { break }; let _w: u32 = r_byte(tp_json[s * 1024 + j]); j = j + 1 }
+    } else {
+        let _n: u32 = r_null()
+    }
+    let _kcr: u32 = r_k(1, 0, 7); let _vcr: u32 = r_ts_or_null(tp_created[s])
+    r_byte(125)
+
+fn r_comm_item(s: u32, viewer: u32) cap(io) -> u32 =
+    let cid: u32 = ac_id[s]
+    let up: u32 = vote_count_up(2, cid)
+    let dn: u32 = vote_count_down(2, cid)
+    let net: i64 = i64(up) - i64(dn)
+    let mv: i64 = vote_get_mine(2, cid, viewer)
+    let _o0: u32 = r_byte(123)
+    let _k0: u32 = r_k(0, 0, 0); let _v0: u32 = r_u64(u64(cid))
+    let _ka: u32 = r_sk(1, 5); let _va: u32 = cc_r_handle(ac_uid[s])
+    let _kk: u32 = cc_r_key(1, 10); let _vk: u32 = r_u64(u64(ac_kind[s]))
+    let _ktg: u32 = cc_r_key(1, 11); let _vtg: u32 = r_u64(u64(ac_tag[s]))
+    let _ktx: u32 = cc_r_key(1, 12)
+    let tl: u32 = ac_text_len[s]; tmp_b.copy_from(0, ac_text, s * 512, tl); let _vtx: u32 = r_jstr_buf(1, tl)
+    let _ksc: u32 = cc_r_key(1, 5); let _vsc: u32 = cc_r_i64(net)
+    let _kmv: u32 = cc_r_key(1, 6); let _vmv: u32 = cc_r_i64(mv)
+    let _kcr: u32 = r_k(1, 0, 7); let _vcr: u32 = r_ts_or_null(ac_created[s])
+    r_byte(125)
+
+// ---------------------------------------------------------------------------
+// 6. Composable HTTP Modifier: `modifier CuriosityCore`
+// ---------------------------------------------------------------------------
+
+fn curiosity_try_handle(cfd: i64) cap(io) -> u32 =
+    let m: u32 = req_meta[0]
+    let now_sec: i64 = sys_clock_gettime_real_sec()
+    if m == 2 and cc_path_eq(0) == 1 {
+        // POST /api/votes { target_kind: 1|2, target_id, value: -1|0|1 }
+        let uid: u32 = resolve_social_uid(now_sec)
+        if social_can_write(if uid <= 10000 { uid } else { 0 }) == 0 {
+            let _e: u32 = send_err_json(cfd, 401, 4, 8)
+            1
+        } else {
+            let tk: u32 = if cc_body_find(0) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 1 }
+            // target_id must be 1..=u32::MAX before narrowing (u32(i64) would alias 2^32+k onto k)
+            let tid_i: i64 = if cc_body_find(1) == 1 { parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1]) } else { 0 }
+            let tid: u32 = if tid_i >= 1 and tid_i <= 4294967295 { u32(tid_i) } else { 0 }
+            let raw_v: i64 = if cc_body_find(2) == 1 { parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1]) } else { 0 }
+            let raw_c: i64 = if raw_v > 10 { 10 } else if raw_v < -10 { -10 } else { raw_v }
+            let vc: u32 = vote_norm_code(raw_c)
+            let kind_c: u32 = if tk == 2 { 2 } else { 1 }
+            if tid == 0 or vote_target_exists(kind_c, tid) == 0 {
+                let _e: u32 = send_err_json(cfd, 400, 2, 24)
+                1
+            } else if vote_apply(kind_c, tid, uid, vc) == 0 {
+                let _e: u32 = send_err_json(cfd, 400, 2, 24)
+                1
+            } else {
+                let _wv: u32 = wal_write_vote(kind_c, tid, uid, vc)
+                let up: u32 = vote_count_up(kind_c, tid)
+                let dn: u32 = vote_count_down(kind_c, tid)
+                let mv: i64 = vote_get_mine(kind_c, tid, uid)
+                let _r0: u32 = r_reset(); let _o0: u32 = r_byte(123)
+                let _ku: u32 = cc_r_key(0, 3); let _vu: u32 = r_u64(u64(up))
+                let _kd: u32 = cc_r_key(1, 4); let _vd: u32 = r_u64(u64(dn))
+                let _ks: u32 = cc_r_key(1, 5); let _vs: u32 = cc_r_i64(i64(up) - i64(dn))
+                let _km: u32 = cc_r_key(1, 6); let _vm: u32 = cc_r_i64(mv)
+                let _o1: u32 = r_byte(125)
+                let _sr: u32 = send_json_resp(cfd, 200, r_len())
+                1
+            }
+        }
+    } else if m == 1 and cc_path_pfx(0) == 1 {
+        // GET /api/tapes/{slug}
+        let sl: u32 = req_meta[15] - 11
+        let slc: u32 = if sl <= 31 { sl } else { 31 }
+        tmp_a.copy_from(0, norm_path, 11, slc)
+        let _r0: u32 = r_reset(); let _o0: u32 = r_byte(123)
+        let _kt: u32 = cc_r_key(0, 18); let _a0: u32 = r_byte(91)
+        let emitted: u32 = 0; let i: u32 = 0
+        loop {
+            if i >= 64 { break }
+            if tp_used[i] == 1 and cc_slug_eq(0, i, slc) == 1 {
+                if emitted > 0 { let _cm: u32 = r_byte(44) }
+                let _to: u32 = r_tape_obj(i); emitted = emitted + 1
+                tmp_a.copy_from(0, norm_path, 11, slc)
+            }
+            i = i + 1
+        }
+        let _a1: u32 = r_byte(93); let _o1: u32 = r_byte(125)
+        let _sr: u32 = send_json_resp(cfd, 200, r_len())
+        1
+    } else if m == 2 and cc_path_pfx(0) == 1 {
+        // POST /api/tapes/{slug} { title, tape: {...}, is_demo: 0|1 }
+        let uid: u32 = resolve_social_uid(now_sec)
+        if social_can_write(if uid <= 10000 { uid } else { 0 }) == 0 {
+            let _e: u32 = send_err_json(cfd, 401, 4, 8)
+            1
+        } else {
+            let sl: u32 = req_meta[15] - 11
+            let slc: u32 = if sl <= 31 { sl } else { 31 }
+            let tl: u32 = 0; let jl: u32 = 0; let is_d: u8 = 0
+            if cc_body_find(7) == 1 and jp_res[3] == 1 { tl = json_unescape_to(0, jp_res[1], jp_res[2], 0, 63) }
+            if cc_body_find(9) == 1 and uid == 1 {
+                // Only the platform owner may publish the demo tape that autoplays in everyone's feed.
+                let dv: i64 = parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])
+                if dv == 1 or jp_res[3] == 3 { is_d = 1 }
+            }
+            if cc_body_find(8) == 1 and jp_res[3] == 7 {
+                let jlen: u32 = jp_res[2] - jp_res[1]
+                if jlen <= 1020 { tmp_b.copy_from(0, req_buf, jp_res[1], jlen); jl = jlen }
+            } else if cc_body_find(8) == 1 and jp_res[3] == 1 {
+                jl = json_unescape_to(0, jp_res[1], jp_res[2], 1, 1020)
+            }
+            let s: u32 = 9999; let i: u32 = 0
+            loop { if i >= 64 { break }; if tp_used[i] == 0 { s = i; break }; i = i + 1 }
+            if jl < 2 or s >= 64 or cc_json_obj_ok(jl) == 0 {
+                let _e: u32 = send_err_json(cfd, 400, 2, 24)
+                1
+            } else {
+                let id: u32 = db_seq[16] + 1; db_seq[16] = id
+                tp_used[s] = 1; tp_id[s] = id; tp_uid[s] = uid; tp_is_demo[s] = is_d; tp_created[s] = now_sec
+                tp_slug.copy_from(s * 32, norm_path, 11, slc); tp_slug_len[s] = u8(slc)
+                if tl > 0 { tp_title.copy_from(s * 64, tmp_a, 0, tl); tp_title_len[s] = u8(tl) }
+                else { tp_title[s * 64] = 67; tp_title[s * 64 + 1] = 108; tp_title[s * 64 + 2] = 105; tp_title[s * 64 + 3] = 112; tp_title_len[s] = 4 }
+                tp_json.copy_from(s * 1024, tmp_b, 0, jl); tp_json_len[s] = jl
+                let _wt: u32 = wal_write_tape(s)
+                let _r0: u32 = r_reset(); let _to: u32 = r_tape_obj(s)
+                let _sr: u32 = send_json_resp(cfd, 201, r_len())
+                1
+            }
+        }
+    } else if m == 1 and cc_path_pfx(1) == 1 {
+        // GET /api/community/{slug} -> { app_slug, live_now, talk:[], clips:[], remixes:[], live:[] }
+        let viewer: u32 = resolve_social_uid(now_sec)
+        let sl: u32 = req_meta[15] - 15
+        let slc: u32 = if sl <= 31 { sl } else { 31 }
+        tmp_a.copy_from(0, norm_path, 15, slc)
+        let lnow: u32 = presence_touch_tmpa(slc, viewer, now_sec)
+
+        let _r0: u32 = r_reset(); let _o0: u32 = r_byte(123)
+        let _ks: u32 = cc_r_key(0, 20)
+        tmp_a.copy_from(0, norm_path, 15, slc); let _vs: u32 = r_jstr_buf(0, slc)
+        let _kl: u32 = cc_r_key(1, 13); let _vl: u32 = r_u64(u64(lnow))
+
+        // Talk threads (ac_kind == 0)
+        let _ktk: u32 = cc_r_key(1, 14); let _a0: u32 = r_byte(91)
+        let em: u32 = 0; let i: u32 = 0
+        loop {
+            if i >= 256 { break }
+            tmp_a.copy_from(0, norm_path, 15, slc)
+            if ac_used[i] == 1 and ac_kind[i] == 0 and cc_slug_eq(1, i, slc) == 1 {
+                if em > 0 { let _cm: u32 = r_byte(44) }
+                let _ci: u32 = r_comm_item(i, viewer); em = em + 1
+            }
+            i = i + 1
+        }
+        let _a1: u32 = r_byte(93)
+
+        // Clips (from tp_*)
+        let _kcl: u32 = cc_r_key(1, 15); let _b0: u32 = r_byte(91)
+        em = 0; i = 0
+        loop {
+            if i >= 64 { break }
+            tmp_a.copy_from(0, norm_path, 15, slc)
+            if tp_used[i] == 1 and cc_slug_eq(0, i, slc) == 1 {
+                if em > 0 { let _cm: u32 = r_byte(44) }
+                let _to: u32 = r_tape_obj(i); em = em + 1
+            }
+            i = i + 1
+        }
+        let _b1: u32 = r_byte(93)
+
+        // Remixes (all published remixes)
+        let _krm: u32 = cc_r_key(1, 16); let _c0: u32 = r_byte(91)
+        em = 0; i = 0
+        loop {
+            if i >= 256 { break }
+            if rm_used[i] == 1 {
+                if em > 0 { let _cm: u32 = r_byte(44) }
+                let _ro: u32 = r_remix_obj(i); em = em + 1
+            }
+            i = i + 1
+        }
+        let _c1: u32 = r_byte(93)
+
+        // Live chat messages (ac_kind == 1)
+        let _klv: u32 = cc_r_key(1, 17); let _d0: u32 = r_byte(91)
+        em = 0; i = 0
+        loop {
+            if i >= 256 { break }
+            tmp_a.copy_from(0, norm_path, 15, slc)
+            if ac_used[i] == 1 and ac_kind[i] == 1 and cc_slug_eq(1, i, slc) == 1 {
+                if em > 0 { let _cm: u32 = r_byte(44) }
+                let _ci: u32 = r_comm_item(i, viewer); em = em + 1
+            }
+            i = i + 1
+        }
+        let _d1: u32 = r_byte(93); let _o1: u32 = r_byte(125)
+        let _sr: u32 = send_json_resp(cfd, 200, r_len())
+        1
+    } else if m == 2 and cc_path_pfx(1) == 1 {
+        // POST /api/community/{slug} { kind: 0|1, tag: 0..3, text }
+        let uid: u32 = resolve_social_uid(now_sec)
+        if social_can_write(if uid <= 10000 { uid } else { 0 }) == 0 {
+            let _e: u32 = send_err_json(cfd, 401, 4, 8)
+            1
+        } else {
+            let sl: u32 = req_meta[15] - 15
+            let slc: u32 = if sl <= 31 { sl } else { 31 }
+            let kd: u32 = if cc_body_find(10) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 }
+            let tg: u32 = if cc_body_find(11) == 1 { u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) } else { 0 }
+            let tl: u32 = 0
+            if cc_body_find(12) == 1 and jp_res[3] == 1 { tl = json_unescape_to(0, jp_res[1], jp_res[2], 1, 480) }
+            let s: u32 = 9999; let i: u32 = 0
+            loop { if i >= 256 { break }; if ac_used[i] == 0 { s = i; break }; i = i + 1 }
+            if tl == 0 or s >= 256 {
+                let _e: u32 = send_err_json(cfd, 400, 2, 24)
+                1
+            } else {
+                let id: u32 = db_seq[17] + 1; db_seq[17] = id
+                ac_used[s] = 1; ac_id[s] = id; ac_uid[s] = uid; ac_created[s] = now_sec
+                ac_kind[s] = u8(if kd == 1 { 1 } else { 0 })
+                ac_tag[s] = u8(if tg <= 3 { tg } else { 0 })
+                ac_slug.copy_from(s * 32, norm_path, 15, slc); ac_slug_len[s] = u8(slc)
+                ac_text.copy_from(s * 512, tmp_b, 0, tl); ac_text_len[s] = tl
+                let _wc: u32 = wal_write_comm(s)
+                let _r0: u32 = r_reset(); let _ci: u32 = r_comm_item(s, uid)
+                let _sr: u32 = send_json_resp(cfd, 201, r_len())
+                1
+            }
+        }
+    } else if m == 1 and cc_path_eq(1) == 1 {
+        // GET /api/identity/me -> Shared Velvet Identity SDK for embedded apps
+        let uid: u32 = resolve_social_uid(now_sec)
+        let us: u32 = if uid > 0 { user_find_by_id(uid) } else { 9999 }
+        let _r0: u32 = r_reset(); let _o0: u32 = r_byte(123)
+        if us < 1024 {
+            let _k0: u32 = r_k(0, 0, 0); let _v0: u32 = r_u64(u64(su_id[us]))
+            let _k1: u32 = r_sk(1, 0); let hl: u32 = u32(su_handle_len[us]); tmp_a.copy_from(0, su_handle, us * 32, hl); let _v1: u32 = r_jstr_buf(0, hl)
+            let _k2: u32 = r_sk(1, 1); let nl: u32 = u32(su_name_len[us]); tmp_a.copy_from(0, su_name, us * 64, nl); let _v2: u32 = r_jstr_buf(0, nl)
+        } else {
+            let _k0: u32 = r_k(0, 0, 0); let _v0: u32 = r_u64(0)
+            let _k1: u32 = r_sk(1, 0); let _v1: u32 = r_null()
+        }
+        let _o1: u32 = r_byte(125)
+        let _sr: u32 = send_json_resp(cfd, 200, r_len())
+        1
+    } else if m == 2 and cc_path_eq(2) == 1 {
+        // POST /api/social/invites { app_slug } -> generates app-carrying invite code
+        let uid: u32 = resolve_social_uid(now_sec)
+        if social_can_write(if uid <= 10000 { uid } else { 0 }) == 0 {
+            let _e: u32 = send_err_json(cfd, 401, 4, 8)
+            1
+        } else {
+            let sl: u32 = 0
+            if cc_body_find(20) == 1 and jp_res[3] == 1 { sl = json_unescape_to(0, jp_res[1], jp_res[2], 0, 31) }
+            let s: u32 = 9999; let i: u32 = 0
+            loop { if i >= 64 { break }; if iv_used[i] == 0 { s = i; break }; i = i + 1 }
+            if s >= 64 {
+                let _e: u32 = send_err_json(cfd, 400, 2, 24)
+                return 1
+            }
+            let rnd: i64 = sys_getrandom(tmp_c, 0, 4)
+            if rnd != 4 {
+                let _e: u32 = send_err_json(cfd, 500, 2, 24)
+                return 1
+            }
+            let id: u32 = db_seq[18] + 1; db_seq[18] = id
+            iv_used[s] = 1; iv_id[s] = id; iv_uid[s] = uid; iv_created[s] = now_sec
+            for k in 0..4 max 4 {
+                let b: u32 = u32(tmp_c[k])
+                iv_code[s * 16 + k * 2]     = HEX_ALPHA[(b >> 4) & 15]
+                iv_code[s * 16 + k * 2 + 1] = HEX_ALPHA[b & 15]
+            }
+            iv_code_len[s] = 8
+            if sl > 0 { iv_slug.copy_from(s * 32, tmp_a, 0, sl) }
+            iv_slug_len[s] = u8(sl)
+            let _wi: u32 = wal_write_invite(s)
+            let _r0: u32 = r_reset(); let _o0: u32 = r_byte(123)
+            let _kc: u32 = cc_r_key(0, 19); tmp_a.copy_from(0, iv_code, s * 16, 8); let _vc: u32 = r_jstr_buf(0, 8)
+            let _ks: u32 = cc_r_key(1, 20); tmp_a.copy_from(0, iv_slug, s * 32, sl); let _vs: u32 = r_jstr_buf(0, sl)
+            let _ki: u32 = cc_r_key(1, 21); let _vi: u32 = cc_r_handle(uid)
+            let _o1: u32 = r_byte(125)
+            let _sr: u32 = send_json_resp(cfd, 201, r_len())
+            1
+        }
+    } else if (m == 1 or m == 2) and cc_path_pfx(2) == 1 {
+        // GET/POST /api/social/invites/{code} -> look up (and on POST auto-follow inviter!)
+        let cl: u32 = req_meta[15] - 20
+        let clc: u32 = if cl <= 15 { cl } else { 15 }
+        let found: u32 = 9999; let i: u32 = 0
+        loop {
+            if i >= 64 { break }
+            if iv_used[i] == 1 and u32(iv_code_len[i]) == clc {
+                let eq: u32 = 1; let k: u32 = 0
+                loop { if k >= clc { break }; if ascii_lower(iv_code[i * 16 + k]) != ascii_lower(norm_path[20 + k]) { eq = 0; break }; k = k + 1 }
+                if eq == 1 { found = i; break }
+            }
+            i = i + 1
+        }
+        if found >= 64 {
+            let _e: u32 = send_err_json(cfd, 404, 2, 24)
+            1
+        } else {
+            if m == 2 {
+                let uid: u32 = resolve_social_uid(now_sec)
+                if uid > 0 and uid != iv_uid[found] {
+                    let _f1: u32 = follow_set(uid, iv_uid[found], 1)
+                    let _f2: u32 = follow_set(iv_uid[found], uid, 1)
+                }
+            }
+            let _r0: u32 = r_reset(); let _o0: u32 = r_byte(123)
+            let _kc: u32 = cc_r_key(0, 19); let cl2: u32 = u32(iv_code_len[found]); tmp_a.copy_from(0, iv_code, found * 16, cl2); let _vc: u32 = r_jstr_buf(0, cl2)
+            let _ks: u32 = cc_r_key(1, 20); let sl2: u32 = u32(iv_slug_len[found]); tmp_a.copy_from(0, iv_slug, found * 32, sl2); let _vs: u32 = r_jstr_buf(0, sl2)
+            let _ki: u32 = cc_r_key(1, 21); let _vi: u32 = cc_r_handle(iv_uid[found])
+            let _o1: u32 = r_byte(125)
+            let _sr: u32 = send_json_resp(cfd, 200, r_len())
+            1
+        }
+    } else if m == 1 and (cc_path_eq(3) == 1 or cc_path_eq(4) == 1) {
+        // GET /docs or GET /lang — Public Developer Docs & API Reference (zero login!)
+        let _sd: u32 = serve_docs_page(cfd)
+        1
+    } else if cc_path_eq(5) == 1 and (m == 1 or m == 2 or m == 5) {
+        // GET / POST / DELETE /api/social/agent-token — Self-Service User MCP Token!
+        let _st: u32 = handle_user_agent_token(cfd, m, now_sec)
+        1
+    } else if m == 2 and cc_path_eq(6) == 1 {
+        // POST /api/mcp — Sandboxed User MCP JSON-RPC 2.0 Server (`vlu_*` bearer tokens only!)
+        let _sm: u32 = handle_user_mcp(cfd, now_sec)
+        1
+    } else {
+        0
+    }
+
+// ---------------------------------------------------------------------------
+// 7. Public Developer Docs (`GET /docs` & `GET /lang`)
+// ---------------------------------------------------------------------------
+
+fn r_doc_chunk(idx: u32) cap(io) -> u32 =
+    let ln: u32 =
+        if idx == 1 { DOC_1.len } else if idx == 2 { DOC_2.len } else if idx == 3 { DOC_3.len } else if idx == 4 { DOC_4.len }
+        else if idx == 5 { DOC_5.len } else if idx == 6 { DOC_6.len } else if idx == 7 { DOC_7.len } else if idx == 8 { DOC_8.len }
+        else if idx == 9 { DOC_9.len } else if idx == 10 { DOC_10.len } else if idx == 11 { DOC_11.len } else if idx == 12 { DOC_12.len }
+        else if idx == 13 { DOC_13.len } else if idx == 14 { DOC_14.len } else if idx == 15 { DOC_15.len } else if idx == 16 { DOC_16.len }
+        else if idx == 17 { DOC_17.len } else if idx == 18 { DOC_18.len } else if idx == 19 { DOC_19.len } else if idx == 20 { DOC_20.len }
+        else if idx == 21 { DOC_21.len } else if idx == 22 { DOC_22.len } else if idx == 23 { DOC_23.len } else { DOC_24.len }
+    let i: u32 = 0
+    loop {
+        if i >= ln { break }
+        let b: u8 =
+            if idx == 1 { DOC_1[i] } else if idx == 2 { DOC_2[i] } else if idx == 3 { DOC_3[i] } else if idx == 4 { DOC_4[i] }
+            else if idx == 5 { DOC_5[i] } else if idx == 6 { DOC_6[i] } else if idx == 7 { DOC_7[i] } else if idx == 8 { DOC_8[i] }
+            else if idx == 9 { DOC_9[i] } else if idx == 10 { DOC_10[i] } else if idx == 11 { DOC_11[i] } else if idx == 12 { DOC_12[i] }
+            else if idx == 13 { DOC_13[i] } else if idx == 14 { DOC_14[i] } else if idx == 15 { DOC_15[i] } else if idx == 16 { DOC_16[i] }
+            else if idx == 17 { DOC_17[i] } else if idx == 18 { DOC_18[i] } else if idx == 19 { DOC_19[i] } else if idx == 20 { DOC_20[i] }
+            else if idx == 21 { DOC_21[i] } else if idx == 22 { DOC_22[i] } else if idx == 23 { DOC_23[i] } else { DOC_24[i] }
+        let _w: u32 = r_byte(b); i = i + 1
+    }
+    0
+
+fn serve_docs_page(cfd: i64) cap(io) -> u32 =
+    let _r0: u32 = r_reset()
+    let k: u32 = 1
+    loop {
+        if k > 24 { break }
+        let _c: u32 = r_doc_chunk(k)
+        k = k + 1
+    }
+    send_html_resp(cfd, 200, r_len())
+
+// ---------------------------------------------------------------------------
+// 8. Self-Service Sandboxed User MCP Tokens & JSON-RPC 2.0 (`POST /api/mcp`)
+// ---------------------------------------------------------------------------
+
+fn r_umcp_lit(idx: u32) cap(io) -> u32 =
+    let ln: u32 =
+        if idx == 0 { UMCP_S_TOK.len } else if idx == 1 { UMCP_S_END.len } else if idx == 2 { UMCP_S_REV.len }
+        else if idx == 3 { UMCP_S_GET1.len } else if idx == 4 { UMCP_S_GET2.len } else if idx == 5 { UMCP_S_PFX.len }
+        else if idx == 6 { UMCP_S_RES.len } else if idx == 7 { UMCP_S_ERR.len } else if idx == 8 { UMCP_INIT.len }
+        else if idx == 9 { UMCP_TL_1.len } else if idx == 10 { UMCP_TL_2.len } else if idx == 11 { UMCP_TL_3.len }
+        else if idx == 12 { UMCP_TL_4.len } else if idx == 13 { UMCP_TL_5.len } else if idx == 14 { UMCP_TL_6.len }
+        else if idx == 15 { UMCP_S_W1.len } else if idx == 16 { UMCP_S_W2.len } else if idx == 17 { UMCP_S_W3.len }
+        else if idx == 18 { UMCP_S_WF.len } else if idx == 19 { UMCP_S_V1.len } else if idx == 20 { UMCP_S_V2.len }
+        else if idx == 21 { UMCP_S_V3.len } else if idx == 22 { UMCP_S_V4.len } else if idx == 23 { UMCP_S_V5.len }
+        else if idx == 24 { UMCP_S_CEND.len } else if idx == 25 { UMCP_S_OK1.len } else if idx == 26 { UMCP_S_OK2.len }
+        else if idx == 27 { UMCP_S_AL1.len } else { UMCP_S_AL2.len }
+    let i: u32 = 0
+    loop {
+        if i >= ln { break }
+        let b: u8 =
+            if idx == 0 { UMCP_S_TOK[i] } else if idx == 1 { UMCP_S_END[i] } else if idx == 2 { UMCP_S_REV[i] }
+            else if idx == 3 { UMCP_S_GET1[i] } else if idx == 4 { UMCP_S_GET2[i] } else if idx == 5 { UMCP_S_PFX[i] }
+            else if idx == 6 { UMCP_S_RES[i] } else if idx == 7 { UMCP_S_ERR[i] } else if idx == 8 { UMCP_INIT[i] }
+            else if idx == 9 { UMCP_TL_1[i] } else if idx == 10 { UMCP_TL_2[i] } else if idx == 11 { UMCP_TL_3[i] }
+            else if idx == 12 { UMCP_TL_4[i] } else if idx == 13 { UMCP_TL_5[i] } else if idx == 14 { UMCP_TL_6[i] }
+            else if idx == 15 { UMCP_S_W1[i] } else if idx == 16 { UMCP_S_W2[i] } else if idx == 17 { UMCP_S_W3[i] }
+            else if idx == 18 { UMCP_S_WF[i] } else if idx == 19 { UMCP_S_V1[i] } else if idx == 20 { UMCP_S_V2[i] }
+            else if idx == 21 { UMCP_S_V3[i] } else if idx == 22 { UMCP_S_V4[i] } else if idx == 23 { UMCP_S_V5[i] }
+            else if idx == 24 { UMCP_S_CEND[i] } else if idx == 25 { UMCP_S_OK1[i] } else if idx == 26 { UMCP_S_OK2[i] }
+            else if idx == 27 { UMCP_S_AL1[i] } else { UMCP_S_AL2[i] }
+        let _w: u32 = r_byte(b); i = i + 1
+    }
+    0
+
+fn handle_user_agent_token(cfd: i64, m: u32, now_sec: i64) cap(io) -> u32 =
+    let uid: u32 = resolve_social_uid(now_sec)
+    if social_can_write(if uid <= 10000 { uid } else { 0 }) == 0 {
+        send_err_json(cfd, 401, 4, 8)
+    } else if m == 1 {
+        let s: u32 = uat_find_by_uid(uid)
+        let _r0: u32 = r_reset()
+        let _a: u32 = r_umcp_lit(3)
+        let _b: u32 = r_bool(if s < 256 { 1 } else { 0 })
+        let _c: u32 = r_umcp_lit(4)
+        let _d: u32 = if s < 256 { r_ts_or_null(uat_created[s]) } else { r_null() }
+        let _e: u32 = r_byte(125)
+        send_json_resp(cfd, 200, r_len())
+    } else if m == 5 {
+        let s: u32 = uat_find_by_uid(uid)
+        if s < 256 {
+            uat_used[s] = 0
+            let _w: u32 = wal_write_uat(uid, 0, now_sec, s)
+        }
+        let _r0: u32 = r_reset(); let _a: u32 = r_umcp_lit(2)
+        send_json_resp(cfd, 200, r_len())
+    } else {
+        if rl_take(1, 20, now_sec) == 0 {
+            send_err_json(cfd, 429, 4, 8)
+        } else {
+            let s: u32 = uat_find_by_uid(uid)
+            if s >= 256 {
+                let i: u32 = 0
+                loop { if i >= 256 { break }; if uat_used[i] == 0 { s = i; break }; i = i + 1 }
+            }
+            if s >= 256 {
+                send_err_json(cfd, 400, 2, 24)
+            } else {
+                // Mint "vlu_" + 48 hex chars (52 bytes) into tmp_a
+                tmp_a[0] = 118; tmp_a[1] = 108; tmp_a[2] = 117; tmp_a[3] = 95
+                let rn: i64 = sys_getrandom(rand_b, 0, 24)
+                if rn != 24 { return send_err_json(cfd, 500, 2, 24) }
+                for k in 0..24 max 24 {
+                    let bv: u32 = u32(rand_b[k])
+                    tmp_a[4 + k * 2]     = HEX_ALPHA[(bv >> 4) & 15]
+                    tmp_a[4 + k * 2 + 1] = HEX_ALPHA[bv & 15]
+                }
+                sha_in.copy_from(0, tmp_a, 0, 52)
+                let _sh: u32 = sha256_run(52)
+                uat_used[s] = 1; uat_uid[s] = uid; uat_created[s] = now_sec
+                uat_rpm_win[s] = 0; uat_rpm_used[s] = 0
+                uat_sha.copy_from(s * 32, sha_out, 0, 32)
+                let _w: u32 = wal_write_uat(uid, 1, now_sec, s)
+                let _r0: u32 = r_reset()
+                let _p0: u32 = r_umcp_lit(0)
+                for j in 0..52 max 52 { let _wb: u32 = r_byte(tmp_a[j]) }
+                let _p1: u32 = r_umcp_lit(1)
+                send_json_resp(cfd, 201, r_len())
+            }
+        }
+    }
+
+fn ct_eq_uat_sha(slot: u32) cap(io) -> u32 =
+    let base: u32 = slot * 32
+    let diff: u64.wrap.secret = 0
+    for j in 0..32 max 32 {
+        let a: u64.secret = u64(uat_sha[base + j])
+        let b: u64.secret = u64(sha_out[j])
+        diff = diff | (a ^ b)
+    }
+    let nz: u64.wrap.secret = (diff | (0 - diff)) >> 63
+    u32(1 - nz)
+
+// Authenticate `Authorization: Bearer vlu_<48 hex>` strictly against user token table `uat_*`.
+fn uat_auth_bearer() cap(io) -> u32 =
+    let hit: u32 = 9999
+    if req_meta[10] == 59 {
+        let off: u32 = req_meta[9]
+        if eq_ci4_req(off, 98, 101, 97, 114) == 1 and req_buf[off + 6] == 32 and req_buf[off + 7] == 118 and req_buf[off + 8] == 108 and req_buf[off + 9] == 117 and req_buf[off + 10] == 95 {
+            sha_in.copy_from(0, req_buf, off + 7, 52)
+            let _sh: u32 = sha256_run(52)
+            let i: u32 = 0
+            loop {
+                if i >= 256 { break }
+                if uat_used[i] == 1 and ct_eq_uat_sha(i) == 1 { hit = i; break }
+                i = i + 1
+            }
+        }
+    }
+    hit
+
+fn uat_take_rpm(slot: u32, now_sec: i64) cap(io) -> u32 =
+    let win: i64 = now_sec / 60
+    if uat_rpm_win[slot] != win {
+        uat_rpm_win[slot] = win
+        uat_rpm_used[slot] = 0
+    }
+    let u: u32 = if uat_rpm_used[slot] <= 1000 { uat_rpm_used[slot] } else { 1000 }
+    let ok: u32 = uat_rpm_ok(u, 30)
+    if ok == 1 { uat_rpm_used[slot] = uat_rpm_used[slot] + 1 }
+    ok
+
+fn tmpa_eq_umcp_str(al: u32, kind: u32) cap(io) -> u32 =
+    let ln: u32 =
+        if kind == 0 { UMCP_M_INIT.len } else if kind == 1 { UMCP_M_LIST.len } else if kind == 2 { UMCP_M_CALL.len }
+        else if kind == 3 { UMCP_M_PING.len } else if kind == 4 { UMCP_M_NOTI.len }
+        else if kind == 10 { UMCP_T0.len } else if kind == 11 { UMCP_T1.len } else if kind == 12 { UMCP_T2.len }
+        else if kind == 13 { UMCP_T3.len } else if kind == 14 { UMCP_T4.len } else { UMCP_T5.len }
+    if al != ln { 0 } else {
+        let eq: u32 = 1; let i: u32 = 0
+        loop {
+            if i >= ln { break }
+            let b: u8 =
+                if kind == 0 { UMCP_M_INIT[i] } else if kind == 1 { UMCP_M_LIST[i] } else if kind == 2 { UMCP_M_CALL[i] }
+                else if kind == 3 { UMCP_M_PING[i] } else if kind == 4 { UMCP_M_NOTI[i] }
+                else if kind == 10 { UMCP_T0[i] } else if kind == 11 { UMCP_T1[i] } else if kind == 12 { UMCP_T2[i] }
+                else if kind == 13 { UMCP_T3[i] } else if kind == 14 { UMCP_T4[i] } else { UMCP_T5[i] }
+            if tmp_a[i] != b { eq = 0; break }
+            i = i + 1
+        }
+        eq
+    }
+
+fn r_umcp_rpc_open(id_s: u32, id_e: u32) cap(io) -> u32 =
+    let _r0: u32 = r_reset()
+    let _p0: u32 = r_umcp_lit(5)
+    if id_e > id_s and id_e - id_s <= 64 {
+        let k: u32 = id_s
+        loop { if k >= id_e { break }; let _w: u32 = r_byte(req_buf[k]); k = k + 1 }
+    } else {
+        let _n: u32 = r_null()
+    }
+    0
+
+fn handle_user_mcp(cfd: i64, now_sec: i64) cap(io) -> u32 =
+    let slot: u32 = uat_auth_bearer()
+    if slot >= 256 {
+        send_err_json(cfd, 401, 4, 8)
+    } else if uat_take_rpm(slot, now_sec) == 0 {
+        send_err_json(cfd, 429, 4, 8)
+    } else {
+        let uid: u32 = uat_uid[slot]
+        let bs: u32 = req_meta[6]; let be: u32 = bs + req_meta[7]
+        let id_s: u32 = 0; let id_e: u32 = 0
+        if jfind_p(0, bs, be, 0, 0) == 1 { id_s = jp_res[1]; id_e = jp_res[2] }
+        let ml: u32 = 0
+        if jfind_p(0, bs, be, 3, 1) == 1 and jp_res[3] == 1 { ml = json_unescape_to(0, jp_res[1], jp_res[2], 0, 63) }
+
+        if tmpa_eq_umcp_str(ml, 0) == 1 {
+            // initialize
+            let _o: u32 = r_umcp_rpc_open(id_s, id_e)
+            let _r: u32 = r_umcp_lit(6); let _v: u32 = r_umcp_lit(8); let _c: u32 = r_byte(125)
+            send_json_resp(cfd, 200, r_len())
+        } else if tmpa_eq_umcp_str(ml, 3) == 1 or tmpa_eq_umcp_str(ml, 4) == 1 {
+            // ping / notifications/initialized
+            let _o: u32 = r_umcp_rpc_open(id_s, id_e)
+            let _r: u32 = r_umcp_lit(6); let _a: u32 = r_byte(123); let _b: u32 = r_byte(125); let _c: u32 = r_byte(125)
+            send_json_resp(cfd, 200, r_len())
+        } else if tmpa_eq_umcp_str(ml, 1) == 1 {
+            // tools/list
+            let _o: u32 = r_umcp_rpc_open(id_s, id_e)
+            let _r: u32 = r_umcp_lit(6); let _b0: u32 = r_byte(123); let _kt: u32 = r_k(0, 3, 16)
+            let _t1: u32 = r_umcp_lit(9); let _t2: u32 = r_umcp_lit(10); let _t3: u32 = r_umcp_lit(11)
+            let _t4: u32 = r_umcp_lit(12); let _t5: u32 = r_umcp_lit(13); let _t6: u32 = r_umcp_lit(14)
+            let _b1: u32 = r_byte(125); let _b2: u32 = r_byte(125)
+            send_json_resp(cfd, 200, r_len())
+        } else if tmpa_eq_umcp_str(ml, 2) == 1 {
+            // tools/call
+            let ps: u32 = bs; let pe: u32 = be
+            if jfind_p(0, bs, be, 3, 2) == 1 and jp_res[3] == 7 { ps = jp_res[1]; pe = jp_res[2] }
+            let tn_len: u32 = 0
+            if jfind_p(0, ps, pe, 0, 2) == 1 and jp_res[3] == 1 { tn_len = json_unescape_to(0, jp_res[1], jp_res[2], 0, 63) }
+            let as0: u32 = ps; let ae0: u32 = pe
+            if jfind_p(0, ps, pe, 3, 4) == 1 and jp_res[3] == 7 { as0 = jp_res[1]; ae0 = jp_res[2] }
+
+            if tmpa_eq_umcp_str(tn_len, 10) == 1 {
+                // velvet.verify
+                let cl: u32 = 0
+                if jfind_ek(0, as0, ae0, 10) == 1 and jp_res[3] == 1 { cl = json_unescape_to(0, jp_res[1], jp_res[2], 3, 2000) }
+                else if jfind_ek(0, as0, ae0, 5) == 1 and jp_res[3] == 1 { cl = json_unescape_to(0, jp_res[1], jp_res[2], 3, 2000) }
+                if cl == 0 {
+                    send_err_json(cfd, 400, 2, 24)
+                } else {
+                    pv_src.copy_from(0, tmp_e, 0, cl)
+                    if src_has_forbidden_directive(cl) == 1 {
+                        send_err_json(cfd, 400, 4, 8)
+                    } else {
+                        let dlen: u32 = run_live_velvetc_verify(cl)
+                        let ok: u32 = if pv_meta[2] == 1 { 1 } else { 0 }
+                        let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _r: u32 = r_umcp_lit(6)
+                        let _v1: u32 = r_umcp_lit(19); let _ie: u32 = r_bool(if ok == 1 { 0 } else { 1 })
+                        let _v2: u32 = r_umcp_lit(20); let _pr: u32 = r_bool(ok)
+                        let _v3: u32 = r_umcp_lit(21); let _ec: u32 = r_u64(u64(pv_meta[0]))
+                        let _v4: u32 = r_umcp_lit(22); let _dg: u32 = r_jstr_buf(3, dlen)
+                        let _v5: u32 = r_umcp_lit(23); let _tx: u32 = r_jstr_buf(3, dlen)
+                        let _ce: u32 = r_umcp_lit(24); let _cl: u32 = r_byte(125)
+                        send_json_resp(cfd, 200, r_len())
+                    }
+                }
+            } else if tmpa_eq_umcp_str(tn_len, 11) == 1 {
+                // velvet.compile_wasm
+                let cl: u32 = 0
+                if jfind_ek(0, as0, ae0, 10) == 1 and jp_res[3] == 1 { cl = json_unescape_to(0, jp_res[1], jp_res[2], 3, 4000) }
+                else if jfind_ek(0, as0, ae0, 5) == 1 and jp_res[3] == 1 { cl = json_unescape_to(0, jp_res[1], jp_res[2], 3, 4000) }
+                if cl == 0 {
+                    send_err_json(cfd, 400, 2, 24)
+                } else {
+                    pv_src.copy_from(0, tmp_e, 0, cl)
+                    if src_has_forbidden_directive(cl) == 1 {
+                        send_err_json(cfd, 400, 4, 8)
+                    } else {
+                        let wlen: u32 = run_live_velvetc_wasm(cl)
+                        if pv_meta[2] == 1 {
+                            let cwl: u32 = if wlen <= 65536 { wlen } else { 65536 }
+                            file_buf.copy_from(0, resp_buf, 0, cwl)
+                            let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _r: u32 = r_umcp_lit(6)
+                            let _w1: u32 = r_umcp_lit(15); let _sz: u32 = r_u64(u64(cwl))
+                            let _w2: u32 = r_umcp_lit(16)
+                            let k: u32 = 0
+                            loop {
+                                if k >= cwl { break }
+                                let b: u32 = u32(file_buf[k])
+                                let _h0: u32 = r_byte(HEX_ALPHA[(b >> 4) & 15])
+                                let _h1: u32 = r_byte(HEX_ALPHA[b & 15])
+                                k = k + 1
+                            }
+                            let _w3: u32 = r_umcp_lit(17); let _cl: u32 = r_byte(125)
+                            send_json_resp(cfd, 200, r_len())
+                        } else {
+                            let dl: u32 = if wlen <= 1800 { wlen } else { 1800 }
+                            if dl > 0 { tmp_e.copy_from(0, resp_buf, 0, dl) }
+                            let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _r: u32 = r_umcp_lit(6)
+                            let _wf: u32 = r_umcp_lit(18); let _dg: u32 = r_jstr_buf(3, dl)
+                            let _v5: u32 = r_umcp_lit(23); let _tx: u32 = r_jstr_buf(3, dl)
+                            let _ce: u32 = r_umcp_lit(24); let _cl: u32 = r_byte(125)
+                            send_json_resp(cfd, 200, r_len())
+                        }
+                    }
+                }
+            } else if tmpa_eq_umcp_str(tn_len, 12) == 1 {
+                // velvet.publish_app (sandboxed remix owned by `uid`, proved + XSS-filtered!)
+                let vl: u32 = 0
+                if jfind_ek(0, as0, ae0, 5) == 1 and jp_res[3] == 1 { vl = json_unescape_to(0, jp_res[1], jp_res[2], 2, 1000) }
+                let ok_p: u32 = 1
+                if vl > 0 {
+                    pv_src.copy_from(0, tmp_c, 0, vl)
+                    if src_has_forbidden_directive(vl) == 1 { ok_p = 0; pv_meta[1] = 0 }
+                    else { let _pv: u32 = run_live_velvetc_verify(vl); if pv_meta[2] != 1 { ok_p = 0 } }
+                }
+                if ok_p == 0 {
+                    let dl: u32 = if pv_meta[1] <= 1800 { pv_meta[1] } else { 1800 }
+                    if dl > 0 { tmp_e.copy_from(0, pv_out, 0, dl) }
+                    let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _r: u32 = r_umcp_lit(6)
+                    let _wf: u32 = r_umcp_lit(18); let _dg: u32 = r_jstr_buf(3, dl)
+                    let _v5: u32 = r_umcp_lit(23); let _tx: u32 = r_jstr_buf(3, dl)
+                    let _ce: u32 = r_umcp_lit(24); let _cl: u32 = r_byte(125)
+                    send_json_resp(cfd, 200, r_len())
+                } else {
+                    let tl: u32 = 0; let ml2: u32 = 0; let hl: u32 = 0; let share: u32 = 1
+                    tmp_d[0]=116; tmp_d[1]=105; tmp_d[2]=116; tmp_d[3]=108; tmp_d[4]=101
+                    if json_find_k(0, as0, ae0, 5) == 1 and jp_res[3] == 1 { tl = json_unescape_to(0, jp_res[1], jp_res[2], 0, 63) }
+                    if jfind_ek(0, as0, ae0, 4) == 1 and jp_res[3] == 1 { ml2 = json_unescape_to(0, jp_res[1], jp_res[2], 1, 127) }
+                    tmp_d[0]=104; tmp_d[1]=116; tmp_d[2]=109; tmp_d[3]=108
+                    if json_find_k(0, as0, ae0, 4) == 1 and jp_res[3] == 1 { hl = json_unescape_to(0, jp_res[1], jp_res[2], 3, 2000) }
+                    if jfind_ek(0, as0, ae0, 13) == 1 and jp_res[3] == 4 { share = 0 }
+                    let s: u32 = 9999; let i: u32 = 0
+                    loop { if i >= 256 { break }; if rm_used[i] == 0 { s = i; break }; i = i + 1 }
+                    if hl == 0 or s >= 256 or html_has_xss_tmp_e(hl) == 1 {
+                        send_err_json(cfd, 400, 2, 24)
+                    } else {
+                        let rid: u32 = db_seq[13] + 1; db_seq[13] = rid
+                        rm_used[s] = 1; rm_id[s] = rid; rm_uid[s] = uid; rm_created[s] = now_sec
+                        if tl > 0 { rm_title.copy_from(s * 64, tmp_a, 0, tl); rm_title_len[s] = u8(tl) }
+                        else { rm_title[s*64]=65; rm_title[s*64+1]=112; rm_title[s*64+2]=112; rm_title_len[s] = 3 }
+                        if ml2 > 0 { rm_mods.copy_from(s * 128, tmp_b, 0, ml2) }
+                        rm_mods_len[s] = u8(ml2)
+                        if vl > 0 { rm_vlv.copy_from(s * 1024, pv_src, 0, vl) }
+                        rm_vlv_len[s] = vl
+                        rm_html.copy_from(s * 2560, tmp_e, 0, hl); rm_html_len[s] = hl
+                        let _wr: u32 = wal_write_remix(s)
+                        if share == 1 {
+                            let c0: u32 = u32(rm_title_len[s]); tmp_b.copy_from(0, rm_title, s * 64, c0)
+                            let sl: u32 = build_remix_slug_tmpa(rid)
+                            let _ps: u32 = social_create_post_buf(uid, c0, sl, 0, now_sec, 1)
+                        }
+                        let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _r: u32 = r_umcp_lit(6)
+                        let _ok1: u32 = r_umcp_lit(25); let _ro: u32 = r_remix_obj(s); let _ok2: u32 = r_umcp_lit(26); let _cl: u32 = r_byte(125)
+                        send_json_resp(cfd, 200, r_len())
+                    }
+                }
+            } else if tmpa_eq_umcp_str(tn_len, 13) == 1 {
+                // velvet.post
+                let tl: u32 = 0; let al: u32 = 0
+                if jfind_p(0, as0, ae0, 3, 9) == 1 and jp_res[3] == 1 { tl = json_unescape_to(0, jp_res[1], jp_res[2], 1, 500) }
+                if jfind_p(0, as0, ae0, 1, 1) == 1 and jp_res[3] == 1 { al = json_unescape_to(0, jp_res[1], jp_res[2], 0, 31) }
+                if tl == 0 {
+                    send_err_json(cfd, 400, 2, 24)
+                } else {
+                    let ps2: u32 = social_create_post_buf(uid, tl, al, 0, now_sec, 1)
+                    if ps2 >= 1024 {
+                        send_err_json(cfd, 400, 2, 24)
+                    } else {
+                        let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _r: u32 = r_umcp_lit(6)
+                        let _ok1: u32 = r_umcp_lit(25); let _po: u32 = r_post_obj_v(ps2, uid); let _ok2: u32 = r_umcp_lit(26); let _cl: u32 = r_byte(125)
+                        send_json_resp(cfd, 200, r_len())
+                    }
+                }
+            } else if tmpa_eq_umcp_str(tn_len, 14) == 1 {
+                // velvet.community_post
+                let sl: u32 = 0; let tl: u32 = 0; let kd: u32 = 0
+                if jfind_p(0, as0, ae0, 1, 1) == 1 and jp_res[3] == 1 { sl = json_unescape_to(0, jp_res[1], jp_res[2], 0, 31) }
+                if jfind_p(0, as0, ae0, 3, 9) == 1 and jp_res[3] == 1 { tl = json_unescape_to(0, jp_res[1], jp_res[2], 1, 480) }
+                let kl_k: u32 = cc_jk_tmpd(10)
+                if json_find_k(0, as0, ae0, kl_k) == 1 { kd = u32(parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])) }
+                let s: u32 = 9999; let i: u32 = 0
+                loop { if i >= 256 { break }; if ac_used[i] == 0 { s = i; break }; i = i + 1 }
+                if sl == 0 or tl == 0 or s >= 256 {
+                    send_err_json(cfd, 400, 2, 24)
+                } else {
+                    let id: u32 = db_seq[17] + 1; db_seq[17] = id
+                    ac_used[s] = 1; ac_id[s] = id; ac_uid[s] = uid; ac_created[s] = now_sec
+                    ac_kind[s] = u8(if kd == 1 { 1 } else { 0 }); ac_tag[s] = 0
+                    ac_slug.copy_from(s * 32, tmp_a, 0, sl); ac_slug_len[s] = u8(sl)
+                    ac_text.copy_from(s * 512, tmp_b, 0, tl); ac_text_len[s] = tl
+                    let _wc: u32 = wal_write_comm(s)
+                    let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _r: u32 = r_umcp_lit(6)
+                    let _ok1: u32 = r_umcp_lit(25); let _ci: u32 = r_comm_item(s, uid); let _ok2: u32 = r_umcp_lit(26); let _cl: u32 = r_byte(125)
+                    send_json_resp(cfd, 200, r_len())
+                }
+            } else if tmpa_eq_umcp_str(tn_len, 15) == 1 {
+                // velvet.apps_list
+                let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _r: u32 = r_umcp_lit(6)
+                let _ok1: u32 = r_umcp_lit(25); let _a1: u32 = r_umcp_lit(27)
+                let em: u32 = 0; let i: u32 = 0
+                loop {
+                    if i >= 256 { break }
+                    if rm_used[i] == 1 {
+                        if em > 0 { let _cm: u32 = r_byte(44) }
+                        let _ro: u32 = r_remix_obj(i); em = em + 1
+                    }
+                    i = i + 1
+                }
+                let _a2: u32 = r_umcp_lit(28); let _ok2: u32 = r_umcp_lit(26); let _cl: u32 = r_byte(125)
+                send_json_resp(cfd, 200, r_len())
+            } else {
+                let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _e: u32 = r_umcp_lit(7)
+                send_json_resp(cfd, 200, r_len())
+            }
+        } else {
+            let _o: u32 = r_umcp_rpc_open(id_s, id_e); let _e: u32 = r_umcp_lit(7)
+            send_json_resp(cfd, 200, r_len())
+        }
+    }
+
+modifier CuriosityCore(cfd: i64) cap(io) -> u32 =
+    if curiosity_try_handle(cfd) != 0 { return 1 }
+    proceed(cfd)

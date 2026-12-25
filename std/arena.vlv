@@ -1,0 +1,243 @@
+// ===========================================================================
+// Velvet Standard Library: Bounds-Checked Mmap Arenas (`std/arena.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet `with Inline` arena helpers built on `ptr_read_*` /
+// `ptr_write_*` (zero compiler bloat; only lock-prefix CPU atomics remain
+// as compiler primitives).
+//
+// Handle ABI: `m` points at `[base: u64, len: u64]` (e.g. `state x: [u64; 2]`)
+// describing a live mapping (base + len must not wrap).
+//   - Out-of-bounds span, NULL base or mmap `-errno` base: loads return 0;
+//     stores, fill, copy and eq return 0 and touch nothing. Success returns 1.
+//   - Bounds checks are written out per accessor on purpose: routing them
+//     through a shared helper (even `with Inline`) measured ~1.5-2.4x slower
+//     on hot byte loops with the current backend.
+//   - `*_bss` helpers bound-check only the arena side; the raw pointer side is
+//     the caller's responsibility.
+//   - `mmap_eq_bss` is variable-time (early exit): never use it on secrets.
+// ===========================================================================
+
+fn mmap_load_u8(m: u64, off: u64) with Inline cap(io) -> u64 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if off >= mlen { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    u64(ptr_read_u8(base + off))
+
+fn mmap_load_u16(m: u64, off: u64) with Inline cap(io) -> u64 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if mlen < 2 or off > mlen - 2 { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    u64(ptr_read_u16(base + off))
+
+fn mmap_load_u32(m: u64, off: u64) with Inline cap(io) -> u64 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if mlen < 4 or off > mlen - 4 { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    u64(ptr_read_u32(base + off))
+
+fn mmap_load_u64(m: u64, off: u64) with Inline cap(io) -> u64 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if mlen < 8 or off > mlen - 8 { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    ptr_read_u64(base + off)
+
+fn mmap_store_u8(m: u64, off: u64, val: u64) with Inline cap(io) -> u32 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if off >= mlen { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    _ = ptr_write_u8(base + off, val)
+    1
+
+fn mmap_store_u16(m: u64, off: u64, val: u64) with Inline cap(io) -> u32 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if mlen < 2 or off > mlen - 2 { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    _ = ptr_write_u16(base + off, val)
+    1
+
+fn mmap_store_u32(m: u64, off: u64, val: u64) with Inline cap(io) -> u32 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if mlen < 4 or off > mlen - 4 { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    _ = ptr_write_u32(base + off, val)
+    1
+
+fn mmap_store_u64(m: u64, off: u64, val: u64) with Inline cap(io) -> u32 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if mlen < 8 or off > mlen - 8 { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    _ = ptr_write_u64(base + off, val)
+    1
+
+fn mmap_fill(m: u64, off: u64, b: u64, cnt: u64) with Inline cap(io) -> u32 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if off > mlen or cnt > mlen - off { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    let dst: u64 = base + off
+    let bv: u64 = b & 255
+    let w8: u64 = bv * 0x0101010101010101
+    let i: u64 = 0
+    if cnt >= 8 {
+        let lim8: u64 = cnt - 8
+        loop {
+            if i > lim8 { break }
+            _ = ptr_write_u64(dst + i, w8)
+            i = i + 8
+        }
+    }
+    loop {
+        if i >= cnt { break }
+        _ = ptr_write_u8(dst + i, bv)
+        i = i + 1
+    }
+    1
+
+// memmove semantics: overlapping ranges (same or different handles) are safe.
+fn mmap_copy(dst_m: u64, doff: u64, src_m: u64, soff: u64, cnt: u64) with Inline cap(io) -> u32 =
+    let dlen: u64 = ptr_read_u64(dst_m + 8)
+    if doff > dlen or cnt > dlen - doff { return 0 }
+    let slen: u64 = ptr_read_u64(src_m + 8)
+    if soff > slen or cnt > slen - soff { return 0 }
+    let dbase: u64 = ptr_read_u64(dst_m)
+    if dbase == 0 or dbase >= 0xFFFFFFFFFFFFF000 { return 0 }
+    let sbase: u64 = ptr_read_u64(src_m)
+    if sbase == 0 or sbase >= 0xFFFFFFFFFFFFF000 { return 0 }
+    let dp: u64 = dbase + doff
+    let sp: u64 = sbase + soff
+    if cnt == 0 { return 1 }
+    if dp > sp and dp - sp < cnt {
+        let i: u64 = cnt
+        loop {
+            if i == 0 { break }
+            i = i - 1
+            _ = ptr_write_u8(dp + i, u64(ptr_read_u8(sp + i)))
+        }
+    } else {
+        let i: u64 = 0
+        if cnt >= 8 {
+            let lim8: u64 = cnt - 8
+            loop {
+                if i > lim8 { break }
+                _ = ptr_write_u64(dp + i, ptr_read_u64(sp + i))
+                i = i + 8
+            }
+        }
+        loop {
+            if i >= cnt { break }
+            _ = ptr_write_u8(dp + i, u64(ptr_read_u8(sp + i)))
+            i = i + 1
+        }
+    }
+    1
+
+fn mmap_copy_from_bss(dst_m: u64, doff: u64, src_buf: u64, cnt: u64) with Inline cap(io) -> u32 =
+    let dlen: u64 = ptr_read_u64(dst_m + 8)
+    if doff > dlen or cnt > dlen - doff { return 0 }
+    let dbase: u64 = ptr_read_u64(dst_m)
+    if dbase == 0 or dbase >= 0xFFFFFFFFFFFFF000 { return 0 }
+    let dp: u64 = dbase + doff
+    let i: u64 = 0
+    if cnt >= 8 {
+        let lim8: u64 = cnt - 8
+        loop {
+            if i > lim8 { break }
+            _ = ptr_write_u64(dp + i, ptr_read_u64(src_buf + i))
+            i = i + 8
+        }
+    }
+    loop {
+        if i >= cnt { break }
+        _ = ptr_write_u8(dp + i, u64(ptr_read_u8(src_buf + i)))
+        i = i + 1
+    }
+    1
+
+fn mmap_copy_to_bss(dst_buf: u64, src_m: u64, soff: u64, cnt: u64) with Inline cap(io) -> u32 =
+    let slen: u64 = ptr_read_u64(src_m + 8)
+    if soff > slen or cnt > slen - soff { return 0 }
+    let sbase: u64 = ptr_read_u64(src_m)
+    if sbase == 0 or sbase >= 0xFFFFFFFFFFFFF000 { return 0 }
+    let sp: u64 = sbase + soff
+    let i: u64 = 0
+    if cnt >= 8 {
+        let lim8: u64 = cnt - 8
+        loop {
+            if i > lim8 { break }
+            _ = ptr_write_u64(dst_buf + i, ptr_read_u64(sp + i))
+            i = i + 8
+        }
+    }
+    loop {
+        if i >= cnt { break }
+        _ = ptr_write_u8(dst_buf + i, u64(ptr_read_u8(sp + i)))
+        i = i + 1
+    }
+    1
+
+// Variable-time (early exit) equality: NOT for secrets.
+fn mmap_eq_bss(m: u64, moff: u64, bss_buf: u64, boff: u64, cnt: u64) with Inline cap(io) -> u32 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if moff > mlen or cnt > mlen - moff { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    let mp: u64 = base + moff
+    let bp: u64 = bss_buf + boff
+    let i: u64 = 0
+    if cnt >= 8 {
+        let lim8: u64 = cnt - 8
+        loop {
+            if i > lim8 { break }
+            if ptr_read_u64(mp + i) != ptr_read_u64(bp + i) { return 0 }
+            i = i + 8
+        }
+    }
+    loop {
+        if i >= cnt { break }
+        if ptr_read_u8(mp + i) != ptr_read_u8(bp + i) { return 0 }
+        i = i + 1
+    }
+    1
+
+// Return `base + off` if `[off, off + byte_len)` is in bounds for a valid
+// mapping, or 0 otherwise. Check once outside a hot SIMD loop, then stream
+// directly with `simd_load` / `simd_load_f16x8` / `simd_store`.
+fn mmap_base_checked(m: u64, off: u64, byte_len: u64) with Inline cap(io) -> u64 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if off > mlen or byte_len > mlen - off { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    base + off
+
+fn mmap_load_f32(m: u64, off: u64) with Inline cap(io) -> f32 =
+    bits_to_f32(u32(mmap_load_u32(m, off)))
+
+fn mmap_store_f32(m: u64, off: u64, val: f32) with Inline cap(io) -> u32 =
+    mmap_store_u32(m, off, u64(f32_to_bits(val)))
+
+// Copy NUL-terminated `s` to `off`, truncating at the arena end. Returns bytes
+// written (< strlen(s) means truncated); the NUL itself is never written.
+fn mmap_write_lit(m: u64, off: u64, s: u64) with Inline cap(io) -> u64 =
+    let mlen: u64 = ptr_read_u64(m + 8)
+    if off >= mlen { return 0 }
+    let base: u64 = ptr_read_u64(m)
+    if base == 0 or base >= 0xFFFFFFFFFFFFF000 { return 0 }
+    let rem: u64 = mlen - off
+    let dp: u64 = base + off
+    let i: u64 = 0
+    loop {
+        if i >= rem { break }
+        let b: u8 = ptr_read_u8(s + i)
+        if b == 0 { break }
+        _ = ptr_write_u8(dp + i, u64(b))
+        i = i + 1
+    }
+    i

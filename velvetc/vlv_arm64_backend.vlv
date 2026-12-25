@@ -1,0 +1,1424 @@
+// ===========================================================================
+// Pure-Velvet VIR4 -> Linux AArch64 (EM_AARCH64 = 183) static ELF64
+// (`vlv_arm64_backend.vlv`) — 100% Velvet. Zero C, Zero Zig, Zero Python.
+// ===========================================================================
+// Reads binary VIR4 (as emitted by `vlv_frontend 0|1`) on stdin and
+// writes a static, W^X Linux aarch64 ELF64 executable on stdout.
+//
+// VIR register model (x86-flavoured numbering) -> AArch64 home registers:
+//   r0 rax->x9   r1 rcx->x10  r2 rdx->x11  r3 rbx->x20  r4->x26  r5->x27
+//   r6 rsi->x12  r7 rdi->x13  r8->x14      r9->x15      r10->x24 r11->x25
+//   r12 (BSS base)->x19       r13->x21     r14->x22     r15->x23
+//   Scratch: x16/x17 (IP0/IP1), x8 (syscall nr / helper scratch), v16..v18 (FP).
+//   x28 = frame base (sp right after the prologue): every slot / local buffer is
+//         addressed off x28, so `sp` may move for outgoing stack arguments.
+//
+// AAPCS64 boundary (every FUNC_DEF / CALL_FN / CALL_IND / FUNC_RET):
+//   args   : VIR ABI words 1..8 = r7,r6,r2,r1,r8,r9,r10,r11 <-> x0..x7
+//            words 9.. : caller PUSH_REG (184) pairs -> [sp], callee LOAD_STK_ARG
+//            (186) reads [x29 + 16 + 8k]; ADD_RSP_IMM8 (185) pops them
+//   returns: VIR r0,r2,r8,r9        <-> x0,x1,x2,x3 (multi-register returns)
+//   frame  : stp x29,x30,[sp,#-16]! ; mov x29,sp ; stp x19..x28 (5 pairs) ;
+//            sub sp,sp,#align16(slots*8 + bufs) ; mov x28,sp
+//            -> sp is 16-byte aligned at every instruction boundary
+//   slots  : VIR LOAD/STORE_LOCAL slot s <-> [x28, #8*s]
+//   x19    : .bss base, set once in `_start` (adrp/add); saved/restored per frame
+//
+// ELF image (static, non-PIE, 64 KiB segment alignment for 4K/16K/64K kernels):
+//   PT_LOAD R+X : [ELF hdr | PHDRs | .text @0x400100 | .rodata]
+//   PT_LOAD R+W : .bss (NOBITS, 64 KiB aligned after the RX segment)
+//   PT_GNU_STACK RW (non-executable stack)
+//   + .shstrtab/.symtab/.strtab section headers (for objdump/readelf)
+//
+// Exit codes: 0 ok, 1 bad header/overflow, 3 unsupported op, 4 link error /
+//             branch range / malformed stack-argument run, 5 short write.
+//
+// x86-64 bit-parity notes (VIR semantics are defined by vlv_x86_backend):
+//   * F64/F32 arithmetic NaN results follow SSE rules (first NaN operand,
+//     quieted; invalid -> 0xFFF8.. / 0xFFC00000), not the AArch64 default NaN.
+//   * F64/F32 -> i64 truncation returns INT64_MIN for NaN / out of range
+//     (cvttsd2si "integer indefinite"), not the AArch64 saturated value.
+//   * Divergences that remain by construction: integer divide by zero yields 0
+//     (x86 raises SIGFPE); MMAP atomics (144/145) need 8-byte aligned offsets.
+// ===========================================================================
+
+include "std/linux.vlv"
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 proved laws (W^X segment flags, 16-byte frames, branch ranges)
+// ---------------------------------------------------------------------------
+
+fn seg_wx_ok(p_flags: u32 in 0..=7) -> u32
+    ensures result <= 1
+=
+    if (p_flags & 3) == 3 { 0 } else { 1 }
+
+law rwx_segment_allowed(p_flags: u32 in 0..=7):
+    not ((p_flags & 3) == 3 and seg_wx_ok(p_flags) == 1)
+
+fn slot_frame_bytes(nslots: u32 in 0..=256) -> u32
+    ensures result <= 2048
+=
+    ((nslots + 1) / 2) * 16
+
+law slot_frame_misaligned(nslots: u32 in 0..=256):
+    not (slot_frame_bytes(nslots) % 16 != 0)
+
+// Supported: every portable VIR4 op the frontend can emit. Rejected by design
+// (x86-only ISA or dynamic-linker ops): 43/44/62/179/187/191 AVX2, 107 AES-NI,
+// 157/158/178/183/192 FFI (dlopen/libc), 149 clone-thread, and the legacy
+// x86-numbered SYS_* macro ops (47/48/51/52/63..71/75/80..84/87..96/98..102,
+// 104/105/108..129, 146/147) that the current frontend never emits.
+fn arm_op_supported_lo(opc: u8) -> u32
+    ensures result <= 1
+=
+    if (opc >= 1 and opc <= 12) or opc == 16 or opc == 18 or (opc >= 21 and opc <= 42)
+       or opc == 45 or opc == 46 or opc == 49 or opc == 50 or (opc >= 53 and opc <= 61)
+       or (opc >= 72 and opc <= 74) or (opc >= 76 and opc <= 79) or opc == 85 or opc == 86
+       or opc == 97 or opc == 103 or opc == 106
+    { 1 } else { 0 }
+
+fn arm_op_supported_hi(opc: u8) -> u32
+    ensures result <= 1
+=
+    if (opc >= 130 and opc <= 145) or opc == 148
+       or (opc >= 151 and opc <= 156) or (opc >= 162 and opc <= 170) or opc == 172
+       or opc == 176 or opc == 177 or opc == 180 or opc == 181 or opc == 182
+       or (opc >= 184 and opc <= 186) or (opc >= 188 and opc <= 190) or (opc >= 193 and opc <= 198)
+       or opc == 205 or opc == 206
+    { 1 } else { 0 }
+
+fn arm_op_supported(opc: u8) -> u32
+    ensures result <= 1
+=
+    if opc < 128 { arm_op_supported_lo(opc) } else { arm_op_supported_hi(opc) }
+
+law avx_op_lowered_on_arm64_a():
+    not (arm_op_supported(43) != 0 or arm_op_supported(44) != 0)
+
+law avx_op_lowered_on_arm64_b():
+    not (arm_op_supported(179) != 0 or arm_op_supported(187) != 0)
+
+law avx_op_lowered_on_arm64_c():
+    not (arm_op_supported(191) != 0 or arm_op_supported(107) != 0)
+
+// Worst-case AArch64 words one VIR instruction can expand to (prologue + frame
+// immediate = 25, UDIV128 = 25, ARGV_COPY = 24, FP op + NaN fixup = 13). A function
+// whose VIR length * MAX_WORDS * 4 could exceed the +-1 MiB b.cond range gets
+// every conditional branch relaxed to `b.!cond +8 ; b label` (imm26, +-128 MiB).
+fn needs_long_branches(n_fn_insns: u32 in 0..=524288) -> u32
+    ensures result <= 1
+=
+    if n_fn_insns * 32 * 4 >= 1040000 { 1 } else { 0 }
+
+law short_branch_window_safe(n: u32 in 0..=524288):
+    not (needs_long_branches(n) == 0 and n * 32 * 4 >= 1048576)
+
+// AArch64 condition code for each VIR conditional jump (x86 Jcc semantics after CMP dst, src)
+fn arm_cond(opc: u8) -> u32
+    ensures result <= 13
+=
+    if opc == 26 { 0 }        // JE  -> EQ
+    else if opc == 27 { 1 }   // JNE -> NE
+    else if opc == 28 { 11 }  // JL  -> LT
+    else if opc == 29 { 10 }  // JGE -> GE
+    else if opc == 45 { 13 }  // JLE -> LE
+    else if opc == 46 { 12 }  // JG  -> GT
+    else if opc == 76 { 3 }   // JB  -> LO (C clear = borrow)
+    else if opc == 77 { 2 }   // JAE -> HS
+    else if opc == 78 { 9 }   // JBE -> LS
+    else { 8 }                // JA  -> HI
+
+law unsigned_jcc_uses_signed_cond():
+    not (arm_cond(76) == 11 or arm_cond(79) == 12)
+
+// ---------------------------------------------------------------------------
+// 2. Zero-heap .bss compiler buffers
+// ---------------------------------------------------------------------------
+
+state arm_ir_in:    [u8; 5242880]
+state code_out: [u8; 4194304]
+state elf_out:  [u8; 4718592]
+
+// hm: [0]=nf [1]=ef [2]=ro_len [3]=bss_pages [4]=n_insns [5]=flags [6]=insn_off
+//     [7]=ro_src_off [8]=code_pos [9]=n_fix [10]=overflow [11]=cur_fn(+1, 0=none)
+//     [12]=last_op [13]=cur_frame [14]=syms_off [15]=syms_cnt [16]=ir_len
+//     [17]=start_len [18]=link_err [19]=range_err [20]=cur_lbuf_bytes
+//     [21]=outgoing stack-arg bytes pushed (PUSH_REG run) [22]=stack-arg ABI error
+//     [23]=current function uses long (relaxed) conditional branches
+state hm:       [u32; 32]
+
+state arm_fn_off:   [u32; 1024]
+state fn_endo:  [u32; 1024]
+state arm_fn_def:   [u8; 1024]
+state fn_slots: [u32; 1024]
+state fn_noff:  [u32; 1024]
+state fn_nlen:  [u32; 1024]
+state fn_lbuf:  [u32; 1024]
+state fn_fr:    [u32; 1024]
+state fn_nins:  [u32; 1024]
+
+state arm_lbl_ptr:  [u64; 2] // [0]=arm_lbl_off(u32[]), [1]=lbl_def(u8[])
+state arm_lbl_cap:  [u32; 1]
+
+fn arm_lbl_ensure(need: u32) cap(io) -> u32 =
+    let cur: u32 = arm_lbl_cap[0]
+    if need <= cur { return 1 }
+    let ncap: u32 = if cur >= 65536 { cur } else { 65536 }
+    loop {
+        if ncap >= need { break }
+        if ncap >= 0x80000000 { return 0 }
+        ncap = ncap << 1
+    }
+    let np_off: i64 = sys_mmap_anon_rw(u64(ncap) << 2)
+    let np_def: i64 = sys_mmap_anon_rw(u64(ncap))
+    if np_off < 0 or np_def < 0 { return 0 }
+    if cur > 0 {
+        let oo: u64 = arm_lbl_ptr[0]
+        let od: u64 = arm_lbl_ptr[1]
+        let no: u64 = u64(np_off)
+        let nd: u64 = u64(np_def)
+        let i: u32 = 0
+        loop {
+            if i >= cur { break }
+            let _wo: u64 = ptr_write_u32(no + (u64(i) << 2), ptr_read_u32(oo + (u64(i) << 2)))
+            let _wd: u64 = ptr_write_u8(nd + u64(i), ptr_read_u8(od + u64(i)))
+            i = i + 1
+        }
+    }
+    arm_lbl_ptr[0] = u64(np_off)
+    arm_lbl_ptr[1] = u64(np_def)
+    arm_lbl_cap[0] = ncap
+    1
+
+// Fixups: kind 1 = B imm26 -> label, 2 = B.cond imm19 -> label, 3 = BL imm26 -> fn,
+//         4 = ADRP+ADD -> .rodata + tgt, 5 = ADRP+ADD -> .bss + tgt,
+//         6 = ADRP+ADD -> function entry (first-class fn values / LEA_FN)
+state arm_fx_pos:   [u32; 262144]
+state arm_fx_tgt:   [u32; 262144]
+state arm_fx_kind:  [u8; 262144]
+
+const REGMAP: [u8; 16] = [9, 10, 11, 20, 26, 27, 12, 13, 14, 15, 24, 25, 19, 21, 22, 23]
+const SHSTR: [u8] = "\u0000.text\u0000.rodata\u0000.bss\u0000.shstrtab\u0000.symtab\u0000.strtab\u0000"
+const STR_START: [u8] = "\u0000_start\u0000$x\u0000"
+const ARM_ERR_OVF:   [u8] = "ERROR [arm64_backend:overflow]\n"
+const ARM_ERR_HDR:   [u8] = "REJECTED [arm64:bad_vir4_header]\n"
+const ARM_ERR_UNSUP: [u8] = "REJECTED [arm64:unsupported_op]\n"
+const ERR_LINK:  [u8] = "REJECTED [arm64:unresolved_label_or_fn]\n"
+const ERR_RANGE: [u8] = "REJECTED [arm64:branch_out_of_range]\n"
+const ERR_STK:   [u8] = "REJECTED [arm64:malformed_stack_arg_run]\n"
+
+// ---------------------------------------------------------------------------
+// 3. Little-endian readers / code word emitters
+// ---------------------------------------------------------------------------
+
+fn arm_rd32(off: u32) cap(io) -> u32 =
+    let o: u32 = if off <= 5242876 { off } else { 0 }
+    u32(arm_ir_in[o]) | (u32(arm_ir_in[o + 1]) << 8) | (u32(arm_ir_in[o + 2]) << 16) | (u32(arm_ir_in[o + 3]) << 24)
+
+fn arm_rd16(off: u32) cap(io) -> u32 =
+    let o: u32 = if off <= 5242878 { off } else { 0 }
+    u32(arm_ir_in[o]) | (u32(arm_ir_in[o + 1]) << 8)
+
+fn ar(r: u8) cap(io) -> u32 = u32(REGMAP[u32(r) & 15])
+
+fn ew(w: u32) cap(io) -> u32 =
+    let p: u32 = hm[8]
+    if p <= 4194300 {
+        code_out[p] = u8(w & 255)
+        code_out[p + 1] = u8((w >> 8) & 255)
+        code_out[p + 2] = u8((w >> 16) & 255)
+        code_out[p + 3] = u8((w >> 24) & 255)
+        hm[8] = p + 4
+    } else {
+        hm[10] = 1
+    }
+    0
+
+fn cw_get(p: u32) cap(io) -> u32 =
+    let o: u32 = if p <= 4194300 { p } else { 0 }
+    u32(code_out[o]) | (u32(code_out[o + 1]) << 8) | (u32(code_out[o + 2]) << 16) | (u32(code_out[o + 3]) << 24)
+
+fn cw_set(p: u32, w: u32) cap(io) -> u32 =
+    if p <= 4194300 {
+        code_out[p] = u8(w & 255)
+        code_out[p + 1] = u8((w >> 8) & 255)
+        code_out[p + 2] = u8((w >> 16) & 255)
+        code_out[p + 3] = u8((w >> 24) & 255)
+    }
+    0
+
+fn add_fix(kind: u32, tgt: u32) cap(io) -> u32 =
+    let n: u32 = hm[9]
+    if n < 262144 {
+        arm_fx_pos[n] = hm[8]
+        arm_fx_tgt[n] = tgt
+        arm_fx_kind[n] = u8(kind)
+        hm[9] = n + 1
+    } else {
+        hm[10] = 1
+    }
+    0
+
+// --- AArch64 instruction encoders (all 32-bit fixed width) ---
+fn arm_e_mov(d: u32, s: u32) cap(io) -> u32 = ew(0xAA0003E0 | (s << 16) | d)                 // orr xd, xzr, xs
+fn e_rrr(base: u32, d: u32, n: u32, m: u32) cap(io) -> u32 = ew(base | (m << 16) | (n << 5) | d)
+fn e_addi(d: u32, n: u32, imm12: u32) cap(io) -> u32 = ew(0x91000000 | ((imm12 & 4095) << 10) | (n << 5) | d)
+fn e_subi(d: u32, n: u32, imm12: u32) cap(io) -> u32 = ew(0xD1000000 | ((imm12 & 4095) << 10) | (n << 5) | d)
+fn e_movz(d: u32, imm16: u32, hw: u32) cap(io) -> u32 = ew(0xD2800000 | (hw << 21) | ((imm16 & 65535) << 5) | d)
+fn e_movk(d: u32, imm16: u32, hw: u32) cap(io) -> u32 = ew(0xF2800000 | (hw << 21) | ((imm16 & 65535) << 5) | d)
+fn e_movn(d: u32, imm16: u32) cap(io) -> u32 = ew(0x92800000 | ((imm16 & 65535) << 5) | d)
+// Local slots live at [x28 + 8*slot] (frame base, independent of outgoing-arg pushes)
+fn e_ldr_sp(t: u32, slot: u32) cap(io) -> u32 = ew(0xF9400000 | ((slot & 4095) << 10) | (28 << 5) | t)
+fn e_str_sp(t: u32, slot: u32) cap(io) -> u32 = ew(0xF9000000 | ((slot & 4095) << 10) | (28 << 5) | t)
+fn e_b(words: u32) cap(io) -> u32 = ew(0x14000000 | (words & 0x3FFFFFF))                  // b .+4*words
+fn e_bcond(cc: u32, words: u32) cap(io) -> u32 = ew(0x54000000 | ((words & 0x7FFFF) << 5) | cc)
+fn e_cbz(t: u32, words: u32) cap(io) -> u32 = ew(0xB4000000 | ((words & 0x7FFFF) << 5) | t)
+fn e_cbnz(t: u32, words: u32) cap(io) -> u32 = ew(0xB5000000 | ((words & 0x7FFFF) << 5) | t)
+fn e_cmp(n: u32, m: u32) cap(io) -> u32 = ew(0xEB00001F | (m << 16) | (n << 5))           // cmp xn, xm
+
+// Sized load/store, size class k: 0 = u8, 1 = u16, 2 = u32, 3 = u64 (zero-extending loads)
+fn ldst_uimm_base(k: u32, is_load: u32) cap(io) -> u32 =
+    let b: u32 = if k == 0 { 0x39000000 } else if k == 1 { 0x79000000 } else if k == 2 { 0xB9000000 } else { 0xF9000000 }
+    if is_load != 0 { b | 0x00400000 } else { b }
+fn ldst_reg_base(k: u32, is_load: u32) cap(io) -> u32 =
+    let b: u32 = if k == 0 { 0x38206800 } else if k == 1 { 0x78206800 } else if k == 2 { 0xB8206800 } else { 0xF8206800 }
+    if is_load != 0 { b | 0x00400000 } else { b }
+
+// Materialize a 64-bit constant (hi:lo) with movz/movn + movk
+fn e_imm64(d: u32, lo: u32, hi: u32) cap(io) -> u32 =
+    let h0: u32 = lo & 65535
+    let h1: u32 = (lo >> 16) & 65535
+    let h2: u32 = hi & 65535
+    let h3: u32 = (hi >> 16) & 65535
+    if hi == 0xFFFFFFFF {
+        _ = e_movn(d, (h0 ^ 65535))
+        if h1 != 65535 { _ = e_movk(d, h1, 1) }
+    } else {
+        _ = e_movz(d, h0, 0)
+        if h1 != 0 { _ = e_movk(d, h1, 1) }
+        if h2 != 0 { _ = e_movk(d, h2, 2) }
+        if h3 != 0 { _ = e_movk(d, h3, 3) }
+    }
+    0
+
+// Sign-extended 32-bit immediate -> register
+fn e_imm_s32(d: u32, v: u32) cap(io) -> u32 =
+    e_imm64(d, v, if v >= 0x80000000 { 0xFFFFFFFF } else { 0 })
+
+// [xn + sext(disp32)] sized access to/from xt (uses x17 for large/unaligned displacements)
+fn e_ldst_disp(k: u32, is_load: u32, t: u32, n: u32, disp: u32) cap(io) -> u32 =
+    let k3: u32 = k & 3
+    let sc: u32 = disp >> k3
+    if (disp & ((1 << k3) - 1)) == 0 and sc < 4096 {
+        _ = ew(ldst_uimm_base(k3, is_load) | (sc << 10) | (n << 5) | t)
+    } else {
+        _ = e_imm_s32(17, disp)
+        _ = ew(ldst_reg_base(k3, is_load) | (17 << 16) | (n << 5) | t)
+    }
+    0
+
+fn e_stp_pre(t1: u32, t2: u32) cap(io) -> u32 = ew(0xA9BF0000 | (t2 << 10) | (31 << 5) | t1)  // stp t1,t2,[sp,#-16]!
+fn e_ldp_post(t1: u32, t2: u32) cap(io) -> u32 = ew(0xA8C10000 | (t2 << 10) | (31 << 5) | t1) // ldp t1,t2,[sp],#16
+
+// x16 = x19 (BSS base / VIR r12) + sext(disp32)
+fn e_bss_addr16(disp: u32) cap(io) -> u32 =
+    if disp == 0 {
+        _ = arm_e_mov(16, 19)
+    } else if disp < 4096 {
+        _ = e_addi(16, 19, disp)
+    } else {
+        _ = e_imm_s32(17, disp)
+        _ = e_rrr(0x8B000000, 16, 19, 17)
+    }
+    0
+
+// adrp xd, sym ; add xd, xd, #:lo12:sym  (patched once the layout is final)
+fn e_adr_sym(d: u32, kind: u32, off: u32) cap(io) -> u32 =
+    _ = add_fix(kind, off)
+    _ = ew(0x90000000 | d)
+    _ = e_addi(d, d, 0)
+    0
+
+// ---------------------------------------------------------------------------
+// 4. Frames, calls, returns, syscalls (AAPCS64)
+// ---------------------------------------------------------------------------
+
+fn e_prologue(frame: u32) cap(io) -> u32 =
+    _ = e_stp_pre(29, 30)
+    _ = e_addi(29, 31, 0)          // mov x29, sp
+    _ = e_stp_pre(19, 20)          // callee-saved x19..x28 (AAPCS64)
+    _ = e_stp_pre(21, 22)
+    _ = e_stp_pre(23, 24)
+    _ = e_stp_pre(25, 26)
+    _ = e_stp_pre(27, 28)
+    if frame != 0 {
+        if frame < 4096 {
+            _ = e_subi(31, 31, frame)
+        } else {
+            _ = e_imm64(16, frame, 0)
+            _ = ew(0xCB206000 | (16 << 16) | (31 << 5) | 31)   // sub sp, sp, x16 (uxtx)
+        }
+    }
+    _ = e_addi(28, 31, 0)          // mov x28, sp   (frame base for slots / local bufs)
+    // AAPCS64 args x0..x7 -> VIR ABI words r7, r6, r2, r1, r8, r9, r10, r11
+    _ = arm_e_mov(13, 0)
+    _ = arm_e_mov(12, 1)
+    _ = arm_e_mov(11, 2)
+    _ = arm_e_mov(10, 3)
+    _ = arm_e_mov(14, 4)
+    _ = arm_e_mov(15, 5)
+    _ = arm_e_mov(24, 6)
+    _ = arm_e_mov(25, 7)
+    0
+
+fn arm_e_epilogue() cap(io) -> u32 =
+    // VIR r0, r2, r8, r9 -> x0, x1, x2, x3 (multi-register return)
+    _ = arm_e_mov(0, 9)
+    _ = arm_e_mov(1, 11)
+    _ = arm_e_mov(2, 14)
+    _ = arm_e_mov(3, 15)
+    _ = e_subi(31, 29, 80)         // sub sp, x29, #80  (also drops any pending stack args)
+    _ = e_ldp_post(27, 28)
+    _ = e_ldp_post(25, 26)
+    _ = e_ldp_post(23, 24)
+    _ = e_ldp_post(21, 22)
+    _ = e_ldp_post(19, 20)
+    _ = e_ldp_post(29, 30)
+    _ = ew(0xD65F03C0)             // ret
+    0
+
+// VIR ABI words 1..8 -> x0..x7 (AAPCS64 integer argument registers)
+fn e_call_args() cap(io) -> u32 =
+    // an odd number of 8-byte stack args would leave [sp] != word 9 (and sp is
+    // re-aligned to 16): the frontend always pads to pairs; reject anything else
+    if (hm[21] & 15) != 0 { hm[22] = 1 }
+    _ = arm_e_mov(0, 13)
+    _ = arm_e_mov(1, 12)
+    _ = arm_e_mov(2, 11)
+    _ = arm_e_mov(3, 10)
+    _ = arm_e_mov(4, 14)
+    _ = arm_e_mov(5, 15)
+    _ = arm_e_mov(6, 24)
+    _ = arm_e_mov(7, 25)
+    0
+
+fn e_call_rets() cap(io) -> u32 =
+    _ = arm_e_mov(9, 0)
+    _ = arm_e_mov(11, 1)
+    _ = arm_e_mov(14, 2)
+    _ = arm_e_mov(15, 3)
+    0
+
+fn e_call(fid: u32) cap(io) -> u32 =
+    _ = e_call_args()
+    _ = add_fix(3, fid)
+    _ = ew(0x94000000)             // bl fn
+    _ = e_call_rets()
+    0
+
+// CALL_IND: target in VIR r11 (x25); ABI words 1..7 as CALL_FN
+fn e_call_ind() cap(io) -> u32 =
+    _ = e_call_args()
+    _ = ew(0xD63F0000 | (25 << 5)) // blr x25
+    _ = e_call_rets()
+    0
+
+// Linux arm64 syscall: x8 = nr, args x0..x5 <- VIR r7, r6, r2, r10, r8, r9; result x0 -> r0
+fn arm_e_syscall(nr: u32) cap(io) -> u32 =
+    _ = arm_e_mov(0, 13)
+    _ = arm_e_mov(1, 12)
+    _ = arm_e_mov(2, 11)
+    _ = arm_e_mov(3, 24)
+    _ = arm_e_mov(4, 14)
+    _ = arm_e_mov(5, 15)
+    _ = e_imm64(8, nr, 0)
+    _ = ew(0xD4000001)             // svc #0
+    _ = arm_e_mov(9, 0)
+    0
+
+// Close the current function: implicit epilogue if it did not end in FUNC_RET
+fn close_fn() cap(io) -> u32 =
+    let cf: u32 = hm[11]
+    if cf != 0 {
+        if hm[12] != 31 { _ = arm_e_epilogue() }
+        let fid: u32 = (cf - 1) & 1023
+        fn_endo[fid] = hm[8]
+        hm[11] = 0
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 5. FP helpers (VIR f64/f32 ABI: operands r7 (x13), r6 (x12) bit patterns -> r0 (x9))
+//    v16 = a, v17 = b, v18 = result. NaN results are rewritten to the SSE rule:
+//    a NaN ? quiet(a) : b NaN ? quiet(b) : x86 "real indefinite" (sign bit set).
+// ---------------------------------------------------------------------------
+
+fn e_fmov_in(dbl: u32, v: u32, x: u32) cap(io) -> u32 =
+    ew((if dbl != 0 { 0x9E670000 } else { 0x1E270000 }) | (x << 5) | v)     // fmov d/s v, x/w
+fn e_fmov_out(dbl: u32, x: u32, v: u32) cap(io) -> u32 =
+    ew((if dbl != 0 { 0x9E660000 } else { 0x1E260000 }) | (v << 5) | x)     // fmov x/w, d/s v
+fn e_fcmp_self(dbl: u32, v: u32) cap(io) -> u32 =
+    ew((if dbl != 0 { 0x1E602000 } else { 0x1E202000 }) | (v << 16) | (v << 5))  // fcmp v, v (V=1 iff NaN)
+// x16 = x_src | quiet-NaN bit (bit 51 for f64, bit 22 for f32, zero-extended)
+fn e_quiet_bits(dbl: u32, src: u32) cap(io) -> u32 =
+    ew((if dbl != 0 { 0xB2400000 | (13 << 16) } else { 0x32000000 | (10 << 16) }) | (src << 5) | 16)
+
+// After x9 = bits(v18): fix a NaN result to x86 SSE semantics.
+//   nops = 2 (a = x13/v16, b = x12/v17) or 1 (a only)
+fn e_fp_nan_fix(dbl: u32, nops: u32) cap(io) -> u32 =
+    _ = e_fcmp_self(dbl, 18)
+    _ = e_bcond(7, if nops == 2 { 8 } else { 5 })                            // b.vc done
+    if dbl != 0 { _ = ew(0xD2E00000 | (0xFFF8 << 5) | 9) }                   // movz x9, #0xfff8, lsl #48
+    else { _ = ew(0xD2A00000 | (0xFFC0 << 5) | 9) }                         // movz x9, #0xffc0, lsl #16
+    if nops == 2 {
+        _ = e_fcmp_self(dbl, 17)
+        _ = e_quiet_bits(dbl, 12)
+        _ = ew(0x9A806000 | (9 << 16) | (16 << 5) | 9)                       // csel x9, x16, x9, vs
+    }
+    _ = e_fcmp_self(dbl, 16)
+    _ = e_quiet_bits(dbl, 13)
+    _ = ew(0x9A806000 | (9 << 16) | (16 << 5) | 9)                           // csel x9, x16, x9, vs
+    0
+
+// Binary op: fop d18, d16, d17 (fop_base without type bits: 0x1E200800 family)
+fn e_fp_bin(dbl: u32, fop: u32) cap(io) -> u32 =
+    _ = e_fmov_in(dbl, 16, 13)
+    _ = e_fmov_in(dbl, 17, 12)
+    _ = ew(fop | (if dbl != 0 { 0x00400000 } else { 0 }) | (17 << 16) | (16 << 5) | 18)
+    _ = e_fmov_out(dbl, 9, 18)
+    _ = e_fp_nan_fix(dbl, 2)
+    0
+
+fn e_fp_sqrt(dbl: u32) cap(io) -> u32 =
+    _ = e_fmov_in(dbl, 16, 13)
+    _ = ew((if dbl != 0 { 0x1E61C000 } else { 0x1E21C000 }) | (16 << 5) | 18) // fsqrt v18, v16
+    _ = e_fmov_out(dbl, 9, 18)
+    _ = e_fp_nan_fix(dbl, 1)
+    0
+
+// fcvtzs x9, v16 with x86 cvtt*2si semantics: NaN / overflow -> INT64_MIN
+// (AArch64 saturates to INT64_MAX only on overflow: INT64_MAX is not exactly
+//  representable in f32/f64, so x9 == INT64_MAX <=> positive overflow)
+fn e_fp_to_i64(dbl: u32) cap(io) -> u32 =
+    _ = e_fmov_in(dbl, 16, 13)
+    _ = ew((if dbl != 0 { 0x9E780000 } else { 0x9E380000 }) | (16 << 5) | 9) // fcvtzs x9, v16
+    _ = ew(0x92E00000 | (0x8000 << 5) | 17)                                  // movn x17, #0x8000, lsl #48 (INT64_MAX)
+    _ = e_cmp(9, 17)
+    _ = ew(0x9A800400 | (17 << 16) | (1 << 12) | (9 << 5) | 9)               // csinc x9, x9, x17, ne
+    _ = e_fcmp_self(dbl, 16)
+    _ = ew(0x9A800400 | (17 << 16) | (7 << 12) | (9 << 5) | 9)               // csinc x9, x9, x17, vc
+    0
+
+// r0 = 0 (unordered), 1 (<), 2 (==), 3 (>) after fcmp v16, v17
+fn e_fcmp_result() cap(io) -> u32 =
+    _ = e_movz(9, 3, 0)
+    _ = e_movz(16, 2, 0)
+    _ = ew(0x9A800000 | (9 << 16) | (0 << 12) | (16 << 5) | 9)   // csel x9, x16, x9, eq
+    _ = e_movz(16, 1, 0)
+    _ = ew(0x9A800000 | (9 << 16) | (4 << 12) | (16 << 5) | 9)   // csel x9, x16, x9, mi
+    _ = ew(0x9A800000 | (9 << 16) | (6 << 12) | (31 << 5) | 9)   // csel x9, xzr, x9, vs
+    0
+
+// ---------------------------------------------------------------------------
+// 6. VIR header parse + scan (supported ops, functions, slot frames)
+// ---------------------------------------------------------------------------
+
+fn arm_parse_hdr(ir_len: u32) cap(io) -> u32 =
+    if ir_len < 24 or arm_ir_in[0] != 0x56 or arm_ir_in[1] != 0x49 or arm_ir_in[2] != 0x52 or arm_ir_in[3] != 0x34 { return 0 }
+    let nf: u32 = arm_rd16(4)
+    let ef: u32 = arm_rd16(6)
+    let ro: u32 = arm_rd32(8)
+    let bp: u32 = arm_rd32(12)
+    let ni: u32 = arm_rd32(16)
+    let fl: u32 = arm_rd32(20)
+    let hsz: u32 = 24
+    if nf == 0 or nf > 1024 or ro > 524288 or bp > 32768 or ni > 524288 { return 0 }
+    let ioff: u32 = hsz + ro
+    if ioff > ir_len or u64(ioff) + (u64(ni) << 3) > u64(ir_len) { return 0 }
+    hm[0] = nf
+    hm[1] = if ef < nf { ef } else { 0 }
+    hm[2] = ro
+    hm[3] = if bp < 1 { 1 } else { bp }
+    hm[4] = ni
+    hm[5] = fl
+    hm[6] = ioff
+    hm[7] = hsz
+    // Optional "SYMS" trailer: u32 count + NUL-terminated function names (fid order)
+    let so: u32 = ioff + (ni << 3)
+    hm[14] = 0
+    hm[15] = 0
+    if so + 8 <= ir_len and arm_ir_in[so] == 83 and arm_ir_in[so + 1] == 89 and arm_ir_in[so + 2] == 77 and arm_ir_in[so + 3] == 83 {
+        hm[14] = so + 8
+        hm[15] = arm_rd32(so + 4)
+    }
+    1
+
+fn arm_abi_reg(k: u8) -> u8 =
+    if k == 0 { 7 } else if k == 1 { 6 } else if k == 2 { 2 } else if k == 3 { 1 }
+    else if k == 4 { 8 } else if k == 5 { 9 } else if k == 6 { 10 } else { 11 }
+
+// Returns 1 = ok, 3 = unsupported op, 4 = bad function id / code outside a function
+fn scan_ir() cap(io) -> u32 =
+    let ni: u32 = hm[4]
+    let ioff: u32 = hm[6]
+    let cur: u32 = 1024
+    let i: u32 = 0
+    let st: u32 = 1
+    loop {
+        if i >= ni { break }
+        let p: u32 = ioff + (i << 3)
+        let opc: u8 = arm_ir_in[p]
+        if arm_op_supported(opc) == 0 { st = 3; break }
+        if opc == 30 {
+            let fid: u32 = u32(arm_ir_in[p + 1]) | ((u32(arm_ir_in[p + 2]) & 31) << 8)
+            if fid >= 1024 or fid >= hm[0] { st = 4; break }
+            cur = fid
+            arm_fn_def[fid] = 1
+            fn_slots[fid] = 0
+            fn_lbuf[fid] = 0
+            fn_nins[fid] = 0
+            fn_fr[fid] = arm_rd32(p + 4)
+        } else {
+            if cur >= 1024 { st = 4; break }
+            fn_nins[cur] = fn_nins[cur] + 1
+            if opc == 148 or opc == 197 {
+                let lf: u32 = u32(arm_ir_in[p + 1]) | ((u32(arm_ir_in[p + 2]) & 31) << 8)
+                if lf >= 1024 or lf >= hm[0] { st = 4; break }
+            }
+            if opc == 32 {
+                let cf: u32 = u32(arm_ir_in[p + 1]) | ((u32(arm_ir_in[p + 2]) & 31) << 8)
+                if cf >= 1024 or cf >= hm[0] or arm_rd32(p + 4) != 0 { st = 4; break }
+            }
+            if opc == 33 or opc == 34 {
+                let s: u32 = u32(arm_ir_in[p + 3]) + 1
+                if s > fn_slots[cur] { fn_slots[cur] = s }
+            }
+            if opc == 205 {
+                let pdst: u8 = arm_ir_in[p + 1]
+                let pmode: u8 = arm_ir_in[p + 2]
+                let pidx: u8 = arm_ir_in[p + 3]
+                if pmode > 1 or arm_rd32(p + 4) != 0 or (pmode == 1 and pdst >= 16) or (pidx >= 8 and 16 + (u32(pidx) - 8) * 8 > 255) { st = 4; break }
+                if pmode == 0 {
+                    let s: u32 = u32(pdst) + 1
+                    if s > fn_slots[cur] { fn_slots[cur] = s }
+                }
+            }
+            if opc == 206 {
+                let amode: u8 = arm_ir_in[p + 1]
+                let asrc: u8 = arm_ir_in[p + 2]
+                let aidx: u8 = arm_ir_in[p + 3]
+                let aimm: u32 = arm_rd32(p + 4)
+                if amode > 1 or aidx >= 8 or (amode == 0 and (asrc != 0 or aimm > 255)) or (amode == 1 and (asrc >= 16 or aimm != 0)) { st = 4; break }
+                if amode == 0 {
+                    let s: u32 = aimm + 1
+                    if s > fn_slots[cur] { fn_slots[cur] = s }
+                }
+            }
+            if opc == 193 {
+                // LEA_STK: local `buf` storage lives in [sp + slots, sp + slots + align16(frame))
+                let fr: u32 = fn_fr[cur]
+                let disp: u32 = arm_rd32(p + 4)
+                if fr > 1048576 or disp > fr or disp == 0 { st = 4; break }
+                fn_lbuf[cur] = (fr + 15) & 0xFFFFFFF0
+            }
+        }
+        i = i + 1
+    }
+    st
+
+// Map SYMS names onto fids (offset/length into ir_in)
+fn index_syms() cap(io) -> u32 =
+    let so: u32 = hm[14]
+    let cnt: u32 = hm[15]
+    let ln: u32 = hm[16]
+    if so == 0 { return 0 }
+    let k: u32 = 0
+    let p: u32 = so
+    loop {
+        if k >= cnt or k >= 1024 or p >= ln { break }
+        let st: u32 = p
+        loop {
+            if p >= ln { break }
+            if arm_ir_in[p] == 0 { break }
+            p = p + 1
+        }
+        if p < ln {
+            fn_noff[k] = st
+            fn_nlen[k] = p - st
+            p = p + 1
+        }
+        k = k + 1
+    }
+    k
+
+// ---------------------------------------------------------------------------
+// 7. Instruction selection: one VIR instruction -> AArch64 words
+// ---------------------------------------------------------------------------
+
+// Portable helper ops (x86 templates re-expressed with identical register effects)
+fn emit_insn_ext(opc: u8, d: u32, s: u32, imm8: u8, imm32: u32) cap(io) -> u32 =
+    if opc == 53 {
+        // CRC32Q_RR: d = crc32c(d[31:0], s) zero-extended (FEAT_CRC32, ARMv8.1 mandatory)
+        _ = ew(0x9AC05C00 | (s << 16) | (d << 5) | d)          // crc32cx wd, wd, xs
+    } else if opc == 103 or opc == 131 {
+        // MUL_HI_U64 / IMUL_HI_I64: rax = hi64(rax * rcx); x86 also leaves it in rdx
+        _ = ew((if opc == 103 { 0x9BC07C00 } else { 0x9B407C00 }) | (10 << 16) | (9 << 5) | 9)
+        _ = arm_e_mov(11, 9)
+    } else if opc == 106 {
+        // BSWAP: imm8 == 0 -> 32-bit (zero-extended), else 64-bit
+        _ = ew((if imm8 == 0 { 0x5AC00800 } else { 0xDAC00C00 }) | (9 << 5) | 9)
+    } else if opc == 132 or opc == 133 {
+        // UDIV128_U64 / UREM128_U64: (rdx:rax) / rcx, guarded (rcx == 0 or rdx >= rcx -> 0).
+        // Restoring shift-subtract, 64 iterations: x16 = remainder, x17 = low bits, x9 = quotient.
+        _ = e_cbz(10, 21)                                       //  0: cbz x10, zero (21)
+        _ = e_cmp(11, 10)                                       //  1
+        _ = e_bcond(2, 19)                                      //  2: b.hs zero (21)
+        _ = arm_e_mov(16, 11)                                       //  3
+        _ = arm_e_mov(17, 9)                                        //  4
+        _ = e_movz(9, 0, 0)                                     //  5
+        _ = e_movz(8, 64, 0)                                    //  6
+        _ = ew(0xD340FC00 | (63 << 16) | (16 << 5) | 11)        //  7: loop: lsr x11, x16, #63 (carry)
+        _ = ew(0x93C00000 | (17 << 16) | (63 << 10) | (16 << 5) | 16) //  8: extr x16, x16, x17, #63
+        _ = ew(0xD37FF800 | (17 << 5) | 17)                     //  9: lsl x17, x17, #1
+        _ = ew(0xD37FF800 | (9 << 5) | 9)                       // 10: lsl x9, x9, #1
+        _ = e_cbnz(11, 3)                                       // 11: cbnz x11, take
+        _ = e_cmp(16, 10)                                       // 12
+        _ = e_bcond(3, 3)                                       // 13: b.lo skip
+        _ = e_rrr(0xCB000000, 16, 16, 10)                       // 14: take: sub x16, x16, x10
+        _ = ew(0xB2400000 | (9 << 5) | 9)                       // 15: orr x9, x9, #1
+        _ = ew(0xF1000400 | (8 << 5) | 8)                       // 16: skip: subs x8, x8, #1
+        _ = e_bcond(1, 0x7FFF6)                                 // 17: b.ne loop (-10)
+        _ = arm_e_mov(11, 16)                                       // 18: rdx = remainder (as x86 div)
+        if opc == 133 { _ = arm_e_mov(9, 16) } else { _ = ew(0xD503201F) } // 19
+        _ = e_b(2)                                              // 20: b end
+        _ = e_movz(9, 0, 0)                                     // 21: zero: rax = 0 (rdx kept)
+    } else if opc == 134 {
+        _ = ew(0xD53BE040 | 9)                                  // mrs x9, cntvct_el0 (rdtsc)
+    } else if opc == 135 {
+        // SYS_TRAP: exit_group(r7)
+        _ = arm_e_mov(0, 13)
+        _ = e_movz(8, 94, 0)
+        _ = ew(0xD4000001)
+    } else if opc == 170 {
+        _ = ew(0xD503203F)                                      // yield (pause)
+        _ = e_movz(9, 0, 0)
+    } else if opc == 97 {
+        // SYS_ARGV_COPY: r7 = arg idx, r6 = dst, r2 = max_len -> r0 = len | -1
+        _ = e_adr_sym(16, 5, (hm[3] << 12) - 8)                 //  0,1: x16 = &saved_sp
+        _ = ew(0xF9400000 | (16 << 5) | 16)                     //  2: ldr x16, [x16]
+        _ = e_cbz(16, 19)                                       //  3: -> fail (22)
+        _ = ew(0xF9400000 | (16 << 5) | 17)                     //  4: ldr x17, [x16] (argc)
+        _ = e_cmp(13, 17)                                       //  5
+        _ = e_bcond(2, 16)                                      //  6: b.hs fail
+        _ = ew(0x8B000000 | (13 << 16) | (3 << 10) | (16 << 5) | 16) // 7: add x16, x16, x13, lsl #3
+        _ = ew(0xF9400000 | (1 << 10) | (16 << 5) | 16)         //  8: ldr x16, [x16, #8] (argv[idx])
+        _ = e_cbz(16, 13)                                       //  9: -> fail
+        _ = e_movz(9, 0, 0)                                     // 10
+        _ = e_cbz(11, 12)                                       // 11: -> end (23)
+        _ = e_subi(17, 11, 1)                                   // 12: x17 = max - 1
+        _ = e_cmp(9, 17)                                        // 13: loop
+        _ = e_bcond(2, 6)                                       // 14: b.hs term (20)
+        _ = ew(0x38606800 | (9 << 16) | (16 << 5) | 10)         // 15: ldrb w10, [x16, x9]
+        _ = ew(0x34000000 | (4 << 5) | 10)                      // 16: cbz w10, term
+        _ = ew(0x38206800 | (9 << 16) | (12 << 5) | 10)         // 17: strb w10, [x12, x9]
+        _ = e_addi(9, 9, 1)                                     // 18
+        _ = e_b(0x3FFFFFA)                                      // 19: b loop (-6)
+        _ = ew(0x38206800 | (9 << 16) | (12 << 5) | 31)         // 20: term: strb wzr, [x12, x9]
+        _ = e_b(2)                                              // 21: b end
+        _ = e_movn(9, 0)                                        // 22: fail: x9 = -1
+    } else if opc == 172 {
+        // SYS_ENVP: r0 = &envp[0] of the initial process stack (0 if unknown); r2 = argc
+        _ = e_adr_sym(16, 5, (hm[3] << 12) - 8)
+        _ = ew(0xF9400000 | (16 << 5) | 9)                      // ldr x9, [x16]
+        _ = e_cbz(9, 4)
+        _ = ew(0xF9400000 | (9 << 5) | 11)                      // ldr x11, [x9]
+        _ = ew(0x8B000000 | (11 << 16) | (3 << 10) | (9 << 5) | 9) // add x9, x9, x11, lsl #3
+        _ = e_addi(9, 9, 16)
+    } else if opc == 144 or opc == 145 {
+        // MMAP_ATOMIC_XADD_U64 / CMPXCHG_U64 on mmap meta {base, len} at r7:
+        // r6 = off (must be <= len - 8, base != 0, else r0 = 0); exclusive-monitor loops.
+        _ = e_movz(9, 0, 0)                                     // 0
+        _ = ew(0xF9400000 | (1 << 10) | (13 << 5) | 16)         // 1: ldr x16, [x13, #8] (len)
+        _ = ew(0xF1002000 | (16 << 5) | 16)                     // 2: subs x16, x16, #8
+        _ = e_bcond(3, if opc == 144 { 11 } else { 13 })        // 3: b.lo end
+        _ = e_cmp(12, 16)                                       // 4
+        _ = e_bcond(8, if opc == 144 { 9 } else { 11 })         // 5: b.hi end
+        _ = ew(0xF9400000 | (13 << 5) | 17)                     // 6: ldr x17, [x13] (base)
+        _ = e_cbz(17, if opc == 144 { 7 } else { 9 })           // 7
+        _ = e_rrr(0x8B000000, 17, 17, 12)                       // 8: x17 = base + off
+        _ = ew(0xC85FFC00 | (17 << 5) | 9)                      // 9: loop: ldaxr x9, [x17]
+        if opc == 144 {
+            _ = e_rrr(0x8B000000, 16, 9, 11)                    // 10: add x16, x9, x11
+            _ = ew(0xC800FC00 | (8 << 16) | (17 << 5) | 16)     // 11: stlxr w8, x16, [x17]
+            _ = ew(0x35000000 | (0x7FFFD << 5) | 8)             // 12: cbnz w8, loop
+            _ = arm_e_mov(11, 9)                                    // 13: rdx = previous (xadd)
+        } else {
+            _ = e_cmp(9, 11)                                    // 10
+            _ = e_bcond(1, 4)                                   // 11: b.ne mismatch (15)
+            _ = ew(0xC800FC00 | (8 << 16) | (17 << 5) | 10)     // 12: stlxr w8, x10, [x17]
+            _ = ew(0x35000000 | (0x7FFFC << 5) | 8)             // 13: cbnz w8, loop
+            _ = e_b(2)                                          // 14: b end
+            _ = ew(0xD503305F)                                  // 15: mismatch: clrex
+        }
+    }
+    0
+
+
+fn arm_emit_insn(p: u32) cap(io) -> u32 =
+    let opc: u8 = arm_ir_in[p]
+    let dst: u8 = arm_ir_in[p + 1]
+    let src: u8 = arm_ir_in[p + 2]
+    let imm8: u8 = arm_ir_in[p + 3]
+    let imm32: u32 = arm_rd32(p + 4)
+    let d: u32 = ar(dst)
+    let s: u32 = ar(src)
+
+    if opc == 1 {
+        // MOV_IMM32: imm8 != 0 -> sign-extend, else zero-extend
+        let hi: u32 = if imm8 != 0 and imm32 >= 0x80000000 { 0xFFFFFFFF } else { 0 }
+        _ = e_imm64(d, imm32, hi)
+    } else if opc == 2 {
+        _ = arm_e_mov(d, s)
+    } else if opc == 3 {
+        _ = e_rrr(0x8B000000, d, d, s)            // add
+    } else if opc == 4 {
+        _ = e_rrr(0xCB000000, d, d, s)            // sub
+    } else if opc == 5 {
+        _ = e_rrr(0x9B007C00, d, d, s)            // mul
+    } else if opc == 6 {
+        _ = e_rrr(0xCA000000, d, d, s)            // eor
+    } else if opc == 7 {
+        _ = e_rrr(0x8A000000, d, d, s)            // and
+    } else if opc == 8 {
+        _ = e_rrr(0xAA000000, d, d, s)            // orr
+    } else if opc == 9 {
+        let sh: u32 = u32(imm8) & 63
+        if sh != 0 { _ = ew(0xD3400000 | (((64 - sh) & 63) << 16) | ((63 - sh) << 10) | (d << 5) | d) } // lsl
+    } else if opc == 10 {
+        let sh: u32 = u32(imm8) & 63
+        if sh != 0 { _ = ew(0xD340FC00 | (sh << 16) | (d << 5) | d) }   // lsr
+    } else if opc == 74 {
+        let sh: u32 = u32(imm8) & 63
+        if sh != 0 { _ = ew(0x9340FC00 | (sh << 16) | (d << 5) | d) }   // asr
+    } else if opc == 11 {
+        // POPCNT: fmov d16, xs ; cnt v16.8b ; addv b16 ; fmov wd, s16
+        _ = ew(0x9E670000 | (s << 5) | 16)
+        _ = ew(0x0E205A10)
+        _ = ew(0x0E31BA10)
+        _ = ew(0x1E260000 | (16 << 5) | d)
+    } else if opc == 12 {
+        _ = e_rrr(0xEB000000, 31, d, s)           // cmp xd, xs
+    } else if opc == 16 {
+        _ = arm_e_syscall(imm32 & 65535)
+    } else if opc == 18 {
+        _ = arm_e_mov(0, 9)
+        _ = e_movz(8, 94, 0)                       // exit_group
+        _ = ew(0xD4000001)
+    } else if opc == 21 {
+        if imm32 < 4096 {
+            _ = e_addi(d, d, imm32)
+        } else if imm32 >= 0xFFFFF001 {
+            let neg: u32.wrap = 0 - imm32
+            _ = e_subi(d, d, neg & 4095)
+        } else {
+            _ = e_imm_s32(16, imm32)
+            _ = e_rrr(0x8B000000, d, d, 16)
+        }
+    } else if opc == 22 {
+        _ = e_rrr(0x9AC00800, 9, d, s)            // udiv x9, d, s
+    } else if opc == 23 {
+        _ = e_rrr(0x9AC00800, 16, d, s)           // udiv x16, d, s
+        _ = ew(0x9B008000 | (s << 16) | (d << 10) | (16 << 5) | 9)   // msub x9, x16, s, d
+    } else if opc == 72 {
+        _ = e_rrr(0x9AC00C00, 16, d, s)           // sdiv x16, d, s
+        if imm8 != 0 {
+            _ = ew(0x9B008000 | (s << 16) | (d << 10) | (16 << 5) | 9)
+        } else {
+            _ = arm_e_mov(9, 16)
+        }
+    } else if opc == 85 or opc == 86 {
+        let dv: u32 = if imm32 == 0 { 1 } else { imm32 }
+        _ = e_imm64(17, dv, 0)
+        _ = e_rrr(0x9AC00800, 16, d, 17)          // udiv x16, d, x17
+        if opc == 86 {
+            _ = ew(0x9B008000 | (17 << 16) | (d << 10) | (16 << 5) | 9)  // msub x9, x16, x17, d
+        } else {
+            _ = arm_e_mov(9, 16)
+        }
+    } else if opc == 73 {
+        _ = ew(0xCB0003E0 | (d << 16) | d)        // neg
+    } else if opc == 50 {
+        _ = ew(0xDAC00000 | (s << 5) | 16)        // rbit x16, s
+        _ = ew(0xDAC01000 | (16 << 5) | d)        // clz d, x16  (tzcnt; 64 for 0)
+    } else if opc == 130 {
+        _ = ew(0xDAC01000 | (13 << 5) | 9)        // clz x9, x13
+    } else if opc == 182 {
+        // x86 `shl/shr/sar rax, cl`: count in VIR r1 (rcx -> x10), mod 64 (== lslv/lsrv/asrv)
+        let vb: u32 = if imm8 == 0 { 0x9AC02000 } else if imm8 == 2 { 0x9AC02800 } else { 0x9AC02400 }
+        _ = e_rrr(vb, 9, 9, 10)                   // lslv/asrv/lsrv x9, x9, x10
+    } else if opc == 24 {
+        let lid: u32 = imm32
+        if arm_lbl_ensure(lid + 1) == 0 { hm[18] = 1; return 0 }
+        let _wo: u64 = ptr_write_u32(arm_lbl_ptr[0] + (u64(lid) << 2), hm[8])
+        let _wd: u64 = ptr_write_u8(arm_lbl_ptr[1] + u64(lid), 1)
+    } else if opc == 25 {
+        let lid: u32 = imm32
+        _ = add_fix(1, lid)
+        _ = ew(0x14000000)
+    } else if (opc >= 26 and opc <= 29) or opc == 45 or opc == 46 or (opc >= 76 and opc <= 79) {
+        let lid: u32 = imm32
+        if hm[23] != 0 {
+            // relaxed: b.!cond +8 ; b label  (imm26 = +-128 MiB)
+            _ = e_bcond(arm_cond(opc) ^ 1, 2)
+            _ = add_fix(1, lid)
+            _ = ew(0x14000000)
+        } else {
+            _ = add_fix(2, lid)
+            _ = ew(0x54000000 | arm_cond(opc))
+        }
+    } else if opc == 31 {
+        _ = arm_e_epilogue()
+    } else if opc == 32 {
+        let fid: u32 = (u32(dst) | ((u32(src) & 31) << 8)) & 1023
+        _ = e_call(fid)
+    } else if opc == 196 {
+        _ = e_call_ind()
+    } else if opc == 148 or opc == 197 {
+        // LEA_FN -> r8 (x14) / LEA_FN_RAX -> r0 (x9): absolute address of function fid
+        let fid: u32 = (u32(dst) | ((u32(src) & 31) << 8)) & 1023
+        _ = e_adr_sym(if opc == 148 { 14 } else { 9 }, 6, fid)
+    } else if opc == 184 {
+        // PUSH_REG: x86 `push r64`, realised in 16-byte pairs so sp stays aligned:
+        // 1st of a pair: sub sp,sp,#16 ; str xs,[sp,#8]   2nd: str xs,[sp]
+        let r: u32 = ar(src)
+        if (hm[21] & 15) == 0 {
+            _ = e_subi(31, 31, 16)
+            _ = ew(0xF9000000 | (1 << 10) | (31 << 5) | r)
+        } else {
+            _ = ew(0xF9000000 | (31 << 5) | r)
+        }
+        hm[21] = hm[21] + 8
+    } else if opc == 185 {
+        // ADD_RSP_IMM8: pop the outgoing stack-arg area (must match the pushes)
+        let n: u32 = (u32(imm8) + 15) & 0x1F0
+        if n != ((hm[21] + 15) & 0xFFFFFFF0) or (u32(imm8) & 7) != 0 { hm[22] = 1 }
+        if n != 0 { _ = e_addi(31, 31, n) }
+        hm[21] = 0
+    } else if opc == 186 {
+        // LOAD_STK_ARG: dst = [x29 + disp8]  ([x29+16] = caller's sp at bl = word 9)
+        _ = e_ldst_disp(3, 1, d, 29, u32(imm8))
+    } else if opc == 205 {
+        // OP_PARAM_BIND: dst=slot_or_reg, src=mode(0=slot,1=reg), imm8=param_word_idx
+        if imm8 < 8 {
+            let pr: u32 = ar(arm_abi_reg(imm8))
+            if src == 0 { _ = e_str_sp(pr, u32(dst)) } else { _ = arm_e_mov(d, pr) }
+        } else {
+            let pdisp: u32 = 16 + (u32(imm8) - 8) * 8
+            if src == 0 {
+                _ = e_ldst_disp(3, 1, ar(0), 29, pdisp)
+                _ = e_str_sp(ar(0), u32(dst))
+            } else {
+                _ = e_ldst_disp(3, 1, d, 29, pdisp)
+            }
+        }
+    } else if opc == 206 {
+        // OP_ARG_BIND: dst=mode(0=from_slot,1=from_reg), src=src_reg, imm8=arg_word_idx, imm32=slot
+        let apr: u32 = ar(arm_abi_reg(imm8))
+        if dst == 0 { _ = e_ldr_sp(apr, imm32 & 255) } else { _ = arm_e_mov(apr, s) }
+    } else if opc == 176 {
+        // JMP_TABLE: r0 = index (bounds-checked by the preceding JAE); table of
+        // `b label` words (op 177) follows: adr x16, .+12 ; add x16, x16, x9, lsl #2 ; br x16
+        _ = ew(0x10000000 | (3 << 5) | 16)
+        _ = ew(0x8B000000 | (9 << 16) | (2 << 10) | (16 << 5) | 16)
+        _ = ew(0xD61F0000 | (16 << 5))
+    } else if opc == 177 {
+        let lid: u32 = imm32
+        _ = add_fix(1, lid)
+        _ = ew(0x14000000)
+    } else if opc == 33 {
+        _ = e_ldr_sp(d, u32(imm8))
+    } else if opc == 34 {
+        _ = e_str_sp(s, u32(imm8))
+    } else if opc == 35 {
+        let tr: u32 = if dst == 0 { 19 } else { d }
+        _ = e_adr_sym(tr, 5, imm32)
+    } else if opc == 36 {
+        _ = e_adr_sym(d, 4, imm32)
+    } else if opc == 37 or opc == 38 {
+        let r: u32 = if opc == 37 { d } else { s }
+        let base: u32 = if opc == 37 { 0xF9400000 } else { 0xF9000000 }
+        if (imm32 & 7) == 0 and imm32 < 32768 {
+            _ = ew(base | ((imm32 >> 3) << 10) | (19 << 5) | r)
+        } else {
+            _ = e_bss_addr16(imm32)
+            _ = ew(base | (16 << 5) | r)
+        }
+    } else if opc == 59 or opc == 60 {
+        let r: u32 = if opc == 59 { d } else { s }
+        let base: u32 = if opc == 59 { 0xB9400000 } else { 0xB9000000 }
+        if (imm32 & 3) == 0 and imm32 < 16384 {
+            _ = ew(base | ((imm32 >> 2) << 10) | (19 << 5) | r)
+        } else {
+            _ = e_bss_addr16(imm32)
+            _ = ew(base | (16 << 5) | r)
+        }
+    } else if opc == 39 or opc == 40 or opc == 41 or opc == 42 or (opc >= 55 and opc <= 58) {
+        // [x19 + disp + src << scale]; stores write VIR dst
+        _ = e_bss_addr16(imm32)
+        let base: u32 =
+            if opc == 39 { 0xF8607800 } else if opc == 40 { 0xF8207800 }
+            else if opc == 41 { 0x38606800 } else if opc == 42 { 0x38206800 }
+            else if opc == 55 { 0xB8607800 } else if opc == 56 { 0xB8207800 }
+            else if opc == 57 { 0x78607800 } else { 0x78207800 }
+        _ = e_rrr(base, d, 16, s)
+    } else if opc == 54 {
+        // RO_LOAD_IDX8: d = u8 .rodata[imm32 + src]
+        _ = e_adr_sym(16, 4, imm32)
+        _ = e_rrr(0x38606800, d, 16, s)
+    } else if opc == 49 {
+        // ARR_COPY_MEM (rep movsb): r1 bytes [r6] -> [r7]; r6/r7 advance, r1 = 0
+        _ = ew(0xB4000000 | (5 << 5) | 10)        // cbz x10, +5
+        _ = ew(0x38401400 | (12 << 5) | 16)       // ldrb w16, [x12], #1
+        _ = ew(0x38001400 | (13 << 5) | 16)       // strb w16, [x13], #1
+        _ = e_subi(10, 10, 1)                     // sub x10, x10, #1
+        _ = ew(0xB5000000 | (0x7FFFD << 5) | 10)  // cbnz x10, -3
+    } else if opc == 61 {
+        // ARR_FILL_MEM (rep stosb): r1 bytes at [r7] = low byte of r0
+        _ = ew(0xB4000000 | (4 << 5) | 10)        // cbz x10, +4
+        _ = ew(0x38001400 | (13 << 5) | 9)        // strb w9, [x13], #1
+        _ = e_subi(10, 10, 1)
+        _ = ew(0xB5000000 | (0x7FFFE << 5) | 10)  // cbnz x10, -2
+    } else if opc == 193 {
+        // LEA_STK: d = &local_buf[frame - disp] = x28 + slot_bytes + lbuf_bytes - disp
+        let off: u32 = hm[13] + hm[20] - imm32
+        if off < 4096 {
+            _ = e_addi(d, 28, off)                // add xd, x28, #off
+        } else {
+            _ = e_imm64(16, off, 0)
+            _ = e_rrr(0x8B000000, d, 28, 16)      // add xd, x28, x16
+        }
+    } else if opc == 162 or opc == 163 or opc == 164 or opc == 180 {
+        // PTR_READ_U8/U32/U64/U16: r0 = zero-extended [r7]
+        let k: u32 = if opc == 162 { 0 } else if opc == 180 { 1 } else if opc == 163 { 2 } else { 3 }
+        _ = ew(ldst_uimm_base(k, 1) | (13 << 5) | 9)
+    } else if (opc >= 165 and opc <= 167) or opc == 181 {
+        // PTR_WRITE_U8/U32/U64/U16: [r7] = r6 ; r0 = 0
+        let k: u32 = if opc == 165 { 0 } else if opc == 181 { 1 } else if opc == 166 { 2 } else { 3 }
+        _ = ew(ldst_uimm_base(k, 0) | (13 << 5) | 12)
+        _ = e_movz(9, 0, 0)
+    } else if opc == 188 {
+        // PTR_READ_LOCAL: r_dst = zero-extended [slot(imm8) + sext(disp32)], size class = src & 3
+        _ = e_ldr_sp(16, u32(imm8))
+        _ = e_ldst_disp(u32(src) & 3, 1, d, 16, imm32)
+    } else if opc == 189 {
+        // PTR_WRITE_LOCAL: [slot(imm8) + sext(disp32)] = r0 (sized); r0 unchanged
+        _ = e_ldr_sp(16, u32(imm8))
+        _ = e_ldst_disp(u32(src) & 3, 0, 9, 16, imm32)
+    } else if opc == 190 {
+        // PTR_READ_IDX: r_dst = zero-extended [slot(imm8) + slot(imm32 & 255)]
+        _ = e_ldr_sp(16, u32(imm8))
+        _ = e_ldr_sp(17, imm32 & 255)
+        _ = ew(ldst_reg_base(u32(src) & 3, 1) | (17 << 16) | (16 << 5) | d)
+    } else if opc >= 136 and opc <= 139 {
+        _ = e_fp_bin(1, if opc == 136 { 0x1E202800 } else if opc == 137 { 0x1E203800 } else if opc == 138 { 0x1E200800 } else { 0x1E201800 })
+    } else if opc == 140 {
+        _ = e_fp_sqrt(1)
+    } else if opc == 141 {
+        _ = e_fmov_in(1, 16, 13)
+        _ = e_fmov_in(1, 17, 12)
+        _ = ew(0x1E602000 | (17 << 16) | (16 << 5)) // fcmp d16, d17
+        _ = e_fcmp_result()
+    } else if opc == 142 {
+        _ = ew(0x9E620000 | (13 << 5) | 16)       // scvtf d16, x13
+        _ = ew(0x9E660000 | (16 << 5) | 9)
+    } else if opc == 143 {
+        _ = e_fp_to_i64(1)
+    } else if opc >= 151 and opc <= 154 {
+        _ = e_fp_bin(0, if opc == 151 { 0x1E202800 } else if opc == 152 { 0x1E203800 } else if opc == 153 { 0x1E200800 } else { 0x1E201800 })
+    } else if opc == 155 {
+        _ = e_fp_sqrt(0)
+    } else if opc == 156 {
+        _ = e_fmov_in(0, 16, 13)
+        _ = e_fmov_in(0, 17, 12)
+        _ = ew(0x1E202000 | (17 << 16) | (16 << 5)) // fcmp s16, s17
+        _ = e_fcmp_result()
+    } else if opc == 168 {
+        _ = ew(0x9E220000 | (13 << 5) | 16)       // scvtf s16, x13
+        _ = ew(0x1E260000 | (16 << 5) | 9)
+    } else if opc == 169 {
+        _ = e_fp_to_i64(0)
+    } else if opc == 194 {
+        _ = ew(0x9E670000 | (13 << 5) | 16)
+        _ = ew(0x1E624000 | (16 << 5) | 16)       // fcvt s16, d16
+        _ = ew(0x1E260000 | (16 << 5) | 9)
+    } else if opc == 195 {
+        _ = ew(0x1E270000 | (13 << 5) | 16)
+        _ = ew(0x1E22C000 | (16 << 5) | 16)       // fcvt d16, s16
+        _ = ew(0x9E660000 | (16 << 5) | 9)
+    } else if opc == 198 {
+        _ = ew(0xD4200020)                        // brk #1 (TRAP_UD2)
+    } else {
+        _ = emit_insn_ext(opc, d, s, imm8, imm32)
+    }
+    0
+
+// `_start`: x19 = .bss, save initial sp at bss_end-8, x0 = argv[1] (flags & 1) or 0,
+//           bl entry ; mov x8, #94 ; svc #0   (exit_group(main()))
+fn emit_start() cap(io) -> u32 =
+    let bss_sz: u32 = hm[3] << 12
+    _ = e_addi(16, 31, 0)                         // mov x16, sp
+    _ = e_adr_sym(19, 5, 0)                       // x19 = .bss
+    _ = e_adr_sym(17, 5, bss_sz - 8)
+    _ = ew(0xF9000000 | (17 << 5) | 16)           // str x16, [x17]
+    _ = e_movz(0, 0, 0)
+    if (hm[5] & 1) != 0 {
+        _ = ew(0xF9400000 | (16 << 5) | 17)       // ldr x17, [x16]         (argc)
+        _ = ew(0xF1000000 | (2 << 10) | (17 << 5) | 31) // cmp x17, #2
+        _ = ew(0x54000000 | (10 << 5) | 11)       // b.lt done (+10)
+        _ = ew(0xF9400000 | (2 << 10) | (16 << 5) | 17) // ldr x17, [x16, #16] (argv[1])
+        _ = ew(0xB4000000 | (8 << 5) | 17)        // cbz x17, done (+8)
+        _ = ew(0x38401400 | (17 << 5) | 1)        // loop: ldrb w1, [x17], #1
+        _ = e_subi(1, 1, 48)                      // sub x1, x1, #48
+        _ = ew(0xF1000000 | (9 << 10) | (1 << 5) | 31)  // cmp x1, #9
+        _ = ew(0x54000000 | (4 << 5) | 8)         // b.hi done (+4)
+        _ = e_movz(2, 10, 0)
+        _ = ew(0x9B000000 | (2 << 16) | (1 << 10) | 0)  // madd x0, x0, x2, x1
+        _ = ew(0x14000000 | 0x3FFFFFA)            // b loop (-6)
+    }
+    _ = add_fix(3, hm[1])
+    _ = ew(0x94000000)                            // bl entry
+    _ = e_movz(8, 94, 0)                          // mov x8, #94 (exit_group)
+    _ = ew(0xD4000001)                            // svc #0
+    hm[17] = hm[8]
+    0
+
+fn pad16() cap(io) -> u32 =
+    loop {
+        if (hm[8] & 15) == 0 or hm[10] != 0 { break }
+        _ = ew(0xD503201F)                        // nop
+    }
+    0
+
+fn arm_emit_all() cap(io) -> u32 =
+    let ni: u32 = hm[4]
+    let ioff: u32 = hm[6]
+    hm[8] = 0
+    hm[9] = 0
+    hm[11] = 0
+    hm[12] = 0
+    hm[21] = 0
+    hm[22] = 0
+    hm[23] = 0
+    _ = emit_start()
+    let i: u32 = 0
+    loop {
+        if i >= ni or hm[10] != 0 { break }
+        let p: u32 = ioff + (i << 3)
+        let opc: u8 = arm_ir_in[p]
+        if opc == 30 {
+            _ = close_fn()
+            _ = pad16()
+            let fid: u32 = (u32(arm_ir_in[p + 1]) | ((u32(arm_ir_in[p + 2]) & 31) << 8)) & 1023
+            arm_fn_off[fid] = hm[8]
+            hm[11] = fid + 1
+            let ns: u32 = if fn_slots[fid] <= 256 { fn_slots[fid] } else { 256 }
+            let sb: u32 = slot_frame_bytes(ns)
+            hm[13] = sb
+            hm[20] = fn_lbuf[fid]
+            hm[21] = 0
+            hm[23] = needs_long_branches(if fn_nins[fid] <= 524288 { fn_nins[fid] } else { 524288 })
+            _ = e_prologue(sb + fn_lbuf[fid])
+        } else {
+            _ = arm_emit_insn(p)
+        }
+        hm[12] = u32(opc)
+        i = i + 1
+    }
+    _ = close_fn()
+    hm[8]
+
+// ---------------------------------------------------------------------------
+// 8. Link: resolve branches/calls (imm26/imm19) and adrp/add symbol pairs
+// ---------------------------------------------------------------------------
+
+fn link(text_va: u32, ro_va: u32, bss_va: u32) cap(io) -> u32 =
+    let n: u32 = hm[9]
+    let k: u32 = 0
+    loop {
+        if k >= n { break }
+        let pos: u32 = arm_fx_pos[k]
+        let tgt: u32 = arm_fx_tgt[k]
+        let kind: u8 = arm_fx_kind[k]
+        if kind == 1 or kind == 2 or kind == 3 {
+            let to: u32 = 0
+            let ok: u32 = 0
+            if kind == 3 {
+                let f: u32 = tgt & 1023
+                if arm_fn_def[f] == 1 { to = arm_fn_off[f]; ok = 1 }
+            } else {
+                let l: u32 = tgt
+                if l < arm_lbl_cap[0] and ptr_read_u8(arm_lbl_ptr[1] + u64(l)) == 1 {
+                    to = ptr_read_u32(arm_lbl_ptr[0] + (u64(l) << 2))
+                    ok = 1
+                }
+            }
+            if ok == 0 { hm[18] = 1; break }
+            let delta: u32.wrap = to - pos
+            let words: u32 = (delta >> 2) & 0x3FFFFFFF
+            if kind == 2 {
+                if delta >= 0x100000 and delta < 0xFFF00000 { hm[19] = 1; break }
+                _ = cw_set(pos, cw_get(pos) | ((words & 0x7FFFF) << 5))
+            } else {
+                if delta >= 0x8000000 and delta < 0xF8000000 { hm[19] = 1; break }
+                _ = cw_set(pos, cw_get(pos) | (words & 0x3FFFFFF))
+            }
+        } else {
+            if kind == 6 and arm_fn_def[tgt & 1023] != 1 { hm[18] = 1; break }
+            let base: u32 = if kind == 4 { ro_va } else if kind == 5 { bss_va } else { text_va }
+            let target: u32 = if kind == 6 { text_va + arm_fn_off[tgt & 1023] } else { base + tgt }
+            let pc: u32 = text_va + pos
+            let pages: u32 = (target >> 12) - (pc >> 12)
+            let w1: u32 = cw_get(pos) | ((pages & 3) << 29) | (((pages >> 2) & 0x7FFFF) << 5)
+            _ = cw_set(pos, w1)
+            _ = cw_set(pos + 4, cw_get(pos + 4) | ((target & 4095) << 10))
+        }
+        k = k + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// 9. ELF64 (EM_AARCH64) packer
+// ---------------------------------------------------------------------------
+
+fn p8(off: u32, v: u32) cap(io) -> u32 =
+    if off < 4718592 { elf_out[off] = u8(v & 255) } else { hm[10] = 1 }
+    0
+fn p16(off: u32, v: u32) cap(io) -> u32 =
+    _ = p8(off, v)
+    p8(off + 1, v >> 8)
+fn p32(off: u32, v: u32) cap(io) -> u32 =
+    _ = p16(off, v & 65535)
+    p16(off + 2, v >> 16)
+fn p64(off: u32, v: u32) cap(io) -> u32 =
+    _ = p32(off, v)
+    p32(off + 4, 0)
+
+fn phdr(off: u32, pt: u32, pf: u32, p_off: u32, va: u32, fsz: u32, msz: u32, al: u32) cap(io) -> u32 =
+    _ = p32(off, pt)
+    _ = p32(off + 4, pf)
+    _ = p64(off + 8, p_off)
+    _ = p64(off + 16, va)
+    _ = p64(off + 24, va)
+    _ = p64(off + 32, fsz)
+    _ = p64(off + 40, msz)
+    _ = p64(off + 48, al)
+    0
+
+fn shdr(off: u32, nm: u32, ty: u32, fl: u32, addr: u32, s_off: u32, sz: u32, lnk: u32, inf: u32, al: u32, es: u32) cap(io) -> u32 =
+    _ = p32(off, nm)
+    _ = p32(off + 4, ty)
+    _ = p64(off + 8, fl)
+    _ = p64(off + 16, addr)
+    _ = p64(off + 24, s_off)
+    _ = p64(off + 32, sz)
+    _ = p32(off + 40, lnk)
+    _ = p32(off + 44, inf)
+    _ = p64(off + 48, al)
+    _ = p64(off + 56, es)
+    0
+
+fn sym(off: u32, nm: u32, info: u32, shndx: u32, val: u32, sz: u32) cap(io) -> u32 =
+    _ = p32(off, nm)
+    _ = p8(off + 4, info)
+    _ = p8(off + 5, 0)
+    _ = p16(off + 6, shndx)
+    _ = p64(off + 8, val)
+    _ = p64(off + 16, sz)
+    0
+
+fn align_up(v: u32, a: u32) cap(io) -> u32 =
+    if a == 0 { return v }
+    ((v + (a - 1)) / a) * a
+
+// Returns total ELF size (0 on failure)
+fn pack_elf() cap(io) -> u32 =
+    let code_len: u32 = hm[8]
+    let ro_len: u32 = hm[2]
+    let bss_sz: u32 = hm[3] << 12
+    let text_off: u32 = 256
+    let ro_off: u32 = align_up(text_off + code_len, 16)
+    let seg0_end: u32 = ro_off + ro_len
+    let base_va: u32 = 0x400000
+    let text_va: u32 = base_va + text_off
+    let ro_va: u32 = base_va + ro_off
+    let bss_va: u32 = base_va + align_up(seg0_end, 65536)
+
+    _ = link(text_va, ro_va, bss_va)
+    if hm[18] != 0 or hm[19] != 0 { return 0 }
+
+    // Symbol / string tables (non-loaded, after the RX segment)
+    let shstr_off: u32 = seg0_end
+    let str_off: u32 = shstr_off + SHSTR.len
+    if str_off + 8 + STR_START.len > 4194304 { hm[10] = 1; return 0 }
+    elf_out.copy_from(shstr_off, SHSTR, 0, SHSTR.len)
+    elf_out.copy_from(str_off, STR_START, 0, STR_START.len)
+    let sp: u32 = STR_START.len           // "\0_start\0$x\0": _start @1, $x @8
+    let nf: u32 = hm[0]
+    let f: u32 = 0
+    let nsym: u32 = 3                     // null, $x (local), _start (global)
+    loop {
+        if f >= nf or f >= 1024 { break }
+        if arm_fn_def[f] == 1 { nsym = nsym + 1 }
+        f = f + 1
+    }
+    // copy names first (strtab), remembering each name offset in fn_nlen high bits via fn_endo slots
+    f = 0
+    loop {
+        if f >= nf or f >= 1024 or hm[10] != 0 { break }
+        if arm_fn_def[f] == 1 {
+            let ln: u32 = fn_nlen[f]
+            let no: u32 = fn_noff[f]
+            if ln > 0 and ln < 256 and no + ln <= 5242880 and str_off + sp + ln + 1 < 4194304 {
+                elf_out.copy_from(str_off + sp, arm_ir_in, no, ln)
+                elf_out[str_off + sp + ln] = 0
+                fn_noff[f] = sp
+                sp = sp + ln + 1
+            } else {
+                // synthesize "f<fid>"
+                elf_out[str_off + sp] = 102
+                let dg: u32 = 0
+                let v: u32 = f
+                let tmp: u32 = 1
+                loop { if v < tmp * 10 or tmp >= 1000 { break }; tmp = tmp * 10 }
+                let q: u32 = str_off + sp + 1
+                loop {
+                    elf_out[q] = u8(48 + ((v / tmp) % 10))
+                    q = q + 1
+                    dg = dg + 1
+                    if tmp == 1 { break }
+                    tmp = tmp / 10
+                }
+                elf_out[q] = 0
+                fn_noff[f] = sp
+                sp = sp + dg + 2
+            }
+        }
+        f = f + 1
+    }
+    let str_len: u32 = sp
+    let symtab_off: u32 = align_up(str_off + str_len, 8)
+    let sh_off: u32 = align_up(symtab_off + nsym * 24, 8)
+    let total: u32 = sh_off + 7 * 64
+    if total > 4718592 or hm[10] != 0 { hm[10] = 1; return 0 }
+
+    // ELF header
+    _ = p8(0, 0x7F); _ = p8(1, 0x45); _ = p8(2, 0x4C); _ = p8(3, 0x46)
+    _ = p8(4, 2); _ = p8(5, 1); _ = p8(6, 1)
+    _ = p16(16, 2)                 // ET_EXEC
+    _ = p16(18, 183)               // EM_AARCH64
+    _ = p32(20, 1)
+    _ = p64(24, text_va)           // e_entry = _start
+    _ = p64(32, 64)                // e_phoff
+    _ = p64(40, sh_off)            // e_shoff
+    _ = p32(48, 0)
+    _ = p16(52, 64); _ = p16(54, 56); _ = p16(56, 3)
+    _ = p16(58, 64); _ = p16(60, 7); _ = p16(62, 4)
+
+    // Program headers: RX text+rodata, RW bss, GNU_STACK RW (strict W^X)
+    _ = phdr(64, 1, 5, 0, base_va, seg0_end, seg0_end, 65536)
+    _ = phdr(120, 1, 6, 0, bss_va, 0, bss_sz, 65536)
+    _ = phdr(176, 0x6474E551, 6, 0, 0, 0, 0, 16)
+
+    // .text + .rodata
+    elf_out.copy_from(text_off, code_out, 0, code_len)
+    if ro_len > 0 { elf_out.copy_from(ro_off, arm_ir_in, hm[7], ro_len) }
+
+    // Symbols: [0] null, [1] $x (local mapping symbol), [2] _start, [3..] functions
+    _ = sym(symtab_off + 24, 8, 0x00, 1, text_va, 0)
+    _ = sym(symtab_off + 48, 1, 0x12, 1, text_va, hm[17])
+    let si: u32 = 3
+    f = 0
+    loop {
+        if f >= nf or f >= 1024 { break }
+        if arm_fn_def[f] == 1 {
+            _ = sym(symtab_off + si * 24, fn_noff[f], 0x12, 1, text_va + arm_fn_off[f], fn_endo[f] - arm_fn_off[f])
+            si = si + 1
+        }
+        f = f + 1
+    }
+
+    // Section headers
+    _ = shdr(sh_off + 64, 1, 1, 6, text_va, text_off, code_len, 0, 0, 16, 0)
+    _ = shdr(sh_off + 128, 7, 1, 2, ro_va, ro_off, ro_len, 0, 0, 16, 0)
+    _ = shdr(sh_off + 192, 15, 8, 3, bss_va, seg0_end, bss_sz, 0, 0, 16, 0)
+    _ = shdr(sh_off + 256, 20, 3, 0, 0, shstr_off, SHSTR.len, 0, 0, 1, 0)
+    _ = shdr(sh_off + 320, 30, 2, 0, 0, symtab_off, nsym * 24, 6, 2, 8, 24)
+    _ = shdr(sh_off + 384, 38, 3, 0, 0, str_off, str_len, 0, 0, 1, 0)
+    if hm[10] != 0 { return 0 }
+    total
+
+// ---------------------------------------------------------------------------
+// 10. CLI: stdin VIR4 -> stdout aarch64 ELF64
+// ---------------------------------------------------------------------------
+
+fn arm_be_main(arg_off: u64) cap(io) -> i64 =
+    let _ao: u64 = arg_off
+    let rlen: u32 = 0
+    loop {
+        if rlen >= 5242880 { break }
+        let rem: u32 = 5242880 - rlen
+        let nr: i64 = sys_read_buf(0, arm_ir_in, rlen, rem)
+        if nr <= 0 { break }
+        let nu: u32 = if nr > i64(rem) { rem } else { u32(nr) }
+        rlen = rlen + nu
+    }
+    hm[16] = rlen
+    if arm_parse_hdr(rlen) == 0 {
+        _ = sys_write_buf(2, ARM_ERR_HDR, 0, ARM_ERR_HDR.len)
+        return 1
+    }
+    let sc: u32 = scan_ir()
+    if sc == 3 {
+        _ = sys_write_buf(2, ARM_ERR_UNSUP, 0, ARM_ERR_UNSUP.len)
+        return 3
+    }
+    if sc != 1 {
+        _ = sys_write_buf(2, ERR_LINK, 0, ERR_LINK.len)
+        return 4
+    }
+    if arm_fn_def[hm[1] & 1023] == 0 {
+        _ = sys_write_buf(2, ERR_LINK, 0, ERR_LINK.len)
+        return 4
+    }
+    _ = index_syms()
+    _ = arm_emit_all()
+    if hm[10] != 0 {
+        _ = sys_write_buf(2, ARM_ERR_OVF, 0, ARM_ERR_OVF.len)
+        return 1
+    }
+    if hm[22] != 0 {
+        _ = sys_write_buf(2, ERR_STK, 0, ERR_STK.len)
+        return 4
+    }
+    let total: u32 = pack_elf()
+    if hm[18] != 0 {
+        _ = sys_write_buf(2, ERR_LINK, 0, ERR_LINK.len)
+        return 4
+    }
+    if hm[19] != 0 {
+        _ = sys_write_buf(2, ERR_RANGE, 0, ERR_RANGE.len)
+        return 4
+    }
+    if total == 0 {
+        _ = sys_write_buf(2, ARM_ERR_OVF, 0, ARM_ERR_OVF.len)
+        return 1
+    }
+    let sent: u32 = 0
+    loop {
+        if sent >= total { break }
+        let nw: i64 = sys_write_buf(1, elf_out, sent, total - sent)
+        if nw <= 0 { break }
+        sent = sent + u32(nw)
+    }
+    if sent == total { 0 } else { 5 }

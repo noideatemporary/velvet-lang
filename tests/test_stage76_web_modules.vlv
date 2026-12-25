@@ -1,0 +1,130 @@
+// ===========================================================================
+// Stage 7.6 Production Web/DB OS Primitives & Multi-File `include "..."` Test
+// (`test_stage76_web_modules.vlv`) — 100% Velvet! Zero Python! Zero C!
+// ===========================================================================
+// Verifies:
+//   - Multi-file `include "test_stage76_helper.vlv"` resolved relative to argv[2]
+//   - Wall 1 proofs across BOTH main file & included helper module
+//   - op 108: sys_clock_gettime_real_sec() -> Unix epoch seconds
+//   - op 109: sys_file_size(fd) -> exact file byte size via lseek(SEEK_END)
+//   - op 110: sys_mkdir(path_buf, mode) -> .rodata const & .bss state paths
+//   - op 111: sys_rename(old_buf, new_buf) -> .rodata const & .bss state paths
+
+include "std/linux.vlv"
+include "test_stage76_helper.vlv" // relative include with trailing comment
+
+const RO_PASS:    [u8; 25] = "STAGE76_WEB_MODULES_PASS\n"
+const DIR_MAIN:   [u8]     = "/tmp/s76_dir\u0000"
+const DIR_SUB:    [u8; 17] = "/tmp/s76_dir/sub\u0000"
+const PATH_A:     [u8]     = "/tmp/s76_dir/a.tmp\u0000"
+const PATH_B:     [u8]     = "/tmp/s76_dir/b.dat\u0000"
+const PATH_B_ARR: [u8; 19] = "/tmp/s76_dir/b.dat\u0000"
+const PATH_C_ARR: [u8; 19] = "/tmp/s76_dir/c.dat\u0000"
+const BIN_RM:     [u8]     = "/bin/rm\u0000"
+const ARG_RF:     [u8]     = "-rf\u0000"
+
+state io_buf:     [u8; 2048]
+state read_buf:   [u8; 64]
+state bss_dir:    [u8; 64]
+state bss_old:    [u8; 64]
+state bss_new:    [u8; 64]
+
+fn main_size_matches(got: i64, want: u32 in 0..=8192) -> u32
+    ensures result <= 1
+=
+    if got == i64(want) { 1 } else { 0 }
+
+law main_size_flag_oob(got: i64, want: u32 in 0..=8192):
+    not (main_size_matches(got, want) > 1)
+
+fn cleanup_s76_dir() cap(io) -> i64 =
+    let pid: i64 = sys_fork()
+    if pid == 0 {
+        let _ex: i64 = sys_execve_3(BIN_RM, ARG_RF, DIR_MAIN)
+        let _die: i64 = sys_exit(127)
+    } else if pid > 0 {
+        let _wp: i64 = sys_waitpid(pid)
+    }
+    0
+
+fn main() cap(io) -> i64 =
+    let rc: i64 = 0
+
+    // 1. Verify included pure proved op executes accurately
+    let target_sz: u32 = helper_combine_size(1000, 234)
+    if target_sz != 1234 { rc = 11 }
+
+    // 2. Verify op 108: sys_clock_gettime_real_sec() returns plausible Unix epoch
+    if rc == 0 {
+        let now_sec: i64 = sys_clock_gettime_real_sec()
+        if helper_epoch_plausible(now_sec) != 1 { rc = 12 }
+    }
+
+    // 3. Verify op 110: sys_mkdir on .rodata const path AND .bss state path
+    if rc == 0 {
+        let mk1: i64 = sys_mkdir(DIR_MAIN, 493)
+        if helper_mkdir_ok(mk1) != 1 { rc = 13 }
+    }
+    if rc == 0 {
+        bss_dir.copy_from(0, DIR_SUB, 0, 17)
+        let mk2: i64 = sys_mkdir(bss_dir, 493)
+        if helper_mkdir_ok(mk2) != 1 { rc = 14 }
+    }
+
+    // 4. Write 1234-byte file to /tmp/s76_dir/a.tmp and verify op 109: sys_file_size(fd) == 1234
+    if rc == 0 {
+        io_buf.fill(0, 1234, 0x5A)
+        io_buf.copy_from(0, HELPER_TAG, 0, 4)
+        // O_RDWR | O_CREAT | O_TRUNC = 0x242 = 578, mode 0644 = 420
+        let fd_a: i64 = sys_open_file(PATH_A, 578, 420)
+        if fd_a < 0 {
+            rc = 15
+        } else {
+            let nw: i64 = sys_write_buf(fd_a, io_buf, 0, target_sz)
+            let sz_a: i64 = sys_file_size(fd_a)
+            let _ca: i64 = sys_close(fd_a)
+            if nw != i64(target_sz) or main_size_matches(sz_a, target_sz) != 1 {
+                rc = 16
+            }
+        }
+    }
+
+    // 5. Verify op 111: sys_rename on .rodata const buffers (a.tmp -> b.dat)
+    if rc == 0 {
+        let rn1: i64 = sys_rename(PATH_A, PATH_B)
+        if rn1 != 0 { rc = 17 }
+    }
+
+    // 6. Verify op 111: sys_rename on .bss state buffers (b.dat -> c.dat -> b.dat)
+    if rc == 0 {
+        bss_old.copy_from(0, PATH_B_ARR, 0, 19)
+        bss_new.copy_from(0, PATH_C_ARR, 0, 19)
+        let rn2: i64 = sys_rename(bss_old, bss_new)
+        let rn3: i64 = sys_rename(bss_new, bss_old)
+        if rn2 != 0 or rn3 != 0 { rc = 18 }
+    }
+
+    // 7. Re-open b.dat and verify sys_file_size(fd) == 1234 + HELPER_TAG payload intact
+    if rc == 0 {
+        let fd_b: i64 = sys_open_file(PATH_B, 0, 0)
+        if fd_b < 0 {
+            rc = 19
+        } else {
+            let sz_b: i64 = sys_file_size(fd_b)
+            let nr: i64 = sys_pread_buf(fd_b, read_buf, 0, 4, 0)
+            let _cb: i64 = sys_close(fd_b)
+            if main_size_matches(sz_b, target_sz) != 1 or nr != 4 {
+                rc = 20
+            } else if read_buf[0] != HELPER_TAG[0] or read_buf[1] != HELPER_TAG[1] or read_buf[2] != HELPER_TAG[2] or read_buf[3] != HELPER_TAG[3] {
+                rc = 21
+            }
+        }
+    }
+
+    // 8. Cleanup /tmp/s76_dir
+    let _cl: i64 = cleanup_s76_dir()
+
+    if rc == 0 {
+        let _w: i64 = sys_write_buf(1, RO_PASS, 0, 25)
+    }
+    rc

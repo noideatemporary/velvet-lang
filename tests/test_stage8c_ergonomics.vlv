@@ -1,0 +1,135 @@
+// ===========================================================================
+// Stage 8C Language Ergonomics Test Suite (`test_stage8c_ergonomics.vlv`)
+// 100% Pure Velvet — verifies:
+//   1. `enum` + `Enum.COUNT` + `match` patterns (Wall 1 proved!)
+//   2. `struct` layout (`.SIZE`, field offsets) + typed RW `mmap` `.get`/`.set`
+//   3. `opaque` nominal TCB sealing + `trust(...)` (Wall 1 proved!)
+//   4. Pure 2/3/4-value register tuple returns (`-> (T0, T1, ...)`, `return (...)`, `let (a, b) = ...`)
+//   5. `assert(cond, code)` runtime invariant trap
+// ===========================================================================
+
+include "std/linux.vlv"
+
+enum OpKind {
+    Const,
+    Add,
+    Sub,
+    Mul = 10,
+    Div,
+}
+
+struct Term {
+    kind: u8,
+    flags: u8,
+    width: u16,
+    a: u32,
+    b: u32,
+    val: u64,
+}
+
+opaque CheckedVerdict = u64
+
+const MSG_PASS: [u8] = "STAGE8C_ERGONOMICS_PASS\n"
+
+state terms_arena: [u64; 2]
+
+// 1. Wall-1 formally proved pure function using enum + match + Enum.COUNT!
+fn eval_op(k: u32, x: u32 in 0..=1000, y: u32 in 1..=1000) -> u32
+    ensures result <= 1000000
+=
+    match k {
+        OpKind.Const => x,
+        OpKind.Add => x + y,
+        OpKind.Sub => if x >= y { x - y } else { 0 },
+        OpKind.Mul => x * y,
+        OpKind.Div => x / y,
+        _ => OpKind.COUNT,
+    }
+
+// 2. Wall-1 formally proved trusted TCB certifier sealing an `opaque CheckedVerdict`!
+fn certify_positive(x: u32 in 1..=1000) trust(CheckedVerdict) -> CheckedVerdict
+    ensures result == 1
+=
+    let ok: u64 = if x >= 1 { 1 } else { 0 }
+    CheckedVerdict.seal(ok)
+
+// 3. Pure 128-bit addition returning (hi, lo) in two CPU registers (zero scratch memory!)
+fn add128(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) cap(io) -> (u64, u64) =
+    let lo: u64.wrap = a_lo + b_lo
+    let carry: u64 = if lo < a_lo { 1 } else { 0 }
+    let hi: u64.wrap = a_hi + b_hi + carry
+    return (hi, lo)
+
+// 4. 4-value tuple return in (rax, rdx, r8, r9)
+fn quad_stats(x: u64) cap(io) -> (u64, u64, u64, u64) =
+    return (x + 1, x + 2, x + 3, x + 4)
+
+fn main() cap(io) -> u64 =
+    // Verify enum values, COUNT, and proved match dispatch
+    assert(OpKind.Const == 0, 1)
+    assert(OpKind.Add == 1, 2)
+    assert(OpKind.Sub == 2, 3)
+    assert(OpKind.Mul == 10, 4)
+    assert(OpKind.Div == 11, 5)
+    assert(OpKind.COUNT == 5, 6)
+    assert(eval_op(OpKind.Add, 30, 12) == 42, 7)
+    assert(eval_op(OpKind.Sub, 30, 12) == 18, 8)
+    assert(eval_op(OpKind.Mul, 7, 6) == 42, 9)
+    assert(eval_op(OpKind.Div, 84, 2) == 42, 10)
+    assert(eval_op(99, 1, 1) == 5, 11)
+
+    // Verify struct natural-alignment layout offsets & .SIZE
+    assert(Term.kind == 0, 12)
+    assert(Term.flags == 1, 13)
+    assert(Term.width == 2, 14)
+    assert(Term.a == 4, 15)
+    assert(Term.b == 8, 16)
+    assert(Term.val == 16, 17)
+    assert(@sizeof(Term) == 24, 18)
+
+    // Verify typed RW mmap arena struct .set / .get across 1,000 Term records!
+    let cap_bytes: u64 = 1000 * @sizeof(Term)
+    let base: u64 = sys_mmap_anon_rw(cap_bytes)
+    assert(base != 0 and base < 0xFFFFFFFFFFFFF000, 19)
+    terms_arena[0] = base
+    terms_arena[1] = cap_bytes
+
+    let i: u64 = 0
+    loop {
+        if i >= 1000 { break }
+        Term.set(terms_arena, i, kind, OpKind.Add)
+        Term.set(terms_arena, i, flags, u64(i & 255))
+        Term.set(terms_arena, i, width, 64)
+        Term.set(terms_arena, i, a, i * 2)
+        Term.set(terms_arena, i, b, i * 3)
+        Term.set(terms_arena, i, val, 0x1000000000000000 + i)
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 1000 { break }
+        assert(Term.get(terms_arena, j, kind) == OpKind.Add, 20)
+        assert(Term.get(terms_arena, j, flags) == (j & 255), 21)
+        assert(Term.get(terms_arena, j, width) == 64, 22)
+        assert(Term.get(terms_arena, j, a) == j * 2, 23)
+        assert(Term.get(terms_arena, j, b) == j * 3, 24)
+        assert(Term.get(terms_arena, j, val) == 0x1000000000000000 + j, 25)
+        j = j + 1
+    }
+
+    // Verify opaque TCB sealing & unwrapping
+    let v: CheckedVerdict = certify_positive(42)
+    assert(CheckedVerdict.raw(v) == 1, 26)
+
+    // Verify 2-tuple 128-bit addition with carry propagation
+    let (hi: u64, lo: u64) = add128(1, 0xFFFFFFFFFFFFFFFF, 2, 5)
+    assert(hi == 4, 27)
+    assert(lo == 4, 28)
+
+    // Verify 4-tuple return across all 4 registers (rax, rdx, r8, r9)
+    let (q0: u64, q1: u64, q2: u64, q3: u64) = quad_stats(100)
+    assert(q0 == 101 and q1 == 102 and q2 == 103 and q3 == 104, 29)
+
+    let _unm: u64 = sys_munmap(base, cap_bytes)
+    let _ok: i64 = sys_write_buf(1, MSG_PASS, 0, MSG_PASS.len)
+    0

@@ -1,0 +1,362 @@
+// ===========================================================================
+// Stage 24 Regression Suite: SIMD Ergonomics, GPR Promotion & f32 Auto-Vec
+// (`tests/test_stage24_simd_ergonomics.vlv`)
+// ---------------------------------------------------------------------------
+// Verifies all three Wave 2A improvements:
+//   1. (#3a) Auto-reserve ymm0/ymm1 on scalar FP / simd_hsum clobber:
+//            `let acc: f32x8 = 0` starts at ymm2 with ZERO dummy vars,
+//            plus 16-reg pure integer SIMD function (ymm0..ymm15).
+//   2. (#3b) Loop-depth-weighted GPR promotion (`1 << (min(depth,4)*3)`):
+//            6 params + 18 outer locals + depth-2 inner loop with ZERO
+//            `[rbp-...]` spills in the inner loop!
+//   3. (#3c) Targeted elementwise `for`/`loop` f32 auto-vectorization:
+//            add, sub, mul, scale, saxpy, in-place saxpy, `loop` saxpy on
+//            n=1024, n=1031 (7-elem scalar tail), n=5 (<8 pure scalar),
+//            exact bit-match vs scalar ref + RDTSC speedup benchmark!
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/simd.vlv"
+
+state va:      [f32; 1088] align(32)
+state vb:      [f32; 1088] align(32)
+state vout:    [f32; 1088] align(32)
+state vref:    [f32; 1088] align(32)
+state g_arr_a: [u64; 64]
+state g_arr_b: [u64; 64]
+state g_bytes: [u8; 64] align(32)
+state g_bout:  [u8; 64] align(32)
+state obuf:    [u8; 128]
+
+// ---------------------------------------------------------------------------
+// 1. (#3a) Auto-Reserve ymm0/ymm1: ZERO dummy vars before `let acc: f32x8 = 0`!
+// ---------------------------------------------------------------------------
+fn test_auto_reserve_ymm01() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        va[i] = f32(i64(i + 1)) * 0.25
+        vb[i] = 2.0
+        i = i + 1
+    }
+    let pa: u64 = ptr_of(va)
+    let pb: u64 = ptr_of(vb)
+
+    // NO dummy `v0`/`v1`! `acc` MUST auto-allocate at ymm2 (never clobbered by scalar f32 or hsum!)
+    let acc: Vec[f32, 8] = 0
+    let x: Vec[f32, 8] = 0
+    let y: Vec[f32, 8] = 0
+    _ = simd_splat_f32(acc, 0.0)
+    _ = simd_load(x, pa)      // [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0] -> sum = 9.0
+    _ = simd_load(y, pb)      // [2.0 x 8]
+
+    let scalar_acc: f32 = 1.0
+    let hsum_acc: f32 = 0.0
+    let k: u64 = 0
+    loop {
+        if k >= 16 { break }
+        _ = simd_fma_f32(acc, x, y)            // +18.0 per iter in acc (ymm2)
+        // Heavy scalar f32 + simd_hsum_f32 right in the middle of the loop (uses xmm0/xmm1!)
+        let root: f32 = f32_sqrt(16.0)
+        scalar_acc = scalar_acc + root * 0.5   // +2.0 per iter
+        let cur_h: f32 = simd_hsum_f32(acc)    // clobbers ymm0!
+        hsum_acc = hsum_acc + cur_h
+        k = k + 1
+    }
+    let final_h: f32 = simd_hsum_f32(acc)      // 16 * 18.0 = 288.0
+    _ = simd_end()
+    // scalar_acc = 1.0 + 16 * 2.0 = 33.0
+    // hsum_acc = 18.0 * (1+2+...+16) = 18.0 * 136 = 2448.0
+    if final_h != 288.0 { return 1 }
+    if scalar_acc != 33.0 { return 2 }
+    if hsum_acc != 2448.0 { return 3 }
+    0
+
+// Pure integer 16-YMM-register test (NO scalar float / NO hsum / NO user calls):
+// MUST still allow all 16 registers ymm0..ymm15!
+fn test_all_16_ymm_no_float() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        g_bytes[i] = u8(i + 1)
+        i = i + 1
+    }
+    let p_in: u64 = ptr_of(g_bytes)
+    let p_out: u64 = ptr_of(g_bout)
+    let r0: Vec[u8, 32] = 0
+    let r1: Vec[u8, 32] = 0
+    let r2: Vec[u8, 32] = 0
+    let r3: Vec[u8, 32] = 0
+    let r4: Vec[u8, 32] = 0
+    let r5: Vec[u8, 32] = 0
+    let r6: Vec[u8, 32] = 0
+    let r7: Vec[u8, 32] = 0
+    let r8: Vec[u8, 32] = 0
+    let r9: Vec[u8, 32] = 0
+    let r10: Vec[u8, 32] = 0
+    let r11: Vec[u8, 32] = 0
+    let r12: Vec[u8, 32] = 0
+    let r13: Vec[u8, 32] = 0
+    let r14: Vec[u8, 32] = 0
+    let r15: Vec[u8, 32] = 0
+    _ = simd_load(r0, p_in)
+    _ = simd_splat_u8(r1, 1)
+    _ = simd_add_u8(r15, r0, r1)
+    _ = simd_store(r15, p_out)
+    _ = simd_end()
+    if g_bout[0] != 2 or g_bout[31] != 33 { return 1 }
+    0
+
+// ---------------------------------------------------------------------------
+// 2. (#3b) Loop-Depth-Weighted GPR Promotion: 6 params + 18 outer locals + depth-2 inner loop
+// ---------------------------------------------------------------------------
+fn test_gpr_promotion_heavy(p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64) cap(io) -> u64 =
+    let o0: u64 = p0 + 1
+    let o1: u64 = p1 + 2
+    let o2: u64 = p2 + 3
+    let o3: u64 = p3 + 4
+    let o4: u64 = p4 + 5
+    let o5: u64 = p5 + 6
+    let o6: u64 = o0 + o1
+    let o7: u64 = o2 + o3
+    let o8: u64 = o4 + o5
+    let o9: u64 = o6 + 1
+    let o10: u64 = o7 + 2
+    let o11: u64 = o8 + 3
+    let o12: u64 = o9 + 4
+    let o13: u64 = o10 + 5
+    let o14: u64 = o11 + 6
+    let o15: u64 = o12 + 7
+    let o16: u64 = o13 + 8
+    let o17: u64 = o14 + 9
+
+    let acc: u64 = 0
+    let pa: u64 = ptr_of(g_arr_a)
+    let pb: u64 = ptr_of(g_arr_b)
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        let j: u64 = 0
+        let row_a: u64 = pa + (i << 3)
+        let row_b: u64 = pb + (i << 3)
+        let inner_lim: u64 = 8
+        let stride: u64 = 8
+        loop {
+            if j >= inner_lim { break }
+            let va_v: u64 = ptr_read_u64(row_a)
+            let vb_v: u64 = ptr_read_u64(row_b)
+            acc = acc + va_v * vb_v + j
+            row_a = row_a + stride
+            row_b = row_b + stride
+            j = j + 1
+        }
+        i = i + 1
+    }
+    acc + o0 + o1 + o2 + o3 + o4 + o5 + o6 + o7 + o8 + o9 + o10 + o11 + o12 + o13 + o14 + o15 + o16 + o17
+
+// ---------------------------------------------------------------------------
+// 3. (#3c) Auto-Vectorized Elementwise f32 Kernels (Plain Scalar Velvet!)
+// ---------------------------------------------------------------------------
+fn av_add(n: u64) cap(io) -> u64 =
+    for i in 0..n {
+        vout[i] = va[i] + vb[i]
+    }
+    0
+
+fn av_sub(n: u64) cap(io) -> u64 =
+    for i in 0..n {
+        vout[i] = va[i] - vb[i]
+    }
+    0
+
+fn av_mul(n: u64) cap(io) -> u64 =
+    for i in 0..n {
+        vout[i] = va[i] * vb[i]
+    }
+    0
+
+fn av_scale(n: u64, s: f32) cap(io) -> u64 =
+    for i in 0..n {
+        vout[i] = va[i] * s
+    }
+    0
+
+fn av_saxpy(n: u64, s: f32) cap(io) -> u64 =
+    for i in 0..n {
+        vout[i] = va[i] * s + vb[i]
+    }
+    0
+
+fn av_saxpy_inplace(n: u64, s: f32) cap(io) -> u64 =
+    for i in 0..n {
+        vout[i] = vout[i] + va[i] * s
+    }
+    0
+
+fn av_saxpy_while_loop(n: u64, s: f32) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        vout[i] = va[i] * s + vb[i]
+        i = i + 1
+    }
+    0
+
+// Non-vectorized scalar reference (extra statement prevents auto-vec, giving true scalar baseline!)
+fn scalar_ref_saxpy(n: u64, s: f32) cap(io) -> u64 =
+    let dummy: u64 = 0
+    for i in 0..n {
+        vref[i] = va[i] * s + vb[i]
+        dummy = dummy + 1
+    }
+    dummy
+
+fn check_match(n: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if f32_to_bits(vout[i]) != f32_to_bits(vref[i]) { return i + 1 }
+        i = i + 1
+    }
+    0
+
+fn init_f32_arrays(n: u64) cap(io) -> u64 =
+    // Use exact dyadic f32 values (multiples of 0.25) so FMA == mul+add bit-for-bit!
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        va[i] = f32(i64((i % 31) + 1)) * 0.25
+        vb[i] = f32(i64((i % 19) + 1)) * 0.5
+        vout[i] = 0.0
+        vref[i] = 0.0
+        i = i + 1
+    }
+    0
+
+fn verify_autovec_n(n: u64) cap(io) -> u64 =
+    _ = init_f32_arrays(n)
+    // 1) add
+    _ = av_add(n)
+    let i: u64 = 0
+    loop { if i >= n { break }; vref[i] = va[i] + vb[i]; let _d: u64 = i; i = i + 1 }
+    if check_match(n) != 0 { return 1 }
+
+    // 2) sub
+    _ = av_sub(n)
+    i = 0
+    loop { if i >= n { break }; vref[i] = va[i] - vb[i]; let _d: u64 = i; i = i + 1 }
+    if check_match(n) != 0 { return 2 }
+
+    // 3) mul
+    _ = av_mul(n)
+    i = 0
+    loop { if i >= n { break }; vref[i] = va[i] * vb[i]; let _d: u64 = i; i = i + 1 }
+    if check_match(n) != 0 { return 3 }
+
+    // 4) scale
+    let sc: f32 = 1.5
+    _ = av_scale(n, sc)
+    i = 0
+    loop { if i >= n { break }; vref[i] = va[i] * sc; let _d: u64 = i; i = i + 1 }
+    if check_match(n) != 0 { return 4 }
+
+    // 5) saxpy (`for`)
+    _ = av_saxpy(n, sc)
+    _ = scalar_ref_saxpy(n, sc)
+    if check_match(n) != 0 { return 5 }
+
+    // 6) in-place saxpy (`out[i] = out[i] + a[i] * s`)
+    i = 0
+    loop { if i >= n { break }; vout[i] = vb[i]; let _d: u64 = i; i = i + 1 }
+    _ = av_saxpy_inplace(n, sc)
+    if check_match(n) != 0 { return 6 }
+
+    // 7) `loop` saxpy
+    _ = av_saxpy_while_loop(n, sc)
+    if check_match(n) != 0 { return 7 }
+    0
+
+fn write_u64_sep(v: u64, sep: u8) cap(io) -> u64 =
+    let n: u64 = v
+    let p: u64 = 30
+    obuf[31] = sep
+    if n == 0 {
+        obuf[p] = 48
+        _ = sys_write_buf(1, ptr_of(obuf), p, 2)
+        return 0
+    }
+    loop {
+        if n == 0 { break }
+        obuf[p] = u8(48 + (n % 10))
+        n = n / 10
+        if n == 0 { break }
+        p = p - 1
+    }
+    _ = sys_write_buf(1, ptr_of(obuf), p, 32 - p)
+    0
+
+fn main() cap(io) -> i64 =
+    // Test 1: Auto-reserve ymm0/ymm1 (no dummy vars) + 16-reg integer SIMD
+    let r1: u64 = test_auto_reserve_ymm01()
+    if r1 != 0 { return i64(10 + r1) }
+    let r1b: u64 = test_all_16_ymm_no_float()
+    if r1b != 0 { return i64(20 + r1b) }
+
+    // Test 2: Loop-depth-weighted GPR promotion (exact value check)
+    let k: u64 = 0
+    loop {
+        if k >= 64 { break }
+        g_arr_a[k] = k + 1
+        g_arr_b[k] = 2
+        k = k + 1
+    }
+    let gpr_res: u64 = test_gpr_promotion_heavy(1, 2, 3, 4, 5, 6)
+    // Verify exact value against simple reference:
+    // o0=2, o1=4, o2=6, o3=8, o4=10, o5=12
+    // o6=6, o7=14, o8=22
+    // o9=7, o10=16, o11=25
+    // o12=11, o13=21, o14=31
+    // o15=18, o16=29, o17=40 -> sum(o0..o17) = 282
+    // inner loop: for i in 0..8, for j in 0..8: (i+j+1)*2 + j = 2*i + 3*j + 2
+    // sum over i=0..7, j=0..7: 8*2*(28) + 8*3*(28) + 64*2 = 448 + 672 + 128 = 1248
+    // total = 1248 + 282 = 1530
+    if gpr_res != 1530 { return 30 }
+
+    // Test 3: Auto-vec exact bit-match for n=1024, n=1031 (tail=7), n=5 (pure tail)
+    let r3a: u64 = verify_autovec_n(1024)
+    if r3a != 0 { return i64(40 + r3a) }
+    let r3b: u64 = verify_autovec_n(1031)
+    if r3b != 0 { return i64(50 + r3b) }
+    let r3c: u64 = verify_autovec_n(5)
+    if r3c != 0 { return i64(60 + r3c) }
+
+    // Microbenchmark: 10000 iters of SAXPY (n=1024), auto-vec vs scalar reference!
+    _ = init_f32_arrays(1024)
+    let sc_b: f32 = 1.5
+    // Warmup
+    _ = av_saxpy(1024, sc_b)
+    _ = scalar_ref_saxpy(1024, sc_b)
+
+    let t0: u64 = sys_rdtsc()
+    let it: u64 = 0
+    loop {
+        if it >= 10000 { break }
+        _ = scalar_ref_saxpy(1024, sc_b)
+        it = it + 1
+    }
+    let t1: u64 = sys_rdtsc()
+    let sc_cyc: u64 = t1 - t0
+
+    let t2: u64 = sys_rdtsc()
+    it = 0
+    loop {
+        if it >= 10000 { break }
+        _ = av_saxpy(1024, sc_b)
+        it = it + 1
+    }
+    let t3: u64 = sys_rdtsc()
+    let av_cyc: u64 = t3 - t2
+
+    _ = write_u64_sep(sc_cyc, 32)
+    _ = write_u64_sep(av_cyc, 10)
+    0

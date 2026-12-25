@@ -1,0 +1,446 @@
+// ===========================================================================
+// Velvet Curiosity — Pure-Velvet FPS Game & HighScoreBoard Composable Modifiers
+// (`velvet/modifiers/fps_modifiers.vlv`)
+// ===========================================================================
+// Demonstrates full-stack composable Velvet modifiers for a real videogame:
+//   - Slice 2 (Pure Wall-1 Game Mechanics):
+//       * `HeadshotCrit`   — 2.5x headshot damage bounded <= 250
+//       * `RecoilKick`     — weapon recoil pitch kick bounded <= 1000
+//       * `BunnyHop`       — Counter-Strike strafe/bhop speed capped <= 180
+//       * `AmmoReload`     — 30-round magazine invariant (never wraps < 0)
+//       * `BotPatrolAI`    — enemy bot HP clamped 0..100
+//       * `ScoreAntiCheat` — proves headshots <= kills & score <= 50000
+//   - Slice 3 (Composable Backend + VelvetDB HTTP Modifier):
+//       * `modifier HighScoreBoard(cfd: i64) cap(io) -> u32`
+//         Intercepts `GET/POST /api/scores/{game}` (isolated per-game namespace
+//         persisted in VelvetDB CRC32C WAL rt == 29) and serves the live
+//         Counter-Strike Dust Arena FPS at `/app/cs-velvet/`.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 1. Wall-1 Formally Proved FPS Game-Mechanic Modifiers
+// ---------------------------------------------------------------------------
+
+modifier HeadshotCrit(base: u32, is_head: u32) -> u32 =
+    let v: u32 = proceed(base, is_head)
+    if v > 250 { 250 } else { v }
+
+modifier BunnyHop(base: u32, air_strafe: u32) -> u32 =
+    let v: u32 = proceed(base, air_strafe)
+    if v > 180 { 180 } else { v }
+
+modifier RecoilKick(cur: u32, kick: u32) -> u32 =
+    let v: u32 = proceed(cur, kick)
+    if v > 1000 { 1000 } else { v }
+
+modifier AmmoReload(ammo: u32) -> u32 =
+    let v: u32 = proceed(ammo)
+    if v > 30 { 30 } else { v }
+
+modifier ScoreAntiCheat(ok: u32) -> u32 =
+    if ok == 0 { return 0 }
+    proceed(ok)
+
+fn fps_headshot_dmg(base: u32 in 10..=120, is_head: u32 in 0..=1) with HeadshotCrit -> u32
+    ensures result <= 250
+=
+    if is_head == 1 { (base * 5) / 2 } else { base }
+
+law fps_dmg_overflow(base: u32 in 10..=120, is_head: u32 in 0..=1):
+    not (fps_headshot_dmg(base, is_head) > 250)
+
+fn fps_bhop_speed(base: u32 in 60..=140, air_strafe: u32 in 0..=1) with BunnyHop -> u32
+    ensures result <= 180
+=
+    if air_strafe == 1 { base + 45 } else { base }
+
+law bhop_speed_hack(base: u32 in 60..=140, air_strafe: u32 in 0..=1):
+    not (fps_bhop_speed(base, air_strafe) > 180)
+
+fn fps_recoil_pitch(cur: u32 in 0..=980, kick: u32 in 0..=50) with RecoilKick -> u32
+    ensures result <= 1000
+=
+    cur + kick
+
+law recoil_pitch_overflow(cur: u32 in 0..=980, kick: u32 in 0..=50):
+    not (fps_recoil_pitch(cur, kick) > 1000)
+
+fn fps_fire_ammo(cur: u32 in 0..=30) with AmmoReload -> u32
+    ensures result <= 30
+=
+    if cur > 0 { cur - 1 } else { 0 }
+
+law ammo_exceeds_mag(cur: u32 in 0..=30):
+    not (fps_fire_ammo(cur) > 30)
+
+fn fps_bot_damage(hp: u32 in 0..=100, dmg: u32 in 0..=250) -> u32
+    ensures result <= 100
+=
+    if dmg >= hp { 0 } else { hp - dmg }
+
+law bot_hp_exceeds_max(hp: u32 in 0..=100, dmg: u32 in 0..=250):
+    not (fps_bot_damage(hp, dmg) > 100)
+
+fn score_valid_flag(score: u32 in 0..=100000, kills: u32 in 0..=500, hs: u32 in 0..=500) -> u32
+    ensures result <= 1
+=
+    if score > 50000 or kills > 200 or hs > kills { 0 } else { 1 }
+
+fn score_admitted_flag(ok: u32 in 0..=1) with ScoreAntiCheat -> u32
+    ensures result <= 1
+=
+    1
+
+fn score_admitted(score: u32 in 0..=100000, kills: u32 in 0..=500, hs: u32 in 0..=500) -> u32
+    ensures result <= 1
+=
+    score_admitted_flag(score_valid_flag(score, kills, hs))
+
+law impossible_headshots(score: u32 in 0..=50000, kills: u32 in 0..=200, hs: u32 in 0..=500):
+    not (hs > kills and score_admitted(score, kills, hs) != 0)
+
+law score_overflow_cheat(score: u32 in 50001..=100000, kills: u32 in 0..=200, hs: u32 in 0..=200):
+    not (score_admitted(score, kills, hs) != 0)
+
+// ---------------------------------------------------------------------------
+// 2. Scoped VelvetDB HighScoreBoard Storage & WAL (rt == 29)
+// ---------------------------------------------------------------------------
+
+const HS_PFX_API:   [u8] = "/api/scores/"
+const HS_APP_PATH:  [u8] = "/app/cs-velvet"
+const HS_WASM_PATH: [u8] = "/app/cs-velvet/physics.wasm"
+const HS_XRAY_PATH: [u8] = "/api/xray/cs-velvet"
+
+const FPS_WASM_SRC: [u8] = "modifier HeadshotCrit(base: u32, is_head: u32) -> u32 =\n    let v: u32 = proceed(base, is_head)\n    if v > 250 { 250 } else { v }\n\nmodifier BunnyHop(base: u32, air_strafe: u32) -> u32 =\n    let v: u32 = proceed(base, air_strafe)\n    if v > 180 { 180 } else { v }\n\nmodifier RecoilKick(cur: u32, kick: u32) -> u32 =\n    let v: u32 = proceed(cur, kick)\n    if v > 1000 { 1000 } else { v }\n\nmodifier AmmoReload(ammo: u32) -> u32 =\n    let v: u32 = proceed(ammo)\n    if v > 30 { 30 } else { v }\n\nfn fps_headshot_dmg(base: u32 in 0..=120, is_head: u32 in 0..=1) with HeadshotCrit -> u32\n    ensures result <= 250\n=\n    if is_head == 1 { (base * 5) / 2 } else { base }\n\nfn fps_bhop_speed(base: u32 in 60..=180, air_strafe: u32 in 0..=1) with BunnyHop -> u32\n    ensures result <= 180\n=\n    if air_strafe == 1 { base + 22 } else { base }\n\nfn fps_recoil_pitch(cur: u32 in 0..=980, kick: u32 in 0..=50) with RecoilKick -> u32\n    ensures result <= 1000\n=\n    cur + kick\n\nfn fps_fire_ammo(cur: u32 in 0..=30) with AmmoReload -> u32\n    ensures result <= 30\n=\n    if cur > 0 { cur - 1 } else { 0 }\n\nfn fps_bot_damage(hp: u32 in 0..=100, dmg: u32 in 0..=250) -> u32\n    ensures result <= 100\n=\n    if dmg >= hp { 0 } else { hp - dmg }\n\nfn main(base: u32 in 0..=120, is_head: u32 in 0..=1) -> u32\n    ensures result <= 250\n=\n    fps_headshot_dmg(base, is_head)\n"
+const HS_JK_SCORE:  [u8] = "score"
+const HS_JK_KILLS:  [u8] = "kills"
+const HS_JK_HS:     [u8] = "headshots"
+const HS_JK_HANDLE: [u8] = "handle"
+const HS_K_SCORES:  [u8] = "{\"game\":"
+const HS_K_ARR:     [u8] = ",\"scores\":["
+const HS_K_HANDLE:  [u8] = "\"handle\":"
+const HS_K_SCORE:   [u8] = ",\"score\":"
+const HS_K_KILLS:   [u8] = ",\"kills\":"
+const HS_K_HS:      [u8] = ",\"headshots\":"
+const HS_SEED_G:    [u8] = "cs-velvet"
+const HS_SEED_H1:   [u8] = "jan"
+const HS_SEED_H2:   [u8] = "tomas"
+const HS_SEED_H3:   [u8] = "velvet-bot"
+
+const HS_XRAY_JSON: [u8] = "{\"target\":\"cs-velvet\",\"title\":\"CS-Velvet: Dust Arena\",\"tagline\":\"Pure-Velvet 60fps 3D raycasted FPS with composable game modifiers & VelvetDB HighScoreBoard\",\"live_url\":\"/app/cs-velvet/\",\"binary\":\"velvet_platform (x86_64 native + HighScoreBoard WAL)\",\"wall1_proofs\":12,\"wall2_caps\":[\"pure Wall-1 physics & weapons\",\"cap(io) HighScoreBoard WAL rt=29\"],\"modifiers\":[{\"name\":\"HeadshotCrit\",\"signature\":\"fn fps_headshot_dmg(base, is_head) with HeadshotCrit\",\"role\":\"2.5x headshot multiplier proved <= 250\"},{\"name\":\"BunnyHop\",\"signature\":\"fn fps_bhop_speed(base, air_strafe) with BunnyHop\",\"role\":\"Counter-Strike strafe/bhop boost capped <= 180\"},{\"name\":\"RecoilKick\",\"signature\":\"fn fps_recoil_pitch(cur, kick) with RecoilKick\",\"role\":\"AK-47 / AWP recoil kick proved <= 1000\"},{\"name\":\"AmmoReload\",\"signature\":\"fn fps_fire_ammo(cur) with AmmoReload\",\"role\":\"30-round magazine invariant (zero wrap)\"},{\"name\":\"BotPatrolAI\",\"signature\":\"fn fps_bot_damage(hp, dmg) -> u32\",\"role\":\"Patrolling tactical bots with HP bounds 0..100\"},{\"name\":\"HighScoreBoard\",\"signature\":\"fn handle_api_request(cfd) with HighScoreBoard cap(io)\",\"role\":\"Isolated VelvetDB leaderboard API with Wall-1 ScoreAntiCheat\"}],\"laws\":[\"law fps_dmg_overflow\",\"law bhop_speed_hack\",\"law recoil_pitch_overflow\",\"law ammo_exceeds_mag\",\"law impossible_headshots\",\"law score_overflow_cheat\"],\"source\":\"// CS-Velvet: Composable FPS Game Modifiers\\nmodifier HeadshotCrit(base: u32, is_head: u32) -> u32 =\\n    let v: u32 = proceed(base, is_head)\\n    if v > 250 { 250 } else { v }\\n\\nmodifier BunnyHop(base: u32, air_strafe: u32) -> u32 =\\n    let v: u32 = proceed(base, air_strafe)\\n    if v > 180 { 180 } else { v }\\n\\nfn fps_headshot_dmg(base: u32 in 10..120, is_head: u32 in 0..1) with HeadshotCrit -> u32\\n    ensures result <= 250\\n=\\n    if is_head == 1 { (base * 5) / 2 } else { base }\\n\",\"elements\":[]}"
+
+fn hs_lit_out(kind: u32) cap(io) -> u32 =
+    let ln: u32 =
+        if kind == 0 { HS_K_SCORES.len }
+        else if kind == 1 { HS_K_ARR.len }
+        else if kind == 2 { HS_K_HANDLE.len }
+        else if kind == 3 { HS_K_SCORE.len }
+        else if kind == 4 { HS_K_KILLS.len }
+        else if kind == 5 { HS_K_HS.len }
+        else { HS_XRAY_JSON.len }
+    let i: u32 = 0
+    loop {
+        if i >= ln { break }
+        let b: u8 =
+            if kind == 0 { HS_K_SCORES[i] }
+            else if kind == 1 { HS_K_ARR[i] }
+            else if kind == 2 { HS_K_HANDLE[i] }
+            else if kind == 3 { HS_K_SCORE[i] }
+            else if kind == 4 { HS_K_KILLS[i] }
+            else if kind == 5 { HS_K_HS[i] }
+            else { HS_XRAY_JSON[i] }
+        let _w: u32 = r_byte(b); i = i + 1
+    }
+    ln
+
+fn hs_path_is(kind: u32) cap(io) -> u32 =
+    let plen: u32 = req_meta[15]
+    if kind == 0 {
+        let ln: u32 = HS_PFX_API.len
+        if plen <= ln { 0 } else {
+            let eq: u32 = 1; let i: u32 = 0
+            loop { if i >= ln { break }; if norm_path[i] != HS_PFX_API[i] { eq = 0; break }; i = i + 1 }
+            eq
+        }
+    } else if kind == 1 {
+        let ln: u32 = HS_APP_PATH.len
+        if plen != ln { 0 } else {
+            let eq: u32 = 1; let i: u32 = 0
+            loop { if i >= ln { break }; if norm_path[i] != HS_APP_PATH[i] { eq = 0; break }; i = i + 1 }
+            eq
+        }
+    } else if kind == 3 {
+        let ln: u32 = HS_WASM_PATH.len
+        if plen != ln { 0 } else {
+            let eq: u32 = 1; let i: u32 = 0
+            loop { if i >= ln { break }; if norm_path[i] != HS_WASM_PATH[i] { eq = 0; break }; i = i + 1 }
+            eq
+        }
+    } else {
+        let ln: u32 = HS_XRAY_PATH.len
+        if plen != ln { 0 } else {
+            let eq: u32 = 1; let i: u32 = 0
+            loop { if i >= ln { break }; if norm_path[i] != HS_XRAY_PATH[i] { eq = 0; break }; i = i + 1 }
+            eq
+        }
+    }
+
+fn hs_body_find(kind: u32) cap(io) -> u32 =
+    let ln: u32 =
+        if kind == 0 { HS_JK_SCORE.len }
+        else if kind == 1 { HS_JK_KILLS.len }
+        else if kind == 2 { HS_JK_HS.len }
+        else { HS_JK_HANDLE.len }
+    let i: u32 = 0
+    loop {
+        if i >= ln { break }
+        tmp_d[i] =
+            if kind == 0 { HS_JK_SCORE[i] }
+            else if kind == 1 { HS_JK_KILLS[i] }
+            else if kind == 2 { HS_JK_HS[i] }
+            else { HS_JK_HANDLE[i] }
+        i = i + 1
+    }
+    json_find_k(0, req_meta[6], req_meta[6] + req_meta[7], ln)
+
+// Integer at jp_res[1..2) if 0 <= v <= maxv, else maxv + 1 (always rejected by ScoreAntiCheat).
+fn hs_parse_bounded(maxv: u32) cap(io) -> u32 =
+    let v: i64 = parse_i64_src(0, jp_res[1], jp_res[2] - jp_res[1])
+    if v >= 0 and v <= i64(maxv) { u32(v) } else { maxv + 1 }
+
+fn hs_game_matches_tmpa(s: u32, glen: u32) cap(io) -> u32 =
+    if u32(hs_game_len[s]) != glen { 0 } else {
+        let eq: u32 = 1; let i: u32 = 0; let off: u32 = s * 32
+        loop {
+            if i >= glen { break }
+            if ascii_lower(hs_game[off + i]) != ascii_lower(tmp_a[i]) { eq = 0; break }
+            i = i + 1
+        }
+        eq
+    }
+
+fn wal_write_highscore(s: u32) cap(io) -> u32 =
+    if s < 256 {
+        let p: u32 = 16
+        p = wal_put_u32(p, hs_id[s])
+        p = wal_put_u32(p, hs_score[s])
+        p = wal_put_u32(p, hs_kills[s])
+        p = wal_put_u32(p, hs_hs_cnt[s])
+        p = wal_put_i64(p, hs_created[s])
+        let gl: u32 = u32(hs_game_len[s]); wal_rec[p] = u8(gl); p = p + 1
+        if gl > 0 { wal_rec.copy_from(p, hs_game, s * 32, gl); p = p + gl }
+        let hl: u32 = u32(hs_handle_len[s]); wal_rec[p] = u8(hl); p = p + 1
+        if hl > 0 { wal_rec.copy_from(p, hs_handle, s * 32, hl); p = p + hl }
+        let _c: u32 = wal_commit(29, p - 16)
+    }
+    0
+
+fn wal_replay_highscore(plen: u32) cap(io) -> u32 =
+    let end: u32 = 16 + plen
+    if plen >= 26 {
+        let id: u32 = wal_get_u32(16); let sc: u32 = wal_get_u32(20); let kl: u32 = wal_get_u32(24); let hc: u32 = wal_get_u32(28); let cr: i64 = wal_get_i64(32); let p: u32 = 40
+        let s: u32 = 9999; let i: u32 = 0
+        loop { if i >= 256 { break }; if hs_used[i] == 1 and hs_id[i] == id { s = i; break }; i = i + 1 }
+        if s >= 256 { i = 0; loop { if i >= 256 { break }; if hs_used[i] == 0 { s = i; break }; i = i + 1 } }
+        if s < 256 {
+            hs_used[s] = 1; hs_id[s] = id; hs_score[s] = sc; hs_kills[s] = kl; hs_hs_cnt[s] = hc; hs_created[s] = cr
+            if id > db_seq[14] { db_seq[14] = id }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { hs_game.copy_from(s * 32, wal_rec, p, l); hs_game_len[s] = u8(l) }; p = p + l }
+            if p < end { let l: u32 = u32(wal_rec[p]); p = p + 1; if l <= 31 and p + l <= end { hs_handle.copy_from(s * 32, wal_rec, p, l); hs_handle_len[s] = u8(l) } }
+        }
+    }
+    0
+
+fn seed_one_score(s: u32, id: u32, who: u32, sc: u32, kl: u32, hc: u32, ts: i64) cap(io) -> u32 =
+    hs_used[s] = 1; hs_id[s] = id; hs_score[s] = sc; hs_kills[s] = kl; hs_hs_cnt[s] = hc; hs_created[s] = ts
+    for i in 0..HS_SEED_G.len max 16 { hs_game[s * 32 + i] = HS_SEED_G[i] }
+    hs_game_len[s] = u8(HS_SEED_G.len)
+    let hl: u32 = if who == 0 { HS_SEED_H1.len } else if who == 1 { HS_SEED_H2.len } else { HS_SEED_H3.len }
+    let i: u32 = 0
+    loop {
+        if i >= hl { break }
+        hs_handle[s * 32 + i] = if who == 0 { HS_SEED_H1[i] } else if who == 1 { HS_SEED_H2[i] } else { HS_SEED_H3[i] }
+        i = i + 1
+    }
+    hs_handle_len[s] = u8(hl)
+    0
+
+fn seed_fps_scores_defaults(now_sec: i64) cap(io) -> u32 =
+    if db_seq[14] == 0 {
+        let _s0: u32 = seed_one_score(0, 1, 0, 2450, 11, 7, now_sec - 1200)
+        let _s1: u32 = seed_one_score(1, 2, 1, 1850, 9, 4, now_sec - 900)
+        let _s2: u32 = seed_one_score(2, 3, 2, 1400, 7, 3, now_sec - 600)
+        db_seq[14] = 3
+    }
+    0
+
+fn r_score_obj(s: u32) cap(io) -> u32 =
+    let _o0: u32 = r_byte(123)
+    let _kh: u32 = hs_lit_out(2)
+    let hl: u32 = u32(hs_handle_len[s]); tmp_b.copy_from(0, hs_handle, s * 32, hl); let _vh: u32 = r_jstr_buf(1, hl)
+    let _ks: u32 = hs_lit_out(3); let _vs: u32 = r_u64(u64(hs_score[s]))
+    let _kk: u32 = hs_lit_out(4); let _vk: u32 = r_u64(u64(hs_kills[s]))
+    let _kc: u32 = hs_lit_out(5); let _vc: u32 = r_u64(u64(hs_hs_cnt[s]))
+    let _kt: u32 = r_k(1, 0, 7); let _vt: u32 = r_ts_or_null(hs_created[s])
+    r_byte(125)
+
+// ---------------------------------------------------------------------------
+// 3. Playable Pure-Velvet Counter-Strike FPS (`GET /app/cs-velvet/`)
+//    60fps 3D Dust Arena Raycaster, AK-47 + AWP Scope, BunnyHop, RecoilKick,
+//    Patrolling Bots with Headshots, WebAudio SFX, VelvetDB HighScoreBoard,
+//    AND Native 3D Exploded-Slice See-Through Modifiers!
+// ---------------------------------------------------------------------------
+
+const FPS_HTML_0: [u8] = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>CS-Velvet — Dust Arena</title><style>\n*{box-sizing:border-box}[hidden]{display:none!important}html,body{margin:0;padding:0;width:100%;height:100%;background:#0a0b10;color:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif;overflow:hidden;user-select:none}\n#stage{position:relative;width:100%;height:100%;perspective:1100px;background:radial-gradient(circle at 50% 45%,#1a1530,#07090f)}\n#world{position:relative;width:100%;height:100%;transform-style:preserve-3d;transition:transform .42s cubic-bezier(.22,1,.36,1)}\n#world.xr{transform:scale(.76) rotateX(var(--rx,16deg)) rotateY(var(--ry,-22deg));cursor:grab}\n#world.xr.drag{transition:none;cursor:grabbing}\n.slice{position:absolute;inset:0;transform-style:preserve-3d;transition:transform .38s cubic-bezier(.22,1,.36,1),opacity .28s}\n#s-game{transform:translateZ(0);z-index:3}\n#world.xr #s-game{transform:translateZ(56px);border-radius:14px;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.6);outline:1.5px solid rgba(167,139,250,.45)}\n#cv{width:100%;height:100%;display:block;cursor:crosshair}\n#s-mods,#s-back{opacity:0;pointer-events:none;padding:14px;border-radius:14px;display:flex;flex-direction:column;gap:8px}\n#world.xr #s-mods{opacity:1;pointer-events:auto;transform:translateZ(4px);background:rgba(15,12,28,.82);border:1.5px solid rgba(167,139,250,.55);box-shadow:0 18px 44px rgba(0,0,0,.55)}\n#world.xr #s-back{opacity:1;pointer-events:auto;transform:translateZ(-46px);background:rgba(10,18,28,.9);border:1.5px dashed rgba(29,155,240,.6);box-shadow:0 22px 54px rgba(0,0,0,.65)}\n.sl-lbl{font-size:10.5px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:#a78bfa}\n#s-back .sl-lbl{color:#38bdf8}\n.mod-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:4px}\n.mcard{background:rgba(255,255,255,.06);border:1px solid rgba(167,139,250,.38);border-radius:11px;padding:9px 10px;cursor:pointer;transition:background .15s,border-color .15s}\n.mcard:hover{background:rgba(167,139,250,.22);border-color:#c4b5fd}\n.mcard b{display:block;font-size:12.5px;color:#f3e8ff}.mcard span{display:block;font-size:11px;color:#cbd5e1;margin-top:2px}.mcard code{display:block;font-size:10px;color:#a78bfa;margin-top:4px;opacity:.9}\n#s-back .mcard{border-color:rgba(56,189,248,.42)}#s-back .mcard:hover{background:rgba(29,155,240,.22);border-color:#7dd3fc}\n.hud-top{position:absolute;top:10px;left:10px;right:10px;display:flex;justify-content:space-between;align-items:flex-start;pointer-events:none;z-index:5}\n#radar{width:88px;height:88px;border-radius:10px;border:1.5px solid rgba(255,255,255,.22);background:rgba(10,14,20,.72);box-shadow:0 6px 18px rgba(0,0,0,.45)}\n.stat-bar{display:flex;gap:8px;align-items:center;background:rgba(10,12,18,.78);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.14);padding:5px 11px;border-radius:999px;font-size:12px;font-weight:700}\n.lb-box{background:rgba(10,12,18,.8);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.15);border-radius:12px;padding:7px 10px;min-width:138px;font-size:11px;pointer-events:auto}\n.lb-box b{display:block;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:#fbbf24;margin-bottom:4px}\n.lb-row{display:flex;justify-content:space-between;gap:10px;padding:1.5px 0;color:#e2e8f0}\n.kf{position:absolute;top:104px;right:10px;display:flex;flex-direction:column;gap:4px;pointer-events:none;z-index:5}\n.kitem{background:rgba(10,12,18,.82);border-left:3px solid #f59e0b;padding:4px 9px;border-radius:6px;font-size:11.5px;font-weight:700;animation:kf .2s ease}\n@keyframes kf{from{opacity:0;transform:translateX(12px)}to{opacity:1;transform:none}}\n.hud-bot{position:absolute;left:10px;right:10px;bottom:54px;display:flex;justify-content:space-between;align-items:flex-end;pointer-events:none;z-index:5}\n.pill-hud{background:rgba(10,12,18,.8);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.15);padding:6px 12px;border-radius:11px;font-size:13px;font-weight:800;display:flex;gap:12px;align-items:center}\n.w-btns{display:flex;gap:5px;pointer-events:auto}\n.wbtn{background:rgba(10,12,18,.82);border:1px solid rgba(255,255,255,.18);color:#e2e8f0;padding:5px 9px;border-radius:8px;font-size:11.5px;font-weight:700;cursor:pointer}.wbtn.on{background:#f59e0b;color:#111;border-color:#f59e0b}\n#ov{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:rgba(8,10,16,.58);backdrop-filter:blur(3px);z-index:7}\n#ov h1{margin:0;font-size:24px;letter-spacing:-.02em;color:#fbbf24}#ov p{margin:0;font-size:12.5px;color:#cbd5e1;text-align:center;max-width:360px}\n.play-btn{background:#f59e0b;color:#111;border:0;padding:10px 22px;border-radius:999px;font-size:14px;font-weight:800;cursor:pointer;box-shadow:0 8px 24px rgba(245,158,11,.38)}\nbody.feed-glass .hud-top,body.feed-glass .hud-bot,body.feed-glass #ov{opacity:0;pointer-events:none;transition:opacity .22s}\n.glass-pill{position:absolute;top:12px;left:50%;transform:translateX(-50%);background:rgba(10,12,18,.78);backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.16);color:#e2e8f0;padding:4px 12px;border-radius:999px;font-size:11px;font-weight:700;z-index:8;pointer-events:none;letter-spacing:.02em}\nbody:not(.feed-glass) .glass-pill{display:none}\n.xr-ent{position:absolute;border:2px solid #a78bfa;border-radius:8px;background:rgba(167,139,250,.12);cursor:pointer;z-index:9;display:flex;align-items:flex-start;justify-content:center}\n.xr-ent:hover{background:rgba(167,139,250,.28);border-color:#e9d5ff}\n.xr-ent span{background:#161026;color:#f3e8ff;border:1px solid #a78bfa;font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;margin-top:-12px;white-space:nowrap}\n</style></head><body>\n<div id=\"stage\"><div id=\"world\">\n<div class=\"slice\" id=\"s-back\">\n  <div class=\"sl-lbl\">SLICE 3 · BACKEND &amp; VELVETDB LAYER</div>\n  <div class=\"mod-grid\">\n    <div class=\"mcard\" onclick=\"takeFps('HighScoreBoard')\"><b>with HighScoreBoard</b><span>Persistent VelvetDB WAL leaderboard (/api/scores/{game})</span><code>Wall-1 ScoreAntiCheat · rt=29</code></div>\n    <div class=\"mcard\" onclick=\"takeFps('ScoreAntiCheat')\"><b>with ScoreAntiCheat</b><span>Formally blocks score overflow &amp; headshots &gt; kills</span><code>law impossible_headshots</code></div>\n  </div>\n</div>\n<div class=\"slice\" id=\"s-mods\">\n  <div class=\"sl-lbl\">SLICE 2 · COMPOSABLE VELVET GAME MECHANICS (CLICK TO TAKE)</div>\n  <div class=\"mod-grid\">\n    <div class=\"mcard\" onclick=\"takeFps('HeadshotCrit')\"><b>with HeadshotCrit</b><span>2.5x headshot multiplier &amp; gold hitmarker</span><code>ensures result &lt;= 250</code></div>\n    <div class=\"mcard\" onclick=\"takeFps('BunnyHop')\"><b>with BunnyHop</b><span>Counter-Strike air-strafe speed boost (Space)</span><code>law bhop_speed_hack</code></div>\n    <div class=\"mcard\" onclick=\"takeFps('RecoilKick')\"><b>with RecoilKick</b><span>AK-47 / AWP pitch kick &amp; dynamic crosshair</span><code>ensures result &lt;= 1000</code></div>\n    <div class=\"mcard\" onclick=\"takeFps('BotPatrolAI')\"><b>with BotPatrolAI</b><span>Cover-peeking tactical bots with HP bounds</span><code>law bot_hp_exceeds_max</code></div>\n    <div class=\"mcard\" onclick=\"takeFps('AmmoReload')\"><b>with AmmoReload</b><span>30-round AK mag, 5-round AWP &amp; reload (R)</span><code>law ammo_exceeds_mag</code></div>\n    <div class=\"mcard\" onclick=\"takeFps('AwpScope')\"><b>with AwpScope</b><span>2.4x optical sniper zoom reticle (Right-Click / 2)</span><code>FOV zoom + 1-shot crit</code></div>\n  </div>\n</div>\n<div class=\"slice\" id=\"s-game\">\n  <canvas id=\"cv\"></canvas>\n  <div class=\"hud-top\">\n    <canvas id=\"radar\" width=\"88\" height=\"88\"></canvas>\n    <div class=\"stat-bar\"><span style=\"color:#fbbf24\" id=\"sc-v\">0 PTS</span><span id=\"kl-v\">0 K</span><span style=\"color:#38bdf8\" id=\"tm-v\">60s</span></div>\n    <div class=\"lb-box\"><b>Top Scores</b><div id=\"lb-rows\">Loading…</div></div>\n  </div>\n  <div class=\"glass-pill\" id=\"gp\">Live replay · Tap to take over</div>\n  <div class=\"kf\" id=\"kf\"></div>\n  <div class=\"hud-bot\">\n    <div class=\"pill-hud\"><span style=\"color:#4ade80\" id=\"hp-v\">HP 100</span><span style=\"color:#fbbf24\" id=\"am-v\">30 / ∞</span></div>\n    <div class=\"w-btns\"><button class=\"wbtn on\" id=\"w1\" onclick=\"selWep(0)\">1 AK-47</button><button class=\"wbtn\" id=\"w2\" onclick=\"selWep(1)\">2 AWP</button><button class=\"wbtn\" onclick=\"doReload()\">R</button><button class=\"wbtn\" id=\"rec-btn\" onclick=\"toggleRec()\">Rec 10s</button><button class=\"wbtn\" onclick=\"saveScore(true)\">Save</button></div>\n  </div>\n  <div id=\"ov\"><h1>CS-VELVET · DUST ARENA</h1><p>Click Play to lock aim · WASD move · Space BunnyHop · Left-Click shoot · Right-Click AWP Scope · R reload</p><button class=\"play-btn\" onclick=\"startPlay()\">Play Dust Arena</button></div>\n  <div id=\"xr-ents\" hidden></div>\n</div>\n</div></div>\n<script>\n"
+
+const FPS_HTML_1: [u8] = "const QS=new URLSearchParams(location.search);\nconst GAME_ID=QS.get('game')||'cs-velvet';\nconst FEED_MODE=QS.get('feed')==='1';\nconst MOD_CFG=QS.get('mods')||'HeadshotCrit,BunnyHop,RecoilKick,BotPatrolAI,AmmoReload,AwpScope,HighScoreBoard';\nconst WASM_URL=QS.get('wasm')||'/app/cs-velvet/physics.wasm';\nconst HAS=m=>MOD_CFG.toLowerCase().includes(m.toLowerCase());\nlet WASM=null,MUTED=FEED_MODE,TAPE=null,TAPE_T=0,TAPE_I=0,REC_ON=false,REC_T0=0,REC_EV=[];\nif(FEED_MODE)document.body.classList.add('feed-glass');\n(async()=>{try{const r=await fetch(WASM_URL);const buf=await r.arrayBuffer();const{instance}=await WebAssembly.instantiate(buf,{});WASM=instance.exports}catch{}})();\n(async()=>{if(!FEED_MODE)return;try{const r=await fetch('/api/tapes/'+encodeURIComponent(GAME_ID));const d=await r.json();const t=(d.tapes||[]).find(x=>x.is_demo)||d.tapes?.[0];if(t&&t.tape&&t.tape.ev){TAPE=t.tape;PLAY=true;resetRound()}}catch{}})();\nconst MAP=[\n[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],\n[1,0,0,0,0,0,2,0,0,0,0,0,0,0,0,1],\n[1,0,0,0,0,0,2,0,0,3,3,0,0,0,0,1],\n[1,0,0,2,2,0,0,0,0,3,0,0,0,2,0,1],\n[1,0,0,2,0,0,0,0,0,0,0,0,0,2,0,1],\n[1,0,0,0,0,0,0,1,1,0,0,0,0,0,0,1],\n[1,2,0,0,0,0,0,1,0,0,0,2,2,0,0,1],\n[1,0,0,0,3,0,0,0,0,0,0,2,0,0,0,1],\n[1,0,0,0,3,0,0,0,0,0,0,0,0,0,0,1],\n[1,0,0,0,0,0,0,0,2,0,0,0,3,0,0,1],\n[1,0,2,2,0,0,0,0,2,0,0,0,3,0,0,1],\n[1,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1],\n[1,0,0,0,0,0,1,0,0,0,2,0,0,0,0,1],\n[1,0,0,3,0,0,0,0,0,0,2,0,0,0,0,1],\n[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],\n[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]];\nconst SPAWNS=[[2.5,2.5],[13.5,2.5],[13.5,13.5],[2.5,13.5],[8.5,8.5],[11.5,4.5],[4.5,11.5]];\nconst NAMES=['Bot_Dust','Bot_Mirage','Bot_Inferno','Bot_Nuke'];\nconst cv=document.getElementById('cv'),ctx=cv.getContext('2d'),rc=document.getElementById('radar').getContext('2d');\nlet W=560,H=440,PLAY=false,XR=false,PAUSED=false;\nlet px=2.5,py=7.5,pa=0.15,pitch=0,hp=100,score=0,kills=0,hsCnt=0,tLeft=60;\nlet wep=0,ammo=30,reloading=0,fireCd=0,recoil=0,flash=0,hitMark=0,hitGold=false,scoped=false,jumpZ=0,jumpV=0,bhopSpd=1;\nconst keys={};let bots=[],zbuf=new Float32Array(600),lastEntRects=[];\nfunction spawnBot(i){const sp=SPAWNS[(i+Math.floor(Math.random()*SPAWNS.length))%SPAWNS.length];return{name:NAMES[i%4],x:sp[0],y:sp[1],vx:0,vy:0,hp:100,t:0,hurt:0,shot:0}}\nfunction resetRound(){px=2.5;py=7.5;pa=0.15;pitch=0;hp=100;score=0;kills=0;hsCnt=0;tLeft=60;wep=0;ammo=30;reloading=0;scoped=false;bots=[0,1,2,3].map(spawnBot);updHud()}\nlet actx=null;\nfunction sfx(type){if(MUTED)return;try{if(!actx)actx=new(window.AudioContext||window.webkitAudioContext)();const o=actx.createOscillator(),g=actx.createGain();if(type==='shot'){o.type='sawtooth';o.frequency.setValueAtTime(wep?95:165,actx.currentTime);o.frequency.exponentialRampToValueAtTime(32,actx.currentTime+0.11);g.gain.setValueAtTime(0.18,actx.currentTime);g.gain.exponentialRampToValueAtTime(0.001,actx.currentTime+0.12)}else if(type==='hs'){o.type='triangle';o.frequency.setValueAtTime(1180,actx.currentTime);o.frequency.exponentialRampToValueAtTime(1760,actx.currentTime+0.09);g.gain.setValueAtTime(0.22,actx.currentTime);g.gain.exponentialRampToValueAtTime(0.001,actx.currentTime+0.13)}else{o.type='square';o.frequency.setValueAtTime(420,actx.currentTime);g.gain.setValueAtTime(0.08,actx.currentTime);g.gain.exponentialRampToValueAtTime(0.001,actx.currentTime+0.06)}o.connect(g);g.connect(actx.destination);o.start();o.stop(actx.currentTime+0.14)}catch{}}\nfunction addKf(txt){const k=document.getElementById('kf'),d=document.createElement('div');d.className='kitem';d.textContent=txt;k.prepend(d);setTimeout(()=>d.remove(),3200)}\nfunction updHud(){document.getElementById('sc-v').textContent=score+' PTS';document.getElementById('kl-v').textContent=kills+' K';document.getElementById('tm-v').textContent=Math.ceil(tLeft)+'s';document.getElementById('hp-v').textContent='HP '+Math.max(0,Math.round(hp));document.getElementById('am-v').textContent=reloading>0?'RELOAD…':ammo+' / ∞';document.getElementById('w1').classList.toggle('on',wep===0);document.getElementById('w2').classList.toggle('on',wep===1)}\nfunction selWep(w){wep=w;scoped=false;ammo=w?5:30;reloading=0;updHud()}\nfunction doReload(){if(reloading>0)return;reloading=1.1;sfx('rel');updHud()}\nfunction solid(x,y){const mx=Math.floor(x),my=Math.floor(y);if(mx<0||my<0||mx>=16||my>=16)return 1;return MAP[my][mx]}\nfunction wakeFromGlass(){if(TAPE){TAPE=null;TAPE_T=0;TAPE_I=0;keys.KeyW=false}MUTED=false;document.body.classList.remove('feed-glass');const o=document.getElementById('ov');o.hidden=true;o.style.display='none';if(!PLAY){PLAY=true;resetRound()}PAUSED=false}\nfunction startPlay(){wakeFromGlass();try{cv.requestPointerLock()}catch{}}\nfunction recEv(a,v){if(!REC_ON)return;const t=Math.round(performance.now()-REC_T0);if(t>10000){finishRec();return}if(REC_EV.length<64)REC_EV.push([t,a,v])}\nfunction toggleRec(){if(REC_ON){finishRec();return}REC_ON=true;REC_T0=performance.now();REC_EV=[];const b=document.getElementById('rec-btn');if(b){b.textContent='Stop';b.classList.add('on')}setTimeout(()=>{if(REC_ON)finishRec()},10000)}\nasync function finishRec(){REC_ON=false;const b=document.getElementById('rec-btn');if(b){b.textContent='Rec 10s';b.classList.remove('on')}if(!REC_EV.length)return;const tape={v:1,dur:10000,ev:REC_EV};const h={'Content-Type':'application/json'};const utk=localStorage.getItem('vp_utk');if(utk)h['x-user-token']=utk;try{const r=await fetch('/api/tapes/'+encodeURIComponent(GAME_ID),{method:'POST',headers:h,body:JSON.stringify({title:'Dust Arena Clip ('+score+' pts)',tape,is_demo:0})});if(r.ok)addKf('10s action clip saved to Clips')}catch{}}\nwindow.__VELVET_PLAY_TAPE=t=>{if(!t||!t.ev)return;TAPE=t;TAPE_T=0;TAPE_I=0;MUTED=true;PLAY=true;PAUSED=false;resetRound();document.body.classList.add('feed-glass');const g=document.getElementById('gp');if(g)g.textContent='Replaying clip · Tap to hijack'};\nwindow.__VELVET_WAKE=wakeFromGlass;\nwindow.addEventListener('keydown',e=>{if(TAPE)wakeFromGlass();keys[e.code]=true;if(e.code==='Digit1'){selWep(0);recEv('wep',0)}if(e.code==='Digit2'){selWep(1);recEv('wep',1)}if(e.code==='KeyR')doReload();if(e.code==='KeyQ'&&wep===1&&HAS('AwpScope')){scoped=!scoped;recEv('scope',scoped?1:0)}if(e.code==='Space'&&jumpZ<=0&&HAS('BunnyHop')){jumpV=4.2;recEv('jump',1);bhopSpd=WASM?WASM.w2(Math.min(180,Math.max(60,Math.round(bhopSpd*100))),1)/100:Math.min(1.75,bhopSpd+0.22)}});\nwindow.addEventListener('keyup',e=>{keys[e.code]=false});\ncv.addEventListener('contextmenu',e=>{e.preventDefault();if(wep===1&&HAS('AwpScope')){scoped=!scoped;recEv('scope',scoped?1:0)}});\nlet draggingAim=false,lx=0;\ncv.addEventListener('mousedown',e=>{if(XR)return;if(document.body.classList.contains('feed-glass')||TAPE){wakeFromGlass();try{cv.requestPointerLock()}catch{};return}if(!PLAY)return;if(e.button===2)return;if(document.pointerLockElement!==cv){draggingAim=true;lx=e.clientX}fireShot()});\nwindow.addEventListener('mouseup',()=>{draggingAim=false});\nwindow.addEventListener('mousemove',e=>{if(XR||!PLAY||PAUSED)return;const sens=scoped?0.0014:0.0032;if(document.pointerLockElement===cv){pa+=e.movementX*sens;pitch=Math.max(-90,Math.min(90,pitch-e.movementY*(scoped?0.18:0.35)))}else if(draggingAim){pa+=(e.clientX-lx)*0.006;lx=e.clientX}});\n"
+
+const FPS_HTML_2: [u8] = "function fireShot(){if(fireCd>0||reloading>0||XR)return;if(ammo<=0){doReload();return}recEv('fire',1);ammo=WASM?WASM.w6(ammo):Math.max(0,ammo-1);fireCd=wep?0.85:0.13;flash=0.07;sfx('shot');if(HAS('RecoilKick')){recoil=Math.min(28,recoil+(wep?18:7));const rk=wep?10:3;pitch=Math.min(80,WASM&&pitch>=0?WASM.w4(Math.min(980,Math.round(pitch)),rk):pitch+(wep?10:2.8))}let best=null,bestD=99,bestHead=false;const fov=scoped?0.42:1.05;for(const b of bots){const dx=b.x-px,dy=b.y-py,dist=Math.hypot(dx,dy);if(dist>15)continue;let ang=Math.atan2(dy,dx)-pa;while(ang>Math.PI)ang-=Math.PI*2;while(ang<-Math.PI)ang+=Math.PI*2;if(Math.abs(ang)<(0.22/dist)*1.15){const h=H/dist,top=H/2+pitch-h*0.48+jumpZ*26,headBot=top+h*0.24,bodyBot=top+h*0.95;if(H/2>=top&&H/2<=bodyBot&&dist<bestD){let blocked=false;for(let t=0.3;t<dist-0.25;t+=0.18){if(solid(px+Math.cos(pa)*t,py+Math.sin(pa)*t)){blocked=true;break}}if(!blocked){bestD=dist;best=b;bestHead=H/2<=headBot}}}}if(best){const base=wep?95:34;const dmg=WASM?WASM.w0(base,bestHead&&HAS('HeadshotCrit')?1:0):(bestHead&&HAS('HeadshotCrit')?Math.min(250,Math.floor(base*2.5)):base);best.hp=WASM?WASM.w8(best.hp,dmg):Math.max(0,best.hp-dmg);best.hurt=0.2;hitMark=0.18;hitGold=bestHead;if(bestHead)sfx('hs');if(best.hp<=0){kills++;if(bestHead)hsCnt++;const pts=bestHead?250:100;score=Math.min(50000,score+pts);addKf((bestHead?'HEADSHOT ':'ELIMINATED ')+best.name+' +'+pts);const idx=bots.indexOf(best);bots[idx]=spawnBot(idx)}}if(ammo===0)doReload();updHud()}\nconst EH=s=>String(s??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));\nasync function loadScores(){try{const r=await fetch('/api/scores/'+encodeURIComponent(GAME_ID));const d=await r.json();const rows=(d.scores||[]).slice(0,5);document.getElementById('lb-rows').innerHTML=rows.map((s,i)=>`<div class=\"lb-row\"><span>${i+1}. @${EH(s.handle)}</span><b>${Number(s.score)||0}</b></div>`).join('')||'<div style=\"opacity:.6\">No scores yet</div>'}catch{}}\nasync function saveScore(manual){if(score<=0)return;const h={};const utk=localStorage.getItem('vp_utk');if(utk)h['x-user-token']=utk;h['Content-Type']='application/json';try{const r=await fetch('/api/scores/'+encodeURIComponent(GAME_ID),{method:'POST',headers:h,body:JSON.stringify({score,kills,headshots:hsCnt})});if(r.ok){if(manual)addKf('Score saved');loadScores()}}catch{}}\nfunction stepTape(dt){if(!TAPE||!TAPE.ev)return;TAPE_T+=dt*1000;if(TAPE_T>(TAPE.dur||10000)){TAPE_T=0;TAPE_I=0;resetRound();return}keys.KeyW=true;pa+=Math.sin(TAPE_T*0.0014)*0.32*dt;while(TAPE_I<TAPE.ev.length&&TAPE.ev[TAPE_I][0]<=TAPE_T){const[,act,val]=TAPE.ev[TAPE_I++];if(act==='aim')pa+=Number(val)||0;else if(act==='jump'&&jumpZ<=0){jumpV=4.2;bhopSpd=WASM?WASM.w2(Math.min(180,Math.max(60,Math.round(bhopSpd*100))),1)/100:1.35}else if(act==='fire'){if(bots.length){const b=bots[0];pa=Math.atan2(b.y-py,b.x-px)}fireShot()}else if(act==='wep')selWep(Number(val)||0);else if(act==='scope')scoped=!!val}}\nfunction step(dt){if(!PLAY||PAUSED||XR)return;if(TAPE)stepTape(dt);tLeft-=dt;if(tLeft<=0){saveScore(false);PLAY=false;const o=document.getElementById('ov');o.hidden=false;o.style.display='flex';document.querySelector('#ov h1').textContent='ROUND OVER · '+score+' PTS';document.querySelector('#ov p').textContent=kills+' kills ('+hsCnt+' headshots) saved to VelvetDB Leaderboard';return}if(fireCd>0)fireCd-=dt;if(flash>0)flash-=dt;if(hitMark>0)hitMark-=dt;if(recoil>0)recoil=Math.max(0,recoil-dt*45);if(reloading>0){reloading-=dt;if(reloading<=0){ammo=wep?5:30;updHud()}}if(jumpZ>0||jumpV>0){jumpZ+=jumpV*dt;jumpV-=12*dt;if(jumpZ<=0){jumpZ=0;jumpV=0}}else bhopSpd=Math.max(1,bhopSpd-dt*0.9);const spd=(scoped?1.7:3.2)*bhopSpd*dt;let mx=0,my=0;if(keys.KeyW||keys.ArrowUp){mx+=Math.cos(pa);my+=Math.sin(pa)}if(keys.KeyS||keys.ArrowDown){mx-=Math.cos(pa);my-=Math.sin(pa)}if(keys.KeyA){mx+=Math.sin(pa);my-=Math.cos(pa)}if(keys.KeyD){mx-=Math.sin(pa);my+=Math.cos(pa)}if(keys.ArrowLeft)pa-=2.2*dt;if(keys.ArrowRight)pa+=2.2*dt;if(!solid(px+mx*spd*1.4,py))px+=mx*spd;if(!solid(px,py+my*spd*1.4))py+=my*spd;for(const b of bots){b.t-=dt;if(b.hurt>0)b.hurt-=dt;if(b.t<=0){const a=Math.random()*Math.PI*2;b.vx=Math.cos(a)*1.3;b.vy=Math.sin(a)*1.3;b.t=1.2+Math.random()*1.8}if(!solid(b.x+b.vx*dt*1.5,b.y))b.x+=b.vx*dt;else b.vx=-b.vx;if(!solid(b.x,b.y+b.vy*dt*1.5))b.y+=b.vy*dt;else b.vy=-b.vy}updHud()}\nfunction draw(){const r=cv.getBoundingClientRect();if(cv.width!==Math.floor(r.width)||cv.height!==Math.floor(r.height)){W=cv.width=Math.max(320,Math.floor(r.width));H=cv.height=Math.max(240,Math.floor(r.height));zbuf=new Float32Array(W)}const hor=H/2+pitch+jumpZ*26;const sky=ctx.createLinearGradient(0,0,0,Math.max(1,hor));sky.addColorStop(0,'#1e3a5f');sky.addColorStop(1,'#d4a373');ctx.fillStyle=sky;ctx.fillRect(0,0,W,hor);const fl=ctx.createLinearGradient(0,hor,0,H);fl.addColorStop(0,'#7c6248');fl.addColorStop(1,'#3a2d21');ctx.fillStyle=fl;ctx.fillRect(0,hor,W,H-hor);const fov=scoped?0.42:1.05;for(let x=0;x<W;x+=2){const ra=pa-fov/2+(x/W)*fov,rx=Math.cos(ra),ry=Math.sin(ra);let d=0.05,hit=0,side=0;while(d<18){const tx=px+rx*d,ty=py+ry*d,c=solid(tx,ty);if(c){hit=c;side=(Math.abs(tx-Math.round(tx))<0.04)?1:0;break}d+=0.04}const pd=d*Math.cos(ra-pa);zbuf[x]=zbuf[x+1]=pd;const wh=Math.min(H*1.8,H/Math.max(0.15,pd));const shade=Math.max(0.25,1-pd/15)*(side?0.82:1);const cols=hit===2?[185,130,72]:hit===3?[145,152,160]:[218,188,142];ctx.fillStyle=`rgb(${cols[0]*shade|0},${cols[1]*shade|0},${cols[2]*shade|0})`;ctx.fillRect(x,hor-wh/2,2,wh)}lastEntRects=[];const sorted=bots.map(b=>({b,d:Math.hypot(b.x-px,b.y-py)})).sort((a,b)=>b.d-a.d);for(const{b,d}of sorted){let ang=Math.atan2(b.y-py,b.x-px)-pa;while(ang>Math.PI)ang-=Math.PI*2;while(ang<-Math.PI)ang+=Math.PI*2;if(Math.abs(ang)>fov*0.75||d<0.4)continue;const sx=W/2+(ang/fov)*W,sh=H/d,sw=sh*0.42,xi=Math.floor(sx);if(xi>=0&&xi<W&&d>zbuf[xi]+0.2)continue;const top=hor-sh*0.48;ctx.fillStyle=b.hurt>0?'#ef4444':'#263238';ctx.fillRect(sx-sw/2,top+sh*0.22,sw,sh*0.62);ctx.fillStyle='#e5b887';ctx.beginPath();ctx.arc(sx,top+sh*0.13,sw*0.26,0,Math.PI*2);ctx.fill();ctx.fillStyle='#111';ctx.fillRect(sx-sw*0.45,top-8,sw*0.9,5);ctx.fillStyle='#22c55e';ctx.fillRect(sx-sw*0.45,top-8,sw*0.9*(b.hp/100),5);lastEntRects.push({name:b.name,x:sx-sw/2,y:top,w:sw,h:sh*0.85})}if(scoped){ctx.strokeStyle='#000';ctx.lineWidth=W*0.36;ctx.beginPath();ctx.arc(W/2,H/2,Math.min(W,H)*0.48,0,Math.PI*2);ctx.stroke();ctx.strokeStyle='rgba(255,40,40,.85)';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(0,H/2);ctx.lineTo(W,H/2);ctx.moveTo(W/2,0);ctx.lineTo(W/2,H);ctx.stroke()}else{const sp=6+recoil*0.7;ctx.strokeStyle=hitMark>0?(hitGold?'#fbbf24':'#f43f5e'):'#4ade80';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(W/2-sp-7,H/2);ctx.lineTo(W/2-sp,H/2);ctx.moveTo(W/2+sp,H/2);ctx.lineTo(W/2+sp+7,H/2);ctx.moveTo(W/2,H/2-sp-7);ctx.lineTo(W/2,H/2-sp);ctx.moveTo(W/2,H/2+sp);ctx.lineTo(W/2,H/2+sp+7);ctx.stroke();ctx.fillStyle='#1f2937';ctx.fillRect(W*0.62,H-78+recoil*1.2,26,90);ctx.fillStyle=wep?'#0f766e':'#92400e';ctx.fillRect(W*0.60,H-46+recoil*1.2,46,56);if(flash>0){ctx.fillStyle='#fef08a';ctx.beginPath();ctx.arc(W*0.635,H-82,16,0,Math.PI*2);ctx.fill()}}rc.fillStyle='#0a0f18';rc.fillRect(0,0,88,88);for(let y=0;y<16;y++)for(let x=0;x<16;x++)if(MAP[y][x]){rc.fillStyle=MAP[y][x]===2?'#b45309':'#475569';rc.fillRect(x*5.5,y*5.5,5,5)}rc.fillStyle='#ef4444';for(const b of bots)rc.fillRect(b.x*5.5-2,b.y*5.5-2,4,4);rc.fillStyle='#4ade80';rc.beginPath();rc.arc(px*5.5,py*5.5,3,0,Math.PI*2);rc.fill()}\nconst MOD_CODE={HeadshotCrit:'modifier HeadshotCrit(base: u32, is_head: u32) -> u32 =\\n    let v: u32 = proceed(base, is_head)\\n    if v > 250 { 250 } else { v }\\nfn fps_headshot_dmg(base: u32 in 10..120, is_head: u32 in 0..1) with HeadshotCrit -> u32 ensures result <= 250 =\\n    if is_head == 1 { (base * 5) / 2 } else { base }',BunnyHop:'modifier BunnyHop(base: u32, air: u32) -> u32 =\\n    let v: u32 = proceed(base, air)\\n    if v > 180 { 180 } else { v }\\nfn fps_bhop_speed(base: u32 in 60..140, air: u32 in 0..1) with BunnyHop -> u32 ensures result <= 180 =\\n    if air == 1 { base + 45 } else { base }',RecoilKick:'modifier RecoilKick(cur: u32, kick: u32) -> u32 =\\n    let v: u32 = proceed(cur, kick)\\n    if v > 1000 { 1000 } else { v }\\nfn fps_recoil_pitch(cur: u32 in 0..980, kick: u32 in 0..50) with RecoilKick -> u32 ensures result <= 1000 = cur + kick',BotPatrolAI:'fn fps_bot_damage(hp: u32 in 0..100, dmg: u32 in 0..250) -> u32 ensures result <= 100 =\\n    if dmg >= hp { 0 } else { hp - dmg }',AmmoReload:'modifier AmmoReload(ammo: u32) -> u32 =\\n    let v: u32 = proceed(ammo)\\n    if v > 30 { 30 } else { v }\\nfn fps_fire_ammo(cur: u32 in 0..30) with AmmoReload -> u32 ensures result <= 30 = if cur > 0 { cur - 1 } else { 0 }',AwpScope:'fn awp_fov(scoped: u32 in 0..1) -> u32 ensures result >= 40 and result <= 105 = if scoped == 1 { 42 } else { 105 }',HighScoreBoard:'modifier ScoreAntiCheat(ok: u32) -> u32 =\\n    if ok == 0 { return 0 }\\n    proceed(ok)\\nfn score_ok(score: u32 in 0..50000, kills: u32 in 0..200, hs: u32 in 0..200) -> u32 ensures result <= 1 =\\n    if hs > kills { 0 } else { 1 }',ScoreAntiCheat:'fn score_ok(score: u32 in 0..50000, kills: u32 in 0..200, hs: u32 in 0..200) -> u32 ensures result <= 1 =\\n    if hs > kills { 0 } else { 1 }'};\nfunction takeFps(name){const vlv=MOD_CODE[name]||MOD_CODE.HeadshotCrit;const html=name==='HighScoreBoard'?'<div class=\"vx-piece\"><b>HighScoreBoard</b><p style=\"font-size:12px;opacity:.8\">Persistent leaderboard modifier.</p><iframe src=\"/app/cs-velvet/?mods='+encodeURIComponent(name)+'\" style=\"width:100%;height:260px;border:0;border-radius:10px\"></iframe></div>':'<div class=\"vx-piece\"><b>CS-Velvet · with '+name+'</b><iframe src=\"/app/cs-velvet/?mods='+encodeURIComponent(name)+',HighScoreBoard\" style=\"width:100%;height:320px;border:0;border-radius:10px\"></iframe></div>';window.parent.postMessage({type:'velvet-take',piece:{label:name,from:'CS-Velvet: Dust Arena',slug:'cs-velvet',mod:'with '+name,vlv,html}},'*')}\nfunction renderEntBoxes(){const box=document.getElementById('xr-ents');box.innerHTML=lastEntRects.map(e=>`<div class=\"xr-ent\" style=\"left:${e.x}px;top:${e.y}px;width:${Math.max(36,e.w)}px;height:${Math.max(36,e.h)}px\" onclick=\"takeFps('BotPatrolAI')\"><span>Take: ${e.name} · with BotPatrolAI</span></div>`).join('')}\nlet rx=16,ry=-22,drag=false,sx=0,sy=0,srx=16,sry=-22;\nconst world=document.getElementById('world');\nworld.addEventListener('pointerdown',e=>{if(!XR||e.target.closest('.mcard,.xr-ent'))return;drag=true;sx=e.clientX;sy=e.clientY;srx=rx;sry=ry;world.classList.add('drag');world.setPointerCapture?.(e.pointerId)});\nworld.addEventListener('pointermove',e=>{if(!drag)return;ry=Math.max(-62,Math.min(62,sry+(e.clientX-sx)*0.35));rx=Math.max(-38,Math.min(46,srx-(e.clientY-sy)*0.35));world.style.setProperty('--rx',rx.toFixed(1)+'deg');world.style.setProperty('--ry',ry.toFixed(1)+'deg')});\nworld.addEventListener('pointerup',()=>{drag=false;world.classList.remove('drag')});\nwindow.__VELVET_FPS_XRAY=on=>{XR=!!on;PAUSED=XR;if(XR&&document.pointerLockElement)document.exitPointerLock();world.classList.toggle('xr',XR);document.getElementById('xr-ents').hidden=!XR;if(XR){rx=16;ry=-22;world.style.setProperty('--rx','16deg');world.style.setProperty('--ry','-22deg');renderEntBoxes()}};\nlet lt=performance.now();resetRound();loadScores();function loop(t){const dt=Math.min(0.05,(t-lt)/1000);lt=t;step(dt);draw();requestAnimationFrame(loop)}requestAnimationFrame(loop);\n</script></body></html>"
+
+fn fps_write_html(kind: u32) cap(io) -> u32 =
+    let ln: u32 =
+        if kind == 0 { FPS_HTML_0.len }
+        else if kind == 1 { FPS_HTML_1.len }
+        else { FPS_HTML_2.len }
+    let i: u32 = 0
+    loop {
+        if i >= ln { break }
+        let b: u8 =
+            if kind == 0 { FPS_HTML_0[i] }
+            else if kind == 1 { FPS_HTML_1[i] }
+            else { FPS_HTML_2[i] }
+        let _w: u32 = r_byte(b); i = i + 1
+    }
+    ln
+
+// ---------------------------------------------------------------------------
+// 4. Composable Backend HTTP Modifier: `modifier HighScoreBoard`
+// ---------------------------------------------------------------------------
+
+fn highscore_try_handle(cfd: i64) cap(io) -> u32 =
+    let m: u32 = req_meta[0]
+    if m == 1 and hs_path_is(1) == 1 {
+        // GET /app/cs-velvet -> live playable Counter-Strike Dust Arena FPS!
+        let _r0: u32 = r_reset()
+        let _h0: u32 = fps_write_html(0)
+        let _h1: u32 = fps_write_html(1)
+        let _h2: u32 = fps_write_html(2)
+        let _sr: u32 = send_html_resp(cfd, 200, r_len())
+        1
+    } else if m == 1 and hs_path_is(3) == 1 {
+        // GET /app/cs-velvet/physics.wasm -> LIVE velvetc 3 compiled WebAssembly!
+        if fps_wasm_len[0] == 0 {
+            let sl: u32 = FPS_WASM_SRC.len
+            for i in 0..sl max 4096 { pv_src[i] = FPS_WASM_SRC[i] }
+            let wl: u32 = run_live_velvetc_wasm(sl)
+            if pv_meta[2] == 1 and wl > 0 and wl <= 8192 {
+                fps_wasm_cache.copy_from(0, resp_buf, 0, wl)
+                fps_wasm_len[0] = wl
+            }
+        }
+        if fps_wasm_len[0] > 0 {
+            let wl: u32 = fps_wasm_len[0]
+            resp_buf.copy_from(0, fps_wasm_cache, 0, wl)
+            let _sw: u32 = send_wasm_resp(cfd, 200, wl)
+        } else {
+            let _e: u32 = send_err_json(cfd, 500, 2, 24)
+        }
+        1
+    } else if m == 1 and hs_path_is(2) == 1 {
+        // GET /api/xray/cs-velvet
+        let _r0: u32 = r_reset()
+        let _w: u32 = hs_lit_out(6)
+        let _sr: u32 = send_json_resp(cfd, 200, r_len())
+        1
+    } else if m == 1 and hs_path_is(0) == 1 {
+        // GET /api/scores/{game} -> top 20 scores in isolated VelvetDB namespace
+        let glen: u32 = req_meta[15] - 12
+        let gl: u32 = if glen <= 31 { glen } else { 31 }
+        tmp_a.copy_from(0, norm_path, 12, gl)
+        let _r0: u32 = r_reset()
+        let _k0: u32 = hs_lit_out(0); let _vg: u32 = r_jstr_buf(0, gl)
+        let _k1: u32 = hs_lit_out(1)
+        // Pick up to 12 highest scores in descending order
+        let emitted: u32 = 0
+        let prev_max: u32 = 999999
+        let prev_id: u32 = 999999
+        loop {
+            if emitted >= 12 { break }
+            let best_s: u32 = 9999
+            let best_sc: u32 = 0
+            let best_id: u32 = 0
+            let i: u32 = 0
+            loop {
+                if i >= 256 { break }
+                if hs_used[i] == 1 and hs_game_matches_tmpa(i, gl) == 1 {
+                    let sc: u32 = hs_score[i]
+                    let id: u32 = hs_id[i]
+                    let under: u32 = if sc < prev_max or (sc == prev_max and id < prev_id) { 1 } else { 0 }
+                    if under == 1 {
+                        if best_s >= 256 or sc > best_sc or (sc == best_sc and id > best_id) {
+                            best_s = i; best_sc = sc; best_id = id
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            if best_s >= 256 { break }
+            if emitted > 0 { let _cm: u32 = r_byte(44) }
+            let _ro: u32 = r_score_obj(best_s)
+            prev_max = best_sc; prev_id = best_id; emitted = emitted + 1
+        }
+        let _a1: u32 = r_byte(93); let _o1: u32 = r_byte(125)
+        let _sr: u32 = send_json_resp(cfd, 200, r_len())
+        1
+    } else if m == 2 and hs_path_is(0) == 1 {
+        // POST /api/scores/{game} -> guarded by Wall-3 rate limit + Wall-1 ScoreAntiCheat + WAL rt=29!
+        let now_sec: i64 = sys_clock_gettime_real_sec()
+        if rl_take(2, 30, now_sec) == 0 {
+            let _e: u32 = send_err_json(cfd, 429, 4, 14)
+            return 1
+        }
+        let uid: u32 = resolve_social_uid(now_sec)
+        let glen: u32 = req_meta[15] - 12
+        let gl: u32 = if glen <= 31 { glen } else { 31 }
+        // Parse as i64 and range-check BEFORE narrowing: u32(i64) truncates mod 2^32, so a
+        // score of 4294967396 would otherwise pass ScoreAntiCheat as 100.
+        let sc: u32 = 0; let kl: u32 = 0; let hc: u32 = 0
+        if hs_body_find(0) == 1 { sc = hs_parse_bounded(100000) }
+        if hs_body_find(1) == 1 { kl = hs_parse_bounded(500) }
+        if hs_body_find(2) == 1 { hc = hs_parse_bounded(500) }
+        let sc_c: u32 = if sc <= 100000 { sc } else { 100000 }
+        let kl_c: u32 = if kl <= 500 { kl } else { 500 }
+        let hc_c: u32 = if hc <= 500 { hc } else { 500 }
+        if score_admitted(sc_c, kl_c, hc_c) == 0 or sc == 0 {
+            let _e: u32 = send_err_json(cfd, 400, 2, 24)
+            1
+        } else {
+            let s: u32 = 9999; let i: u32 = 0
+            loop { if i >= 256 { break }; if hs_used[i] == 0 { s = i; break }; i = i + 1 }
+            if s >= 256 {
+                let _e: u32 = send_err_json(cfd, 400, 2, 24)
+                1
+            } else {
+                let id: u32 = db_seq[14] + 1; db_seq[14] = id
+                hs_used[s] = 1; hs_id[s] = id; hs_score[s] = sc; hs_kills[s] = kl; hs_hs_cnt[s] = hc; hs_created[s] = now_sec
+                hs_game.copy_from(s * 32, norm_path, 12, gl); hs_game_len[s] = u8(gl)
+                let us: u32 = if uid > 0 { user_find_by_id(uid) } else { 9999 }
+                if us < 1024 {
+                    let hl: u32 = u32(su_handle_len[us])
+                    hs_handle.copy_from(s * 32, su_handle, us * 32, hl); hs_handle_len[s] = u8(hl)
+                } else {
+                    hs_handle[s * 32] = 103; hs_handle[s * 32 + 1] = 117; hs_handle[s * 32 + 2] = 101; hs_handle[s * 32 + 3] = 115; hs_handle[s * 32 + 4] = 116; hs_handle_len[s] = 5
+                }
+                let _wh: u32 = wal_write_highscore(s)
+                let _r0: u32 = r_reset(); let _ro: u32 = r_score_obj(s)
+                let _sr: u32 = send_json_resp(cfd, 201, r_len())
+                1
+            }
+        }
+    } else {
+        0
+    }
+
+modifier HighScoreBoard(cfd: i64) cap(io) -> u32 =
+    if highscore_try_handle(cfd) != 0 { return 1 }
+    proceed(cfd)

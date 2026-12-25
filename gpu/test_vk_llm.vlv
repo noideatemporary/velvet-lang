@@ -1,0 +1,831 @@
+// ===========================================================================
+// Velvet Stage 20: Live Hardware Vulkan 1.3 LLM Compute Verification & Bench
+// (`gpu/test_vk_llm.vlv`) — 100% Pure Velvet on Intel UHD 770 (Mesa ANV)
+// ===========================================================================
+include "std/linux.vlv"
+include "platform/hw_gpu.vlv"
+include "gpu/backends/vlv_spirv_backend.vlv"
+include "gpu/vk_compute.vlv"
+include "gpu/spirv_llm_kernels.vlv"
+
+// Host scratch & CPU reference buffers
+state h_pc:      [u32; 16]
+state h_a:       [f32; 16384]
+state h_b:       [f32; 16384]
+state h_c:       [f32; 16384]
+state h_ref:     [f32; 16384]
+state h_out:     [f32; 16384]
+state h_q:       [f32; 4096]
+state h_kcache:  [f32; 16384]
+state h_vcache:  [f32; 16384]
+state h_blktbl:  [u32; 64]
+state h_toks:    [u32; 64]
+state h_emb_u32: [u32; 8192]
+state h_wbytes:  [u8; 262144]
+state h_pbuf:    [u8; 256]
+
+// --- Pure-Velvet formatting & math helpers (zero libc printf needed!) ---
+fn now_ns() cap(io) -> u64 =
+    let ts: [u64; 2]
+    let p: u64 = ptr_of(ts)
+    if sys_syscall(228, 1, p) < 0 { return 0 }
+    ptr_read_u64(p) * 1000000000 + ptr_read_u64(p + 8)
+
+fn puts_lit(s: u64) cap(io) -> u32 =
+    let n: u64 = 0
+    loop {
+        if ptr_read_u8(s + n) == 0 or n >= 1024 { break }
+        n = n + 1
+    }
+    _ = sys_write_buf(1, s, 0, n)
+    0
+
+fn put_u64(v: u64) cap(io) -> u32 =
+    let d: [u8; 32]
+    let p: u64 = ptr_of(d)
+    if v == 0 {
+        _ = ptr_write_u8(p, 48)
+        _ = sys_write_buf(1, p, 0, 1)
+        return 0
+    }
+    let cur: u64 = v
+    let n: u64 = 0
+    loop {
+        if cur == 0 { break }
+        let rem: u64 = cur % 10
+        _ = ptr_write_u8(p + n, 48 + rem)
+        cur = cur / 10
+        n = n + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        _ = ptr_write_u8(ptr_of(h_pbuf) + i, u64(ptr_read_u8(p + (n - 1 - i))))
+        i = i + 1
+    }
+    _ = sys_write_buf(1, ptr_of(h_pbuf), 0, n)
+    0
+
+// Print non-negative f32 with 6 decimal places (e.g. 0.000012 or 23.450000)
+fn put_f32_6(x: f32) cap(io) -> u32 =
+    let ax: f32 = x
+    if x < 0.0 { _ = puts_lit("-"); ax = 0.0 - x }
+    let scaled: i64 = f64_to_i64(f64(ax) * 1000000.0 + 0.5)
+    let whole: u64 = u64(scaled / 1000000)
+    let frac: u64 = u64(scaled % 1000000)
+    _ = put_u64(whole)
+    _ = puts_lit(".")
+    let fb: [u8; 8]
+    let fp: u64 = ptr_of(fb)
+    let rem: u64 = frac
+    let k: u64 = 6
+    loop {
+        if k == 0 { break }
+        k = k - 1
+        _ = ptr_write_u8(fp + k, 48 + (rem % 10))
+        rem = rem / 10
+    }
+    _ = sys_write_buf(1, fp, 0, 6)
+    0
+
+fn abs_f32(x: f32) -> f32 =
+    bits_to_f32(f32_to_bits(x) & 0x7FFFFFFF)
+
+// High-precision pure-Velvet CPU reference exp/sin/cos/ln (f64 Taylor/range-reduced)
+fn ref_exp_f64(x: f64) cap(io) -> f64 =
+    // exp(x) = 2^k * exp(r), |r| <= ln(2)/2
+    let ln2: f64 = 0.6931471805599453
+    let inv_ln2: f64 = 1.4426950408889634
+    let kf: f64 = x * inv_ln2
+    let ki: i64 = f64_to_i64(if kf >= 0.0 { kf + 0.5 } else { kf - 0.5 })
+    if ki < -100 { return 0.0 }
+    let r: f64 = x - f64_from_i64(ki) * ln2
+    // 14-term Taylor series for exp(r) -> machine precision
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    let i: i64 = 1
+    loop {
+        if i > 14 { break }
+        term = term * r / f64_from_i64(i)
+        sum = sum + term
+        i = i + 1
+    }
+    // Scale by 2^ki
+    let s: f64 = sum
+    if ki > 0 {
+        let j: i64 = 0
+        loop { if j >= ki { break }; s = s * 2.0; j = j + 1 }
+    } else if ki < 0 {
+        let j: i64 = 0
+        let nk: i64 = 0 - ki
+        loop { if j >= nk { break }; s = s * 0.5; j = j + 1 }
+    }
+    s
+
+fn ref_ln_f64(x: f64) cap(io) -> f64 =
+    let ln2: f64 = 0.6931471805599453
+    let v: f64 = x
+    let k: i64 = 0
+    loop { if v < 1.5 { break }; v = v * 0.5; k = k + 1 }
+    loop { if v >= 0.75 { break }; v = v * 2.0; k = k - 1 }
+    let t: f64 = (v - 1.0) / (v + 1.0)
+    let t2: f64 = t * t
+    let p: f64 = t
+    let sum: f64 = 0.0
+    let i: i64 = 1
+    loop {
+        if i > 19 { break }
+        sum = sum + p / f64_from_i64(i)
+        p = p * t2
+        i = i + 2
+    }
+    2.0 * sum + f64_from_i64(k) * ln2
+
+fn ref_sincos_f64(x: f64) cap(io) -> (f64, f64) =
+    let twopi: f64 = 6.2831853071795865
+    let q: i64 = f64_to_i64(x / twopi)
+    let r: f64 = x - f64_from_i64(q) * twopi
+    let pi: f64 = 3.1415926535897932
+    if r > pi { r = r - twopi }
+    if r < (0.0 - pi) { r = r + twopi }
+    let r2: f64 = r * r
+    let s_term: f64 = r
+    let s_sum: f64 = r
+    let c_term: f64 = 1.0
+    let c_sum: f64 = 1.0
+    let k: i64 = 1
+    loop {
+        if k > 12 { break }
+        let d1: f64 = f64_from_i64(2 * k)
+        let d2: f64 = f64_from_i64(2 * k + 1)
+        c_term = (0.0 - c_term) * r2 / ((d1 - 1.0) * d1)
+        c_sum = c_sum + c_term
+        s_term = (0.0 - s_term) * r2 / (d1 * d2)
+        s_sum = s_sum + s_term
+        k = k + 1
+    }
+    (s_sum, c_sum)
+
+// Exact IEEE-754 FP16 encode (normal/zero values) & decode for GGUF Q8_0 / Q4_0 / embed
+fn f32_to_f16(v: f32) -> u16 =
+    let b: u32 = f32_to_bits(v)
+    let s: u32 = (b >> 16) & 0x8000
+    let e: i32 = i32((b >> 23) & 0xFF) - 127 + 15
+    let m: u32 = (b >> 13) & 0x3FF
+    if e <= 0 { u16(s) }
+    else if e >= 31 { u16(s | 0x7C00) }
+    else { u16(s | (u32(e) << 10) | m) }
+
+fn f16_to_f32(h: u16) -> f32 =
+    let hu: u32 = u32(h)
+    let s: u32 = (hu & 0x8000) << 16
+    let e: u32 = (hu >> 10) & 31
+    let m: u32 = hu & 0x3FF
+    if e == 0 { bits_to_f32(s) }
+    else { bits_to_f32(s | ((e + 112) << 23) | (m << 13)) }
+
+fn max_abs_err(n: u32) cap(io) -> f32 =
+    let mx: f32 = 0.0
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        let d: f32 = abs_f32(h_out[i] - h_ref[i])
+        if d > mx { mx = d }
+        i = i + 1
+    }
+    mx
+
+fn check_kernel_err(name: u64, n: u32, tol: f32) cap(io) -> u32 =
+    let e: f32 = max_abs_err(n)
+    _ = puts_lit("  [GPU vs CPU] ")
+    _ = puts_lit(name)
+    _ = puts_lit(": max_err=")
+    _ = put_f32_6(e)
+    if e <= tol {
+        _ = puts_lit("  PASS\n")
+        0
+    } else {
+        _ = puts_lit("  FAIL! (first out/ref: ")
+        _ = put_f32_6(h_out[0]); _ = puts_lit(" vs "); _ = put_f32_6(h_ref[0])
+        _ = puts_lit(")\n")
+        1
+    }
+
+fn validate_spv(name: u64, bytes: u32) cap(io) -> u32 =
+    let v: u32 = spv_validate()
+    _ = puts_lit("  [spv_validate] ")
+    _ = puts_lit(name)
+    _ = puts_lit(": ")
+    _ = put_u64(u64(bytes))
+    _ = puts_lit("B -> rc=")
+    _ = put_u64(u64(v))
+    if v == 0 { _ = puts_lit(" OK\n"); 0 } else { _ = puts_lit(" FAIL!\n"); 1 }
+
+fn build_pipe_from_spv(name: u64, bytes: u32) cap(io) -> u64 =
+    if validate_spv(name, bytes) != 0 { return 0 }
+    let p: u64 = vkc_create_pipeline(ptr_of(spv_words), u64(bytes))
+    if p == 0 {
+        _ = puts_lit("    -> vkCreateComputePipelines FAILED for ")
+        _ = puts_lit(name); _ = puts_lit("\n")
+    }
+    p
+
+fn fill_q8_matrix(base: u64, rows: u32, nb: u32) cap(io) -> u32 =
+    let r: u32 = 0
+    loop {
+        if r >= rows { break }
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let off: u64 = u64(r * nb + b) * 34
+            let sc_f: f32 = 0.015625 * f32(i64(((r * 7 + b * 3) % 7) + 1)) // exact power-of-2 multiples!
+            let sc_h: u16 = f32_to_f16(sc_f)
+            _ = ptr_write_u16(base + off, u64(sc_h))
+            let k: u32 = 0
+            loop {
+                if k >= 32 { break }
+                let qv: i64 = i64((r * 13 + b * 17 + k * 5) % 21) - 10 // [-10..10]
+                _ = ptr_write_u8(base + off + 2 + u64(k), u64(qv & 255))
+                k = k + 1
+            }
+            b = b + 1
+        }
+        r = r + 1
+    }
+    0
+
+fn fill_q4_matrix(base: u64, rows: u32, nb: u32) cap(io) -> u32 =
+    let r: u32 = 0
+    loop {
+        if r >= rows { break }
+        let b: u32 = 0
+        loop {
+            if b >= nb { break }
+            let off: u64 = u64(r * nb + b) * 18
+            let sc_f: f32 = 0.03125 * f32(i64(((r * 5 + b * 11) % 5) + 1))
+            let sc_h: u16 = f32_to_f16(sc_f)
+            _ = ptr_write_u16(base + off, u64(sc_h))
+            let k: u32 = 0
+            loop {
+                if k >= 16 { break }
+                let lo: u32 = (r * 3 + b * 7 + k * 5) & 15
+                let hi: u32 = (r * 9 + b * 13 + k * 3 + 1) & 15
+                _ = ptr_write_u8(base + off + 2 + u64(k), u64(lo | (hi << 4)))
+                k = k + 1
+            }
+            b = b + 1
+        }
+        r = r + 1
+    }
+    0
+
+fn main() cap(io) -> i64 =
+    _ = puts_lit("=== Velvet Pure-SPIR-V 1.3 Vulkan Compute LLM Suite ===\n")
+
+    // 1. Initialize headless Vulkan 1.3 compute runtime
+    let irc: u32 = vkc_init()
+    if irc != 0 {
+        _ = puts_lit("ERROR: vkc_init failed rc="); _ = put_u64(u64(irc)); _ = puts_lit("\n")
+        return i64(irc)
+    }
+    _ = puts_lit("GPU Device: ")
+    _ = puts_lit(ptr_of(vkc_dev_name))
+    _ = puts_lit(" (type="); _ = put_u64(vkc_h[14])
+    _ = puts_lit(", uma_zero_copy="); _ = put_u64(vkc_h[13])
+    _ = puts_lit(", qfam="); _ = put_u64(vkc_h[12]); _ = puts_lit(")\n")
+
+    // 2. Emit, validate (`spv_validate()`), and compile ALL 10 SPIR-V 1.3 pipelines + validate SPIR-V 1.6 DP4A!
+    _ = puts_lit("\n--- [1/3] SPIR-V Module Emission & Structural Validation ---\n")
+    let p_resadd: u64 = build_pipe_from_spv("residual_add", spv_emit_residual_add())
+    let p_rms:    u64 = build_pipe_from_spv("rmsnorm", spv_emit_rmsnorm())
+    let p_swiglu: u64 = build_pipe_from_spv("swiglu", spv_emit_swiglu())
+    let p_rope:   u64 = build_pipe_from_spv("rope", spv_emit_rope())
+    let p_embed:  u64 = build_pipe_from_spv("embed", spv_emit_embed())
+    let p_kvscat: u64 = build_pipe_from_spv("kv_scatter", spv_emit_kv_scatter())
+    let p_q8:     u64 = build_pipe_from_spv("qgemv_q8_0", spv_emit_qgemv_q8_0())
+    let p_q4:     u64 = build_pipe_from_spv("qgemv_q4_0", spv_emit_qgemv_q4_0())
+    let p_pattn:  u64 = build_pipe_from_spv("paged_attention", spv_emit_paged_attention())
+    let p_qgemm:  u64 = build_pipe_from_spv("qgemm", spv_emit_qgemm())
+    let dp4a_b:   u32 = spv_emit_qgemv_q8_dp4a()
+    if validate_spv("qgemv_q8_dp4a (SPIR-V 1.6 OpSDot)", dp4a_b) != 0 { return 19 }
+    if p_resadd == 0 or p_rms == 0 or p_swiglu == 0 or p_rope == 0 or p_embed == 0
+       or p_kvscat == 0 or p_q8 == 0 or p_q4 == 0 or p_pattn == 0 or p_qgemm == 0 {
+        _ = puts_lit("ERROR: pipeline creation failed!\n")
+        return 20
+    }
+
+    let dset: u64 = vkc_alloc_dset()
+    if dset == 0 { return 21 }
+
+    // Reusable SSBOs for correctness tests
+    let b0: u32 = vkc_buf_alloc(65536, 0)
+    let b1: u32 = vkc_buf_alloc(262144, 0)
+    let b2: u32 = vkc_buf_alloc(262144, 0)
+    let b3: u32 = vkc_buf_alloc(65536, 0)
+    let b4: u32 = vkc_buf_alloc(4096, 0)
+    if b0 == VKC_BUF_NONE or b1 == VKC_BUF_NONE or b2 == VKC_BUF_NONE or b3 == VKC_BUF_NONE or b4 == VKC_BUF_NONE { return 22 }
+
+    let fails: u32 = 0
+    _ = puts_lit("\n--- [2/3] Live GPU Compute Numerical Verification (< 1e-4) ---\n")
+
+    // TEST 1: residual_add (n = 4096)
+    let i: u32 = 0
+    loop {
+        if i >= 4096 { break }
+        h_a[i] = f32(i64(i % 97) - 48) * 0.125
+        h_b[i] = f32(i64((i * 3) % 89) - 44) * 0.25
+        h_ref[i] = h_a[i] + h_b[i]
+        i = i + 1
+    }
+    _ = vkc_buf_upload(b0, ptr_of(h_a), 4096 * 4)
+    _ = vkc_buf_upload(b1, ptr_of(h_b), 4096 * 4)
+    _ = vkc_bind_dset6(dset, b0, b1, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = 4096; h_pc[1] = 0; h_pc[2] = 0
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_resadd, dset, ptr_of(h_pc), 12, 64, 1, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 30 }
+    _ = vkc_buf_download(b0, ptr_of(h_out), 4096 * 4)
+    fails = fails + check_kernel_err("residual_add (n=4096)", 4096, 0.0001)
+
+    // TEST 2: rmsnorm (rows=8, dim=512)
+    let r: u32 = 0
+    let eps: f32 = 0.00001
+    i = 0
+    loop { if i >= 512 { break }; h_c[i] = 0.5 + f32(i64(i % 19)) * 0.05; i = i + 1 }
+    loop {
+        if r >= 8 { break }
+        let ss: f64 = 0.0
+        let j: u32 = 0
+        loop {
+            if j >= 512 { break }
+            let v: f32 = f32(i64(((r * 31 + j * 7) % 101) - 50)) * 0.04
+            h_a[r * 512 + j] = v
+            ss = ss + f64(v) * f64(v)
+            j = j + 1
+        }
+        let inv: f32 = f32(1.0 / f64_sqrt(ss / 512.0 + f64(eps)))
+        j = 0
+        loop {
+            if j >= 512 { break }
+            h_ref[r * 512 + j] = h_a[r * 512 + j] * inv * h_c[j]
+            j = j + 1
+        }
+        r = r + 1
+    }
+    _ = vkc_buf_upload(b1, ptr_of(h_a), 8 * 512 * 4)
+    _ = vkc_buf_upload(b2, ptr_of(h_c), 512 * 4)
+    _ = vkc_bind_dset6(dset, b0, b1, b2, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = 512; h_pc[1] = f32_to_bits(eps); h_pc[2] = 0; h_pc[3] = 0
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_rms, dset, ptr_of(h_pc), 16, 8, 1, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 31 }
+    _ = vkc_buf_download(b0, ptr_of(h_out), 8 * 512 * 4)
+    fails = fails + check_kernel_err("rmsnorm (8x512)", 4096, 0.0001)
+
+    // TEST 3: swiglu (n = 4096)
+    i = 0
+    loop {
+        if i >= 4096 { break }
+        let g: f32 = f32(i64(i % 121) - 60) * 0.08
+        let u: f32 = f32(i64((i * 5) % 83) - 41) * 0.05
+        h_a[i] = g; h_b[i] = u
+        let silu: f64 = f64(g) / (1.0 + ref_exp_f64(0.0 - f64(g)))
+        h_ref[i] = f32(silu * f64(u))
+        i = i + 1
+    }
+    _ = vkc_buf_upload(b1, ptr_of(h_a), 4096 * 4)
+    _ = vkc_buf_upload(b2, ptr_of(h_b), 4096 * 4)
+    _ = vkc_bind_dset6(dset, b0, b1, b2, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = 4096
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_swiglu, dset, ptr_of(h_pc), 4, 64, 1, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 32 }
+    _ = vkc_buf_download(b0, ptr_of(h_out), 4096 * 4)
+    fails = fails + check_kernel_err("swiglu (n=4096)", 4096, 0.0001)
+
+    // TEST 4: rope (n_heads=8, head_dim=64, pos=17, NeoX mode=0)
+    let theta_f: f32 = 10000.0
+    let lth: f64 = ref_ln_f64(f64(theta_f))
+    i = 0
+    loop {
+        if i >= 512 { break }
+        h_a[i] = f32(i64((i * 11) % 73) - 36) * 0.05
+        i = i + 1
+    }
+    let h: u32 = 0
+    loop {
+        if h >= 8 { break }
+        let d: u32 = 0
+        loop {
+            if d >= 32 { break }
+            let ang: f64 = 17.0 * ref_exp_f64(lth * (0.0 - f64_from_i64(i64(2 * d)) / 64.0))
+            let (sn, cs) = ref_sincos_f64(ang)
+            let x0: f64 = f64(h_a[h * 64 + d])
+            let x1: f64 = f64(h_a[h * 64 + d + 32])
+            h_ref[h * 64 + d] = f32(x0 * cs - x1 * sn)
+            h_ref[h * 64 + d + 32] = f32(x0 * sn + x1 * cs)
+            d = d + 1
+        }
+        h = h + 1
+    }
+    _ = vkc_buf_upload(b0, ptr_of(h_a), 512 * 4)
+    _ = vkc_bind_dset6(dset, b0, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = 8; h_pc[1] = 64; h_pc[2] = 17; h_pc[3] = f32_to_bits(theta_f); h_pc[4] = 0
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_rope, dset, ptr_of(h_pc), 20, 4, 1, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 33 }
+    _ = vkc_buf_download(b0, ptr_of(h_out), 512 * 4)
+    fails = fails + check_kernel_err("rope (8x64 NeoX)", 512, 0.0001)
+
+    // TEST 5: embed (vocab=32, dim=128, n_tok=4, f16 packed mode=1!)
+    i = 0
+    loop {
+        if i >= 32 * 64 { break }
+        let v0: f32 = f32(i64((i * 7) % 31) - 15) * 0.125
+        let v1: f32 = f32(i64((i * 11 + 3) % 31) - 15) * 0.125
+        h_emb_u32[i] = u32(f32_to_f16(v0)) | (u32(f32_to_f16(v1)) << 16)
+        i = i + 1
+    }
+    h_toks[0] = 3; h_toks[1] = 19; h_toks[2] = 0; h_toks[3] = 27
+    let t: u32 = 0
+    loop {
+        if t >= 4 { break }
+        let tok: u32 = h_toks[t]
+        let d: u32 = 0
+        loop {
+            if d >= 128 { break }
+            let elem: u32 = tok * 128 + d
+            let w: u32 = h_emb_u32[elem >> 1]
+            let hv: u16 = u16(if (elem & 1) == 0 { w & 0xFFFF } else { w >> 16 })
+            h_ref[t * 128 + d] = f16_to_f32(hv)
+            d = d + 1
+        }
+        t = t + 1
+    }
+    _ = vkc_buf_upload(b1, ptr_of(h_emb_u32), 32 * 64 * 4)
+    _ = vkc_buf_upload(b4, ptr_of(h_toks), 16)
+    _ = vkc_bind_dset6(dset, b0, b1, b4, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = 128; h_pc[1] = 4; h_pc[2] = 1
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_embed, dset, ptr_of(h_pc), 12, 8, 1, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 34 }
+    _ = vkc_buf_download(b0, ptr_of(h_out), 512 * 4)
+    fails = fails + check_kernel_err("embed (f16 packed 4x128)", 512, 0.0001)
+
+    // TEST 6 & 7: kv_scatter + paged_attention (n_heads=8, n_kv=2 [4:1 GQA], hd=64, bsz=16, seq=37)
+    // Non-contiguous physical page mapping: logical 0->2, 1->0, 2->1!
+    h_blktbl[0] = 2; h_blktbl[1] = 0; h_blktbl[2] = 1
+    let seq_len: u32 = 37
+    let hd: u32 = 64
+    let n_heads: u32 = 8
+    let n_kv: u32 = 2
+    let bsz: u32 = 16
+    // Fill K/V cache on CPU for positions 0..35, then use GPU kv_scatter for pos=36!
+    i = 0
+    loop { if i >= 3 * n_kv * bsz * hd { break }; h_kcache[i] = 0.0; h_vcache[i] = 0.0; i = i + 1 }
+    t = 0
+    loop {
+        if t >= seq_len { break }
+        let lblk: u32 = t / bsz
+        let slot: u32 = t - lblk * bsz
+        let pblk: u32 = h_blktbl[lblk]
+        let kh: u32 = 0
+        loop {
+            if kh >= n_kv { break }
+            let d: u32 = 0
+            loop {
+                if d >= hd { break }
+                let kv_v: f32 = f32(i64(((t * 17 + kh * 29 + d * 7) % 41) - 20)) * 0.05
+                let vv_v: f32 = f32(i64(((t * 13 + kh * 19 + d * 11) % 37) - 18)) * 0.05
+                let dst: u32 = ((pblk * n_kv + kh) * bsz + slot) * hd + d
+                if t < 36 {
+                    h_kcache[dst] = kv_v; h_vcache[dst] = vv_v
+                } else {
+                    h_a[kh * hd + d] = kv_v; h_b[kh * hd + d] = vv_v
+                }
+                d = d + 1
+            }
+            kh = kh + 1
+        }
+        t = t + 1
+    }
+    let cache_elems: u32 = 3 * n_kv * bsz * hd // 3*2*16*64 = 6144 floats = 24576B
+    _ = vkc_buf_upload(b1, ptr_of(h_kcache), u64(cache_elems) * 4)
+    _ = vkc_buf_upload(b2, ptr_of(h_vcache), u64(cache_elems) * 4)
+    _ = vkc_buf_upload(b0, ptr_of(h_a), u64(n_kv * hd) * 4)
+    _ = vkc_buf_upload(b3, ptr_of(h_b), u64(n_kv * hd) * 4)
+    _ = vkc_buf_upload(b4, ptr_of(h_blktbl), 16)
+    // Run kv_scatter for pos=36 on GPU! (b0=k_cache=b1, b1=v_cache=b2, b2=k_in=b0, b3=v_in=b3, b4=blktbl=b4)
+    _ = vkc_bind_dset6(dset, b1, b2, b0, b3, b4, VKC_BUF_NONE)
+    h_pc[0] = n_kv; h_pc[1] = hd; h_pc[2] = bsz; h_pc[3] = 36
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_kvscat, dset, ptr_of(h_pc), 16, 2, 1, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 35 }
+    // Update CPU copy of pos=36 too so CPU ref matches GPU scattered cache
+    let kh0: u32 = 0
+    loop {
+        if kh0 >= n_kv { break }
+        let d0: u32 = 0
+        loop {
+            if d0 >= hd { break }
+            let dst0: u32 = ((h_blktbl[2] * n_kv + kh0) * bsz + 4) * hd + d0
+            h_kcache[dst0] = h_a[kh0 * hd + d0]
+            h_vcache[dst0] = h_b[kh0 * hd + d0]
+            d0 = d0 + 1
+        }
+        kh0 = kh0 + 1
+    }
+    // Prepare Q[8, 64] and compute CPU reference GQA paged attention
+    i = 0
+    loop { if i >= n_heads * hd { break }; h_q[i] = f32(i64(((i * 9 + 5) % 43) - 21)) * 0.05; i = i + 1 }
+    let inv_sd: f32 = 0.125 // 1/sqrt(64)
+    h = 0
+    loop {
+        if h >= n_heads { break }
+        let kv_h: u32 = h / 4
+        let m_mx: f64 = -1000000000.0
+        let scores: [f64; 64]
+        t = 0
+        loop {
+            if t >= seq_len { break }
+            let pblk: u32 = h_blktbl[t / bsz]
+            let slot: u32 = t - (t / bsz) * bsz
+            let base: u32 = ((pblk * n_kv + kv_h) * bsz + slot) * hd
+            let dot: f64 = 0.0
+            let d: u32 = 0
+            loop { if d >= hd { break }; dot = dot + f64(h_q[h * hd + d]) * f64(h_kcache[base + d]); d = d + 1 }
+            let sc: f64 = dot * f64(inv_sd)
+            scores[t] = sc
+            if sc > m_mx { m_mx = sc }
+            t = t + 1
+        }
+        let lsum: f64 = 0.0
+        let wts: [f64; 64]
+        t = 0
+        loop {
+            if t >= seq_len { break }
+            let w: f64 = ref_exp_f64(scores[t] - m_mx)
+            wts[t] = w; lsum = lsum + w
+            t = t + 1
+        }
+        let d: u32 = 0
+        loop {
+            if d >= hd { break }
+            let acc: f64 = 0.0
+            t = 0
+            loop {
+                if t >= seq_len { break }
+                let pblk: u32 = h_blktbl[t / bsz]
+                let slot: u32 = t - (t / bsz) * bsz
+                let base: u32 = ((pblk * n_kv + kv_h) * bsz + slot) * hd
+                acc = acc + wts[t] * f64(h_vcache[base + d])
+                t = t + 1
+            }
+            h_ref[h * hd + d] = f32(acc / lsum)
+            d = d + 1
+        }
+        h = h + 1
+    }
+    _ = vkc_buf_upload(b3, ptr_of(h_q), u64(n_heads * hd) * 4)
+    // paged_attention bindings: b0=O(b0), b1=Q(b3), b2=K(b1), b3=V(b2), b4=blktbl(b4)
+    _ = vkc_bind_dset6(dset, b0, b3, b1, b2, b4, VKC_BUF_NONE)
+    h_pc[0] = n_heads; h_pc[1] = n_kv; h_pc[2] = hd; h_pc[3] = bsz; h_pc[4] = seq_len; h_pc[5] = f32_to_bits(inv_sd)
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_pattn, dset, ptr_of(h_pc), 24, n_heads, 1, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 36 }
+    _ = vkc_buf_download(b0, ptr_of(h_out), u64(n_heads * hd) * 4)
+    fails = fails + check_kernel_err("kv_scatter + paged_attention (GQA 8:2, seq=37)", n_heads * hd, 0.0001)
+
+    // TEST 8: qgemv_q8_0 (M=128, K=512, 16 blocks/row -> 69632B)
+    let qm: u32 = 128; let qk: u32 = 512; let qnb: u32 = 16
+    _ = fill_q8_matrix(ptr_of(h_wbytes), qm, qnb)
+    i = 0
+    loop { if i >= qk { break }; h_a[i] = f32(i64((i * 7 + 1) % 31) - 15) * 0.0625; i = i + 1 }
+    r = 0
+    loop {
+        if r >= qm { break }
+        let acc: f64 = 0.0
+        let b: u32 = 0
+        loop {
+            if b >= qnb { break }
+            let off: u64 = u64(r * qnb + b) * 34
+            let sc: f64 = f64(f16_to_f32(u16(ptr_read_u16(ptr_of(h_wbytes) + off))))
+            let bs: f64 = 0.0
+            let k: u32 = 0
+            loop {
+                if k >= 32 { break }
+                let qv: i8 = i8(ptr_read_u8(ptr_of(h_wbytes) + off + 2 + u64(k)))
+                bs = bs + f64_from_i64(i64(qv)) * f64(h_a[b * 32 + k])
+                k = k + 1
+            }
+            acc = acc + sc * bs
+            b = b + 1
+        }
+        h_ref[r] = f32(acc)
+        r = r + 1
+    }
+    let q8_sz: u64 = u64(qm * qnb) * 34
+    _ = vkc_buf_upload(b1, ptr_of(h_wbytes), q8_sz)
+    _ = vkc_buf_upload(b2, ptr_of(h_a), u64(qk) * 4)
+    _ = vkc_bind_dset6(dset, b0, b1, b2, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = qm; h_pc[1] = qk; h_pc[2] = qnb
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_q8, dset, ptr_of(h_pc), 12, qm, 1, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 37 }
+    _ = vkc_buf_download(b0, ptr_of(h_out), u64(qm) * 4)
+    fails = fails + check_kernel_err("qgemv_q8_0 (128x512 GGUF 34B)", qm, 0.0001)
+
+    // TEST 9: qgemv_q4_0 (M=128, K=512, 16 blocks/row -> 36864B)
+    _ = fill_q4_matrix(ptr_of(h_wbytes), qm, qnb)
+    r = 0
+    loop {
+        if r >= qm { break }
+        let acc: f64 = 0.0
+        let b: u32 = 0
+        loop {
+            if b >= qnb { break }
+            let off: u64 = u64(r * qnb + b) * 18
+            let sc: f64 = f64(f16_to_f32(u16(ptr_read_u16(ptr_of(h_wbytes) + off))))
+            let bs: f64 = 0.0
+            let k: u32 = 0
+            loop {
+                if k >= 16 { break }
+                let bv: u8 = ptr_read_u8(ptr_of(h_wbytes) + off + 2 + u64(k))
+                let lo: i64 = i64(bv & 15) - 8
+                let hi: i64 = i64(bv >> 4) - 8
+                bs = bs + f64_from_i64(lo) * f64(h_a[b * 32 + k]) + f64_from_i64(hi) * f64(h_a[b * 32 + 16 + k])
+                k = k + 1
+            }
+            acc = acc + sc * bs
+            b = b + 1
+        }
+        h_ref[r] = f32(acc)
+        r = r + 1
+    }
+    let q4_sz: u64 = u64(qm * qnb) * 18
+    _ = vkc_buf_upload(b1, ptr_of(h_wbytes), q4_sz)
+    _ = vkc_buf_upload(b2, ptr_of(h_a), u64(qk) * 4)
+    _ = vkc_bind_dset6(dset, b0, b1, b2, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = qm; h_pc[1] = qk; h_pc[2] = qnb
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_q4, dset, ptr_of(h_pc), 12, qm, 1, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 38 }
+    _ = vkc_buf_download(b0, ptr_of(h_out), u64(qm) * 4)
+    fails = fails + check_kernel_err("qgemv_q4_0 (128x512 GGUF 18B)", qm, 0.0001)
+
+    // TEST 10: qgemm (M=32, N=64, K=256, 16x16x32 SLM-tiled Q8_0 prefill GEMM!)
+    let gm: u32 = 32; let gn: u32 = 64; let gk: u32 = 256; let gnb: u32 = 8
+    _ = fill_q8_matrix(ptr_of(h_wbytes), gn, gnb)
+    i = 0
+    loop { if i >= gm * gk { break }; h_a[i] = f32(i64(((i * 9 + 3) % 29) - 14)) * 0.0625; i = i + 1 }
+    let mr: u32 = 0
+    loop {
+        if mr >= gm { break }
+        let nc: u32 = 0
+        loop {
+            if nc >= gn { break }
+            let acc: f64 = 0.0
+            let b: u32 = 0
+            loop {
+                if b >= gnb { break }
+                let off: u64 = u64(nc * gnb + b) * 34
+                let sc: f64 = f64(f16_to_f32(u16(ptr_read_u16(ptr_of(h_wbytes) + off))))
+                let bs: f64 = 0.0
+                let k: u32 = 0
+                loop {
+                    if k >= 32 { break }
+                    let qv: i8 = i8(ptr_read_u8(ptr_of(h_wbytes) + off + 2 + u64(k)))
+                    bs = bs + f64_from_i64(i64(qv)) * f64(h_a[mr * gk + b * 32 + k])
+                    k = k + 1
+                }
+                acc = acc + sc * bs
+                b = b + 1
+            }
+            h_ref[mr * gn + nc] = f32(acc)
+            nc = nc + 1
+        }
+        mr = mr + 1
+    }
+    _ = vkc_buf_upload(b1, ptr_of(h_a), u64(gm * gk) * 4)
+    _ = vkc_buf_upload(b2, ptr_of(h_wbytes), u64(gn * gnb) * 34)
+    _ = vkc_bind_dset6(dset, b0, b1, b2, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = gm; h_pc[1] = gn; h_pc[2] = gk; h_pc[3] = gnb
+    _ = vkc_cmd_begin()
+    _ = vkc_cmd_dispatch(p_qgemm, dset, ptr_of(h_pc), 16, (gn + 15) / 16, (gm + 15) / 16, 1)
+    if vkc_cmd_end_and_wait() != 0 { return 39 }
+    _ = vkc_buf_download(b0, ptr_of(h_out), u64(gm * gn) * 4)
+    fails = fails + check_kernel_err("qgemm (32x64x256 tiled Q8_0)", gm * gn, 0.0001)
+
+    if fails != 0 {
+        _ = puts_lit("ERROR: numerical verification failures: "); _ = put_u64(u64(fails)); _ = puts_lit("\n")
+        return 50
+    }
+
+    // 3. Real GPU Dispatch Throughput Benchmarks on Intel UHD Graphics 770!
+    _ = puts_lit("\n--- [3/3] Live Intel UHD 770 GPU Throughput Benchmarks ---\n")
+
+    // Bench A: residual_add bandwidth (4M f32 = 16MB read y + 16MB read x + 16MB write y = 48MB/dispatch x 20)
+    let bn: u32 = 4194304
+    let bb0: u32 = vkc_buf_alloc(u64(bn) * 4, 0)
+    let bb1: u32 = vkc_buf_alloc(u64(bn) * 4, 0)
+    if bb0 == VKC_BUF_NONE or bb1 == VKC_BUF_NONE { return 60 }
+    _ = vkc_bind_dset6(dset, bb0, bb1, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = bn; h_pc[1] = 0; h_pc[2] = 0
+    // Warmup
+    _ = vkc_cmd_begin(); _ = vkc_cmd_dispatch(p_resadd, dset, ptr_of(h_pc), 12, bn / 64, 1, 1); _ = vkc_cmd_end_and_wait()
+    let t0: u64 = now_ns()
+    _ = vkc_cmd_begin()
+    let rep: u32 = 0
+    loop {
+        if rep >= 20 { break }
+        _ = vkc_cmd_dispatch(p_resadd, dset, ptr_of(h_pc), 12, bn / 64, 1, 1)
+        _ = vkc_cmd_barrier()
+        rep = rep + 1
+    }
+    _ = vkc_cmd_end_and_wait()
+    let dt_add: u64 = now_ns() - t0
+    let bw_add: f32 = f32((f64_from_i64(i64(bn)) * 12.0 * 20.0) / f64_from_i64(i64(dt_add))) // bytes / ns == GB/s!
+    _ = puts_lit("  [BENCH] residual_add (4M f32 x 20): "); _ = put_f32_6(bw_add); _ = puts_lit(" GB/s\n")
+    _ = vkc_buf_free(bb0); _ = vkc_buf_free(bb1)
+
+    // Bench B: qgemv_q8_0 (4096 x 4096 = 128 blocks/row -> 17.83 MB weights, 33.55 MFLOPs/dispatch x 20)
+    let bm: u32 = 4096; let bk: u32 = 4096; let bnb: u32 = 128
+    let bw_q8_sz: u64 = u64(bm * bnb) * 34 + 64
+    let b_y: u32 = vkc_buf_alloc(u64(bm) * 4, 0)
+    let b_w8: u32 = vkc_buf_alloc(bw_q8_sz, 0)
+    let b_x: u32 = vkc_buf_alloc(u64(bk) * 4, 0)
+    if b_y == VKC_BUF_NONE or b_w8 == VKC_BUF_NONE or b_x == VKC_BUF_NONE { return 61 }
+    _ = vkc_bind_dset6(dset, b_y, b_w8, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = bm; h_pc[1] = bk; h_pc[2] = bnb
+    _ = vkc_cmd_begin(); _ = vkc_cmd_dispatch(p_q8, dset, ptr_of(h_pc), 12, bm, 1, 1); _ = vkc_cmd_end_and_wait()
+    t0 = now_ns()
+    _ = vkc_cmd_begin()
+    rep = 0
+    loop {
+        if rep >= 20 { break }
+        _ = vkc_cmd_dispatch(p_q8, dset, ptr_of(h_pc), 12, bm, 1, 1)
+        _ = vkc_cmd_barrier()
+        rep = rep + 1
+    }
+    _ = vkc_cmd_end_and_wait()
+    let dt_q8: u64 = now_ns() - t0
+    let bw_q8: f32 = f32((f64_from_i64(i64(bm * bnb)) * 34.0 * 20.0) / f64_from_i64(i64(dt_q8)))
+    let gf_q8: f32 = f32((2.0 * f64_from_i64(i64(bm)) * f64_from_i64(i64(bk)) * 20.0) / f64_from_i64(i64(dt_q8)))
+    _ = puts_lit("  [BENCH] qgemv_q8_0 (4096x4096 x 20): "); _ = put_f32_6(bw_q8); _ = puts_lit(" GB/s, "); _ = put_f32_6(gf_q8); _ = puts_lit(" GFLOPS\n")
+    _ = vkc_buf_free(b_w8)
+
+    // Bench C: qgemv_q4_0 (4096 x 4096 = 9.44 MB weights x 20)
+    let bw_q4_sz: u64 = u64(bm * bnb) * 18 + 64
+    let b_w4: u32 = vkc_buf_alloc(bw_q4_sz, 0)
+    if b_w4 == VKC_BUF_NONE { return 62 }
+    _ = vkc_bind_dset6(dset, b_y, b_w4, b_x, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    _ = vkc_cmd_begin(); _ = vkc_cmd_dispatch(p_q4, dset, ptr_of(h_pc), 12, bm, 1, 1); _ = vkc_cmd_end_and_wait()
+    t0 = now_ns()
+    _ = vkc_cmd_begin()
+    rep = 0
+    loop {
+        if rep >= 20 { break }
+        _ = vkc_cmd_dispatch(p_q4, dset, ptr_of(h_pc), 12, bm, 1, 1)
+        _ = vkc_cmd_barrier()
+        rep = rep + 1
+    }
+    _ = vkc_cmd_end_and_wait()
+    let dt_q4: u64 = now_ns() - t0
+    let bw_q4: f32 = f32((f64_from_i64(i64(bm * bnb)) * 18.0 * 20.0) / f64_from_i64(i64(dt_q4)))
+    let gf_q4: f32 = f32((2.0 * f64_from_i64(i64(bm)) * f64_from_i64(i64(bk)) * 20.0) / f64_from_i64(i64(dt_q4)))
+    _ = puts_lit("  [BENCH] qgemv_q4_0 (4096x4096 x 20): "); _ = put_f32_6(bw_q4); _ = puts_lit(" GB/s, "); _ = put_f32_6(gf_q4); _ = puts_lit(" GFLOPS\n")
+    _ = vkc_buf_free(b_y); _ = vkc_buf_free(b_w4); _ = vkc_buf_free(b_x)
+
+    // Bench D: qgemm (M=256, N=1024, K=1024 -> 536.87 MFLOPs/dispatch x 10 = 5.37 GFLOPs!)
+    let pm: u32 = 256; let pn: u32 = 1024; let pk: u32 = 1024; let pnb: u32 = 32
+    let b_gy: u32 = vkc_buf_alloc(u64(pm * pn) * 4, 0)
+    let b_gx: u32 = vkc_buf_alloc(u64(pm * pk) * 4, 0)
+    let b_gw: u32 = vkc_buf_alloc(u64(pn * pnb) * 34 + 64, 0)
+    if b_gy == VKC_BUF_NONE or b_gx == VKC_BUF_NONE or b_gw == VKC_BUF_NONE { return 63 }
+    _ = vkc_bind_dset6(dset, b_gy, b_gx, b_gw, VKC_BUF_NONE, VKC_BUF_NONE, VKC_BUF_NONE)
+    h_pc[0] = pm; h_pc[1] = pn; h_pc[2] = pk; h_pc[3] = pnb
+    _ = vkc_cmd_begin(); _ = vkc_cmd_dispatch(p_qgemm, dset, ptr_of(h_pc), 16, pn / 16, pm / 16, 1); _ = vkc_cmd_end_and_wait()
+    t0 = now_ns()
+    _ = vkc_cmd_begin()
+    rep = 0
+    loop {
+        if rep >= 10 { break }
+        _ = vkc_cmd_dispatch(p_qgemm, dset, ptr_of(h_pc), 16, pn / 16, pm / 16, 1)
+        _ = vkc_cmd_barrier()
+        rep = rep + 1
+    }
+    _ = vkc_cmd_end_and_wait()
+    let dt_gm: u64 = now_ns() - t0
+    let gf_gm: f32 = f32((2.0 * f64_from_i64(i64(pm)) * f64_from_i64(i64(pn)) * f64_from_i64(i64(pk)) * 10.0) / f64_from_i64(i64(dt_gm)))
+    _ = puts_lit("  [BENCH] qgemm (256x1024x1024 x 10): "); _ = put_f32_6(gf_gm); _ = puts_lit(" GFLOPS\n")
+    _ = vkc_buf_free(b_gy); _ = vkc_buf_free(b_gx); _ = vkc_buf_free(b_gw)
+
+    // Clean teardown
+    _ = vkc_destroy_pipeline(p_resadd); _ = vkc_destroy_pipeline(p_rms)
+    _ = vkc_destroy_pipeline(p_swiglu); _ = vkc_destroy_pipeline(p_rope)
+    _ = vkc_destroy_pipeline(p_embed);  _ = vkc_destroy_pipeline(p_kvscat)
+    _ = vkc_destroy_pipeline(p_q8);     _ = vkc_destroy_pipeline(p_q4)
+    _ = vkc_destroy_pipeline(p_pattn);  _ = vkc_destroy_pipeline(p_qgemm)
+    _ = vkc_destroy()
+    _ = puts_lit("\nALL LIVE VULKAN 1.3 LLM KERNEL TESTS PASSED!\n")
+    0

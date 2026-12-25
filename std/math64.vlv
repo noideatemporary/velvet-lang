@@ -1,0 +1,150 @@
+// ===========================================================================
+// Velvet Standard Library: Scalar f64 Bits & Logarithms (`std/math64.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet, zero includes, zero state, zero syscalls (bare-x64 safe).
+//
+// Bit reinterpretation: Velvet defines `u64(f64)` / `f64(u64)` as raw IEEE-754
+// bitcasts (docs/SPEC.md, PP-15), so `f64_to_bits` / `bits_to_f64` are thin,
+// self-documenting wrappers (the f64 twins of the `f32_to_bits` /
+// `bits_to_f32` builtins) that keep call sites free of WARN_FLT_BITCAST-style
+// ambiguity. They compile to a single `movq`.
+//
+// Logarithms follow fdlibm `e_log.c` / `e_log10.c` (< 1 ULP for `math64_log`),
+// with all constants written as exact IEEE-754 bit patterns. `math64_log10`
+// returns exactly `n` for every exactly-representable power of ten 10^n,
+// n in -22..=22.
+// ===========================================================================
+
+const M64_SIGN_MASK: u64 = 0x8000000000000000
+const M64_ABS_MASK:  u64 = 0x7FFFFFFFFFFFFFFF
+const M64_EXP_MASK:  u64 = 0x7FF0000000000000
+const M64_FRAC_MASK: u64 = 0x000FFFFFFFFFFFFF
+const M64_PINF_BITS: u64 = 0x7FF0000000000000
+const M64_NINF_BITS: u64 = 0xFFF0000000000000
+const M64_QNAN_BITS: u64 = 0x7FF8000000000000
+const M64_ONE_BITS:  u64 = 0x3FF0000000000000
+
+// fdlibm constants (exact bit patterns).
+const M64_LN2_HI_BITS:    u64 = 0x3FE62E42FEE00000 // 6.93147180369123816490e-01
+const M64_LN2_LO_BITS:    u64 = 0x3DEA39EF35793C76 // 1.90821492927058770002e-10
+const M64_LG1_BITS:       u64 = 0x3FE5555555555593
+const M64_LG2_BITS:       u64 = 0x3FD999999997FA04
+const M64_LG3_BITS:       u64 = 0x3FD2492494229359
+const M64_LG4_BITS:       u64 = 0x3FCC71C51D8E78AF
+const M64_LG5_BITS:       u64 = 0x3FC7466496CB03DE
+const M64_LG6_BITS:       u64 = 0x3FC39A09D078C69F
+const M64_LG7_BITS:       u64 = 0x3FC2F112DF3E5244
+const M64_SQRT2_BITS:     u64 = 0x3FF6A09E667F3BCD // 1.4142135623730951
+const M64_TWO54_BITS:     u64 = 0x4350000000000000 // 2^54
+const M64_IVLN10_BITS:    u64 = 0x3FDBCB7B1526E50E // 1/ln(10)
+const M64_LOG10_2HI_BITS: u64 = 0x3FD34413509F6000
+const M64_LOG10_2LO_BITS: u64 = 0x3D59FEF311F12B36
+const M64_IVLN2_BITS:     u64 = 0x3FF71547652B82FE // 1/ln(2)
+
+// --- Bit Reinterpretation ---
+fn f64_to_bits(x: f64) with Inline -> u64 = u64(x)
+fn bits_to_f64(b: u64) with Inline -> f64 = f64(b)
+
+// --- Classification ---
+fn math64_pinf() with Inline -> f64 = bits_to_f64(M64_PINF_BITS)
+fn math64_ninf() with Inline -> f64 = bits_to_f64(M64_NINF_BITS)
+fn math64_nan() with Inline -> f64  = bits_to_f64(M64_QNAN_BITS)
+
+fn math64_is_nan(x: f64) with Inline -> u32 =
+    if (f64_to_bits(x) & M64_ABS_MASK) > M64_EXP_MASK { 1 } else { 0 }
+
+fn math64_is_inf(x: f64) with Inline -> u32 =
+    if (f64_to_bits(x) & M64_ABS_MASK) == M64_EXP_MASK { 1 } else { 0 }
+
+fn math64_is_finite(x: f64) with Inline -> u32 =
+    if (f64_to_bits(x) & M64_EXP_MASK) != M64_EXP_MASK { 1 } else { 0 }
+
+fn math64_signbit(x: f64) with Inline -> u32 =
+    if (f64_to_bits(x) & M64_SIGN_MASK) != 0 { 1 } else { 0 }
+
+fn math64_abs(x: f64) with Inline -> f64 =
+    bits_to_f64(f64_to_bits(x) & M64_ABS_MASK)
+
+// Exact 10^n for n in 0..=22 (every factor and product is exactly
+// representable); returns +inf for n > 22 so callers cannot silently use an
+// inexact value as if it were exact.
+fn math64_pow10_exact(n: u64) -> f64 =
+    if n > 22 { return math64_pinf() }
+    for i in 0..n max 22
+        with (r: f64 = bits_to_f64(M64_ONE_BITS))
+    {
+        r = r * 10.0
+    }
+    r
+
+// --- Logarithms ---
+// Range reduction for finite x > 0: x = 2^k * (1 + f), 1 + f in
+// [sqrt(2)/2, sqrt(2)). Returns (k, f, log1p_tail) where
+// log(x) = k*ln2 + f - (hfsq - s*(hfsq + R)) and tail = s*(hfsq + R) - hfsq.
+fn math64_log_reduce(x: f64) -> (i64, f64, f64) =
+    let v: f64 = x
+    let e_bias: i64 = 0
+    let bits: u64 = f64_to_bits(v)
+    if (bits & M64_EXP_MASK) == 0 {
+        v = v * bits_to_f64(M64_TWO54_BITS)
+        e_bias = -54
+        bits = f64_to_bits(v)
+    }
+    let k: i64 = i64((bits >> 52) & 0x7FF) - 1023 + e_bias
+    let m: f64 = bits_to_f64((bits & M64_FRAC_MASK) | M64_ONE_BITS)
+    if m > bits_to_f64(M64_SQRT2_BITS) {
+        m = m * 0.5
+        k = k + 1
+    }
+    let f: f64 = m - 1.0
+    let s: f64 = f / (2.0 + f)
+    let z: f64 = s * s
+    let w: f64 = z * z
+    let t1: f64 = w * (bits_to_f64(M64_LG2_BITS) + w * (bits_to_f64(M64_LG4_BITS) + w * bits_to_f64(M64_LG6_BITS)))
+    let t2: f64 = z * (bits_to_f64(M64_LG1_BITS) + w * (bits_to_f64(M64_LG3_BITS) + w * (bits_to_f64(M64_LG5_BITS) + w * bits_to_f64(M64_LG7_BITS))))
+    let r: f64 = t1 + t2
+    let hfsq: f64 = 0.5 * f * f
+    (k, f, s * (hfsq + r) - hfsq)
+
+// Natural logarithm: log(NaN) = NaN, log(x < 0) = NaN, log(+-0) = -inf,
+// log(+inf) = +inf, log(1) = +0 exactly.
+fn math64_log(x: f64) -> f64 =
+    if math64_is_nan(x) != 0 { return x }
+    if x < 0.0 { return math64_nan() }
+    if x == 0.0 { return math64_ninf() }
+    if math64_is_inf(x) != 0 { return x }
+    let (k: i64, f: f64, tail: f64) = math64_log_reduce(x)
+    let dk: f64 = f64_from_i64(k)
+    dk * bits_to_f64(M64_LN2_HI_BITS) + ((f + tail) + dk * bits_to_f64(M64_LN2_LO_BITS))
+
+fn math64_log2(x: f64) -> f64 =
+    if math64_is_nan(x) != 0 { return x }
+    if x < 0.0 { return math64_nan() }
+    if x == 0.0 { return math64_ninf() }
+    if math64_is_inf(x) != 0 { return x }
+    let (k: i64, f: f64, tail: f64) = math64_log_reduce(x)
+    f64_from_i64(k) + (f + tail) * bits_to_f64(M64_IVLN2_BITS)
+
+// Base-10 logarithm (fdlibm split log10(2) = hi + lo). Exact for 10^n,
+// n in -22..=22 (e.g. math64_log10(1000.0) == 3.0, math64_log10(0.001) == -3.0).
+fn math64_log10(x: f64) -> f64 =
+    if math64_is_nan(x) != 0 { return x }
+    if x < 0.0 { return math64_nan() }
+    if x == 0.0 { return math64_ninf() }
+    if math64_is_inf(x) != 0 { return x }
+    let (k: i64, f: f64, tail: f64) = math64_log_reduce(x)
+    let dk: f64 = f64_from_i64(k)
+    let r: f64 = dk * bits_to_f64(M64_LOG10_2HI_BITS) + (dk * bits_to_f64(M64_LOG10_2LO_BITS) + (f + tail) * bits_to_f64(M64_IVLN10_BITS))
+    // Snap exact powers of ten to the exact integer result.
+    let neg: u32 = if r < 0.0 { 1 } else { 0 }
+    let ar: f64 = math64_abs(r)
+    if ar < 22.5 {
+        let n: u64 = u64(f64_to_i64(ar + 0.5))
+        let p: f64 = math64_pow10_exact(n)
+        let hit: u32 = if neg == 0 { if x == p { 1 } else { 0 } } else { if x == 1.0 / p { 1 } else { 0 } }
+        if hit != 0 {
+            let nf: f64 = f64_from_i64(i64(n))
+            return if neg == 0 { nf } else { 0.0 - nf }
+        }
+    }
+    r

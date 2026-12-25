@@ -1,0 +1,178 @@
+// ===========================================================================
+// Velvet Standard Library: Declarative Observation & Flight Recorder
+// (`std/observe.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet observability via ordinary `modifier` + `with` + `proceed`
+// (zero compiler primitives, zero heap allocation, zero syscalls on hot path).
+//
+// Telemetry table (fixed `.bss`, 64 probe IDs):
+//   - `obs_cnt[id]`  : call count
+//   - `obs_cyc[id]`  : cumulative `sys_rdtsc` cycles
+//   - `obs_last[id]` : last return value
+//
+// Flight-recorder ring buffer (fixed `.bss`, 256 entries x 4 u64 words):
+//   - Each entry stores `(tag, arg0, arg1, ret)` in chronological order.
+//   - Writes wrap modulo 256 with zero allocation and zero syscalls.
+//
+// JSON dump:
+//   - `obs_dump_json(h)` emits RFC 8259 JSON via `std/json.vlv`:
+//     `{"counters":[...],"ring":[...]}`
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/fmt.vlv"
+include "std/json.vlv"
+
+const OBS_MAX_PROBES: u64 = 64
+const OBS_RING_CAP: u64 = 256
+const OBS_RING_MASK: u64 = 255
+
+state obs_cnt: [u64; 64]
+state obs_cyc: [u64; 64]
+state obs_last: [u64; 64]
+state obs_ring: [u64; 1024]
+state obs_ring_seq: [u64; 1]
+
+fn obs_reset() cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        if i >= OBS_MAX_PROBES { break }
+        obs_cnt[i] = 0
+        obs_cyc[i] = 0
+        obs_last[i] = 0
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 1024 { break }
+        obs_ring[j] = 0
+        j = j + 1
+    }
+    obs_ring_seq[0] = 0
+    1
+
+fn obs_enter(id: u64) with Inline cap(io) -> u64 =
+    let _unused: u64 = id
+    sys_rdtsc()
+
+fn obs_exit(id: u64, t0: u64, ret: u64) with Inline cap(io) -> u64 =
+    let t1: u64 = sys_rdtsc()
+    if id < OBS_MAX_PROBES {
+        let dt: u64 = if t1 >= t0 { t1 - t0 } else { 0 }
+        let prev_cnt: u64.wrap = obs_cnt[id]
+        let prev_cyc: u64.wrap = obs_cyc[id]
+        obs_cnt[id] = prev_cnt + 1
+        obs_cyc[id] = prev_cyc + dt
+        obs_last[id] = ret
+    }
+    ret
+
+fn obs_record_hit(id: u64, ret: u64) with Inline cap(io) -> u64 =
+    if id < OBS_MAX_PROBES {
+        let prev_cnt: u64.wrap = obs_cnt[id]
+        obs_cnt[id] = prev_cnt + 1
+        obs_last[id] = ret
+    }
+    ret
+
+fn obs_ring_push(tag: u64, a0: u64, a1: u64, ret: u64) with Inline cap(io) -> u64 =
+    let seq: u64.wrap = obs_ring_seq[0]
+    let slot: u64 = (seq & OBS_RING_MASK) * 4
+    obs_ring[slot] = tag
+    obs_ring[slot + 1] = a0
+    obs_ring[slot + 2] = a1
+    obs_ring[slot + 3] = ret
+    let next: u64.wrap = seq + 1
+    obs_ring_seq[0] = next
+    next
+
+fn obs_count(id: u64) with Inline cap(io) -> u64 =
+    if id >= OBS_MAX_PROBES { return 0 }
+    obs_cnt[id]
+
+fn obs_cycles(id: u64) with Inline cap(io) -> u64 =
+    if id >= OBS_MAX_PROBES { return 0 }
+    obs_cyc[id]
+
+fn obs_last_ret(id: u64) with Inline cap(io) -> u64 =
+    if id >= OBS_MAX_PROBES { return 0 }
+    obs_last[id]
+
+fn obs_ring_count() with Inline cap(io) -> u64 =
+    let seq: u64 = obs_ring_seq[0]
+    if seq < OBS_RING_CAP { seq } else { OBS_RING_CAP }
+
+fn obs_ring_get(idx: u64) with Inline cap(io) -> (u64, u64, u64, u64) =
+    let seq: u64 = obs_ring_seq[0]
+    let cnt: u64 = if seq < OBS_RING_CAP { seq } else { OBS_RING_CAP }
+    if idx >= cnt { return (0, 0, 0, 0) }
+    let start: u64 = if seq > OBS_RING_CAP { seq & OBS_RING_MASK } else { 0 }
+    let slot: u64 = ((start + idx) & OBS_RING_MASK) * 4
+    return (obs_ring[slot], obs_ring[slot + 1], obs_ring[slot + 2], obs_ring[slot + 3])
+
+fn obs_dump_json(h: u64) cap(io) -> u32 =
+    if h == 0 { return 0 }
+    if fmt_overflow(h) != 0 { return 0 }
+    if json_obj_open(h) == 0 { return 0 }
+    if json_key(h, "counters", 0) == 0 { return 0 }
+    if json_arr_open(h) == 0 { return 0 }
+
+    let need_c: u32 = 0
+    let id: u64 = 0
+    loop {
+        if id >= OBS_MAX_PROBES { break }
+        let cnt: u64 = obs_cnt[id]
+        if cnt != 0 {
+            if json_comma(h, need_c) == 0 { return 0 }
+            need_c = 1
+            if json_obj_open(h) == 0 { return 0 }
+            if json_kv_u64(h, "id", id, 0) == 0 { return 0 }
+            if json_kv_u64(h, "count", cnt, 1) == 0 { return 0 }
+            if json_kv_u64(h, "cycles", obs_cyc[id], 1) == 0 { return 0 }
+            if json_kv_u64(h, "last", obs_last[id], 1) == 0 { return 0 }
+            if json_obj_close(h) == 0 { return 0 }
+        }
+        id = id + 1
+    }
+
+    if json_arr_close(h) == 0 { return 0 }
+    if json_key(h, "ring", 1) == 0 { return 0 }
+    if json_arr_open(h) == 0 { return 0 }
+
+    let n: u64 = obs_ring_count()
+    let need_r: u32 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let (tag, a0, a1, ret) = obs_ring_get(i)
+        if json_comma(h, need_r) == 0 { return 0 }
+        need_r = 1
+        if json_obj_open(h) == 0 { return 0 }
+        if json_kv_u64(h, "tag", tag, 0) == 0 { return 0 }
+        if json_kv_u64(h, "a0", a0, 1) == 0 { return 0 }
+        if json_kv_u64(h, "a1", a1, 1) == 0 { return 0 }
+        if json_kv_u64(h, "ret", ret, 1) == 0 { return 0 }
+        if json_obj_close(h) == 0 { return 0 }
+        i = i + 1
+    }
+
+    if json_arr_close(h) == 0 { return 0 }
+    json_obj_close(h)
+
+// ---------------------------------------------------------------------------
+// Ready-to-Use Declarative Observation Modifiers
+// ---------------------------------------------------------------------------
+
+modifier ObserveCount1U64(x: u64; id: u64) cap(io) -> u64 =
+    let r: u64 = proceed(x)
+    obs_record_hit(id, r)
+
+modifier ObserveTime1U64(x: u64; id: u64) cap(io) -> u64 =
+    let t0: u64 = obs_enter(id)
+    let r: u64 = proceed(x)
+    obs_exit(id, t0, r)
+
+modifier ObserveRing2U64(x: u64, y: u64; tag: u64) cap(io) -> u64 =
+    let r: u64 = proceed(x, y)
+    let _seq: u64 = obs_ring_push(tag, x, y, r)
+    r

@@ -1,0 +1,185 @@
+// ===========================================================================
+// Stage 8A End-to-End Test Suite (`test_stage8a_primitives.vlv`) — 100% Velvet
+// Tests: RW mmap arenas, mremap, bounds-checked loads/stores/fill/memmove,
+//        clz_u64, imul_hi_i64, udiv128_u64/urem128_u64, rdtsc,
+//        bit-exact IEEE-754 f64, lock-free atomics, futex, & multi-threading!
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/arena.vlv"
+
+const MSG_PASS: [u8; 22] = "STAGE8A_PRIMITIVES_OK\n"
+const MSG_FAIL: [u8; 16] = "STAGE8A_FAIL_AT_"
+const NL:       [u8; 1]  = "\n"
+const HEX_DIG:  [u8; 16] = "0123456789ABCDEF"
+
+state arena:     [u64; 2]
+state arena2:    [u64; 2]
+state shared:    [u64; 2]
+state stk0:      [u64; 2]
+state stk1:      [u64; 2]
+state stk2:      [u64; 2]
+state stk3:      [u64; 2]
+state bss_src:   [u8; 64]
+state bss_dst:   [u8; 64]
+state out_msg:   [u8; 32]
+
+// Pure Wall-1 formally proved helper (verified by prove-cli math -)
+fn align_page(n: u64 in 1..=1048576) -> u64
+    ensures result >= n and result <= 1052672
+=
+    let rem: u64 = n % 4096
+    if rem == 0 { n } else { n + (4096 - rem) }
+
+fn fail_code(code: u64) cap(io) -> u64 =
+    out_msg.copy_from(0, MSG_FAIL, 0, 16)
+    let c0: u32 = u32((code >> 4) & 15)
+    let c1: u32 = u32(code & 15)
+    out_msg[16] = HEX_DIG[c0]
+    out_msg[17] = HEX_DIG[c1]
+    out_msg[18] = 10
+    let _w: u64 = sys_write_buf(1, out_msg, 0, 19)
+    sys_trap(code)
+
+// Real OS worker thread: adds 10,000 to shared[0] via atomic_xadd,
+// increments done counter at shared[8] (u32 futex word at byte 8), and wakes main!
+fn thread_worker(tid: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 10000 { break }
+        let _p: u64 = atomic_xadd_u64(shared, 0, 1)
+        i = i + 1
+    }
+    // Also record tid bit into shared[16] via CAS loop
+    let bit: u64 = u64(1) << (tid & 63)
+    loop {
+        let cur: u64 = mmap_load_u64(shared, 16)
+        let obs: u64 = atomic_cmpxchg_u64(shared, 16, cur, cur | bit)
+        if obs == cur { break }
+    }
+    // Signal completion counter at byte offset 8 and wake main futex waiter
+    let _d: u64 = atomic_xadd_u64(shared, 8, 1)
+    let _wk: u64 = sys_futex_wake(shared, 8, 1)
+    0
+
+fn main() cap(io) -> u64 =
+    // 1. RW anonymous mmap + loads/stores + OOB checks
+    let sz0: u64 = align_page(100)
+    if sz0 != 4096 { let _f: u64 = fail_code(1) }
+    let p0: u64 = sys_mmap_anon_rw(sz0)
+    if p0 == 0 or p0 >= 0xFFFFFFFFFFFFF000 { let _f: u64 = fail_code(2) }
+    arena[0] = p0
+    arena[1] = sz0
+
+    if mmap_store_u8(arena, 0, 0xAB) != 1 { let _f: u64 = fail_code(3) }
+    if mmap_store_u16(arena, 2, 0xCDEF) != 1 { let _f: u64 = fail_code(4) }
+    if mmap_store_u32(arena, 4, 0x12345678) != 1 { let _f: u64 = fail_code(5) }
+    if mmap_store_u64(arena, 8, 0x0102030405060708) != 1 { let _f: u64 = fail_code(6) }
+    if mmap_load_u8(arena, 0) != 0xAB { let _f: u64 = fail_code(7) }
+    if mmap_load_u16(arena, 2) != 0xCDEF { let _f: u64 = fail_code(8) }
+    if mmap_load_u32(arena, 4) != 0x12345678 { let _f: u64 = fail_code(9) }
+    if mmap_load_u64(arena, 8) != 0x0102030405060708 { let _f: u64 = fail_code(10) }
+
+    // OOB checks must return 0 safely
+    if mmap_store_u8(arena, 4096, 1) != 0 { let _f: u64 = fail_code(11) }
+    if mmap_store_u16(arena, 4095, 1) != 0 { let _f: u64 = fail_code(12) }
+    if mmap_store_u32(arena, 4093, 1) != 0 { let _f: u64 = fail_code(13) }
+    if mmap_store_u64(arena, 4089, 1) != 0 { let _f: u64 = fail_code(14) }
+    if mmap_load_u16(arena, 4095) != 0 { let _f: u64 = fail_code(15) }
+
+    // 2. sys_mremap grow 4 KB -> 64 KB, old contents preserved, high offset writable
+    let p1: u64 = sys_mremap(p0, 4096, 65536)
+    if p1 == 0 or p1 >= 0xFFFFFFFFFFFFF000 { let _f: u64 = fail_code(16) }
+    arena[0] = p1
+    arena[1] = 65536
+    if mmap_load_u64(arena, 8) != 0x0102030405060708 { let _f: u64 = fail_code(17) }
+    if mmap_store_u64(arena, 65528, 0xDEADBEEFCAFEBABE) != 1 { let _f: u64 = fail_code(18) }
+    if mmap_load_u64(arena, 65528) != 0xDEADBEEFCAFEBABE { let _f: u64 = fail_code(19) }
+
+    // 3. mmap_fill, overlapping mmap_copy (both directions), bss <-> mmap
+    if mmap_fill(arena, 100, 0x5A, 32) != 1 { let _f: u64 = fail_code(20) }
+    if mmap_load_u8(arena, 100) != 0x5A or mmap_load_u8(arena, 131) != 0x5A { let _f: u64 = fail_code(21) }
+    let bi: u32 = 0
+    loop {
+        if bi >= 16 { break }
+        bss_src[bi] = u8(65 + bi)
+        bi = bi + 1
+    }
+    if mmap_copy_from_bss(arena, 200, bss_src, 16) != 1 { let _f: u64 = fail_code(22) }
+    // Overlap backward copy: copy [200..216) -> [204..220)
+    if mmap_copy(arena, 204, arena, 200, 16) != 1 { let _f: u64 = fail_code(23) }
+    if mmap_copy_to_bss(bss_dst, arena, 204, 16) != 1 { let _f: u64 = fail_code(24) }
+    if bss_dst[0] != 65 or bss_dst[15] != 80 { let _f: u64 = fail_code(25) }
+    // Overlap forward copy: copy [204..220) -> [202..218)
+    if mmap_copy(arena, 202, arena, 204, 16) != 1 { let _f: u64 = fail_code(26) }
+    if mmap_load_u8(arena, 202) != 65 or mmap_load_u8(arena, 217) != 80 { let _f: u64 = fail_code(27) }
+
+    // 4. Hardware ALU: clz_u64, imul_hi_i64, udiv128_u64, urem128_u64, rdtsc
+    if clz_u64(0) != 64 { let _f: u64 = fail_code(28) }
+    if clz_u64(1) != 63 { let _f: u64 = fail_code(29) }
+    if clz_u64(0x8000000000000000) != 0 { let _f: u64 = fail_code(30) }
+    if clz_u64(0x0000000000FF0000) != 40 { let _f: u64 = fail_code(31) }
+
+    // Signed high mul: (-2) * 3 = -6 -> upper 64 bits = -1 (0xFFFF_FFFF_FFFF_FFFF)
+    let neg2: u64 = 0xFFFFFFFFFFFFFFFE
+    if imul_hi_i64(neg2, 3) != 0xFFFFFFFFFFFFFFFF { let _f: u64 = fail_code(32) }
+    if imul_hi_i64(0x4000000000000000, 8) != 2 { let _f: u64 = fail_code(33) }
+
+    // 128-bit divide: (hi=1, lo=10) = 2^64 + 10; divided by 2 -> q = 2^63 + 5, r = 0
+    if udiv128_u64(1, 10, 2) != 0x8000000000000005 { let _f: u64 = fail_code(34) }
+    if urem128_u64(1, 11, 2) != 1 { let _f: u64 = fail_code(35) }
+    // Guarded div-by-zero and overflow (hi >= denom) must return 0 safely
+    if udiv128_u64(0, 100, 0) != 0 { let _f: u64 = fail_code(36) }
+    if udiv128_u64(5, 100, 5) != 0 { let _f: u64 = fail_code(37) }
+    if urem128_u64(5, 100, 5) != 0 { let _f: u64 = fail_code(38) }
+
+    let t0: u64 = sys_rdtsc()
+    let t1: u64 = sys_rdtsc()
+    if t0 == 0 or t1 < t0 { let _f: u64 = fail_code(39) }
+
+    // 5. Bit-exact IEEE-754 f64 operations (native `f64` operators)
+    let f9: f64 = f64_from_i64(9)
+    let f3: f64 = f64_sqrt(f9)
+    if f64_to_i64(f3) != 3 { let _f: u64 = fail_code(40) }
+    let f2: f64 = f64_from_i64(2)
+    let f1_5: f64 = f3 / f2
+    // IEEE-754 exact bit pattern of 1.5 is 0x3FF8000000000000
+    if u64(f1_5) != 0x3FF8000000000000 { let _f: u64 = fail_code(41) }
+    let f4_5: f64 = f3 + f1_5
+    let f9_chk: f64 = f4_5 * f2
+    if f9_chk != f9 { let _f: u64 = fail_code(42) }
+    if not (f1_5 < f3) { let _f: u64 = fail_code(43) }
+    if not (f9 > f1_5) { let _f: u64 = fail_code(44) }
+    let fnan: f64 = f64_from_i64(0) / f64_from_i64(0)
+    if fnan == fnan { let _f: u64 = fail_code(45) }
+    let fneg: f64 = f1_5 - f4_5
+    if f64_to_i64(fneg) != 0xFFFFFFFFFFFFFFFD { let _f: u64 = fail_code(46) }
+
+    // 6. Atomics + 4 real Linux threads + futex synchronization
+    let sp: u64 = sys_mmap_anon_rw(4096)
+    shared[0] = sp; shared[1] = 4096
+    let s0: u64 = sys_mmap_anon_rw(65536); stk0[0] = s0; stk0[1] = 65536
+    let s1: u64 = sys_mmap_anon_rw(65536); stk1[0] = s1; stk1[1] = 65536
+    let s2: u64 = sys_mmap_anon_rw(65536); stk2[0] = s2; stk2[1] = 65536
+    let s3: u64 = sys_mmap_anon_rw(65536); stk3[0] = s3; stk3[1] = 65536
+
+    let tid0: u64 = sys_clone_thread(stk0, thread_worker, 0)
+    let tid1: u64 = sys_clone_thread(stk1, thread_worker, 1)
+    let tid2: u64 = sys_clone_thread(stk2, thread_worker, 2)
+    let tid3: u64 = sys_clone_thread(stk3, thread_worker, 3)
+    if tid0 == 0 or tid1 == 0 or tid2 == 0 or tid3 == 0 { let _f: u64 = fail_code(47) }
+
+    // Wait via futex until all 4 threads increment shared[8] to 4
+    loop {
+        let done: u64 = mmap_load_u32(shared, 8)
+        if done >= 4 { break }
+        let _fw: u64 = sys_futex_wait(shared, 8, done)
+    }
+
+    if mmap_load_u64(shared, 0) != 40000 { let _f: u64 = fail_code(48) }
+    if mmap_load_u64(shared, 16) != 15 { let _f: u64 = fail_code(49) }
+
+    let _u0: u64 = sys_munmap(p1, 65536)
+    let _u1: u64 = sys_munmap(sp, 4096)
+    let _ok: u64 = sys_write_buf(1, MSG_PASS, 0, 22)
+    0

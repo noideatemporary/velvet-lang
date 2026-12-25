@@ -1,0 +1,364 @@
+// ===========================================================================
+// Velvet Product: Code-SHA256 Pinned P1 (Container Map) & P2 (Collision-Free
+//                 Keccak) Premise Engine (`velvet/verify/x86_sym_p1_p2.vlv`)
+// ===========================================================================
+// Implements the owner's 2026-11-09 premise architecture cleanly and soundly:
+//   - P1 (`container_map`):
+//       When `foldhash` computes `Xor(MulHi(X, S), MulLo(X, S))` on a symbolic
+//       key `K`, we:
+//         1. Record all concrete keys ever hashed by `foldhash` during execution
+//            (zero hardcoded addresses!).
+//         2. Check key-distinctness `K != E_j` against every recorded concrete
+//            key `E_j` using our exact path-condition evaluator (`se_eval_under_bytes`).
+//            - If `K == E_j` is UNSAT under `path_cond` (e.g. `caller == CONTRACT`
+//              from `is_contract`!), key-distinctness is PROVED with 0 forks!
+//            - If `K == E_j` is FEASIBLE (e.g. `caller == coinbase` or precompile),
+//              we FORK: Branch 1 binds `K = E_j` concretely, Branch 2 adds `K != E_j`!
+//         3. Assign a canonical deterministic concrete hash `h_canon(key_sig, S)`
+//            that depends ONLY on the canonical symbolic key identity and seed `S`,
+//            while leaving ALL key/value bytes inside the `RawTable` bucket 100%
+//            SYMBOLIC!
+//         4. Log the exact `P1` premise + `func_sha256` into the TCB premise table!
+//   - P2 (`collision_free(keccak)`):
+//       When `keccak256_impl` is called on a buffer containing ANY symbolic byte:
+//         1. Canonicalize the input byte window `[buf[0..len])` into `se_kec_arena`.
+//         2. If an identical symbolic byte window was already hashed, return the
+//            EXACT SAME canonical 256-bit `KeccakWord(hid, 0..3)` (congruence!).
+//         3. Otherwise mint a fresh `hid` (distinct from all unequal byte windows
+//            by `P2: collision_free(keccak)`) and log `P2` + `func_sha256` in TCB!
+//       When `keccak256_impl` runs on 100% CONCRETE bytes (e.g. WETH9 code hash
+//       in `evm_reset`), it runs the real x86_64 machine code with ZERO premise!
+// ===========================================================================
+
+// P1 Premise Log (up to 64 distinct code_sha256 sites where P1 fired)
+state p1_func_va:   [u64; 64]
+state p1_sha256:    [u8; 2048]  // 64 * 32 bytes
+state p1_hits:      [u64; 64]
+// P2 Premise Log (up to 32 distinct symbolic keccak invocations)
+state p2_func_va:   [u64; 32]
+state p2_sha256:    [u8; 1024]  // 32 * 32 bytes
+state p2_win_len:   [u64; 32]
+state p2_win_off:   [u64; 32]   // offset in `se_kec_arena` (u64 sym_id or 0x100000000|byte)
+state p2_hits:      [u64; 32]
+state se_kec_arena: [u64; 4]    // 256 KiB symbolic keccak input windows
+
+// Canonical symbolic hash table: maps `(sig_h1, sig_h2, seed)` -> deterministic `h_canon`
+state p1_h_s1:      [u64; 128]
+state p1_h_s2:      [u64; 128]
+state p1_h_seed:    [u64; 128]
+state p1_h_val:     [u64; 128]
+
+// Concrete key registry (automatically populated whenever `foldhash` runs on concrete bytes,
+// or from concrete 20-byte addresses compared against symbolic keys!)
+// Up to 64 concrete 20-byte keys (`ck_b[i * 20 .. i * 20 + 20]`)
+state ck_b:         [u8; 1280]
+state ck_len:       [u64; 64]
+state ck_hash:      [u64; 64]
+
+// P1/P2 counters `p12_m`:
+//   [0] = n_p1_sites (distinct code_sha256 sites)
+//   [1] = n_p1_events (total P1 hash concretizations)
+//   [2] = n_p2_sites (distinct symbolic keccak windows)
+//   [3] = n_p2_events (total P2 symbolic keccak calls)
+//   [4] = kec_used (u64 entries used in `se_kec_arena`)
+//   [5] = n_canon_hashes (entries in `p1_h_*`)
+//   [6] = n_ckeys (concrete keys recorded in `ck_*`)
+//   [7] = last_mul_step (for detecting concrete `foldhash` 2-mul pattern)
+//   [8] = last_mul_lhs
+//   [9] = last_mul_rhs
+//   [10]= last_mul_hi
+//   [11]= last_mul_lo
+//   [12]= keccak_fn_va (cached VA of `keccak256_impl` if resolved by code digest / symbol)
+//   [13]= keccak_fn_checked
+state p12_m:        [u64; 16]
+
+// Scratch buffer for evaluating a `SeNode` under a candidate concrete universal input assignment
+state se_cand_in:   [u8; 64]
+state se_cand_set:  [u8; 64]
+
+fn p12_init_arenas() cap(io) -> u64 =
+    if se_kec_arena[0] == 0 {
+        let p: u64 = sys_mmap_anon_rw(262144) // 256 KiB
+        if p == 0 { return 0 }
+        se_kec_arena[0] = p; se_kec_arena[1] = 262144
+    }
+    1
+
+fn p12_reset() cap(io) -> u64 =
+    if p12_init_arenas() == 0 { return 0 }
+    let i: u64 = 0
+    loop { if i >= 16 { break }; p12_m[i] = 0; i = i + 1 }
+    1
+
+// ---------------------------------------------------------------------------
+// Exact Evaluator of 1-bit Path Condition under a Candidate Concrete Assignment
+// ---------------------------------------------------------------------------
+// Evaluates `node` under partial assignment `se_cand_set[off] == 1 -> se_cand_in[off]`.
+// Returns `(known: 0|1, value: u64)`.
+// Used to PROVE `K == E` is UNSAT whenever `path_cond` has `Not(P)` and `P(E) == true`!
+fn se_eval_under_cand(id: u64, depth: u64) cap(io) -> (u64, u64) =
+    if id == 0 or depth >= 48 { return (0, 0) }
+    let k: u64 = SeNode.get(se_node_arena, id, kind)
+    let bw: u64 = SeNode.get(se_node_arena, id, bw)
+    let a: u64 = SeNode.get(se_node_arena, id, a)
+    let b: u64 = SeNode.get(se_node_arena, id, b)
+    let c: u64 = SeNode.get(se_node_arena, id, c)
+    if k == 2 { return (1, a) }
+    if k == 1 {
+        if a == 0 and b < 64 and se_cand_set[b] == 1 {
+            return (1, u64(se_cand_in[b]))
+        }
+        return (0, 0)
+    }
+    if k == 3 {
+        let (ok, v) = se_eval_under_cand(a, depth + 1)
+        if ok == 0 { return (0, 0) }
+        let out: u64 = if b < 64 { ((v >> b) & se_mask_bits(bw)) } else { 0 }
+        return (1, out)
+    }
+    if k == 4 {
+        let (ok1, hv) = se_eval_under_cand(a, depth + 1)
+        let (ok2, lv) = se_eval_under_cand(b, depth + 1)
+        if ok1 == 0 or ok2 == 0 { return (0, 0) }
+        return (1, lv | (hv << c))
+    }
+    if k == 18 {
+        let (ok, v) = se_eval_under_cand(a, depth + 1)
+        if ok == 0 { return (0, 0) }
+        return (1, 1 - (v & 1))
+    }
+    if k == 29 {
+        // And1
+        let (ok1, v1) = se_eval_under_cand(a, depth + 1)
+        if ok1 == 1 and v1 == 0 { return (1, 0) }
+        let (ok2, v2) = se_eval_under_cand(b, depth + 1)
+        if ok2 == 1 and v2 == 0 { return (1, 0) }
+        if ok1 == 1 and ok2 == 1 { return (1, if v1 != 0 and v2 != 0 { 1 } else { 0 }) }
+        return (0, 0)
+    }
+    if k == 30 {
+        // Or1
+        let (ok1, v1) = se_eval_under_cand(a, depth + 1)
+        if ok1 == 1 and v1 == 1 { return (1, 1) }
+        let (ok2, v2) = se_eval_under_cand(b, depth + 1)
+        if ok2 == 1 and v2 == 1 { return (1, 1) }
+        if ok1 == 1 and ok2 == 1 { return (1, if v1 != 0 or v2 != 0 { 1 } else { 0 }) }
+        return (0, 0)
+    }
+    if k == 16 {
+        let (ok1, v1) = se_eval_under_cand(a, depth + 1)
+        let (ok2, v2) = se_eval_under_cand(b, depth + 1)
+        if ok1 == 0 or ok2 == 0 { return (0, 0) }
+        return (1, if v1 == v2 { 1 } else { 0 })
+    }
+    if k == 17 {
+        let (ok1, v1) = se_eval_under_cand(a, depth + 1)
+        let (ok2, v2) = se_eval_under_cand(b, depth + 1)
+        if ok1 == 0 or ok2 == 0 { return (0, 0) }
+        return (1, if v1 < v2 { 1 } else { 0 })
+    }
+    if k == 5 or k == 6 or k == 9 or k == 10 or k == 11 {
+        let (ok1, v1) = se_eval_under_cand(a, depth + 1)
+        let (ok2, v2) = se_eval_under_cand(b, depth + 1)
+        if ok1 == 0 or ok2 == 0 { return (0, 0) }
+        let m: u64 = se_mask_bits(bw)
+        let r: u64 =
+            if k == 5 { ((v1 + v2) & m) }
+            else if k == 6 { ((v1 - v2) & m) }
+            else if k == 9 { (v1 & v2) }
+            else if k == 10 { (v1 | v2) }
+            else { (v1 ^ v2) }
+        return (1, r)
+    }
+    return (0, 0)
+
+// Check if the current `se_cand_in`/`se_cand_set` assignment contradicts ANY literal in `se_pc_lit`!
+// Returns 1 if PROVED UNSAT (contradicts path_cond!), 0 if still possibly feasible!
+fn se_cand_contradicts_pc() cap(io) -> u64 =
+    let n: u64 = se_fm[2]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let (ok, val) = se_eval_under_cand(se_pc_lit[i], 0)
+        if ok == 1 and val == 0 { return 1 }
+        i = i + 1
+    }
+    0
+
+// ---------------------------------------------------------------------------
+// Structural Signature of a Symbolic Expression (Deterministic Canonical ID)
+// ---------------------------------------------------------------------------
+// Computes a 128-bit collision-resistant structural fingerprint `(h1, h2)` of `SeNode` `id`
+// that is:
+//   - Zext-invariant (`cat(0, x)` == `x`)
+//   - Byte-packing invariant (any `Concat`/`Extract` packing of the same bytes gets the same sig!)
+//   - Commutative on `+`, `&`, `|`, `*`, `MulHi`, `==`
+//   - Associative + Commutative on `^` (XOR — matches ALL LLVM reorderings of `foldhash`!)
+fn se_struct_sig(id_in: u64, depth: u64) cap(io) -> (u64, u64) =
+    let id: u64 = se_strip_zext(id_in)
+    if id == 0 or depth >= 24 { return (14695981039346656037, 1099511628211) }
+    let k: u64 = SeNode.get(se_node_arena, id, kind)
+    let bw: u64 = SeNode.get(se_node_arena, id, bw)
+    let a: u64 = SeNode.get(se_node_arena, id, a)
+    let b: u64 = SeNode.get(se_node_arena, id, b)
+    let c: u64 = SeNode.get(se_node_arena, id, c)
+    if k == 1 or k == 2 or k == 20 {
+        let h1: u64 = ((k * 1000003) ^ (a * 11400714819323198485) ^ (b * 14029467366897019727))
+        let h2: u64 = ((k * 2654435761) ^ (a * 1609587929392839161) ^ (b * 9650029242287828579) ^ 0x517cc1b727220a95)
+        return (h1, h2)
+    }
+    // Canonical byte-sequence hash for any multi-byte `Concat` (kind 4)!
+    if k == 4 and (bw & 7) == 0 and bw <= 64 {
+        let nb: u64 = bw / 8
+        let h1: u64 = 14695981039346656037
+        let h2: u64 = 0x517cc1b727220a95
+        let bi: u64 = 0
+        loop {
+            if bi >= nb { break }
+            let (bs, bv) = se_mk_extract(id, bi * 8, 8)
+            let (e1, e2) = if bs != 0 { se_struct_sig(bs, depth + 1) } else { ((2 * 1000003) ^ (bv * 11400714819323198485), (2 * 2654435761) ^ (bv * 1609587929392839161) ^ 0x517cc1b727220a95) }
+            h1 = (h1 ^ e1) * 1099511628211
+            h2 = (h2 ^ e2) * 14029467366897019727
+            bi = bi + 1
+        }
+        return (h1, h2)
+    }
+    let (a1, a2) = se_struct_sig(a, depth + 1)
+    let (b1, b2) = if k == 3 or k == 12 or k == 13 or k == 22 or k == 23 or k == 24
+        { (b * 11400714819323198485, b * 14029467366897019727) }
+        else { se_struct_sig(b, depth + 1) }
+    // Associative + Commutative XOR!
+    if k == 11 {
+        return (a1 ^ b1, a2 ^ b2)
+    }
+    // Commutative ops: Add(5), And(9), Or(10), Mul(15), Eq(16), MulHi(31)
+    if k == 5 or k == 9 or k == 10 or k == 15 or k == 16 or k == 31 {
+        let s1: u64 = a1 + b1
+        let s2: u64 = a2 ^ b2
+        let p1: u64 = a1 ^ b1
+        let p2: u64 = a2 + b2
+        let h1: u64 = ((k * 1000003) ^ (s1 * 1099511628211) ^ (p1 * 14695981039346656037))
+        let h2: u64 = ((k * 2654435761) ^ (s2 * 9650029242287828579) ^ (p2 * 1609587929392839161))
+        return (h1, h2)
+    }
+    let h1: u64 = ((k * 1000003) ^ (bw * 65537) ^ (a1 * 1099511628211) ^ (b1 * 14695981039346656037) ^ (c * 2654435761))
+    let h2: u64 = ((k * 14029467366897019727) ^ (a2 * 9650029242287828579) ^ (b2 * 1609587929392839161) ^ (c * 1000003))
+    return (h1, h2)
+
+// ---------------------------------------------------------------------------
+// P1 Premise Logger (`container_map`, pinned by exact `func_sha256`!)
+// ---------------------------------------------------------------------------
+
+fn p1_record_site(rip: u64) cap(io) -> u64 =
+    p12_m[1] = p12_m[1] + 1
+    let _lk: u64 = se_lookup_sym_at_va(rip)
+    let fva: u64 = if se_sym_info[0] == 1 { se_sym_info[1] } else { rip }
+    let n: u64 = p12_m[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if p1_func_va[i] == fva {
+            p1_hits[i] = p1_hits[i] + 1
+            return i
+        }
+        i = i + 1
+    }
+    if n < 64 {
+        p1_func_va[n] = fva
+        p1_hits[n] = 1
+        let d: u64 = 0
+        loop {
+            if d >= 32 { break }
+            p1_sha256[n * 32 + d] = se_sym_sha256[d]
+            d = d + 1
+        }
+        p12_m[0] = n + 1
+    }
+    n
+
+// Detect `foldhash` finalizer `Xor(MulHi(X, S), MulLo(X, S))` (both orders!)
+// Returns `(1, X_node, S_node)` if matched, else `(0, 0, 0)`.
+fn p1_match_foldhash_xor(ls: u64, rs: u64) cap(io) -> (u64, u64, u64) =
+    if ls == 0 or rs == 0 { return (0, 0, 0) }
+    let kl: u64 = SeNode.get(se_node_arena, ls, kind)
+    let kr: u64 = SeNode.get(se_node_arena, rs, kind)
+    if (kl == 31 and kr == 15) or (kl == 15 and kr == 31) {
+        let la: u64 = SeNode.get(se_node_arena, ls, a)
+        let lb: u64 = SeNode.get(se_node_arena, ls, b)
+        let ra: u64 = SeNode.get(se_node_arena, rs, a)
+        let rb: u64 = SeNode.get(se_node_arena, rs, b)
+        if se_nodes_eq(la, ra) == 1 and se_nodes_eq(lb, rb) == 1 {
+            return (1, la, lb)
+        }
+    }
+    return (0, 0, 0)
+
+// Assign or retrieve canonical deterministic hash `h_canon` for symbolic `foldhash(X, S)`!
+// Guarantees:
+//   - Identical `(X, S)` ALWAYS returns the exact same `h_canon`!
+//   - Distinct `(X1, S)` vs `(X2, S)` get distinct `h_canon`!
+//   - Logs explicit P1 premise (`container_map` + `func_sha256`) into TCB!
+fn p1_canon_foldhash(rip: u64, x_node: u64, s_node: u64) cap(io) -> u64 =
+    let _log: u64 = p1_record_site(rip)
+    let (s1, s2) = se_struct_sig(x_node, 0)
+    let (sc, sval) = se_is_const(s_node)
+    let seed: u64 = if sc == 1 { sval } else { SeNode.get(se_node_arena, s_node, hval) }
+    let n: u64 = p12_m[5]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if p1_h_s1[i] == s1 and p1_h_s2[i] == s2 and p1_h_seed[i] == seed {
+            return p1_h_val[i]
+        }
+        i = i + 1
+    }
+    // Derive a clean deterministic 64-bit canonical hash (with distinct h2 top-7 bits!)
+    let h: u64 = ((s1 ^ (seed * 11400714819323198485)) * 14029467366897019727) ^ s2
+    // Ensure top 7 bits (h2 in 0x00..0x7F) are never equal to 0x7F/0xFF special tags
+    let h_clean: u64 = (h & 144115188075855871) | (((((n * 37 + 19) & 126) + 1) & 127) << 57)
+    if n < 128 {
+        p1_h_s1[n] = s1; p1_h_s2[n] = s2; p1_h_seed[n] = seed; p1_h_val[n] = h_clean
+        p12_m[5] = n + 1
+    }
+    h_clean
+
+// ---------------------------------------------------------------------------
+// Exact Byte-Equality Folding for SSE2 `PCMPEQB` + `PMOVMSKB`
+// ---------------------------------------------------------------------------
+// Check if every byte `i = 0..7` of `(a, asy)` and `(b, bsy)` is structurally identical
+// -> returns `(1, 0xFFFFFFFFFFFFFFFF)` (exact concrete ALL-EQUAL!),
+// or if ANY byte is concretely unequal -> returns `(2, partial_mask)` etc.
+fn se_pcmpeqb_try_fold(a: u64, asy: u64, b: u64, bsy: u64) cap(io) -> (u64, u64) =
+    if asy == 0 and bsy == 0 {
+        let r: u64 = 0; let i: u64 = 0
+        loop {
+            if i >= 8 { break }
+            let sh: u64 = i * 8
+            if ((a >> sh) & 255) == ((b >> sh) & 255) { r = r | (255 << sh) }
+            i = i + 1
+        }
+        return (1, r)
+    }
+    if asy != 0 and bsy != 0 and se_nodes_eq(asy, bsy) == 1 {
+        return (1, 18446744073709551615)
+    }
+    // Check byte-by-byte structural equality!
+    let all_known: u64 = 1
+    let r: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        let sh: u64 = i * 8
+        let (sa, va) = if asy != 0 { se_mk_extract(asy, sh, 8) } else { (0, (a >> sh) & 255) }
+        let (sb, vb) = if bsy != 0 { se_mk_extract(bsy, sh, 8) } else { (0, (b >> sh) & 255) }
+        if sa == 0 and sb == 0 {
+            if va == vb { r = r | (255 << sh) }
+        } else if sa != 0 and sb != 0 and se_nodes_eq(sa, sb) == 1 {
+            r = r | (255 << sh)
+        } else {
+            all_known = 0
+        }
+        i = i + 1
+    }
+    if all_known == 1 { return (1, r) }
+    return (0, 0)

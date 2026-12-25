@@ -1,0 +1,173 @@
+// ===========================================================================
+// Velvet Stage 10G: Pure-Velvet x86-64 Binary & Translation Validator
+// CLI Entrypoint (`velvetc/vlv_x86_verify.vlv`)
+// ===========================================================================
+
+include "std/linux.vlv"
+state elf: [u8; 4194304]
+include "velvetc/vlv_x86_len.vlv"
+include "velvetc/vlv_x86_verify_core.vlv"
+include "prover/prover_cert.vlv"
+
+state vcf_flag: [u8; 32]
+state vcf_path: [u8; 4096]
+state vcf_buf:  [u8; 4194304]
+
+fn vcf_find_text(elen: u32) cap(io) -> (u64, u64, u64, u64) =
+    if elen < 64 { return (0, 0, 0, 0) }
+    let ep: u64 = ptr_of(elf)
+    let phoff: u64 = ptr_read_u64(ep + 32)
+    let phent: u64 = u64(ptr_read_u16(ep + 54))
+    let phnum: u64 = u64(ptr_read_u16(ep + 56))
+    if phent < 56 or phnum == 0 or phoff > u64(elen) { return (0, 0, 0, 0) }
+    let i: u64 = 0
+    loop {
+        if i >= phnum { break }
+        let po: u64 = phoff + i * phent
+        if po + 56 > u64(elen) { break }
+        let p_type: u64 = u64(ptr_read_u32(ep + po))
+        let p_flags: u64 = u64(ptr_read_u32(ep + po + 4))
+        let p_off: u64 = ptr_read_u64(ep + po + 8)
+        let p_va: u64 = ptr_read_u64(ep + po + 16)
+        let p_fsz: u64 = ptr_read_u64(ep + po + 32)
+        if p_type == 1 and (p_flags & 1) != 0 and p_fsz > 0 and p_off <= u64(elen) and p_fsz <= u64(elen) - p_off {
+            return (1, ep + p_off, p_va, p_fsz)
+        }
+        i = i + 1
+    }
+    (0, 0, 0, 0)
+
+fn flush_out(fd: i64) cap(io) -> u32 =
+    let n: u32 = o_n[0]
+    if n > 0 { _ = sys_write_buf(fd, outb, 0, n) }
+    0
+
+fn vcf_is_reg_fd(fd: i64) cap(io) -> u64 =
+    let st: [u64; 18]
+    let p: u64 = ptr_of(st)
+    if sys_syscall(5, fd, p) < 0 { return 0 }
+    let mode: u64 = u64(ptr_read_u32(p + 24))
+    if (mode & 0xF000) == 0x8000 { 1 } else { 0 }
+
+fn main() cap(io) -> i64 =
+    let strict_pure: u32 = 0
+    let al: i64 = sys_argv_copy(1, arg0, 12)
+    if al >= 0 {
+        if al == 1 and arg0[0] == 48 {
+            strict_pure = 0
+        } else if al == 1 and arg0[0] == 49 {
+            strict_pure = 1
+        } else {
+            let rc_m: i64 = fail_v("invalid_mode")
+            _ = flush_out(2)
+            return rc_m
+        }
+    }
+
+    // Read ELF64 binary from optional argv[2] file path, or stdin (fd 0)
+    let in_fd: i64 = 0
+    let pl: i64 = sys_argv_copy(2, arg1, 4095)
+    if pl > 0 and not (pl == 1 and arg1[0] == 45) {
+        in_fd = sys_open_file(arg1, 0x800, 0)
+        if in_fd < 0 or vcf_is_reg_fd(in_fd) == 0 {
+            if in_fd >= 0 { let _cf0: i64 = sys_close(in_fd) }
+            let rc0: i64 = fail_v("cannot_open_file")
+            _ = flush_out(2)
+            return rc0
+        }
+    }
+    let elen: u32 = 0
+    loop {
+        if elen >= 4194304 { break }
+        let rem: u32 = 4194304 - elen
+        let nr: i64 = sys_read_buf(in_fd, elf, elen, rem)
+        if nr <= 0 { break }
+        elen = elen + u32(nr)
+    }
+    if elen >= 4194304 {
+        let elf_probe: [u8; 4]
+        if sys_read_buf(in_fd, elf_probe, 0, 1) > 0 {
+            if in_fd > 0 { let _cf1: i64 = sys_close(in_fd) }
+            let rc_ebig: i64 = fail_v("elf_too_large")
+            _ = flush_out(2)
+            return rc_ebig
+        }
+    }
+    if in_fd > 0 { let _cf: i64 = sys_close(in_fd) }
+
+    // Validate optional argv[3..] flags BEFORE returning VERIFIED
+    let fl: i64 = sys_argv_copy(3, vcf_flag, 31)
+    let has_vcert: u32 = 0
+    if fl >= 0 {
+        if fl == 7 and vcf_flag[0] == 45 and vcf_flag[1] == 45 and vcf_flag[2] == 118
+            and vcf_flag[3] == 99 and vcf_flag[4] == 101 and vcf_flag[5] == 114 and vcf_flag[6] == 116
+        {
+            has_vcert = 1
+            if sys_argv_copy(5, vcf_flag, 31) >= 0 {
+                let rc_x: i64 = fail_v("unexpected_extra_arg")
+                _ = flush_out(2)
+                return rc_x
+            }
+        } else {
+            let rc_f: i64 = fail_v("unknown_flag")
+            _ = flush_out(2)
+            return rc_f
+        }
+    }
+
+    let rc: i64 = verify_elf_core(elen, strict_pure)
+    if rc != 0 {
+        _ = flush_out(2)
+        return rc
+    }
+
+    // Optional Stage 26 unified VCRT1 sidecar check: `--vcert <path>`
+    if has_vcert == 1 {
+        let cpl: i64 = sys_argv_copy(4, vcf_path, 4095)
+        if cpl <= 0 {
+            let rc1: i64 = fail_v("vcert_missing_path")
+            _ = flush_out(2)
+            return rc1
+        }
+        let cfd: i64 = sys_open_file(vcf_path, 0x800, 0)
+        if cfd < 0 or vcf_is_reg_fd(cfd) == 0 {
+            if cfd >= 0 { _ = sys_close(cfd) }
+            let rc2: i64 = fail_v("vcert_unreadable")
+            _ = flush_out(2)
+            return rc2
+        }
+        let clen: u64 = 0
+        loop {
+            if clen >= 4194304 { break }
+            let cre: u64 = 4194304 - clen
+            let cnr: i64 = sys_read_buf(cfd, vcf_buf, u32(clen), u32(cre))
+            if cnr <= 0 { break }
+            clen = clen + u64(cnr)
+        }
+        if clen >= 4194304 {
+            let vcf_probe: [u8; 4]
+            if sys_read_buf(cfd, vcf_probe, 0, 1) > 0 {
+                _ = sys_close(cfd)
+                let rc_big: i64 = fail_v("vcert_too_large")
+                _ = flush_out(2)
+                return rc_big
+            }
+        }
+        _ = sys_close(cfd)
+        let (tok: u64, tptr: u64, tva: u64, tlen: u64) = vcf_find_text(elen)
+        if tok == 0 {
+            let rc3: i64 = fail_v("vcert_no_text")
+            _ = flush_out(2)
+            return rc3
+        }
+        let e_entry: u64 = if elen >= 32 { ptr_read_u64(ptr_of(elf) + 24) } else { 0 }
+        let (vok: u64, _nok: u64, _vrc: u64) = vcrt_verify_with_text_entry(ptr_of(vcf_buf), clen, tptr, tva, tlen, e_entry)
+        if vok != 1 {
+            let rc4: i64 = fail_v("vcert_rejected")
+            _ = flush_out(2)
+            return rc4
+        }
+    }
+
+    _ = flush_out(1)
+    0

@@ -1,0 +1,847 @@
+// ===========================================================================
+// Velvet 3-Way HttpArena Load Benchmark (`httparena_bench.vlv`)
+// ===========================================================================
+// 100% Velvet-only, zero Python, zero C, zero libc, zero LLVM, zero dynlink.
+// Build: build/velvetc --allow-cap bench/httparena_bench.vlv -o httparena_bench
+// Run:   ./httparena_bench [port]        (port 0 / omitted -> 8080; loopback only)
+//
+// Rotates the EXACT 3 official HttpArena `baseline11` request templates across
+// 8 CPU-pinned forked workers x 64 keep-alive connections (512 total conns)
+// driven by Linux 6.8 `io_uring` for one shared 3000 ms window:
+//   0: GET  /baseline11?a=13&b=42              (expects 200 OK, body "55")
+//   1: POST /baseline11?a=13&b=42 Content-Len  (expects 200 OK, body "75")
+//   2: POST /baseline11?a=13&b=42 chunked      (expects 200 OK, body "75")
+//
+// Stage 17: the `sys_uring_*` compiler builtins were removed (Stage 11), so the
+// minimal io_uring client (setup + SEND(CQE_SKIP_SUCCESS)/RECV SQEs + timed
+// GETEVENTS enter + CQE reaping) is now implemented below in Pure Velvet via
+// `sys_syscall(425/426)` + `ptr_read_*`/`ptr_write_*` on the mmap'd rings. The
+// event model (1 request in flight per connection, overlapped send+recv) is the
+// same as before, so numbers stay comparable with older runs. Each wait now has
+// a <= 50 ms timeout, so a stalled server can no longer hang a worker forever.
+// Only `Content-Length` responses are accepted (a chunked-encoded RESPONSE is
+// counted as an error), and a response followed by unsolicited extra bytes is
+// counted as an error (the client never pipelines).
+// ===========================================================================
+
+include "std/linux.vlv"
+
+// ---------------------------------------------------------------------------
+// 0. Read-Only `.rodata` Request Templates & Formatting Strings
+// ---------------------------------------------------------------------------
+
+// Packed 3-way HttpArena request templates (60 + 82 + 101 = 243 B):
+//   off   0, len  60: get.raw
+//   off  60, len  82: post_cl.raw
+//   off 142, len 101: post_chunked.raw
+const REQ_ALL: [u8; 243] = "GET /baseline11?a=13&b=42 HTTP/1.1\r\nHost: localhost:8080\r\n\r\nPOST /baseline11?a=13&b=42 HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 2\r\n\r\n20POST /baseline11?a=13&b=42 HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n20\r\n0\r\n\r\n"
+
+// Lowercase "content-length:" (15 B)
+const CL_PAT: [u8; 15] = "content-length:"
+
+// Output summary fragments
+const S_PREFIX:   [u8; 23] = "HTTPARENA_3WAY_OK reqs="
+const S_ERRORS:   [u8; 8]  = " errors="
+const S_MS:       [u8; 4]  = " ms="
+const S_RPS:      [u8; 5]  = " rps="
+const S_GET:      [u8; 5]  = " get="
+const S_POST_CL:  [u8; 9]  = " post_cl="
+const S_POST_CHK: [u8; 10] = " post_chk="
+const S_WORKERS:  [u8; 9]  = " workers="
+
+// ---------------------------------------------------------------------------
+// 1. Cache-Line-Aligned Zero-File-Size `.bss` State
+// ---------------------------------------------------------------------------
+
+state cpu_mask:   [u64; 2].align(64)
+state cpu_list:   [u32; 128].align(64)
+
+// Parent/worker IPC pipes (8 workers)
+state pipe_fds:   [u64; 2].align(64)
+state child_rfd:  [i64; 8].align(64)
+state child_pid:  [i64; 8].align(64)
+state msg_buf:    [u8; 64].align(64)
+state out_buf:    [u8; 256].align(64)
+state rev_digits: [u8; 24].align(64)
+
+// Per-worker io_uring state (see section 4) & batched CQE output (128 CQEs x 3 u64s)
+//   ring_meta[0] ring fd        [1] SQ/CQ ring base   [2] SQE array base
+//   ring_meta[3] SQ ring bytes  [4] SQE bytes         [5] sq_mask   [6] sq_entries
+//   ring_meta[7] local SQ tail  [8] &sq.head  [9] &sq.tail  [10] &sq.array
+//   ring_meta[11] &cq.head      [12] &cq.tail [13] &cqes    [14] cq_mask
+state ring_meta:  [u64; 16].align(64)
+state cqe_buf:    [u64; 384].align(64)
+
+// Per-connection state (64 concurrent keep-alive TCP connections per worker)
+// rx_pool: 64 * 512 B = 32768 B (fits 100% inside private L1d cache!)
+state rx_pool:    [u8; 32768].align(64)
+state conn_fd:    [i64; 64].align(64)
+state conn_kind:  [u8; 64].align(64)
+state conn_pend:  [u32; 64].align(64)
+state conn_gen:   [u32; 64].align(64)
+
+// ---------------------------------------------------------------------------
+// 2. Formally Proved Pure Helpers (Wall 1)
+// ---------------------------------------------------------------------------
+
+fn decode_port(port_arg: u32) -> u32
+    ensures result >= 1 and result <= 65535
+=
+    if port_arg == 0 { 8080 }
+    else if port_arg > 65535 { 65535 }
+    else { port_arg }
+
+fn req_offset(kind: u32 in 0..2) -> u32
+    ensures result <= 142
+=
+    if kind == 0 { 0 }
+    else if kind == 1 { 60 }
+    else { 142 }
+
+fn req_length(kind: u32 in 0..2) -> u32
+    ensures result >= 60 and result <= 101
+=
+    if kind == 0 { 60 }
+    else if kind == 1 { 82 }
+    else { 101 }
+
+fn next_kind(kind: u32 in 0..2) -> u32
+    ensures result <= 2
+=
+    if kind == 2 { 0 } else { kind + 1 }
+
+fn exp_first_digit(kind: u32 in 0..2) -> u8
+    ensures result == 53 or result == 55
+=
+    if kind == 0 { 53 } else { 55 }
+
+// ---------------------------------------------------------------------------
+// 2b. State-Touching Helpers (cap(io): they read/write `.bss` buffers)
+// ---------------------------------------------------------------------------
+
+// Case-insensitive match of rx_pool[abs_off .. +15) against "content-length:"
+fn ci_match_cl(abs_off: u32) cap(io) -> u32 =
+    let eq: u32 = 0
+    if abs_off <= 32752 {
+        eq = 1
+        let i: u32 = 0
+        loop {
+            if i >= 15 { break }
+            let rb: u8 = rx_pool[abs_off + i]
+            let norm: u8 = if rb >= 65 and rb <= 90 { rb + 32 } else { rb }
+            if norm != CL_PAT[i] { eq = 0; break }
+            i = i + 1
+        }
+    }
+    eq
+
+// Serialize one u64 into msg_buf[off..off+8) little-endian
+fn pack_u64_le(off: u32, val: u64) cap(io) -> u32 =
+    if off <= 56 {
+        let i: u32 = 0
+        loop {
+            if i >= 8 { break }
+            msg_buf[off + i] = u8((val >> u64(i * 8)) & 255)
+            i = i + 1
+        }
+    }
+    off + 8
+
+// Deserialize one u64 from msg_buf[off..off+8) little-endian
+fn unpack_u64_le(off: u32) cap(io) -> u64 =
+    let acc: u64 = 0
+    if off <= 56 {
+        let i: u32 = 0
+        loop {
+            if i >= 8 { break }
+            acc = acc | (u64(msg_buf[off + i]) << u64(i * 8))
+            i = i + 1
+        }
+    }
+    acc
+
+// Format unsigned u64 decimal into out_buf[pos..), returning new pos
+// (pos + up to 20 digits; callers stay below 230, out_buf is 256 B).
+fn fmt_u64_out(pos: u32, val: u64) cap(io) -> u32 =
+    let cur: u64 = val
+    let n: u32 = 0
+    loop {
+        rev_digits[n] = u8(48 + (cur % 10))
+        cur = cur / 10
+        n = n + 1
+        if cur == 0 or n >= 20 { break }
+    }
+    let j: u32 = 0
+    loop {
+        if j >= n or pos + j >= 255 { break }
+        out_buf[pos + j] = rev_digits[(n - 1) - j]
+        j = j + 1
+    }
+    pos + j
+
+// ---------------------------------------------------------------------------
+// 3. RFC 9112 HTTP/1.1 Response Validator (Fragmentation-Safe, Server-Neutral)
+// ---------------------------------------------------------------------------
+// Parses one complete response in rx_pool[base .. base + rlen).
+// Returns:
+//   > 0 : byte length of a valid 200 OK response with the exact expected body
+//         that is exactly the received bytes (no unsolicited trailing bytes)
+//     0 : incomplete (need more bytes from TCP stream)
+//   < 0 : protocol, status, Content-Length, body or framing mismatch error
+
+fn validate_response(base: u32, rlen: u32, kind: u32) cap(io) -> i64 =
+    let res: i64 = 0
+    if rlen >= 16 and base <= 32256 and rlen <= 512 {
+        // 1. Scan for header terminator "\r\n\r\n"
+        let hdr_end: u32 = 9999
+        let lim: u32 = rlen - 3
+        let p: u32 = 0
+        loop {
+            if p >= lim { break }
+            if rx_pool[base + p] == 13 {
+                if rx_pool[base + p + 1] == 10 and rx_pool[base + p + 2] == 13 and rx_pool[base + p + 3] == 10 {
+                    hdr_end = p
+                    break
+                }
+            }
+            p = p + 1
+        }
+        if hdr_end == 9999 {
+            if rlen >= 480 { res = -1 }
+        } else {
+            // 2. Verify status line "HTTP/1.x 200 "
+            let s_ok: u32 = 0
+            if rx_pool[base] == 72 and rx_pool[base + 1] == 84 and rx_pool[base + 2] == 84 and rx_pool[base + 3] == 80 {
+                if rx_pool[base + 8] == 32 and rx_pool[base + 9] == 50 and rx_pool[base + 10] == 48 and rx_pool[base + 11] == 48 and rx_pool[base + 12] == 32 {
+                    s_ok = 1
+                }
+            }
+            if s_ok == 0 {
+                res = -2
+            } else {
+                // 3. Scan headers for case-insensitive "Content-Length:"
+                let cl_found: u32 = 0
+                let cl_val: u32 = 0
+                let lp: u32 = 0
+                // Skip status line up to first '\n'
+                loop {
+                    if lp >= hdr_end { break }
+                    if rx_pool[base + lp] == 10 {
+                        lp = lp + 1
+                        break
+                    }
+                    lp = lp + 1
+                }
+                loop {
+                    if lp >= hdr_end { break }
+                    if lp + 15 <= hdr_end {
+                        let abs_lp: u32 = base + lp
+                        if ci_match_cl(abs_lp) == 1 {
+                            let vp: u32 = lp + 15
+                            loop {
+                                if vp >= hdr_end { break }
+                                let ch: u8 = rx_pool[base + vp]
+                                if ch != 32 and ch != 9 { break }
+                                vp = vp + 1
+                            }
+                            let acc: u32 = 0
+                            let digs: u32 = 0
+                            loop {
+                                if vp >= hdr_end { break }
+                                let dc: u8 = rx_pool[base + vp]
+                                if dc >= 48 and dc <= 57 {
+                                    if acc < 100000 {
+                                        acc = acc * 10 + u32(dc - 48)
+                                    }
+                                    digs = digs + 1
+                                    vp = vp + 1
+                                } else {
+                                    break
+                                }
+                            }
+                            if digs > 0 {
+                                cl_found = 1
+                                cl_val = acc
+                            }
+                            break
+                        }
+                    }
+                    // Advance to next header line
+                    loop {
+                        if lp >= hdr_end { break }
+                        if rx_pool[base + lp] == 10 {
+                            lp = lp + 1
+                            break
+                        }
+                        lp = lp + 1
+                    }
+                }
+                if cl_found == 0 {
+                    res = -3
+                } else {
+                    let body_off: u32 = hdr_end + 4
+                    let total: u32 = body_off + cl_val
+                    if total > 512 {
+                        res = -4
+                    } else if rlen < total {
+                        // Incomplete body fragment -> wait for remaining bytes
+                        res = 0
+                    } else if rlen > total {
+                        // Unsolicited bytes after the response (client never pipelines)
+                        res = -6
+                    } else {
+                        let k_ok: u32 = if kind <= 2 { kind } else { 0 }
+                        let exp0: u8 = exp_first_digit(k_ok)
+                        if cl_val == 2 and rx_pool[base + body_off] == exp0 and rx_pool[base + body_off + 1] == 53 {
+                            res = i64(total)
+                        } else {
+                            res = -5
+                        }
+                    }
+                }
+            }
+        }
+    }
+    res
+
+// ---------------------------------------------------------------------------
+// 4. Minimal Pure-Velvet io_uring (setup / prep SEND+RECV / timed enter+reap)
+// ---------------------------------------------------------------------------
+// x86-64 TSO: plain ordered stores/loads suffice for the SQ-tail publish and
+// CQ-tail read (no SQPOLL thread; the kernel only reads SQEs inside enter()).
+
+fn uring_init(entries: u64) cap(io) -> i64 =
+    let params: [u64; 15]
+    let p: u64 = ptr_of(params)
+    let z: u64 = 0
+    loop {
+        if z >= 120 { break }
+        _ = ptr_write_u64(p + z, 0)
+        z = z + 8
+    }
+    let fd: i64 = sys_syscall(425, entries, p)
+    if fd < 0 { return fd }
+    let sq_entries: u64 = u64(ptr_read_u32(p))
+    let cq_entries: u64 = u64(ptr_read_u32(p + 4))
+    let features: u64 = u64(ptr_read_u32(p + 20))
+    let sq_head_o: u64 = u64(ptr_read_u32(p + 40))
+    let sq_tail_o: u64 = u64(ptr_read_u32(p + 44))
+    let sq_mask_o: u64 = u64(ptr_read_u32(p + 48))
+    let sq_array_o: u64 = u64(ptr_read_u32(p + 64))
+    let cq_head_o: u64 = u64(ptr_read_u32(p + 80))
+    let cq_tail_o: u64 = u64(ptr_read_u32(p + 84))
+    let cq_mask_o: u64 = u64(ptr_read_u32(p + 88))
+    let cqes_o: u64 = u64(ptr_read_u32(p + 100))
+    // IORING_FEAT_SINGLE_MMAP (bit 0) is required (Linux >= 5.4)
+    if (features & 1) == 0 {
+        let _c0: i64 = sys_close(fd)
+        return -95
+    }
+    let sq_sz: u64 = sq_array_o + sq_entries * 4
+    let cq_sz: u64 = cqes_o + cq_entries * 16
+    let ring_sz: u64 = if sq_sz > cq_sz { sq_sz } else { cq_sz }
+    // PROT_READ|PROT_WRITE, MAP_SHARED|MAP_POPULATE, IORING_OFF_SQ_RING / IORING_OFF_SQES
+    let rb: i64 = sys_syscall(9, 0, ring_sz, 3, 0x8001, fd, 0)
+    if rb < 0 and rb > -4096 {
+        let _c1: i64 = sys_close(fd)
+        return rb
+    }
+    let sqe_sz: u64 = sq_entries * 64
+    let sb: i64 = sys_syscall(9, 0, sqe_sz, 3, 0x8001, fd, 0x10000000)
+    if sb < 0 and sb > -4096 {
+        let _m1: i64 = sys_munmap(u64(rb), ring_sz)
+        let _c2: i64 = sys_close(fd)
+        return sb
+    }
+    let base: u64 = u64(rb)
+    ring_meta[0] = u64(fd)
+    ring_meta[1] = base
+    ring_meta[2] = u64(sb)
+    ring_meta[3] = ring_sz
+    ring_meta[4] = sqe_sz
+    ring_meta[5] = u64(ptr_read_u32(base + sq_mask_o))
+    ring_meta[6] = sq_entries
+    ring_meta[7] = u64(ptr_read_u32(base + sq_tail_o))
+    ring_meta[8] = base + sq_head_o
+    ring_meta[9] = base + sq_tail_o
+    ring_meta[10] = base + sq_array_o
+    ring_meta[11] = base + cq_head_o
+    ring_meta[12] = base + cq_tail_o
+    ring_meta[13] = base + cqes_o
+    ring_meta[14] = u64(ptr_read_u32(base + cq_mask_o))
+    // Identity SQ index array: slot i always refers to SQE i
+    let ai: u64 = 0
+    loop {
+        if ai >= sq_entries { break }
+        _ = ptr_write_u32(ring_meta[10] + ai * 4, ai)
+        ai = ai + 1
+    }
+    0
+
+// Queue one SQE; returns 0, or -16 (EBUSY) if the SQ ring is full.
+fn uring_prep(opcode: u64, sqe_flags: u64, fd: i64, addr: u64, len: u64, ud: u64) cap(io) -> i64 =
+    let tail: u64 = ring_meta[7]
+    let head: u64 = u64(ptr_read_u32(ring_meta[8]))
+    if ((tail - head) & 0xFFFFFFFF) >= ring_meta[6] { return -16 }
+    let sqe: u64 = ring_meta[2] + (tail & ring_meta[5]) * 64
+    let w: u64 = 0
+    loop {
+        if w >= 64 { break }
+        _ = ptr_write_u64(sqe + w, 0)
+        w = w + 8
+    }
+    _ = ptr_write_u8(sqe, opcode)
+    _ = ptr_write_u8(sqe + 1, sqe_flags)
+    _ = ptr_write_u32(sqe + 4, u64(fd) & 0xFFFFFFFF)
+    _ = ptr_write_u64(sqe + 16, addr)
+    _ = ptr_write_u32(sqe + 24, len)
+    _ = ptr_write_u64(sqe + 32, ud)
+    let nt: u64 = (tail + 1) & 0xFFFFFFFF
+    ring_meta[7] = nt
+    _ = ptr_write_u32(ring_meta[9], nt)
+    0
+
+// IORING_OP_SEND (26) with IOSQE_CQE_SKIP_SUCCESS (1 << 6): CQE only on error
+fn uring_prep_send_skip(fd: i64, src: u64, off: u64, len: u64, ud: u64) cap(io) -> i64 =
+    uring_prep(26, 64, fd, src + off, len, ud)
+
+// IORING_OP_RECV (27)
+fn uring_prep_recv(fd: i64, dst: u64, off: u64, len: u64, ud: u64) cap(io) -> i64 =
+    uring_prep(27, 0, fd, dst + off, len, ud)
+
+// Submit all queued SQEs, wait for >= 1 CQE (at most `wait_ms` ms), then copy up
+// to `max_cqe` CQEs into out[3*i .. 3*i+3) = (user_data, i64 res, flags).
+// Returns the number of CQEs copied (0 on timeout), or -errno.
+fn uring_submit_and_wait(out: u64, max_cqe: u64, wait_ms: u64) cap(io) -> i64 =
+    let ts: [u64; 2]
+    let garg: [u64; 3]
+    let tsp: u64 = ptr_of(ts)
+    let gp: u64 = ptr_of(garg)
+    _ = ptr_write_u64(tsp, 0)
+    _ = ptr_write_u64(tsp + 8, wait_ms * 1000000)
+    _ = ptr_write_u64(gp, 0)
+    _ = ptr_write_u64(gp + 8, 0)
+    _ = ptr_write_u64(gp + 16, tsp)
+    let to_submit: u64 = (ring_meta[7] - u64(ptr_read_u32(ring_meta[8]))) & 0xFFFFFFFF
+    // IORING_ENTER_GETEVENTS (1) | IORING_ENTER_EXT_ARG (8)
+    let rc: i64 = sys_syscall(426, ring_meta[0], to_submit, 1, 9, gp, 24)
+    if rc < 0 and rc != -62 and rc != -4 and rc != -16 { return rc }
+    let head: u64 = u64(ptr_read_u32(ring_meta[11]))
+    let tail: u64 = u64(ptr_read_u32(ring_meta[12]))
+    let n: u64 = 0
+    loop {
+        if head == tail or n >= max_cqe { break }
+        let cqe: u64 = ring_meta[13] + (head & ring_meta[14]) * 16
+        _ = ptr_write_u64(out + n * 24, ptr_read_u64(cqe))
+        _ = ptr_write_u64(out + n * 24 + 8, u64(i64(i32(ptr_read_u32(cqe + 8)))))
+        _ = ptr_write_u64(out + n * 24 + 16, u64(ptr_read_u32(cqe + 12)))
+        head = (head + 1) & 0xFFFFFFFF
+        n = n + 1
+    }
+    _ = ptr_write_u32(ring_meta[11], head)
+    i64(n)
+
+// ---------------------------------------------------------------------------
+// 5. Socket Connect & Overlapped io_uring Slot Helpers
+// ---------------------------------------------------------------------------
+
+fn open_conn(port: u32) cap(net, io) -> i64 =
+    let out_fd: i64 = -1
+    let attempt: u32 = 0
+    loop {
+        if attempt >= 200 { break }
+        attempt = attempt + 1
+        let fd: i64 = sys_socket(2, 1, 0)
+        if fd >= 0 {
+            let _nd: i64 = sys_setsockopt_nodelay(fd)
+            let rc: i64 = sys_connect_ipv4(fd, 0x7F000001, u64(port))
+            if rc == 0 {
+                out_fd = fd
+                break
+            }
+            let _cl: i64 = sys_close(fd)
+        }
+        let spin: u32 = 0
+        loop {
+            if spin >= 2000 { break }
+            spin = spin + 1
+        }
+    }
+    out_fd
+
+fn arm_slot_req(slot: u32) cap(net, io) -> i64 =
+    let fd: i64 = conn_fd[slot]
+    let k_raw: u32 = u32(conn_kind[slot])
+    let k: u32 = if k_raw <= 2 { k_raw } else { 0 }
+    let gen: u32 = conn_gen[slot]
+    let slot_ud: u64 = (u64(gen) << 16) | u64(slot)
+    let tag_send: u64 = (u64(1) << 48) | slot_ud
+    let tag_recv: u64 = (u64(2) << 48) | slot_ud
+    let roff: u32 = req_offset(k)
+    let rlen: u32 = req_length(k)
+    conn_pend[slot] = 0
+    let ps: i64 = uring_prep_send_skip(fd, ptr_of(REQ_ALL), u64(roff), u64(rlen), tag_send)
+    let pr: i64 = uring_prep_recv(fd, ptr_of(rx_pool), u64(slot * 512), 512, tag_recv)
+    if ps < 0 { ps } else { pr }
+
+fn reconnect_slot(slot: u32, port: u32) cap(net, io) -> u32 =
+    let old_fd: i64 = conn_fd[slot]
+    if old_fd >= 0 {
+        // shutdown(SHUT_RDWR) first: close() alone does not cancel the recv that
+        // io_uring still holds a file reference for, leaking the socket.
+        let _sd: i64 = sys_syscall(48, old_fd, 2)
+        let _cl: i64 = sys_close(old_fd)
+        conn_fd[slot] = -1
+    }
+    let next_g: u32 = (conn_gen[slot] + 1) & 0xFFFF
+    conn_gen[slot] = next_g
+    conn_pend[slot] = 0
+    let nfd: i64 = open_conn(port)
+    let ok: u32 = 0
+    if nfd >= 0 {
+        conn_fd[slot] = nfd
+        if arm_slot_req(slot) == 0 { ok = 1 }
+    }
+    ok
+
+// ---------------------------------------------------------------------------
+// 6. Per-Worker 64-Connection 3-Way io_uring Benchmark Loop (3000 ms)
+// ---------------------------------------------------------------------------
+
+// `start_ms` is a CLOCK_MONOTONIC instant chosen by the parent before forking, so
+// all 8 workers measure the SAME [start_ms, start_ms + 3000) window.
+fn run_worker(worker_id: u32, target_cpu: u32, port: u32, write_fd: i64, start_ms: i64) cap(net, io) -> i64 =
+    let _aff: i64 = sys_sched_setaffinity_cpu(u64(target_cpu))
+
+    let ok_reqs: u64 = 0
+    let err_reqs: u64 = 0
+    let ok_get: u64 = 0
+    let ok_cl: u64 = 0
+    let ok_chk: u64 = 0
+    let elapsed_ms: u64 = 1
+    let exit_code: u64 = 0
+
+    let ring_rc: i64 = uring_init(512)
+    if ring_rc < 0 {
+        err_reqs = 1
+        exit_code = 1
+    } else {
+        // Open 64 concurrent keep-alive TCP connections
+        let connected: u32 = 0
+        let s: u32 = 0
+        loop {
+            if s >= 64 { break }
+            conn_fd[s] = -1
+            conn_kind[s] = u8((s + worker_id) % 3)
+            conn_pend[s] = 0
+            conn_gen[s] = 1
+            let fd: i64 = open_conn(port)
+            if fd >= 0 {
+                conn_fd[s] = fd
+                connected = connected + 1
+            } else {
+                err_reqs = err_reqs + 1
+            }
+            s = s + 1
+        }
+
+        // Common start barrier (1 ms naps); a worker whose connect phase overran
+        // starts late and reports its shorter elapsed time honestly.
+        let nap: [u64; 2]
+        let napp: u64 = ptr_of(nap)
+        _ = ptr_write_u64(napp, 0)
+        _ = ptr_write_u64(napp + 8, 1000000)
+        let t0: i64 = sys_clock_gettime_ms()
+        loop {
+            if t0 >= start_ms { break }
+            let _ns: i64 = sys_syscall(35, napp, 0)
+            t0 = sys_clock_gettime_ms()
+        }
+        let deadline: i64 = start_ms + 3000
+
+        if connected > 0 {
+            // Prime initial overlapped SEND_SKIP + RECV on all connected slots
+            let i0: u32 = 0
+            loop {
+                if i0 >= 64 { break }
+                if conn_fd[i0] >= 0 {
+                    if arm_slot_req(i0) != 0 { err_reqs = err_reqs + 1 }
+                }
+                i0 = i0 + 1
+            }
+
+            let batches: u32 = 0
+            let now_ms: i64 = t0
+            loop {
+                let left: i64 = deadline - now_ms
+                let wait_ms: u64 = if left > 50 { 50 } else if left < 1 { 1 } else { u64(left) }
+                let ncqe: i64 = uring_submit_and_wait(ptr_of(cqe_buf), 128, wait_ms)
+                if ncqe < 0 {
+                    err_reqs = err_reqs + 1
+                    break
+                }
+                let n_cqe: u32 = u32(ncqe)
+                let ci: u32 = 0
+                loop {
+                    if ci >= n_cqe { break }
+                    let base_i: u32 = ci * 3
+                    let ud: u64 = cqe_buf[base_i]
+                    let res: i64 = i64(cqe_buf[base_i + 1])
+                    let tag: u32 = u32(ud >> 48)
+                    let gen: u32 = u32((ud >> 16) & 0xFFFF)
+                    let slot: u32 = u32(ud & 0xFFFF)
+
+                    if slot < 64 {
+                        if conn_gen[slot] == gen and conn_fd[slot] >= 0 {
+                            if tag == 2 {
+                                // RECV completion
+                                if res <= 0 {
+                                    if res == -11 or res == -4 {
+                                        let fd_r: i64 = conn_fd[slot]
+                                        let p_r: u32 = conn_pend[slot]
+                                        let safe_p: u32 = if p_r < 512 { p_r } else { 0 }
+                                        let _pr_retry: i64 = uring_prep_recv(fd_r, ptr_of(rx_pool), u64(slot * 512 + safe_p), u64(512 - safe_p), ud)
+                                    } else {
+                                        err_reqs = err_reqs + 1
+                                        let _rc1: u32 = reconnect_slot(slot, port)
+                                    }
+                                } else {
+                                    let p_old: u32 = conn_pend[slot]
+                                    let safe_old: u32 = if p_old < 512 { p_old } else { 0 }
+                                    let max_add: u32 = 512 - safe_old
+                                    let add_u: u32 = if res > i64(max_add) { max_add } else { u32(res) }
+                                    let rlen: u32 = safe_old + add_u
+                                    let k_cur: u32 = u32(conn_kind[slot])
+                                    let vrc: i64 = validate_response(slot * 512, rlen, k_cur)
+                                    if vrc > 0 {
+                                        ok_reqs = ok_reqs + 1
+                                        if k_cur == 0 {
+                                            ok_get = ok_get + 1
+                                        } else if k_cur == 1 {
+                                            ok_cl = ok_cl + 1
+                                        } else {
+                                            ok_chk = ok_chk + 1
+                                        }
+                                        let k_safe: u32 = if k_cur <= 2 { k_cur } else { 0 }
+                                        conn_kind[slot] = u8(next_kind(k_safe))
+                                        if arm_slot_req(slot) != 0 {
+                                            err_reqs = err_reqs + 1
+                                            let _rc4: u32 = reconnect_slot(slot, port)
+                                        }
+                                    } else if vrc == 0 {
+                                        // Partial TCP response: wait for remaining bytes
+                                        conn_pend[slot] = rlen
+                                        let fd_p: i64 = conn_fd[slot]
+                                        let _pr_more: i64 = uring_prep_recv(fd_p, ptr_of(rx_pool), u64(slot * 512 + rlen), u64(512 - rlen), ud)
+                                    } else {
+                                        // Protocol / status / body / framing mismatch
+                                        err_reqs = err_reqs + 1
+                                        let _rc2: u32 = reconnect_slot(slot, port)
+                                    }
+                                }
+                            } else if tag == 1 {
+                                // SEND_SKIP only delivers a CQE on send error
+                                if res < 0 {
+                                    err_reqs = err_reqs + 1
+                                    let _rc3: u32 = reconnect_slot(slot, port)
+                                }
+                            }
+                        }
+                    }
+                    ci = ci + 1
+                }
+
+                batches = batches + 1
+                if (batches & 15) == 0 or ncqe == 0 {
+                    now_ms = sys_clock_gettime_ms()
+                    if now_ms >= deadline { break }
+                }
+            }
+        }
+
+        let t1: i64 = sys_clock_gettime_ms()
+        elapsed_ms = if t1 > t0 { u64(t1 - t0) } else { 1 }
+
+        // Close all sockets cleanly
+        let cs: u32 = 0
+        loop {
+            if cs >= 64 { break }
+            if conn_fd[cs] >= 0 {
+                let _sd: i64 = sys_syscall(48, conn_fd[cs], 2)
+                let _c: i64 = sys_close(conn_fd[cs])
+                conn_fd[cs] = -1
+            }
+            cs = cs + 1
+        }
+    }
+
+    let _p0: u32 = pack_u64_le(0, ok_reqs)
+    let _p1: u32 = pack_u64_le(8, err_reqs)
+    let _p2: u32 = pack_u64_le(16, elapsed_ms)
+    let _p3: u32 = pack_u64_le(24, ok_get)
+    let _p4: u32 = pack_u64_le(32, ok_cl)
+    let _p5: u32 = pack_u64_le(40, ok_chk)
+    let woff: u32 = 0
+    loop {
+        if woff >= 48 { break }
+        let nw: i64 = sys_write_buf(write_fd, ptr_of(msg_buf), u64(woff), u64(48 - woff))
+        if nw <= 0 { break }
+        woff = woff + u32(nw)
+    }
+    let _cw: i64 = sys_close(write_fd)
+    let _ex: i64 = sys_exit(exit_code)
+    0
+
+// ---------------------------------------------------------------------------
+// 7. Main Coordinator: Spawn 8 Workers, Aggregate via Pipes, Print Summary
+// ---------------------------------------------------------------------------
+
+fn main(port_arg: u32) cap(net, io) -> i64 =
+    let port: u32 = decode_port(port_arg)
+
+    // Discover allowed CPUs (respects `taskset -c 10-19` automatically!)
+    cpu_mask[0] = 0
+    cpu_mask[1] = 0
+    let _ga: i64 = sys_sched_getaffinity_mask(ptr_of(cpu_mask))
+    let m0: u64 = cpu_mask[0]
+    let m1: u64 = cpu_mask[1]
+    let n_avail: u32 = 0
+    let c: u32 = 0
+    loop {
+        if c >= 128 { break }
+        let bit_set: u64 = if c < 64 { (m0 >> u64(c)) & 1 } else { (m1 >> u64(c - 64)) & 1 }
+        if bit_set != 0 {
+            cpu_list[n_avail] = c
+            n_avail = n_avail + 1
+        }
+        c = c + 1
+    }
+    if n_avail == 0 {
+        cpu_list[0] = 0
+        n_avail = 1
+    }
+
+    let n_workers: u32 = 8
+    // Shared measurement window: 500 ms for fork + 64 connects per worker
+    let start_ms: i64 = sys_clock_gettime_ms() + 500
+    let wi: u32 = 0
+    loop {
+        if wi >= n_workers { break }
+        child_rfd[wi] = -1
+        child_pid[wi] = -1
+        let prc: i64 = sys_pipe(ptr_of(pipe_fds))
+        if prc == 0 {
+            let rfd: i64 = i64(pipe_fds[0])
+            let wfd: i64 = i64(pipe_fds[1])
+            let pid: i64 = sys_fork()
+            if pid == 0 {
+                let _cr: i64 = sys_close(rfd)
+                let k: u32 = 0
+                loop {
+                    if k >= wi { break }
+                    if child_rfd[k] >= 0 {
+                        let _ck: i64 = sys_close(child_rfd[k])
+                    }
+                    k = k + 1
+                }
+                let cpu_idx: u32 = wi % n_avail
+                let target_cpu: u32 = cpu_list[cpu_idx]
+                let _rw: i64 = run_worker(wi, target_cpu, port, wfd, start_ms)
+                let _ex: i64 = sys_exit(0)
+            } else if pid > 0 {
+                let _cw: i64 = sys_close(wfd)
+                child_rfd[wi] = rfd
+                child_pid[wi] = pid
+            } else {
+                let _cr2: i64 = sys_close(rfd)
+                let _cw2: i64 = sys_close(wfd)
+            }
+        }
+        wi = wi + 1
+    }
+
+    // Collect 48-byte stat structs from all 8 workers and reap children
+    let tot_ok: u64 = 0
+    let tot_err: u64 = 0
+    let tot_ms: u64 = 0
+    let tot_get: u64 = 0
+    let tot_cl: u64 = 0
+    let tot_chk: u64 = 0
+    let got_w: u64 = 0
+
+    let ri: u32 = 0
+    loop {
+        if ri >= n_workers { break }
+        let rfd: i64 = child_rfd[ri]
+        if rfd >= 0 {
+            let roff: u32 = 0
+            loop {
+                if roff >= 48 { break }
+                let nr: i64 = sys_read_buf(rfd, ptr_of(msg_buf), u64(roff), u64(48 - roff))
+                if nr <= 0 { break }
+                roff = roff + u32(nr)
+            }
+            let _cr3: i64 = sys_close(rfd)
+            if roff == 48 {
+                tot_ok = tot_ok + unpack_u64_le(0)
+                tot_err = tot_err + unpack_u64_le(8)
+                tot_ms = tot_ms + unpack_u64_le(16)
+                tot_get = tot_get + unpack_u64_le(24)
+                tot_cl = tot_cl + unpack_u64_le(32)
+                tot_chk = tot_chk + unpack_u64_le(40)
+                got_w = got_w + 1
+            } else {
+                tot_err = tot_err + 1
+            }
+        } else {
+            // pipe() or fork() failed: a missing worker is an error, not a silent 7/8 run
+            tot_err = tot_err + 1
+        }
+        if child_pid[ri] > 0 {
+            let _wp: i64 = sys_waitpid(child_pid[ri])
+        }
+        ri = ri + 1
+    }
+
+    let avg_ms: u64 = if got_w > 0 and tot_ms >= got_w { tot_ms / got_w } else { 1 }
+    let rps: u64 = (tot_ok * 1000) / avg_ms
+
+    // "HTTPARENA_3WAY_OK reqs=<N> errors=<E> ms=<M> rps=<R> get=<G> post_cl=<C> post_chk=<K> workers=<W>\n"
+    let op_p: u32 = 0
+    out_buf.copy_from(op_p, S_PREFIX, 0, 23)
+    op_p = op_p + 23
+    op_p = fmt_u64_out(op_p, tot_ok)
+
+    out_buf.copy_from(op_p, S_ERRORS, 0, 8)
+    op_p = op_p + 8
+    op_p = fmt_u64_out(op_p, tot_err)
+
+    out_buf.copy_from(op_p, S_MS, 0, 4)
+    op_p = op_p + 4
+    op_p = fmt_u64_out(op_p, avg_ms)
+
+    out_buf.copy_from(op_p, S_RPS, 0, 5)
+    op_p = op_p + 5
+    op_p = fmt_u64_out(op_p, rps)
+
+    out_buf.copy_from(op_p, S_GET, 0, 5)
+    op_p = op_p + 5
+    op_p = fmt_u64_out(op_p, tot_get)
+
+    out_buf.copy_from(op_p, S_POST_CL, 0, 9)
+    op_p = op_p + 9
+    op_p = fmt_u64_out(op_p, tot_cl)
+
+    out_buf.copy_from(op_p, S_POST_CHK, 0, 10)
+    op_p = op_p + 10
+    op_p = fmt_u64_out(op_p, tot_chk)
+
+    out_buf.copy_from(op_p, S_WORKERS, 0, 9)
+    op_p = op_p + 9
+    op_p = fmt_u64_out(op_p, got_w)
+
+    out_buf[op_p] = 10
+    op_p = op_p + 1
+
+    let _wo: i64 = sys_write_buf(1, ptr_of(out_buf), 0, u64(op_p))
+    if tot_err == 0 and tot_ok > 0 and got_w == u64(n_workers) { 0 } else { 1 }

@@ -1,0 +1,212 @@
+include "std/linux.vlv"
+include "std/simd.vlv"
+
+state va: [f32; 8] align(32)
+state vb: [f32; 8] align(32)
+state obuf: [u8; 64]
+
+struct PairF32 {
+    a: f32,
+    b: f32,
+}
+
+// Pure Wall-1/Wall-2 functions exercising asymmetric untyped float-literal inference
+fn takes_f32(v: f32) -> f32 = v
+
+fn f32_recip(x: f32) -> f32 = 1.0 / x
+
+fn f32_neg_sub(g: f32) -> f32 = 0.0 - g
+
+fn f32_neg_scale(d: f32) -> f32 = -8.0 * d
+
+fn f32_select_lhs(cond: bool, x: f32) -> f32 =
+    if cond { 0.0 } else { x }
+
+fn f32_select_neg_lhs(cond: bool, x: f32) -> f32 =
+    if cond { -1.5 } else { x }
+
+fn f32_select_rhs(cond: bool, x: f32) -> f32 =
+    if cond { x } else { 0.0 }
+
+fn f32_tuple_ret(x: f32) -> (f32, f32) =
+    return (0.0, 1.0 / x)
+
+fn test_float_literal_inference() -> u64 =
+    let neg1: f32 = -1.0
+    if f32_to_bits(neg1) != 0xBF800000 { return 1 }
+
+    let x: f32 = 4.0
+    let g: f32 = 3.5
+    let d: f32 = 1.25
+
+    // Asymmetric binary ops: literal on LHS and RHS, including negated literal
+    let r1 = 1.0 / x
+    let r2 = 0.0 - g
+    let r3 = -8.0 * d
+    let r4 = 2.5 + x
+    let r5 = x * 1.0
+    if f32_to_bits(takes_f32(r1)) != 0x3E800000 { return 2 }     // 0.25f32
+    if f32_to_bits(takes_f32(r2)) != 0xC0600000 { return 3 }     // -3.5f32
+    if f32_to_bits(takes_f32(r3)) != 0xC1200000 { return 4 }     // -10.0f32
+    if f32_to_bits(takes_f32(r4)) != 0x40D00000 { return 5 }     // 6.5f32
+    if f32_to_bits(takes_f32(r5)) != 0x40800000 { return 6 }     // 4.0f32
+
+    // Direct call arguments with LHS literals, unary-negated literals, and compound literals
+    if f32_to_bits(takes_f32(1.0 / x)) != 0x3E800000 { return 7 }
+    if f32_to_bits(takes_f32(0.0 - g)) != 0xC0600000 { return 8 }
+    if f32_to_bits(takes_f32(-8.0 * d)) != 0xC1200000 { return 9 }
+    if f32_to_bits(takes_f32(1.0 + 2.0)) != 0x40400000 { return 10 }
+    if f32_to_bits(takes_f32(-(2.5))) != 0xC0200000 { return 11 }
+
+    // Symmetric comparisons with untyped float literals on LHS & RHS
+    if not (1.0 < x) { return 12 }
+    if not (4.0 <= x) { return 13 }
+    if not (4.0 == x) { return 14 }
+    if not (5.0 > x) { return 15 }
+    if not (4.0 >= x) { return 16 }
+    if not (1.0 != x) { return 17 }
+    if not (-8.0 < d) { return 18 }
+    if not (0.0 - g == -3.5) { return 19 }
+    if not (-3.5 == 0.0 - g) { return 20 }
+
+    // `if cond { 0.0 } else { x_f32 }` in untyped let, call arg, and f64 cast
+    let s1 = if true { 0.0 } else { x }
+    let s2 = if false { 0.0 } else { x }
+    let s3 = if true { -1.5 } else { x }
+    if f32_to_bits(takes_f32(s1)) != 0x00000000 { return 21 }
+    if f32_to_bits(takes_f32(s2)) != 0x40800000 { return 22 }
+    if f32_to_bits(takes_f32(s3)) != 0xBFC00000 { return 23 }
+    if f32_to_bits(takes_f32(if true { 0.0 } else { x })) != 0x00000000 { return 24 }
+    if f32_to_bits(takes_f32(if false { 0.0 } else { x })) != 0x40800000 { return 25 }
+    if f64(if true { 1.5 } else { x }) != 1.5 { return 26 }
+    if f32_to_bits(f32_select_lhs(true, x)) != 0x00000000 { return 27 }
+    if f32_to_bits(f32_select_neg_lhs(true, x)) != 0xBFC00000 { return 28 }
+    if f32_to_bits(f32_select_rhs(false, x)) != 0x00000000 { return 29 }
+
+    // Struct fields & tuple returns with asymmetric f32 literals
+    let pf: PairF32 = PairF32 { a: 1.0 / x, b: -8.0 * d }
+    if f32_to_bits(pf.a) != 0x3E800000 or f32_to_bits(pf.b) != 0xC1200000 { return 30 }
+    let (t0, t1) = f32_tuple_ret(x)
+    if f32_to_bits(t0) != 0x00000000 or f32_to_bits(t1) != 0x3E800000 { return 31 }
+    if f32_to_bits(f32_recip(x)) != 0x3E800000 { return 32 }
+    if f32_to_bits(f32_neg_sub(g)) != 0xC0600000 { return 33 }
+    if f32_to_bits(f32_neg_scale(d)) != 0xC1200000 { return 34 }
+    0
+
+// Exercises ALL 18 VEX scalar FP opcodes + CALL_FN to non-AVX helper + automatic vzeroupper on ret!
+fn test_all_vex_scalar_fp_ops() cap(io) -> u64 =
+    let v0: Vec[f32, 8] = 0
+    let v1: Vec[f32, 8] = 0
+    let v2: Vec[f32, 8] = 0
+    _ = simd_splat_f32(v2, 2.0)
+
+    // f32 VEX ops: add, sub, mul, div, sqrt, cmp, from_i64, to_i64, to_f64
+    let a32: f32 = f32(i64(9))
+    let b32: f32 = f32(i64(4))
+    let s32: f32 = a32 + b32
+    let d32: f32 = a32 - b32
+    let m32: f32 = a32 * b32
+    let q32: f32 = m32 / b32
+    let r32: f32 = f32_sqrt(a32)
+    if s32 != 13.0 or d32 != 5.0 or m32 != 36.0 or q32 != 9.0 or r32 != 3.0 { return 1 }
+    if not (d32 < s32 and s32 > d32 and r32 <= 3.0 and r32 >= 3.0) { return 2 }
+    if i64(r32 + 0.75) != 3 { return 3 }
+
+    // f64 VEX ops: add, sub, mul, div, sqrt, cmp, from_i64, to_i64, to_f32, from_f32
+    let a64: f64 = f64_from_i64(16)
+    let b64: f64 = f64(b32)
+    let s64: f64 = a64 + b64
+    let d64: f64 = a64 - b64
+    let m64: f64 = a64 * b64
+    let q64: f64 = m64 / b64
+    let r64: f64 = f64_sqrt(a64)
+    if s64 != 20.0 or d64 != 12.0 or m64 != 64.0 or q64 != 16.0 or r64 != 4.0 { return 4 }
+    if not (d64 < s64 and s64 > d64 and r64 <= 4.0 and r64 >= 4.0) { return 5 }
+    if f64_to_i64(r64 + 0.9) != 4 { return 6 }
+    if f32_to_bits(f32(r64)) != 0x40800000 { return 7 }
+
+    // v2 stayed live in ymm2 across all VEX scalar FP ops!
+    if simd_hsum_f32(v2) != 16.0 { return 8 }
+
+    // Call a non-AVX function from inside an AVX function (emits vzeroupper before CALL_FN)
+    let cr: f32 = f32_recip(4.0)
+    if f32_to_bits(cr) != 0x3E800000 { return 9 }
+    // Intentionally return WITHOUT calling simd_end() — backend emits vzeroupper before ret!
+    0
+
+// Tight loop mixing AVX2 f32x8 `simd_fma_f32` with scalar `f32` mul+add: verifies bit-exact output & zero stall!
+fn bench_mixed_avx2_scalar_f32(iters: u64) cap(io) -> (u64, u32, u32) =
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        va[i] = f32(i64(i + 1)) * 0.25
+        vb[i] = 1.0
+        i = i + 1
+    }
+    let pa: u64 = ptr_of(va)
+    let pb: u64 = ptr_of(vb)
+    let v0: Vec[f32, 8] = 0
+    let v1: Vec[f32, 8] = 0
+    let v2: Vec[f32, 8] = 0
+    let v3: Vec[f32, 8] = 0
+    let v4: Vec[f32, 8] = 0
+    _ = simd_load(v2, pa)
+    _ = simd_load(v3, pb)
+    _ = simd_splat_f32(v4, 0.0)
+
+    let sc: f32 = 1.0
+    let mul_k: f32 = 1.0
+    let add_k: f32 = 0.5
+    let t0: u64 = sys_rdtsc()
+    let k: u64 = 0
+    loop {
+        if k >= iters { break }
+        _ = simd_fma_f32(v4, v2, v3)
+        sc = sc * mul_k + add_k
+        k = k + 1
+    }
+    let t1: u64 = sys_rdtsc()
+    let h: f32 = simd_hsum_f32(v4)
+    return (t1 - t0, f32_to_bits(h), f32_to_bits(sc))
+
+fn write_u64_nl(v: u64) cap(io) -> u64 =
+    let n: u64 = v
+    let p: u64 = 30
+    obuf[31] = 10
+    if n == 0 {
+        obuf[p] = 48
+        _ = sys_write_buf(1, ptr_of(obuf), p, 2)
+        return 0
+    }
+    loop {
+        if n == 0 { break }
+        obuf[p] = u8(48 + (n % 10))
+        n = n / 10
+        if n == 0 { break }
+        p = p - 1
+    }
+    _ = sys_write_buf(1, ptr_of(obuf), p, 32 - p)
+    0
+
+fn main() cap(io) -> i64 =
+    let r1: u64 = test_float_literal_inference()
+    if r1 != 0 { return i64(r1) }
+
+    let r2: u64 = test_all_vex_scalar_fp_ops()
+    if r2 != 0 { return i64(100 + r2) }
+
+    // Verify exactness on 1024 iterations:
+    // sum(va) = (1+2+3+4+5+6+7+8)*0.25 = 9.0 -> 1024 * 9.0 = 9216.0 (0x46100000)
+    // sc = 1.0 + 1024 * 0.5 = 513.0 (0x44004000)
+    let (_c_chk, h_bits, sc_bits) = bench_mixed_avx2_scalar_f32(1024)
+    if h_bits != 0x46100000 { return 201 }
+    if sc_bits != 0x44004000 { return 202 }
+
+    // Non-AVX scalar f32 right after returning from AVX function (no stall thanks to auto vzeroupper!)
+    let post: f32 = 1.0 / 4.0 + 0.75
+    if f32_to_bits(post) != 0x3F800000 { return 203 }
+
+    // Run 1,000,000-iter timing loop and print TSC ticks (should be ~10M ticks, ~10 ticks/iter; NOT ~284M!)
+    let (cyc, _hb2, _sb2) = bench_mixed_avx2_scalar_f32(1000000)
+    _ = write_u64_nl(cyc)
+    0

@@ -1,0 +1,1719 @@
+// ===========================================================================
+// Velvet Pure WebAssembly Auditor & Lifter (`vlv_wasm_lift_check.vlv`)
+// ---------------------------------------------------------------------------
+// 100% Pure-Velvet, zero-dependency binary `.wasm` parser, Wall-2 purity gate,
+// structured stack-machine & CFG dispatch-loop lifter, pure Velvet emitter,
+// and RFC 8259 JSON audit receipt writer (`std/json.vlv` + `std/sha256.vlv`).
+//
+// Usage:
+//   vlv_wasm_lift_check <in.wasm> <out.vlv> [out.vwasm.json]
+//
+// If [out.vwasm.json] is omitted, it is derived from <out.vlv> by replacing
+// a trailing ".vlv" (if present) with ".vwasm.json" (else appending it).
+//
+// Exit codes:
+//   0  Pure module lifted and written successfully
+//   1  Usage or I/O error
+//   2  Invalid / truncated .wasm binary
+//   3  REJECTED by Wall-2 Pure Sandbox Gate (n_imports > 0)
+//   4  Target export not found or unsupported opcode / control flow
+// ===========================================================================
+
+include "std/linux.vlv"
+include "std/bytes.vlv"
+include "std/fmt.vlv"
+include "std/json.vlv"
+include "std/sha256.vlv"
+
+// --- CLI & File Buffers ---
+state arg_in:     [u8; 4096]
+state arg_out_v:  [u8; 4096]
+state arg_out_j:  [u8; 4200]
+state wasm_buf:   [u8; 1048576]
+state wasm_len:   [u64; 1]
+state wl_sha_raw:    [u8; 32]
+state wl_sha_hex:    [u8; 68]
+
+// --- Output Formatters ---
+state vlv_fmt:    [u64; 4]
+state json_fmt:   [u64; 4]
+
+// --- Parsed Wasm Metadata ---
+state ty_nparams: [u32; 64]
+state ty_nres:    [u32; 64]
+state ty_p_off:   [u32; 64]
+state ty_r_off:   [u32; 64]
+state ty_ptys:    [u8; 512]
+state ty_rtys:    [u8; 256]
+state n_types:    [u32; 1]
+
+state n_imports:  [u32; 1]
+state has_imp_sec:[u32; 1]
+
+state fn_ty:      [u32; 256]
+state n_funcs:    [u32; 1]
+
+state exp_fidx:   [u32; 256]
+state exp_off:    [u32; 256]
+state exp_len:    [u32; 256]
+state exp_names:  [u8; 8192]
+state exp_nbuf:   [u32; 1]
+state n_exports:  [u32; 1]
+
+state code_bstart:[u32; 256]
+state code_bend:  [u32; 256]
+state code_nloc:  [u32; 256]
+state n_codes:    [u32; 1]
+state n_sections: [u32; 1]
+
+state cur_pos:    [u32; 1]
+state cur_end:    [u32; 1]
+state parse_err:  [u32; 1]
+
+// --- Lifter Expression Pool (1-indexed; 0 = none) ---
+state ex_kind:    [u8; 2048]
+state ex_op:      [u8; 2048]
+state ex_is64:    [u8; 2048]
+state ex_a:       [u32; 2048]
+state ex_b:       [u32; 2048]
+state ex_c:       [u32; 2048]
+state ex_val:     [u64; 2048]
+state ex_cnt:     [u32; 1]
+
+state carg_ex:    [u32; 512]
+state carg_next:  [u32; 512]
+state carg_cnt:   [u32; 1]
+
+state val_stk:    [u32; 256]
+state val_sp:     [u32; 1]
+state loc_env:    [u32; 64]
+state param_used: [u32; 32]
+state lift_mode:  [u32; 1]  // 0=none, 1=structured, 2=cfg_dispatch
+state ops_decoded:[u32; 1]
+state lift_err:   [u32; 1]
+state lift_err_op:[u32; 1]
+state root_expr:  [u32; 1]
+state sel_exp_idx:[u32; 1]
+state sel_fidx:   [u32; 1]
+state sel_nparams:[u32; 1]
+state sel_is64:   [u32; 1]
+state sel_has_ret:[u32; 1]
+
+state arg_exp:       [u8; 256]
+state arg_exp_len:   [u32; 1]
+state exp_lifted:    [u8; 256]
+state exp_mode:      [u8; 256]
+state exp_err:       [u32; 256]
+state exp_ops:       [u32; 256]
+state wl_lifted_cnt: [u32; 1]
+state wl_skipped_cnt:[u32; 1]
+state wl_total_ops:  [u32; 1]
+state wl_primary_exp:[u32; 1]
+
+state cf_kind:    [u8; 64]
+state cf_cond:    [u32; 64]
+state cf_then:    [u32; 64]
+state cf_sp_save: [u32; 64]
+state cf_has_else:[u8; 64]
+state cf_sp:      [u32; 1]
+
+state blk_start:  [u32; 32]
+state blk_end:    [u32; 32]
+state cfg_nblk:   [u32; 1]
+state cfg_pc_loc: [u32; 1]
+
+state fr_blk:     [u32; 24]
+state fr_pc:      [u32; 24]
+state fr_end:     [u32; 24]
+state fr_stage:   [u32; 24]
+state fr_cond:    [u32; 24]
+state fr_then:    [u32; 24]
+state fr_if_end:  [u32; 24]
+state fr_env:     [u32; 1536]
+state fr_vstk:    [u32; 768]
+state fr_vsp:     [u32; 24]
+state fr_steps:   [u32; 1]
+state cfg_res:    [u32; 1]
+state cfg_res_ok: [u32; 1]
+
+state em_node:    [u32; 256]
+state em_kind:    [u8; 256]
+state em_str_id:  [u32; 256]
+state em_sp:      [u32; 1]
+
+// --- Small Helpers ---
+fn w_u8(idx: u32) cap(io) -> u8 =
+    if idx < 1048576 { wasm_buf[idx] } else { 0 }
+
+fn rd_byte() cap(io) -> u32 =
+    let p: u32 = cur_pos[0]
+    let e: u32 = cur_end[0]
+    if p >= e {
+        parse_err[0] = 1
+        return 0
+    }
+    let b: u32 = u32(w_u8(p))
+    cur_pos[0] = p + 1
+    b
+
+fn rd_uleb32() cap(io) -> u32 =
+    let res: u32.wrap = 0
+    let shift: u32 = 0
+    loop {
+        if shift >= 35 {
+            parse_err[0] = 2
+            return 0
+        }
+        let b: u32 = rd_byte()
+        if parse_err[0] != 0 { return 0 }
+        let chunk: u32.wrap = (b & 127) << shift
+        res = res | chunk
+        if (b & 128) == 0 { return res }
+        shift = shift + 7
+    }
+    res
+
+fn rd_sleb64() cap(io) -> u64 =
+    let res: u64.wrap = 0
+    let shift: u32 = 0
+    let b: u32 = 0
+    loop {
+        if shift >= 70 {
+            parse_err[0] = 3
+            return 0
+        }
+        b = rd_byte()
+        if parse_err[0] != 0 { return 0 }
+        if shift < 64 {
+            let chunk: u64.wrap = u64(b & 127) << shift
+            res = res | chunk
+        }
+        shift = shift + 7
+        if (b & 128) == 0 { break }
+    }
+    if shift < 64 and (b & 64) != 0 {
+        let sign_mask: u64.wrap = (0xFFFFFFFFFFFFFFFF) << shift
+        res = res | sign_mask
+    }
+    res
+
+fn rd_sleb32() cap(io) -> u64 =
+    let v: u64 = rd_sleb64()
+    v & 0xFFFFFFFF
+
+fn read_file_to_wasm(path_ptr: u64) cap(io) -> i64 =
+    let fd: i64 = sys_open_file(path_ptr, 0, 0)
+    if fd < 0 { return -1 }
+    let total: u64 = 0
+    let p: u64 = ptr_of(wasm_buf)
+    loop {
+        if total >= 1048576 { break }
+        let r: i64 = sys_read_buf(fd, p, total, 1048576 - total)
+        if r < 0 {
+            _ = sys_close(fd)
+            return -2
+        }
+        if r == 0 { break }
+        total = total + u64(r)
+    }
+    _ = sys_close(fd)
+    i64(total)
+
+fn write_fmt_to_file(path_ptr: u64, h: u64) cap(io) -> i64 =
+    if fmt_overflow(h) != 0 { return -1 }
+    let fd: i64 = sys_open_file(path_ptr, 577, 420)
+    if fd < 0 { return -2 }
+    let len: u64 = fmt_len(h)
+    let p: u64 = fmt_ptr(h)
+    let off: u64 = 0
+    loop {
+        if off >= len { break }
+        let w: i64 = sys_write_buf(fd, p, off, len - off)
+        if w <= 0 {
+            _ = sys_close(fd)
+            return -3
+        }
+        off = off + u64(w)
+    }
+    _ = sys_close(fd)
+    i64(off)
+
+fn wl_derive_json_path(out_v_ptr: u64, out_v_len: u64) cap(io) -> u64 =
+    let base_len: u64 = out_v_len
+    if base_len > 4 and ptr_read_u8(out_v_ptr + base_len - 4) == 46 and ptr_read_u8(out_v_ptr + base_len - 3) == 118 and ptr_read_u8(out_v_ptr + base_len - 2) == 108 and ptr_read_u8(out_v_ptr + base_len - 1) == 118 {
+        base_len = base_len - 4
+    }
+    let sfx: slice[u8] = ".vwasm.json"
+    if base_len + sfx.len + 1 >= 4200 { return 0 }
+    let dp: u64 = ptr_of(arg_out_j)
+    _ = bytes_copy(dp, out_v_ptr, base_len)
+    let i: u64 = 0
+    loop {
+        if i >= sfx.len { break }
+        _ = ptr_write_u8(dp + base_len + i, u64(sfx[i]))
+        i = i + 1
+    }
+    _ = ptr_write_u8(dp + base_len + sfx.len, 0)
+    base_len + sfx.len
+
+fn write_cstr_stderr(s: slice[u8]) cap(io) -> u64 =
+    let tmp: [u8; 512]
+    let n: u64 = if s.len < 512 { s.len } else { 512 }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        tmp[i] = s[i]
+        i = i + 1
+    }
+    _ = sys_write_buf(2, ptr_of(tmp), 0, n)
+    n
+
+// --- Wasm Binary Section Parser ---
+fn parse_wasm_sections() cap(io) -> u32 =
+    let wlen: u64 = wasm_len[0]
+    if wlen < 8 or wlen > 1048576 { return 0 }
+    if wasm_buf[0] != 0 or wasm_buf[1] != 97 or wasm_buf[2] != 115 or wasm_buf[3] != 109 { return 0 }
+    if wasm_buf[4] != 1 or wasm_buf[5] != 0 or wasm_buf[6] != 0 or wasm_buf[7] != 0 { return 0 }
+
+    n_types[0] = 0
+    n_imports[0] = 0
+    has_imp_sec[0] = 0
+    n_funcs[0] = 0
+    n_exports[0] = 0
+    exp_nbuf[0] = 0
+    n_codes[0] = 0
+    n_sections[0] = 0
+    parse_err[0] = 0
+
+    let pty_cursor: u32 = 0
+    let rty_cursor: u32 = 0
+    let pos: u32 = 8
+    let limit: u32 = u32(wlen)
+
+    loop {
+        if pos >= limit { break }
+        cur_pos[0] = pos
+        cur_end[0] = limit
+        let sid: u32 = rd_byte()
+        let ssize: u32 = rd_uleb32()
+        if parse_err[0] != 0 { return 0 }
+        let sec_start: u32 = cur_pos[0]
+        if ssize > limit - sec_start { return 0 }
+        let sec_end: u32 = sec_start + ssize
+        cur_end[0] = sec_end
+        n_sections[0] = n_sections[0] + 1
+
+        if sid == 1 {
+            let cnt: u32 = rd_uleb32()
+            if parse_err[0] != 0 { return 0 }
+            let ti: u32 = 0
+            loop {
+                if ti >= cnt { break }
+                let form: u32 = rd_byte()
+                if parse_err[0] != 0 or form != 96 { return 0 }
+                let np: u32 = rd_uleb32()
+                if parse_err[0] != 0 { return 0 }
+                if ti < 64 {
+                    ty_p_off[ti] = pty_cursor
+                    ty_nparams[ti] = np
+                }
+                let pk: u32 = 0
+                loop {
+                    if pk >= np { break }
+                    let vt: u32 = rd_byte()
+                    if parse_err[0] != 0 { return 0 }
+                    if pty_cursor < 512 {
+                        ty_ptys[pty_cursor] = u8(vt)
+                        pty_cursor = pty_cursor + 1
+                    }
+                    pk = pk + 1
+                }
+                let nr: u32 = rd_uleb32()
+                if parse_err[0] != 0 { return 0 }
+                if ti < 64 {
+                    ty_r_off[ti] = rty_cursor
+                    ty_nres[ti] = nr
+                }
+                let rk: u32 = 0
+                loop {
+                    if rk >= nr { break }
+                    let rt: u32 = rd_byte()
+                    if parse_err[0] != 0 { return 0 }
+                    if rty_cursor < 256 {
+                        ty_rtys[rty_cursor] = u8(rt)
+                        rty_cursor = rty_cursor + 1
+                    }
+                    rk = rk + 1
+                }
+                if ti < 64 { n_types[0] = ti + 1 }
+                ti = ti + 1
+            }
+        } else if sid == 2 {
+            // Import section -> Wall-2 Pure Sandbox Gate!
+            has_imp_sec[0] = 1
+            let icnt: u32 = rd_uleb32()
+            if parse_err[0] != 0 { return 0 }
+            n_imports[0] = icnt
+        } else if sid == 3 {
+            let fcnt: u32 = rd_uleb32()
+            if parse_err[0] != 0 { return 0 }
+            let fi: u32 = 0
+            loop {
+                if fi >= fcnt { break }
+                let tidx: u32 = rd_uleb32()
+                if parse_err[0] != 0 { return 0 }
+                if fi < 256 {
+                    fn_ty[fi] = tidx
+                    n_funcs[0] = fi + 1
+                }
+                fi = fi + 1
+            }
+        } else if sid == 7 {
+            let ecnt: u32 = rd_uleb32()
+            if parse_err[0] != 0 { return 0 }
+            let ei: u32 = 0
+            loop {
+                if ei >= ecnt { break }
+                let slen: u32 = rd_uleb32()
+                if parse_err[0] != 0 { return 0 }
+                if cur_pos[0] + slen > sec_end { return 0 }
+                let sstart: u32 = cur_pos[0]
+                cur_pos[0] = cur_pos[0] + slen
+                let kind: u32 = rd_byte()
+                let idx: u32 = rd_uleb32()
+                if parse_err[0] != 0 { return 0 }
+                if kind == 0 and n_exports[0] < 256 and exp_nbuf[0] + slen <= 8192 {
+                    let eo: u32 = n_exports[0]
+                    let noff: u32 = exp_nbuf[0]
+                    let k: u32 = 0
+                    loop {
+                        if k >= slen { break }
+                        exp_names[noff + k] = wasm_buf[sstart + k]
+                        k = k + 1
+                    }
+                    exp_off[eo] = noff
+                    exp_len[eo] = slen
+                    exp_fidx[eo] = idx
+                    exp_nbuf[0] = noff + slen
+                    n_exports[0] = eo + 1
+                }
+                ei = ei + 1
+            }
+        } else if sid == 10 {
+            let ccnt: u32 = rd_uleb32()
+            if parse_err[0] != 0 { return 0 }
+            let ci: u32 = 0
+            loop {
+                if ci >= ccnt { break }
+                let bsize: u32 = rd_uleb32()
+                if parse_err[0] != 0 { return 0 }
+                let bstart: u32 = cur_pos[0]
+                if bsize > sec_end - bstart { return 0 }
+                let bend: u32 = bstart + bsize
+                cur_end[0] = bend
+                let nldecl: u32 = rd_uleb32()
+                if parse_err[0] != 0 { return 0 }
+                let tot_loc: u32 = 0
+                let li: u32 = 0
+                loop {
+                    if li >= nldecl { break }
+                    let lcnt: u32 = rd_uleb32()
+                    let _lvt: u32 = rd_byte()
+                    if parse_err[0] != 0 { return 0 }
+                    tot_loc = tot_loc + lcnt
+                    li = li + 1
+                }
+                if ci < 256 {
+                    code_bstart[ci] = cur_pos[0]
+                    code_bend[ci] = bend
+                    code_nloc[ci] = tot_loc
+                    n_codes[0] = ci + 1
+                }
+                cur_pos[0] = bend
+                cur_end[0] = sec_end
+                ci = ci + 1
+            }
+        }
+        pos = sec_end
+    }
+    1
+
+// --- Export Selector ---
+fn match_exp_name(eo: u32, needle: u64, nlen: u64) cap(io) -> u32 =
+    let elen: u32 = exp_len[eo]
+    if u64(elen) != nlen { return 0 }
+    let eoff: u32 = exp_off[eo]
+    bytes_eq(ptr_of(exp_names) + u64(eoff), needle, nlen)
+
+fn wl_is_flag_export(p: u64, n: u64) cap(io) -> u32 =
+    if n != 8 { return 0 }
+    if ptr_read_u8(p + 0) != 45 or ptr_read_u8(p + 1) != 45 { return 0 }
+    if ptr_read_u8(p + 2) != 101 or ptr_read_u8(p + 3) != 120 { return 0 }
+    if ptr_read_u8(p + 4) != 112 or ptr_read_u8(p + 5) != 111 { return 0 }
+    if ptr_read_u8(p + 6) != 114 or ptr_read_u8(p + 7) != 116 { return 0 }
+    1
+
+fn select_export_by_name(needle: u64, nlen: u64) cap(io) -> i64 =
+    let ne: u32 = n_exports[0]
+    let i: u32 = 0
+    loop {
+        if i >= ne { break }
+        if match_exp_name(i, needle, nlen) != 0 {
+            return i64(i)
+        }
+        i = i + 1
+    }
+    -1
+
+fn lift_one_export(eo: u32) cap(io) -> u32 =
+    let fidx: u32 = exp_fidx[eo]
+    sel_exp_idx[0] = eo
+    sel_fidx[0] = fidx
+    exp_lifted[eo] = 0
+    exp_mode[eo] = 0
+    exp_err[eo] = 0
+    exp_ops[eo] = 0
+    lift_mode[0] = 0
+    lift_err[0] = 0
+    ops_decoded[0] = 0
+    root_expr[0] = 0
+
+    if fidx >= n_funcs[0] or fidx >= n_codes[0] {
+        exp_err[eo] = 1
+        lift_err[0] = 1
+        return 0
+    }
+    let tidx: u32 = fn_ty[fidx]
+    if tidx >= n_types[0] {
+        exp_err[eo] = 2
+        lift_err[0] = 2
+        return 0
+    }
+    let np: u32 = ty_nparams[tidx]
+    let nr: u32 = ty_nres[tidx]
+    if nr == 0 {
+        exp_err[eo] = 3
+        lift_err[0] = 3
+        return 0
+    }
+    if nr > 1 {
+        exp_err[eo] = 4
+        lift_err[0] = 4
+        return 0
+    }
+    let r_off: u32 = ty_r_off[tidx]
+    let r_i64: u8 = if r_off < 256 and ty_rtys[r_off] == 0x7E { 1 } else { 0 }
+    sel_nparams[0] = np
+    sel_is64[0] = u32(r_i64)
+    sel_has_ret[0] = 1
+
+    let bstart: u32 = code_bstart[fidx]
+    let bend: u32 = code_bend[fidx]
+    ex_cnt[0] = 0
+    carg_cnt[0] = 0
+
+    let lifted: u32 = lift_structured_body(bstart, bend, np, r_i64)
+    if lifted == 0 and lift_err[0] == 20 {
+        lifted = lift_cfg_body(bstart, bend, np, r_i64)
+    }
+
+    exp_ops[eo] = ops_decoded[0]
+    wl_total_ops[0] = wl_total_ops[0] + ops_decoded[0]
+
+    if lifted == 0 or root_expr[0] == 0 {
+        let ec: u32 = if lift_err[0] != 0 { lift_err[0] } else { 99 }
+        exp_err[eo] = ec
+        lift_err[0] = ec
+        return 0
+    }
+
+    exp_lifted[eo] = 1
+    exp_mode[eo] = u8(lift_mode[0])
+    1
+
+// --- Expression Pool Constructors ---
+fn ex_alloc(kind: u8, op: u8, is64: u8, a: u32, b: u32, c: u32, val: u64) cap(io) -> u32 =
+    let id: u32 = ex_cnt[0]
+    if id >= 2047 {
+        lift_err[0] = 10
+        return 0
+    }
+    let nid: u32 = id + 1
+    ex_cnt[0] = nid
+    ex_kind[nid] = kind
+    ex_op[nid] = op
+    ex_is64[nid] = is64
+    ex_a[nid] = a
+    ex_b[nid] = b
+    ex_c[nid] = c
+    ex_val[nid] = val
+    nid
+
+fn ex_c32(v: u64) cap(io) -> u32 = ex_alloc(1, 0, 0, 0, 0, 0, v & 0xFFFFFFFF)
+fn ex_c64(v: u64) cap(io) -> u32 = ex_alloc(2, 0, 1, 0, 0, 0, v)
+fn ex_param(idx: u32, is64: u8) cap(io) -> u32 = ex_alloc(3, 0, is64, idx, 0, 0, 0)
+fn ex_bin(op: u8, is64: u8, a: u32, b: u32) cap(io) -> u32 = ex_alloc(4, op, is64, a, b, 0, 0)
+fn ex_eqz(is64: u8, a: u32) cap(io) -> u32 = ex_alloc(5, 0, is64, a, 0, 0, 0)
+fn ex_if(is64: u8, cond: u32, th: u32, el: u32) cap(io) -> u32 = ex_alloc(6, 0, is64, cond, th, el, 0)
+fn ex_conv(op: u8, is64: u8, a: u32) cap(io) -> u32 = ex_alloc(8, op, is64, a, 0, 0, 0)
+fn ex_glob(idx: u32) cap(io) -> u32 = ex_alloc(9, 0, 1, idx, 0, 0, 0)
+
+fn is_cmp_expr(id: u32) cap(io) -> u32 =
+    if id == 0 or id >= 2048 { return 0 }
+    let k: u8 = ex_kind[id]
+    if k == 5 { return 1 }
+    if k == 4 {
+        let op: u8 = ex_op[id]
+        if op >= 10 and op <= 19 { return 1 }
+    }
+    0
+
+fn decode_alu_op(opb: u32) cap(io) -> (u32, u8, u8) =
+    if opb == 0x46 { return (1, 10, 0) }
+    if opb == 0x47 { return (1, 11, 0) }
+    if opb == 0x48 { return (1, 16, 0) }
+    if opb == 0x49 { return (1, 12, 0) }
+    if opb == 0x4A { return (1, 17, 0) }
+    if opb == 0x4B { return (1, 13, 0) }
+    if opb == 0x4C { return (1, 18, 0) }
+    if opb == 0x4D { return (1, 14, 0) }
+    if opb == 0x4E { return (1, 19, 0) }
+    if opb == 0x4F { return (1, 15, 0) }
+    if opb == 0x51 { return (1, 10, 1) }
+    if opb == 0x52 { return (1, 11, 1) }
+    if opb == 0x53 { return (1, 16, 1) }
+    if opb == 0x54 { return (1, 12, 1) }
+    if opb == 0x55 { return (1, 17, 1) }
+    if opb == 0x56 { return (1, 13, 1) }
+    if opb == 0x57 { return (1, 18, 1) }
+    if opb == 0x58 { return (1, 14, 1) }
+    if opb == 0x59 { return (1, 19, 1) }
+    if opb == 0x5A { return (1, 15, 1) }
+    if opb == 0x6A { return (1, 1, 0) }
+    if opb == 0x6B { return (1, 2, 0) }
+    if opb == 0x6C { return (1, 3, 0) }
+    if opb == 0x6E { return (1, 20, 0) }
+    if opb == 0x70 { return (1, 21, 0) }
+    if opb == 0x71 { return (1, 4, 0) }
+    if opb == 0x72 { return (1, 5, 0) }
+    if opb == 0x73 { return (1, 6, 0) }
+    if opb == 0x74 { return (1, 7, 0) }
+    if opb == 0x75 { return (1, 9, 0) }
+    if opb == 0x76 { return (1, 8, 0) }
+    if opb == 0x7C { return (1, 1, 1) }
+    if opb == 0x7D { return (1, 2, 1) }
+    if opb == 0x7E { return (1, 3, 1) }
+    if opb == 0x80 { return (1, 20, 1) }
+    if opb == 0x82 { return (1, 21, 1) }
+    if opb == 0x83 { return (1, 4, 1) }
+    if opb == 0x84 { return (1, 5, 1) }
+    if opb == 0x85 { return (1, 6, 1) }
+    if opb == 0x86 { return (1, 7, 1) }
+    if opb == 0x87 { return (1, 9, 1) }
+    if opb == 0x88 { return (1, 8, 1) }
+    (0, 0, 0)
+
+fn skip_instr_args(opb: u32) cap(io) -> u32 =
+    if opb == 0x02 or opb == 0x03 or opb == 0x04 {
+        _ = rd_byte()
+    } else if opb == 0x0C or opb == 0x0D or opb == 0x10 or opb == 0x20 or opb == 0x21 or opb == 0x22 or opb == 0x23 or opb == 0x24 {
+        _ = rd_uleb32()
+    } else if opb == 0x0E {
+        let tc: u32 = rd_uleb32()
+        let k: u32 = 0
+        loop {
+            if k > tc or parse_err[0] != 0 { break }
+            _ = rd_uleb32()
+            k = k + 1
+        }
+    } else if opb == 0x41 {
+        _ = rd_sleb32()
+    } else if opb == 0x42 {
+        _ = rd_sleb64()
+    } else if opb == 0xFC {
+        _ = rd_uleb32()
+    } else if opb == 0x28 or opb == 0x29 or opb == 0x2A or opb == 0x2B or opb == 0x2C or opb == 0x2D or opb == 0x2E or opb == 0x2F or opb == 0x30 or opb == 0x31 or opb == 0x32 or opb == 0x33 or opb == 0x34 or opb == 0x35 or opb == 0x36 or opb == 0x37 or opb == 0x38 or opb == 0x39 or opb == 0x3A or opb == 0x3B or opb == 0x3C or opb == 0x3D or opb == 0x3E {
+        _ = rd_uleb32()
+        _ = rd_uleb32()
+    }
+    if parse_err[0] != 0 { 0 } else { 1 }
+
+fn find_matching_end(start_pos: u32, limit_pos: u32) cap(io) -> u32 =
+    let saved_p: u32 = cur_pos[0]
+    let saved_e: u32 = cur_end[0]
+    cur_pos[0] = start_pos
+    cur_end[0] = limit_pos
+    let depth: u32 = 1
+    loop {
+        if cur_pos[0] >= limit_pos or depth == 0 { break }
+        let opb: u32 = rd_byte()
+        if parse_err[0] != 0 { break }
+        if opb == 0x02 or opb == 0x03 or opb == 0x04 {
+            depth = depth + 1
+            _ = rd_byte()
+        } else if opb == 0x0B {
+            depth = depth - 1
+            if depth == 0 {
+                let res: u32 = cur_pos[0] - 1
+                cur_pos[0] = saved_p
+                cur_end[0] = saved_e
+                return res
+            }
+        } else {
+            _ = skip_instr_args(opb)
+        }
+    }
+    cur_pos[0] = saved_p
+    cur_end[0] = saved_e
+    0
+
+fn st_push(e: u32) cap(io) -> u32 =
+    let sp: u32 = val_sp[0]
+    if sp >= 256 {
+        lift_err[0] = 11
+        return 0
+    }
+    val_stk[sp] = e
+    val_sp[0] = sp + 1
+    1
+
+fn st_pop() cap(io) -> u32 =
+    let sp: u32 = val_sp[0]
+    if sp == 0 {
+        lift_err[0] = 12
+        return 0
+    }
+    let nsp: u32 = sp - 1
+    val_sp[0] = nsp
+    val_stk[nsp]
+
+// --- Direct Structured Stack-Machine Lifter ---
+fn lift_structured_body(bstart: u32, bend: u32, nparams: u32, ret_is64: u8) cap(io) -> u32 =
+    cur_pos[0] = bstart
+    cur_end[0] = bend
+    parse_err[0] = 0
+    lift_err[0] = 0
+    lift_err_op[0] = 0
+    val_sp[0] = 0
+    cf_sp[0] = 0
+    ops_decoded[0] = 0
+    root_expr[0] = 0
+
+    let tidx: u32 = fn_ty[sel_fidx[0]]
+    let poff: u32 = if tidx < 64 { ty_p_off[tidx] } else { 0 }
+    let li: u32 = 0
+    loop {
+        if li >= 64 { break }
+        if li < nparams and li < 32 {
+            let pvt: u8 = if poff + li < 512 { ty_ptys[poff + li] } else { 126 }
+            let pi64: u8 = if pvt == 0x7E { 1 } else { 0 }
+            loc_env[li] = ex_param(li, pi64)
+        } else {
+            loc_env[li] = ex_c64(0)
+        }
+        li = li + 1
+    }
+
+    loop {
+        if cur_pos[0] >= bend or lift_err[0] != 0 or parse_err[0] != 0 { break }
+        let opb: u32 = rd_byte()
+        if parse_err[0] != 0 { break }
+        ops_decoded[0] = ops_decoded[0] + 1
+
+        if opb == 0x01 {
+            // nop
+        } else if opb == 0x20 {
+            let idx: u32 = rd_uleb32()
+            let v: u32 = if idx < 64 { loc_env[idx] } else { ex_alloc(10, 0, ret_is64, idx, 0, 0, 0) }
+            _ = st_push(v)
+        } else if opb == 0x21 {
+            let idx: u32 = rd_uleb32()
+            let v: u32 = st_pop()
+            if idx < 64 { loc_env[idx] = v }
+        } else if opb == 0x22 {
+            let idx: u32 = rd_uleb32()
+            let v: u32 = st_pop()
+            if idx < 64 { loc_env[idx] = v }
+            _ = st_push(v)
+        } else if opb == 0x23 {
+            let idx: u32 = rd_uleb32()
+            _ = st_push(ex_glob(idx))
+        } else if opb == 0x24 {
+            let _idx: u32 = rd_uleb32()
+            _ = st_pop()
+        } else if opb == 0x41 {
+            let v: u64 = rd_sleb32()
+            _ = st_push(ex_c32(v))
+        } else if opb == 0x42 {
+            let v: u64 = rd_sleb64()
+            _ = st_push(ex_c64(v))
+        } else if opb == 0x45 {
+            let a: u32 = st_pop()
+            _ = st_push(ex_eqz(0, a))
+        } else if opb == 0x50 {
+            let a: u32 = st_pop()
+            _ = st_push(ex_eqz(1, a))
+        } else if opb == 0x1A {
+            _ = st_pop()
+        } else if opb == 0x1B {
+            let cond: u32 = st_pop()
+            let v_false: u32 = st_pop()
+            let v_true: u32 = st_pop()
+            let i64f: u8 = if v_true > 0 and v_true < 2048 { ex_is64[v_true] } else { ret_is64 }
+            _ = st_push(ex_if(i64f, cond, v_true, v_false))
+        } else if opb == 0x04 {
+            _ = rd_byte()
+            let cond: u32 = st_pop()
+            let fsp: u32 = cf_sp[0]
+            if fsp >= 64 { lift_err[0] = 13; break }
+            cf_kind[fsp] = 3
+            cf_cond[fsp] = cond
+            cf_then[fsp] = 0
+            cf_sp_save[fsp] = val_sp[0]
+            cf_has_else[fsp] = 0
+            cf_sp[0] = fsp + 1
+        } else if opb == 0x05 {
+            let fsp: u32 = cf_sp[0]
+            if fsp == 0 or cf_kind[fsp - 1] != 3 { lift_err[0] = 14; break }
+            let fi: u32 = fsp - 1
+            if val_sp[0] > cf_sp_save[fi] {
+                cf_then[fi] = st_pop()
+            }
+            val_sp[0] = cf_sp_save[fi]
+            cf_has_else[fi] = 1
+        } else if opb == 0x02 {
+            _ = rd_byte()
+            let fsp: u32 = cf_sp[0]
+            if fsp >= 64 { lift_err[0] = 13; break }
+            cf_kind[fsp] = 1
+            cf_sp_save[fsp] = val_sp[0]
+            cf_sp[0] = fsp + 1
+        } else if opb == 0x03 {
+            lift_err[0] = 20
+            lift_err_op[0] = opb
+            break
+        } else if opb == 0x0B {
+            let fsp: u32 = cf_sp[0]
+            if fsp == 0 {
+                if val_sp[0] > 0 {
+                    root_expr[0] = st_pop()
+                }
+                break
+            }
+            let fi: u32 = fsp - 1
+            let fk: u8 = cf_kind[fi]
+            cf_sp[0] = fi
+            if fk == 3 {
+                let cond: u32 = cf_cond[fi]
+                let th: u32 = cf_then[fi]
+                let el: u32 = 0
+                if cf_has_else[fi] != 0 {
+                    if val_sp[0] > cf_sp_save[fi] { el = st_pop() }
+                    let i64f: u8 = if th > 0 and th < 2048 { ex_is64[th] } else { ret_is64 }
+                    val_sp[0] = cf_sp_save[fi]
+                    _ = st_push(ex_if(i64f, cond, th, el))
+                } else {
+                    if val_sp[0] > cf_sp_save[fi] { th = st_pop() }
+                    val_sp[0] = cf_sp_save[fi]
+                    if th != 0 {
+                        let i64f: u8 = if th < 2048 { ex_is64[th] } else { ret_is64 }
+                        _ = st_push(ex_if(i64f, cond, th, ex_c64(0)))
+                    }
+                }
+            }
+        } else if opb == 0x0F {
+            if val_sp[0] > 0 {
+                root_expr[0] = st_pop()
+                break
+            }
+        } else if opb == 0x10 {
+            let cfi: u32 = rd_uleb32()
+            let ctidx: u32 = if cfi < 256 { fn_ty[cfi] } else { 0 }
+            let cnp: u32 = if ctidx < 64 { ty_nparams[ctidx] } else { 0 }
+            let cnr: u32 = if ctidx < 64 { ty_nres[ctidx] } else { 0 }
+            let tmp_args: [u32; 16]
+            let ac: u32 = if cnp <= 16 { cnp } else { 16 }
+            let k: u32 = ac
+            loop {
+                if k == 0 { break }
+                k = k - 1
+                tmp_args[k] = st_pop()
+            }
+            let head: u32 = 0
+            k = ac
+            loop {
+                if k == 0 { break }
+                k = k - 1
+                let cid: u32 = carg_cnt[0]
+                if cid < 511 {
+                    let ncid: u32 = cid + 1
+                    carg_cnt[0] = ncid
+                    carg_ex[ncid] = tmp_args[k]
+                    carg_next[ncid] = head
+                    head = ncid
+                }
+            }
+            if cnr > 0 {
+                let cr_off: u32 = if ctidx < 64 { ty_r_off[ctidx] } else { 0 }
+                let cr_i64: u8 = if cr_off < 256 and ty_rtys[cr_off] == 0x7E { 1 } else { 0 }
+                _ = st_push(ex_alloc(7, 0, cr_i64, cfi, head, ac, 0))
+            }
+        } else if opb == 0xA7 {
+            let a: u32 = st_pop()
+            _ = st_push(ex_conv(1, 0, a))
+        } else if opb == 0xAC {
+            let a: u32 = st_pop()
+            _ = st_push(ex_conv(3, 1, a))
+        } else if opb == 0xAD {
+            let a: u32 = st_pop()
+            _ = st_push(ex_conv(2, 1, a))
+        } else if opb == 0xB9 {
+            let a: u32 = st_pop()
+            _ = st_push(ex_conv(4, 1, a))
+        } else if opb == 0xFC {
+            let sub: u32 = rd_uleb32()
+            if sub == 6 {
+                let a: u32 = st_pop()
+                _ = st_push(ex_conv(5, 1, a))
+            } else if sub == 4 {
+                let a: u32 = st_pop()
+                _ = st_push(ex_conv(5, 0, a))
+            } else {
+                lift_err[0] = 30
+                lift_err_op[0] = 0xFC00 | sub
+                break
+            }
+        } else {
+            let (is_alu, aop, ai64) = decode_alu_op(opb)
+            if is_alu != 0 {
+                let b: u32 = st_pop()
+                let a: u32 = st_pop()
+                _ = st_push(ex_bin(aop, ai64, a, b))
+            } else {
+                lift_err[0] = 31
+                lift_err_op[0] = opb
+                break
+            }
+        }
+    }
+
+    if lift_err[0] == 0 and parse_err[0] == 0 and root_expr[0] != 0 {
+        lift_mode[0] = 1
+        return 1
+    }
+    0
+
+// --- Frame env helpers for iterative CFG dispatch lifter ---
+fn fr_env_get(f: u32, loc: u32) cap(io) -> u32 =
+    if f < 24 and loc < 64 { fr_env[f * 64 + loc] } else { 0 }
+
+fn fr_env_set(f: u32, loc: u32, val: u32) cap(io) -> u32 =
+    if f < 24 and loc < 64 { fr_env[f * 64 + loc] = val }
+    1
+
+fn fr_env_copy(dst_f: u32, src_f: u32) cap(io) -> u32 =
+    let k: u32 = 0
+    loop {
+        if k >= 64 { break }
+        fr_env[dst_f * 64 + k] = fr_env[src_f * 64 + k]
+        k = k + 1
+    }
+    1
+
+fn fr_push_val(f: u32, val: u32) cap(io) -> u32 =
+    let sp: u32 = fr_vsp[f]
+    if sp >= 32 { return 0 }
+    fr_vstk[f * 32 + sp] = val
+    fr_vsp[f] = sp + 1
+    1
+
+fn fr_pop_val(f: u32) cap(io) -> u32 =
+    let sp: u32 = fr_vsp[f]
+    if sp == 0 { return 0 }
+    let nsp: u32 = sp - 1
+    fr_vsp[f] = nsp
+    fr_vstk[f * 32 + nsp]
+
+fn parse_cfg_blocks(bstart: u32, bend: u32) cap(io) -> u32 =
+    cur_pos[0] = bstart
+    cur_end[0] = bend
+    parse_err[0] = 0
+    let found_loop: u32 = 0
+    loop {
+        if cur_pos[0] >= bend or parse_err[0] != 0 { break }
+        let opb: u32 = rd_byte()
+        if opb == 0x03 {
+            _ = rd_byte()
+            found_loop = 1
+            break
+        } else if opb == 0x02 or opb == 0x04 or opb == 0x0B {
+            return 0
+        } else {
+            _ = skip_instr_args(opb)
+        }
+    }
+    if found_loop == 0 { return 0 }
+
+    let nb: u32 = 0
+    loop {
+        if cur_pos[0] >= bend { return 0 }
+        let opb: u32 = u32(w_u8(cur_pos[0]))
+        if opb == 0x02 {
+            cur_pos[0] = cur_pos[0] + 1
+            _ = rd_byte()
+            nb = nb + 1
+        } else {
+            break
+        }
+    }
+    if nb == 0 or nb > 32 { return 0 }
+
+    if rd_byte() != 0x20 { return 0 }
+    let pc_loc: u32 = rd_uleb32()
+    if rd_byte() != 0x0E { return 0 }
+    let tcnt: u32 = rd_uleb32()
+    let ti: u32 = 0
+    loop {
+        if ti > tcnt or parse_err[0] != 0 { break }
+        _ = rd_uleb32()
+        ti = ti + 1
+    }
+    if rd_byte() != 0x0B { return 0 }
+    if parse_err[0] != 0 { return 0 }
+
+    cfg_nblk[0] = nb
+    cfg_pc_loc[0] = pc_loc
+
+    let bi: u32 = 0
+    let bcur: u32 = cur_pos[0]
+    loop {
+        if bi >= nb { break }
+        blk_start[bi] = bcur
+        let epos: u32 = find_matching_end(bcur, bend)
+        if epos == 0 { return 0 }
+        blk_end[bi] = epos
+        bcur = epos + 1
+        bi = bi + 1
+    }
+    1
+
+fn lift_cfg_body(bstart: u32, bend: u32, nparams: u32, ret_is64: u8) cap(io) -> u32 =
+    if parse_cfg_blocks(bstart, bend) == 0 { return 0 }
+    lift_err[0] = 0
+    lift_err_op[0] = 0
+    ops_decoded[0] = 0
+    fr_steps[0] = 0
+    cfg_res[0] = 0
+    cfg_res_ok[0] = 0
+
+    let pc_loc: u32 = cfg_pc_loc[0]
+    let tidx: u32 = fn_ty[sel_fidx[0]]
+    let poff: u32 = if tidx < 64 { ty_p_off[tidx] } else { 0 }
+
+    let sp: u32 = 0
+    fr_blk[0] = 0
+    fr_pc[0] = blk_start[0]
+    fr_end[0] = blk_end[0]
+    fr_stage[0] = 0
+    fr_cond[0] = 0
+    fr_then[0] = 0
+    fr_if_end[0] = 0
+    fr_vsp[0] = 0
+    let li: u32 = 0
+    loop {
+        if li >= 64 { break }
+        if li < nparams and li < 32 {
+            let pvt: u8 = if poff + li < 512 { ty_ptys[poff + li] } else { 126 }
+            let pi64: u8 = if pvt == 0x7E { 1 } else { 0 }
+            _ = fr_env_set(0, li, ex_param(li, pi64))
+        } else {
+            _ = fr_env_set(0, li, ex_c64(0))
+        }
+        li = li + 1
+    }
+
+    loop {
+        fr_steps[0] = fr_steps[0] + 1
+        if fr_steps[0] > 4096 { lift_err[0] = 40; return 0 }
+
+        if fr_stage[sp] == 1 {
+            if cfg_res_ok[0] == 0 { return 0 }
+            fr_then[sp] = cfg_res[0]
+            fr_stage[sp] = 2
+            if sp + 1 >= 24 { lift_err[0] = 41; return 0 }
+            let ch: u32 = sp + 1
+            fr_blk[ch] = fr_blk[sp]
+            fr_pc[ch] = fr_if_end[sp] + 1
+            fr_end[ch] = fr_end[sp]
+            fr_stage[ch] = 0
+            fr_vsp[ch] = 0
+            _ = fr_env_copy(ch, sp)
+            sp = ch
+        } else if fr_stage[sp] == 2 {
+            if cfg_res_ok[0] == 0 { return 0 }
+            let el_e: u32 = cfg_res[0]
+            let th_e: u32 = fr_then[sp]
+            let cnd_e: u32 = fr_cond[sp]
+            let i64f: u8 = if th_e > 0 and th_e < 2048 { ex_is64[th_e] } else { ret_is64 }
+            cfg_res[0] = ex_if(i64f, cnd_e, th_e, el_e)
+            cfg_res_ok[0] = 1
+            if sp == 0 { break }
+            sp = sp - 1
+            continue
+        }
+
+        cur_pos[0] = fr_pc[sp]
+        cur_end[0] = fr_end[sp]
+        parse_err[0] = 0
+        let done_step: u32 = 0
+
+        loop {
+            if cur_pos[0] >= fr_end[sp] or parse_err[0] != 0 or lift_err[0] != 0 {
+                done_step = 1
+                break
+            }
+            let opb: u32 = rd_byte()
+            if parse_err[0] != 0 { done_step = 1; break }
+            ops_decoded[0] = ops_decoded[0] + 1
+
+            if opb == 0x01 {
+                // nop
+            } else if opb == 0x20 {
+                let idx: u32 = rd_uleb32()
+                let v: u32 = fr_env_get(sp, idx)
+                if fr_push_val(sp, v) == 0 { lift_err[0] = 42; return 0 }
+            } else if opb == 0x21 {
+                let idx: u32 = rd_uleb32()
+                let v: u32 = fr_pop_val(sp)
+                _ = fr_env_set(sp, idx, v)
+            } else if opb == 0x22 {
+                let idx: u32 = rd_uleb32()
+                let v: u32 = fr_pop_val(sp)
+                _ = fr_env_set(sp, idx, v)
+                _ = fr_push_val(sp, v)
+            } else if opb == 0x23 {
+                let idx: u32 = rd_uleb32()
+                _ = fr_push_val(sp, ex_glob(idx))
+            } else if opb == 0x24 {
+                let _idx: u32 = rd_uleb32()
+                _ = fr_pop_val(sp)
+            } else if opb == 0x41 {
+                let v: u64 = rd_sleb32()
+                _ = fr_push_val(sp, ex_c32(v))
+            } else if opb == 0x42 {
+                let v: u64 = rd_sleb64()
+                _ = fr_push_val(sp, ex_c64(v))
+            } else if opb == 0x45 {
+                let a: u32 = fr_pop_val(sp)
+                _ = fr_push_val(sp, ex_eqz(0, a))
+            } else if opb == 0x50 {
+                let a: u32 = fr_pop_val(sp)
+                _ = fr_push_val(sp, ex_eqz(1, a))
+            } else if opb == 0x1A {
+                _ = fr_pop_val(sp)
+            } else if opb == 0x1B {
+                let cnd: u32 = fr_pop_val(sp)
+                let vf: u32 = fr_pop_val(sp)
+                let vt: u32 = fr_pop_val(sp)
+                let i64f: u8 = if vt > 0 and vt < 2048 { ex_is64[vt] } else { ret_is64 }
+                _ = fr_push_val(sp, ex_if(i64f, cnd, vt, vf))
+            } else if opb == 0xA7 {
+                _ = fr_push_val(sp, ex_conv(1, 0, fr_pop_val(sp)))
+            } else if opb == 0xAC {
+                _ = fr_push_val(sp, ex_conv(3, 1, fr_pop_val(sp)))
+            } else if opb == 0xAD {
+                _ = fr_push_val(sp, ex_conv(2, 1, fr_pop_val(sp)))
+            } else if opb == 0xB9 {
+                _ = fr_push_val(sp, ex_conv(4, 1, fr_pop_val(sp)))
+            } else if opb == 0xFC {
+                let sub: u32 = rd_uleb32()
+                if sub == 6 {
+                    _ = fr_push_val(sp, ex_conv(5, 1, fr_pop_val(sp)))
+                } else if sub == 4 {
+                    _ = fr_push_val(sp, ex_conv(5, 0, fr_pop_val(sp)))
+                } else {
+                    lift_err[0] = 43
+                    lift_err_op[0] = 0xFC00 | sub
+                    return 0
+                }
+            } else if opb == 0x0C {
+                let _depth: u32 = rd_uleb32()
+                let tgt_ex: u32 = fr_env_get(sp, pc_loc)
+                if tgt_ex == 0 or tgt_ex >= 2048 or ex_kind[tgt_ex] != 1 {
+                    lift_err[0] = 44
+                    return 0
+                }
+                let tgt: u32 = u32(ex_val[tgt_ex])
+                if tgt >= cfg_nblk[0] { lift_err[0] = 45; return 0 }
+                fr_blk[sp] = tgt
+                fr_pc[sp] = blk_start[tgt]
+                fr_end[sp] = blk_end[tgt]
+                cur_pos[0] = fr_pc[sp]
+                cur_end[0] = fr_end[sp]
+                fr_vsp[sp] = 0
+            } else if opb == 0x04 {
+                _ = rd_byte()
+                let cnd: u32 = fr_pop_val(sp)
+                let th_start: u32 = cur_pos[0]
+                let if_end: u32 = find_matching_end(th_start, fr_end[sp])
+                if if_end == 0 { lift_err[0] = 46; return 0 }
+                if sp + 1 >= 24 { lift_err[0] = 41; return 0 }
+                fr_cond[sp] = cnd
+                fr_if_end[sp] = if_end
+                fr_stage[sp] = 1
+                let ch: u32 = sp + 1
+                fr_blk[ch] = fr_blk[sp]
+                fr_pc[ch] = th_start
+                fr_end[ch] = if_end
+                fr_stage[ch] = 0
+                fr_vsp[ch] = 0
+                _ = fr_env_copy(ch, sp)
+                sp = ch
+                done_step = 2
+                break
+            } else if opb == 0x0F {
+                if fr_vsp[sp] == 0 { lift_err[0] = 47; return 0 }
+                cfg_res[0] = fr_pop_val(sp)
+                cfg_res_ok[0] = 1
+                if sp == 0 {
+                    done_step = 3
+                    break
+                }
+                sp = sp - 1
+                done_step = 2
+                break
+            } else if opb == 0x0B {
+                done_step = 1
+                break
+            } else {
+                let (is_alu, aop, ai64) = decode_alu_op(opb)
+                if is_alu != 0 {
+                    let b: u32 = fr_pop_val(sp)
+                    let a: u32 = fr_pop_val(sp)
+                    _ = fr_push_val(sp, ex_bin(aop, ai64, a, b))
+                } else {
+                    lift_err[0] = 48
+                    lift_err_op[0] = opb
+                    return 0
+                }
+            }
+        }
+
+        if done_step == 3 { break }
+        if done_step == 1 { return 0 }
+    }
+
+    if cfg_res_ok[0] != 0 and cfg_res[0] != 0 {
+        root_expr[0] = cfg_res[0]
+        lift_mode[0] = 2
+        return 1
+    }
+    0
+
+fn collect_used_params(root: u32) cap(io) -> u32 =
+    let k: u32 = 0
+    loop {
+        if k >= 32 { break }
+        param_used[k] = 0
+        k = k + 1
+    }
+    if root == 0 { return 0 }
+    let sp: u32 = 1
+    em_node[0] = root
+    loop {
+        if sp == 0 { break }
+        sp = sp - 1
+        let id: u32 = em_node[sp]
+        if id == 0 or id >= 2048 { continue }
+        let ek: u8 = ex_kind[id]
+        if ek == 3 {
+            let pidx: u32 = ex_a[id]
+            if pidx < 32 { param_used[pidx] = 1 }
+        } else if ek == 4 {
+            if sp + 2 < 256 {
+                em_node[sp] = ex_a[id]; sp = sp + 1
+                em_node[sp] = ex_b[id]; sp = sp + 1
+            }
+        } else if ek == 5 or ek == 8 {
+            if sp + 1 < 256 {
+                em_node[sp] = ex_a[id]; sp = sp + 1
+            }
+        } else if ek == 6 {
+            if sp + 3 < 256 {
+                em_node[sp] = ex_a[id]; sp = sp + 1
+                em_node[sp] = ex_b[id]; sp = sp + 1
+                em_node[sp] = ex_c[id]; sp = sp + 1
+            }
+        } else if ek == 7 {
+            let cur: u32 = ex_b[id]
+            loop {
+                if cur == 0 or cur >= 512 or sp + 1 >= 256 { break }
+                em_node[sp] = carg_ex[cur]; sp = sp + 1
+                cur = carg_next[cur]
+            }
+        }
+    }
+    1
+
+fn em_push_s(sid: u32) cap(io) -> u32 =
+    let sp: u32 = em_sp[0]
+    if sp >= 256 { return 0 }
+    em_kind[sp] = 1
+    em_str_id[sp] = sid
+    em_node[sp] = 0
+    em_sp[0] = sp + 1
+    1
+
+fn em_push_e(id: u32, as_bool: u8) cap(io) -> u32 =
+    let sp: u32 = em_sp[0]
+    if sp >= 256 { return 0 }
+    em_kind[sp] = if as_bool != 0 { 2 } else { 0 }
+    em_str_id[sp] = 0
+    em_node[sp] = id
+    em_sp[0] = sp + 1
+    1
+
+fn emit_binop_str(h: u64, op: u8) cap(io) -> u32 =
+    if op == 1 { return fmt_slice(h, " + ") }
+    if op == 2 { return fmt_slice(h, " - ") }
+    if op == 3 { return fmt_slice(h, " * ") }
+    if op == 4 { return fmt_slice(h, " & ") }
+    if op == 5 { return fmt_slice(h, " | ") }
+    if op == 6 { return fmt_slice(h, " ^ ") }
+    if op == 7 { return fmt_slice(h, " << ") }
+    if op == 8 or op == 9 { return fmt_slice(h, " >> ") }
+    if op == 10 { return fmt_slice(h, " == ") }
+    if op == 11 { return fmt_slice(h, " != ") }
+    if op == 12 or op == 16 { return fmt_slice(h, " < ") }
+    if op == 13 or op == 17 { return fmt_slice(h, " > ") }
+    if op == 14 or op == 18 { return fmt_slice(h, " <= ") }
+    if op == 15 or op == 19 { return fmt_slice(h, " >= ") }
+    if op == 20 { return fmt_slice(h, " / ") }
+    if op == 21 { return fmt_slice(h, " % ") }
+    fmt_slice(h, " + ")
+
+fn emit_expr_iter(h: u64, root: u32) cap(io) -> u32 =
+    em_sp[0] = 0
+    _ = em_push_e(root, 0)
+    loop {
+        if em_sp[0] == 0 { break }
+        let sp: u32 = em_sp[0] - 1
+        em_sp[0] = sp
+        let kd: u8 = em_kind[sp]
+        let sid: u32 = em_str_id[sp]
+        let id: u32 = em_node[sp]
+
+        if kd == 1 {
+            if sid == 1 { _ = fmt_slice(h, "(") }
+            else if sid == 2 { _ = fmt_slice(h, ")") }
+            else if sid == 3 { _ = fmt_slice(h, " { ") }
+            else if sid == 4 { _ = fmt_slice(h, " } else { ") }
+            else if sid == 5 { _ = fmt_slice(h, " }") }
+            else if sid == 6 { _ = fmt_slice(h, " == 0") }
+            else if sid == 7 { _ = fmt_slice(h, " { 1 } else { 0 }") }
+            else if sid == 8 { _ = fmt_slice(h, ", ") }
+            else if sid == 9 { _ = fmt_slice(h, " != 0") }
+            else if sid >= 100 and sid < 130 { _ = emit_binop_str(h, u8(sid - 100)) }
+        } else {
+            let as_bool: u32 = if kd == 2 { 1 } else { 0 }
+            if id == 0 or id >= 2048 {
+                _ = fmt_slice(h, "0")
+            } else {
+                let ek: u8 = ex_kind[id]
+                if ek == 1 or ek == 2 {
+                    _ = fmt_dec(h, ex_val[id])
+                } else if ek == 3 {
+                    _ = fmt_slice(h, "p")
+                    _ = fmt_dec(h, u64(ex_a[id]))
+                } else if ek == 4 {
+                    let is_c: u32 = is_cmp_expr(id)
+                    if is_c != 0 and as_bool == 0 {
+                        _ = fmt_slice(h, "if ")
+                        _ = em_push_s(7)
+                        _ = em_push_s(2)
+                        _ = em_push_e(ex_b[id], 0)
+                        _ = em_push_s(100 + u32(ex_op[id]))
+                        _ = em_push_e(ex_a[id], 0)
+                        _ = em_push_s(1)
+                    } else {
+                        _ = fmt_slice(h, "(")
+                        _ = em_push_s(2)
+                        _ = em_push_e(ex_b[id], 0)
+                        _ = em_push_s(100 + u32(ex_op[id]))
+                        _ = em_push_e(ex_a[id], 0)
+                    }
+                } else if ek == 5 {
+                    if as_bool == 0 {
+                        _ = fmt_slice(h, "if ")
+                        _ = em_push_s(7)
+                        _ = em_push_s(6)
+                        _ = em_push_e(ex_a[id], 0)
+                    } else {
+                        _ = fmt_slice(h, "(")
+                        _ = em_push_s(2)
+                        _ = em_push_s(6)
+                        _ = em_push_e(ex_a[id], 0)
+                    }
+                } else if ek == 6 {
+                    _ = fmt_slice(h, "if ")
+                    _ = em_push_s(5)
+                    _ = em_push_e(ex_c[id], 0)
+                    _ = em_push_s(4)
+                    _ = em_push_e(ex_b[id], 0)
+                    _ = em_push_s(3)
+                    let c_id: u32 = ex_a[id]
+                    if is_cmp_expr(c_id) != 0 {
+                        _ = em_push_e(c_id, 1)
+                    } else {
+                        _ = fmt_slice(h, "(")
+                        _ = em_push_s(2)
+                        _ = em_push_s(9)
+                        _ = em_push_e(c_id, 0)
+                    }
+                } else if ek == 7 {
+                    _ = fmt_slice(h, "wasm_fn_")
+                    _ = fmt_dec(h, u64(ex_a[id]))
+                    _ = fmt_slice(h, "(")
+                    _ = em_push_s(2)
+                    let cnt: u32 = ex_c[id]
+                    let rargs: [u32; 16]
+                    let n: u32 = 0
+                    let cur: u32 = ex_b[id]
+                    loop {
+                        if cur == 0 or cur >= 512 or n >= 16 or n >= cnt { break }
+                        rargs[n] = carg_ex[cur]
+                        n = n + 1
+                        cur = carg_next[cur]
+                    }
+                    let k: u32 = n
+                    loop {
+                        if k == 0 { break }
+                        k = k - 1
+                        if k < n - 1 { _ = em_push_s(8) }
+                        _ = em_push_e(rargs[k], 0)
+                    }
+                } else if ek == 8 {
+                    let cop: u8 = ex_op[id]
+                    if cop == 1 { _ = fmt_slice(h, "u32(") }
+                    else if cop == 2 or cop == 3 { _ = fmt_slice(h, "u64(") }
+                    else { _ = fmt_slice(h, "(") }
+                    _ = em_push_s(2)
+                    _ = em_push_e(ex_a[id], 0)
+                } else {
+                    _ = fmt_slice(h, "0")
+                }
+            }
+        }
+    }
+    1
+
+fn emit_velvet_header(h: u64) cap(io) -> u32 =
+    if fmt_init(h, 4096) != 1 { return 0 }
+    _ = fmt_slice(h, "// Auto-lifted by Velvet vlv_wasm_lift_check\n")
+    _ = fmt_slice(h, "// Wall-2 gate: PURE (0 imports)\n")
+    _ = fmt_slice(h, "// wasm_sha256: ")
+    _ = fmt_bytes(h, ptr_of(wl_sha_hex), 64)
+    _ = fmt_slice(h, "\n")
+    1
+
+fn emit_lifted_fn(h: u64, eo: u32) cap(io) -> u32 =
+    let ename_ptr: u64 = ptr_of(exp_names) + u64(exp_off[eo])
+    let ename_len: u64 = u64(exp_len[eo])
+    let is64: u8 = u8(sel_is64[0])
+    let np: u32 = sel_nparams[0]
+    let tidx: u32 = fn_ty[sel_fidx[0]]
+    let poff: u32 = if tidx < 64 { ty_p_off[tidx] } else { 0 }
+
+    _ = collect_used_params(root_expr[0])
+
+    _ = fmt_slice(h, "\n// Source export: `")
+    _ = fmt_bytes(h, ename_ptr, ename_len)
+    _ = fmt_slice(h, "` | mode: ")
+    if lift_mode[0] == 2 { _ = fmt_slice(h, "cfg_dispatch") } else { _ = fmt_slice(h, "structured_stack") }
+    _ = fmt_slice(h, "\nfn lifted_")
+    _ = fmt_bytes(h, ename_ptr, ename_len)
+    _ = fmt_slice(h, "(")
+
+    let first: u32 = 1
+    let k: u32 = 0
+    loop {
+        if k >= np or k >= 32 { break }
+        if param_used[k] != 0 {
+            if first == 0 { _ = fmt_slice(h, ", ") }
+            first = 0
+            _ = fmt_slice(h, "p")
+            _ = fmt_dec(h, u64(k))
+            let pvt: u8 = if poff + k < 512 { ty_ptys[poff + k] } else { 0x7F }
+            if pvt == 0x7E { _ = fmt_slice(h, ": u64") } else { _ = fmt_slice(h, ": u32") }
+        }
+        k = k + 1
+    }
+    _ = fmt_slice(h, ") -> ")
+    if is64 != 0 { _ = fmt_slice(h, "u64") } else { _ = fmt_slice(h, "u32") }
+    _ = fmt_slice(h, " =\n    ")
+    _ = emit_expr_iter(h, root_expr[0])
+    _ = fmt_slice(h, "\n")
+    1
+
+fn emit_json_receipt(out_path_ptr: u64, status: slice[u8], pure_ok: u32) cap(io) -> i64 =
+    let h: u64 = ptr_of(json_fmt)
+    if fmt_init(h, 4096) != 1 { return -1 }
+
+    let need: u32 = 0
+    _ = json_obj_open(h)
+    _ = json_kv_str(h, "tool", "vlv_wasm_lift_check", need)
+    need = 1
+    _ = json_kv_str(h, "status", status, need)
+    _ = json_kv_bool(h, "pure", pure_ok, need)
+    _ = json_kv_u64(h, "wasm_bytes", wasm_len[0], need)
+    _ = json_key(h, "wasm_sha256", need)
+    _ = json_str_bytes(h, ptr_of(wl_sha_hex), 64)
+    _ = json_kv_u64(h, "sections", u64(n_sections[0]), need)
+    _ = json_kv_u64(h, "types", u64(n_types[0]), need)
+    _ = json_kv_u64(h, "imports", u64(n_imports[0]), need)
+    _ = json_kv_u64(h, "functions", u64(n_funcs[0]), need)
+    _ = json_kv_u64(h, "exports", u64(n_exports[0]), need)
+    _ = json_kv_u64(h, "code_bodies", u64(n_codes[0]), need)
+    _ = json_kv_u64(h, "ops_decoded", u64(wl_total_ops[0]), need)
+    _ = json_kv_u64(h, "lift_err", u64(lift_err[0]), need)
+
+    if lift_mode[0] == 3 {
+        _ = json_kv_str(h, "lift_mode", "mixed", need)
+    } else if lift_mode[0] == 2 {
+        _ = json_kv_str(h, "lift_mode", "cfg_dispatch", need)
+    } else if lift_mode[0] == 1 {
+        _ = json_kv_str(h, "lift_mode", "structured_stack", need)
+    } else {
+        _ = json_kv_str(h, "lift_mode", "none", need)
+    }
+
+    if wl_lifted_cnt[0] > 0 {
+        let eo: u32 = wl_primary_exp[0]
+        _ = json_key(h, "lifted_export", need)
+        _ = json_str_bytes(h, ptr_of(exp_names) + u64(exp_off[eo]), u64(exp_len[eo]))
+    } else {
+        _ = json_kv_null(h, "lifted_export", need)
+    }
+
+    _ = json_kv_u64(h, "lifted_count", u64(wl_lifted_cnt[0]), need)
+    _ = json_kv_u64(h, "skipped_count", u64(wl_skipped_cnt[0]), need)
+
+    _ = json_key(h, "lifted_exports", need)
+    _ = json_arr_open(h)
+    let c_l: u32 = 0
+    let li: u32 = 0
+    loop {
+        if li >= n_exports[0] { break }
+        if exp_lifted[li] != 0 {
+            _ = json_comma(h, c_l)
+            c_l = 1
+            _ = json_str_bytes(h, ptr_of(exp_names) + u64(exp_off[li]), u64(exp_len[li]))
+        }
+        li = li + 1
+    }
+    _ = json_arr_close(h)
+
+    _ = json_key(h, "skipped_exports", need)
+    _ = json_arr_open(h)
+    let c_s: u32 = 0
+    let si: u32 = 0
+    loop {
+        if si >= n_exports[0] { break }
+        if exp_err[si] != 0 {
+            _ = json_comma(h, c_s)
+            c_s = 1
+            _ = json_obj_open(h)
+            _ = json_key(h, "name", 0)
+            _ = json_str_bytes(h, ptr_of(exp_names) + u64(exp_off[si]), u64(exp_len[si]))
+            _ = json_kv_u64(h, "lift_err", u64(exp_err[si]), 1)
+            _ = json_obj_close(h)
+        }
+        si = si + 1
+    }
+    _ = json_arr_close(h)
+
+    _ = json_obj_close(h)
+    _ = fmt_byte(h, 10)
+
+    let rc: i64 = write_fmt_to_file(out_path_ptr, h)
+    _ = fmt_free(h)
+    rc
+
+fn wl_main(arg_base: u64) cap(io) -> i64 =
+    arg_exp_len[0] = 0
+    wl_lifted_cnt[0] = 0
+    wl_skipped_cnt[0] = 0
+    wl_total_ops[0] = 0
+    wl_primary_exp[0] = 0
+    lift_mode[0] = 0
+    lift_err[0] = 0
+    let zi: u32 = 0
+    loop {
+        if zi >= 256 { break }
+        exp_lifted[zi] = 0
+        exp_mode[zi] = 0
+        exp_err[zi] = 0
+        exp_ops[zi] = 0
+        zi = zi + 1
+    }
+
+    let ilen: i64 = sys_argv_copy(arg_base, arg_in, 4090)
+    let vlen: i64 = sys_argv_copy(arg_base + 1, arg_out_v, 4090)
+    if ilen <= 0 or vlen <= 0 {
+        _ = write_cstr_stderr("usage: vlv_wasm_lift_check <in.wasm> <out.vlv> [out.vwasm.json] [--export <name>]\n")
+        return 1
+    }
+    arg_in[u64(ilen)] = 0
+    arg_out_v[u64(vlen)] = 0
+
+    let jlen_i: i64 = sys_argv_copy(arg_base + 2, arg_out_j, 4190)
+    if jlen_i > 0 {
+        if wl_is_flag_export(ptr_of(arg_out_j), u64(jlen_i)) != 0 {
+            let elen_i: i64 = sys_argv_copy(arg_base + 3, arg_exp, 255)
+            if elen_i <= 0 {
+                _ = write_cstr_stderr("ERROR: --export requires an export name\n")
+                return 1
+            }
+            arg_exp[u64(elen_i)] = 0
+            arg_exp_len[0] = u32(elen_i)
+            if wl_derive_json_path(ptr_of(arg_out_v), u64(vlen)) == 0 {
+                _ = write_cstr_stderr("ERROR: output path too long\n")
+                return 1
+            }
+        } else {
+            arg_out_j[u64(jlen_i)] = 0
+            let f3_i: i64 = sys_argv_copy(arg_base + 3, arg_exp, 255)
+            if f3_i > 0 {
+                if wl_is_flag_export(ptr_of(arg_exp), u64(f3_i)) != 0 {
+                    let elen2_i: i64 = sys_argv_copy(arg_base + 4, arg_exp, 255)
+                    if elen2_i <= 0 {
+                        _ = write_cstr_stderr("ERROR: --export requires an export name\n")
+                        return 1
+                    }
+                    arg_exp[u64(elen2_i)] = 0
+                    arg_exp_len[0] = u32(elen2_i)
+                } else {
+                    _ = write_cstr_stderr("usage: vlv_wasm_lift_check <in.wasm> <out.vlv> [out.vwasm.json] [--export <name>]\n")
+                    return 1
+                }
+            }
+        }
+    } else {
+        if wl_derive_json_path(ptr_of(arg_out_v), u64(vlen)) == 0 {
+            _ = write_cstr_stderr("ERROR: output path too long\n")
+            return 1
+        }
+    }
+
+    // Fail closed: remove any stale output .vlv before auditing
+    _ = sys_unlink(ptr_of(arg_out_v))
+
+    if sha256_self_test() == 0 {
+        _ = write_cstr_stderr("ERROR: sha256 KAT self-test failed\n")
+        return 1
+    }
+
+    let rlen: i64 = read_file_to_wasm(ptr_of(arg_in))
+    if rlen <= 0 {
+        _ = write_cstr_stderr("ERROR: failed to read input .wasm\n")
+        return 1
+    }
+    wasm_len[0] = u64(rlen)
+    _ = sha256_bytes(ptr_of(wasm_buf), wasm_len[0], ptr_of(wl_sha_raw))
+    _ = sha256_to_hex(ptr_of(wl_sha_raw), ptr_of(wl_sha_hex))
+
+    if parse_wasm_sections() == 0 {
+        _ = emit_json_receipt(ptr_of(arg_out_j), "invalid_wasm", 0)
+        _ = write_cstr_stderr("ERROR: invalid or truncated .wasm binary\n")
+        return 2
+    }
+
+    // Wall-2 Pure Sandbox Gate: reject any foreign .wasm with imports!
+    if n_imports[0] > 0 {
+        _ = emit_json_receipt(ptr_of(arg_out_j), "rejected_impure", 0)
+        _ = write_cstr_stderr("REJECTED [wall2:impure_wasm]: foreign module has non-zero imports\n")
+        return 3
+    }
+
+    if n_exports[0] == 0 {
+        _ = emit_json_receipt(ptr_of(arg_out_j), "export_not_found", 1)
+        _ = write_cstr_stderr("ERROR: target export not found\n")
+        return 4
+    }
+
+    let vh: u64 = ptr_of(vlv_fmt)
+    if emit_velvet_header(vh) == 0 {
+        _ = fmt_free(vh)
+        _ = write_cstr_stderr("ERROR: failed to initialize output buffer\n")
+        return 1
+    }
+
+    if arg_exp_len[0] > 0 {
+        let idx_i: i64 = select_export_by_name(ptr_of(arg_exp), u64(arg_exp_len[0]))
+        if idx_i < 0 {
+            _ = fmt_free(vh)
+            _ = emit_json_receipt(ptr_of(arg_out_j), "export_not_found", 1)
+            _ = write_cstr_stderr("ERROR: target export not found\n")
+            return 4
+        }
+        let eo: u32 = u32(idx_i)
+        if lift_one_export(eo) != 0 {
+            _ = emit_lifted_fn(vh, eo)
+            wl_lifted_cnt[0] = 1
+            wl_primary_exp[0] = eo
+        } else {
+            wl_skipped_cnt[0] = 1
+        }
+    } else {
+        let f0_str: [u8; 2]
+        f0_str[0] = 102
+        f0_str[1] = 48
+        let ei: u32 = 0
+        loop {
+            if ei >= n_exports[0] { break }
+            if lift_one_export(ei) != 0 {
+                _ = emit_lifted_fn(vh, ei)
+                if wl_lifted_cnt[0] == 0 or match_exp_name(ei, ptr_of(f0_str), 2) != 0 {
+                    wl_primary_exp[0] = ei
+                }
+                wl_lifted_cnt[0] = wl_lifted_cnt[0] + 1
+            } else {
+                wl_skipped_cnt[0] = wl_skipped_cnt[0] + 1
+            }
+            ei = ei + 1
+        }
+    }
+
+    if wl_lifted_cnt[0] == 0 {
+        _ = fmt_free(vh)
+        _ = emit_json_receipt(ptr_of(arg_out_j), "lift_failed", 1)
+        _ = write_cstr_stderr("ERROR: failed to lift wasm function body\n")
+        return 4
+    }
+
+    let saw_s: u32 = 0
+    let saw_c: u32 = 0
+    let mi: u32 = 0
+    loop {
+        if mi >= n_exports[0] { break }
+        if exp_lifted[mi] != 0 {
+            if exp_mode[mi] == 1 { saw_s = 1 }
+            else if exp_mode[mi] == 2 { saw_c = 1 }
+        }
+        mi = mi + 1
+    }
+    lift_mode[0] = if saw_s != 0 and saw_c != 0 { 3 } else if saw_c != 0 { 2 } else { 1 }
+    lift_err[0] = 0
+
+    let wrc: i64 = write_fmt_to_file(ptr_of(arg_out_v), vh)
+    _ = fmt_free(vh)
+    if wrc < 0 {
+        _ = write_cstr_stderr("ERROR: failed to write lifted .vlv\n")
+        return 1
+    }
+
+    if emit_json_receipt(ptr_of(arg_out_j), "lifted_pure", 1) < 0 {
+        _ = write_cstr_stderr("ERROR: failed to write .vwasm.json receipt\n")
+        return 1
+    }
+    0
