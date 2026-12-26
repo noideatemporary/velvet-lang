@@ -2976,6 +2976,21 @@ fn tv_wmask(pc0: u32, f1: u32) -> u32 =
         if vmap_w == 1 and vop_w == 0x2C and (vpp_w == 2 or vpp_w == 3) {
             return u32(1) << (u32((mrm_w >> 3) & 7) | vr_w)
         }
+        if b == 0xC4 and vmap_w == 2 and vop_w == 0xF2 {
+            if vpp_w != 0 or ((elf[pc + 2] >> 2) & 1) != 0 { return 0x10000 }
+            return u32(1) << (u32((mrm_w >> 3) & 7) | vr_w)
+        }
+        if b == 0xC4 and vmap_w == 2 and vop_w == 0xF3 {
+            if vpp_w != 0 or ((elf[pc + 2] >> 2) & 1) != 0 or ((mrm_w >> 3) & 7) != 1 { return 0x10000 }
+            let vv_w: u32 = u32(((elf[pc + 2] >> 3) & 15) ^ 15)
+            return u32(1) << vv_w
+        }
+        if b == 0xC4 and vmap_w == 2 and vpp_w == 1
+            and (vop_w == 0xB9 or vop_w == 0xBB or vop_w == 0xBD or vop_w == 0xBF)
+        {
+            if ((elf[pc + 2] >> 2) & 1) != 0 or md_w != 3 { return 0x10000 }
+            return 0
+        }
         return 0
     }
     if b == 0x99 { return 4 }
@@ -4101,6 +4116,69 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                     }
                     if ok == 0 { break }
                     xmm[vd] = ymm[vd * 8]
+                    handled_v = 1
+                } else if b == 0xC4 and vmap == 2 and mdv == 3 and vpp == 1 and vl == 0
+                          and (vop == 0xB9 or vop == 0xBB or vop == 0xBD or vop == 0xBF)
+                {
+                    // Scalar VEX FMA3: `vfmadd231` (0xB9), `vfmsub231` (0xBB), `vfnmadd231` (0xBD), `vfnmsub231` (0xBF) ss (W=0) / sd (W=1)
+                    let la: u32 = if xmm[va] != 0 { xmm[va] } else { ymm[va * 8] }
+                    let lb: u32 = if xmm[vrm] != 0 { xmm[vrm] } else { ymm[vrm * 8] }
+                    let lc: u32 = if xmm[vd] != 0 { xmm[vd] } else { ymm[vd * 8] }
+                    if la == 0 or lb == 0 or lc == 0 { ok = 0; break }
+                    let f32f: u8 = if vw == 1 { 0 } else { 1 }
+                    let prod: u32 = s_new_fp(36, la, lb, 0, 0, f32f)
+                    let res_f: u32 =
+                        if vop == 0xB9 { s_new_fp(34, prod, lc, 0, 0, f32f) }
+                        else if vop == 0xBB { s_new_fp(35, prod, lc, 0, 0, f32f) }
+                        else if vop == 0xBD { s_new_fp(35, lc, prod, 0, 0, f32f) }
+                        else {
+                            let sm_f: u64 = if vw == 1 { 0x8000000000000000 } else { 0x80000000 }
+                            s_new_fp(35, s_bin(10, prod, s_const(sm_f)), lc, 0, 0, f32f)
+                        }
+                    xmm[vd] = res_f
+                    ymm[vd * 8] = res_f
+                    handled_v = 1
+                } else if b == 0xC4 and vmap == 2 and vpp == 0 and vl == 0 and vop == 0xF2 {
+                    // VEX BMI1 `andn rd, vvvv, r/m`: dst = (~src1) & src2 (64-bit if W=1, 32-bit zero-extended if W=0)
+                    let s1_an: u32 = regs[va]
+                    let s2_an: u32 = 0
+                    if mdv == 3 {
+                        s2_an = regs[vrm]
+                    } else if (mdv == 1 or mdv == 2) and vrm == 5 {
+                        let dsp_an: u64 = if mdv == 1 { sext8(elf[mrm_pc + 1]) } else { sext32(tv_rd32(mrm_pc + 1)) }
+                        let sl_an: u32 = fr_rbp_slot(dsp_an)
+                        s2_an = if sl_an < 32 { stk[sl_an] } else { fr_rbp_stk_arg(dsp_an, ipc) }
+                        if s2_an == 0 { if fr_err[0] == 0 { _ = fr_fail(ipc) }; ok = 0; break }
+                    }
+                    if s1_an == 0 or s2_an == 0 { ok = 0; break }
+                    let mask_an: u64 = if vw == 1 { 0xFFFFFFFFFFFFFFFF } else { 0xFFFFFFFF }
+                    let not_s1: u32 = s_bin(10, zext32_if(vw, s1_an), s_const(mask_an))
+                    let res_an: u32 = zext32_if(vw, s_bin(8, not_s1, zext32_if(vw, s2_an)))
+                    regs[vd] = res_an
+                    if vd == 0 or vd == 2 { rdx_sf = 0 }
+                    fr_all[202 + vd] = 0
+                    fl = res_an; fr = s_const(0); fl_w32 = if vw == 0 { 1 } else { 0 }
+                    fp_v = 0; fp_m = 0
+                    handled_v = 1
+                } else if b == 0xC4 and vmap == 2 and vpp == 0 and vl == 0 and vop == 0xF3 and ((mrmv >> 3) & 7) == 1 {
+                    // VEX BMI1 `blsr vvvv, r/m` (`0F38 F3 /1`): dst = src & (src - 1) (64-bit if W=1, 32-bit zero-extended if W=0)
+                    let src_bl: u32 = 0
+                    if mdv == 3 {
+                        src_bl = regs[vrm]
+                    } else if (mdv == 1 or mdv == 2) and vrm == 5 {
+                        let dsp_bl: u64 = if mdv == 1 { sext8(elf[mrm_pc + 1]) } else { sext32(tv_rd32(mrm_pc + 1)) }
+                        let sl_bl: u32 = fr_rbp_slot(dsp_bl)
+                        src_bl = if sl_bl < 32 { stk[sl_bl] } else { fr_rbp_stk_arg(dsp_bl, ipc) }
+                        if src_bl == 0 { if fr_err[0] == 0 { _ = fr_fail(ipc) }; ok = 0; break }
+                    }
+                    if src_bl == 0 { ok = 0; break }
+                    let sv_bl: u32 = zext32_if(vw, src_bl)
+                    let sm1_bl: u32 = zext32_if(vw, s_bin(4, sv_bl, s_const(1)))
+                    let res_bl: u32 = zext32_if(vw, s_bin(8, sv_bl, sm1_bl))
+                    regs[va] = res_bl
+                    if va == 0 or va == 2 { rdx_sf = 0 }
+                    fr_all[202 + va] = 0
+                    fl = 0; fr = 0; fl_w32 = 0; fp_v = 0; fp_m = 0
                     handled_v = 1
                 } else if vmap == 2 and mdv == 3 and vpp == 1 and vop == 0x02 {
                     // `vphaddd` horizontal 32-bit integer add

@@ -1,0 +1,2243 @@
+// ===========================================================================
+// Velvet Wave 43 (Pillar 2A): Whole-Program Field-Sensitive Bounded Andersen
+// Points-To (`vcm_pta_*`) + Cross-Block Memory SSA, Cross-Block McCarthy
+// Forwarding & Post-Dominator Dead Store Elimination (`vcm_*`)
+// (`velvetc/vlv_vcir_memssa.vlv`) — 100% Pure Velvet, ZERO Syscalls!
+// ===========================================================================
+// Included in `velvetc/vlv_vcir.vlv` right after `vlv_vcir_opts.vlv`.
+// Static `.bss` footprint: ~106 KiB (<= 128 KiB cap), 0 bytes on disk in ELF,
+// Wasm-safe (auto-zeroed in `browser_frontend.vlv`), strictly iterative
+// (bounded stacks/depths), fail-closed on overflow, and strictly isolated
+// from `--cert` (`vcir_mode[2] == 0`).
+//
+// Telemetry:
+//   vcir_stats[20] = memssa_xblk_fwd
+//   vcir_stats[21] = memssa_dse
+// ===========================================================================
+
+// ---- Capacity & Layout Constants ----
+const VCM_PTA_FNS:      u64 = 384
+const VCM_MAX_PARAMS:   u64 = 8
+const VCM_MAX_OBJS:     u64 = 64
+const VCM_ST_BASE:      u64 = 0
+const VCM_ST_CAP:       u64 = 40
+const VCM_CN_BASE:      u64 = 40
+const VCM_CN_CAP:       u64 = 12
+const VCM_LB_BASE:      u64 = 52
+const VCM_LB_CAP:       u64 = 8
+const VCM_OBJ_CN_OVF:   u64 = 0x1000000000000000   // bit 60: const overflow
+const VCM_OBJ_ST_OVF:   u64 = 0x2000000000000000   // bit 61: state overflow
+const VCM_OBJ_LB_OVF:   u64 = 0x4000000000000000   // bit 62: lbuf overflow
+const VCM_OBJ_ESC:      u64 = 0x8000000000000000   // bit 63: escaped / unknown
+const VCM_MASK_STATES:  u64 = 0x200000FFFFFFFFFF   // bits 0..39 + bit 61
+const VCM_MASK_CONSTS:  u64 = 0x100FFF0000000000   // bits 40..51 + bit 60
+const VCM_MASK_LBUFS:   u64 = 0x4FF0000000000000   // bits 52..59 + bit 62
+const VCM_PTA_MAX_ITER: u64 = 8
+
+const VCM_MAX_MNODES:   u64 = 1024
+const VCM_MAX_MPHIS:    u64 = 256
+const VCM_EXIT_BLK:     u16 = 512
+const VCM_WALK_BUDGET:  u64 = 64
+const VCM_DSE_BUDGET:   u64 = 64
+const VCM_NONE_U16:     u16 = 0xFFFF
+const VCM_NONE_U32:     u32 = 0xFFFFFFFF
+
+// MemNode kinds
+const VCM_MK_ENTRY:     u8 = 0
+const VCM_MK_STORE:     u8 = 1
+const VCM_MK_CALL:      u8 = 2
+const VCM_MK_PHI:       u8 = 3
+
+// Forwarding walk outcomes
+const VCM_RES_MISS:     u64 = 0
+const VCM_RES_HIT:      u64 = 1
+const VCM_RES_SELF:     u64 = 2
+
+// ---- Part 1: Whole-Program Bounded Andersen Points-To `.bss` (~64.9 KiB) ----
+// vcm_pta_meta: [0]=ready, [1]=n_slots, [2]=st_cnt, [3]=cn_cnt,
+//               [4]=lb_cnt, [5]=ovf, [6]=iters, [7]=disj_hits
+state vcm_pta_meta:     [u64; 8]
+state vcm_obj_esc:      [u64; 1]      // bitmask of escaped abstract objects (bit 63 always set)
+state vcm_obj_coll:     [u64; 1]      // bitmask of single-object field-collapsed objects
+state vcm_fn_slot:      [u16; 16384]  // fid -> PTA slot 0..383 (VCM_NONE_U16 = unmapped)
+state vcm_slot_fid:     [u16; 384]
+state vcm_pta_pts:      [u64; 3072]   // slot * 8 + param_idx -> 64-bit points-to set
+state vcm_pta_ret:      [u64; 384]    // slot -> return-value points-to set
+state vcm_pta_valid:    [u8; 384]     // 1 = closed whole-program summary valid
+state vcm_pta_seen:     [u16; 384]    // observed call-site count for fail-closed check
+state vcm_st_sid:       [u32; 40]
+state vcm_cn_cid:       [u32; 12]
+state vcm_lb_fid:       [u32; 8]
+state vcm_lb_tok:       [u32; 8]
+// Per-caller bounded local lbuf/view points-to scratch
+state vcm_loc_tok:      [u32; 32]
+state vcm_loc_pts:      [u64; 32]
+state vcm_loc_cnt:      [u64; 1]
+state vcm_ast_stk:      [u32; 256]
+state vcm_ast_tag:      [u8; 256]
+// Per-function VC_OP_ARR_ADDR provenance-root -> (kind, id) cache
+state vcm_root_pr:      [u32; 64]
+state vcm_root_kind:    [u8; 64]
+state vcm_root_id:      [u32; 64]
+state vcm_root_cnt:     [u64; 1]
+state vcm_fn_lbuf_esc:  [u64; 2]
+
+// ---- Part 2: Cross-Block Memory SSA, Forwarding & Post-Dom DSE `.bss` (~41.0 KiB) ----
+// vcm_m_meta: [0]=n_mnodes, [1]=n_mphis, [2]=ovf, [3]=vis_gen,
+//             [4]=bfs_gen, [5]=pdom_n, [6]=pdom_ready, [7]=built_fid
+state vcm_m_meta:       [u64; 8]
+state vcm_mn_kind:      [u8; 1024]
+state vcm_mn_blk:       [u16; 1024]
+state vcm_mn_def_vid:   [u32; 1024]
+state vcm_mn_prev:      [u16; 1024]
+state vcm_mn_vis:       [u32; 1024]
+
+state vcm_mp_node:      [u16; 256]
+state vcm_mp_blk:       [u16; 256]
+state vcm_mp_cnt:       [u8; 256]
+state vcm_mp_in_b:      [u16; 2048]   // mp_id * VC_MAX_PREDS(8) + k
+state vcm_mp_in_m:      [u16; 2048]   // mp_id * VC_MAX_PREDS(8) + k
+
+state vcm_blk_phi:      [u16; 512]
+state vcm_blk_def:      [u8; 512]
+state vcm_blk_out:      [u16; 512]
+state vcm_val_mdef:     [u16; 4096]
+
+state vcm_idf_has:      [u8; 512]
+state vcm_idf_inw:      [u8; 512]
+state vcm_idf_wl:       [u16; 512]
+state vcm_ren_blk:      [u16; 512]
+
+state vcm_pdom_idom:    [u16; 513]
+state vcm_pdom_rpo:     [u16; 513]
+state vcm_pdom_list:    [u16; 513]
+state vcm_pdom_reach:   [u8; 513]
+state vcm_pdom_stk_b:   [u16; 513]
+state vcm_pdom_stk_s:   [u16; 513]
+state vcm_pdom_vis:     [u8; 513]
+
+state vcm_bfs_q:        [u16; 512]
+state vcm_bfs_vis:      [u32; 512]
+state vcm_wk_m:         [u16; 64]
+state vcm_wk_back:      [u8; 64]
+
+// ===========================================================================
+// PART 1: Whole-Program Field-Sensitive Bounded Andersen Points-To (`vcm_pta_*`)
+// ===========================================================================
+
+fn vcm_pta_reset() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        vcm_pta_meta[i] = 0
+        i = i + 1
+    }
+    vcm_obj_esc[0] = VCM_OBJ_ESC
+    vcm_obj_coll[0] = 0
+    vcm_loc_cnt[0] = 0
+    vcm_root_cnt[0] = 0
+    i = 0
+    loop {
+        if i >= 16384 { break }
+        vcm_fn_slot[i] = VCM_NONE_U16
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= VCM_PTA_FNS { break }
+        vcm_slot_fid[i] = VCM_NONE_U16
+        vcm_pta_ret[i] = 0
+        vcm_pta_valid[i] = 0
+        vcm_pta_seen[i] = 0
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= VCM_PTA_FNS * VCM_MAX_PARAMS { break }
+        vcm_pta_pts[i] = 0
+        i = i + 1
+    }
+    1
+
+fn vcm_pta_mark_escaped(pts: u64) cap(io) -> u64 =
+    vcm_obj_esc[0] = vcm_obj_esc[0] | pts | VCM_OBJ_ESC
+    vcm_obj_esc[0]
+
+fn vcm_pta_mark_collapsed(pts: u64) cap(io) -> u64 =
+    vcm_obj_coll[0] = vcm_obj_coll[0] | pts
+    vcm_obj_coll[0]
+
+fn vcm_obj_is_collapsed(pts: u64) cap(io) -> u64 =
+    if pts == 0 or (pts & vcm_obj_coll[0]) != 0 { 1 } else { 0 }
+
+fn vcm_pta_intern_state(sid: u32) cap(io) -> u64 =
+    let n: u64 = vcm_pta_meta[2]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if vcm_st_sid[i] == sid { return u64(1) << (VCM_ST_BASE + i) }
+        i = i + 1
+    }
+    if n >= VCM_ST_CAP { return VCM_OBJ_ST_OVF }
+    vcm_st_sid[n] = sid
+    vcm_pta_meta[2] = n + 1
+    u64(1) << (VCM_ST_BASE + n)
+
+fn vcm_pta_lookup_state(sid: u32) cap(io) -> u64 =
+    let n: u64 = vcm_pta_meta[2]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if vcm_st_sid[i] == sid { return u64(1) << (VCM_ST_BASE + i) }
+        i = i + 1
+    }
+    VCM_OBJ_ST_OVF
+
+fn vcm_pta_intern_const(cid: u32) cap(io) -> u64 =
+    let n: u64 = vcm_pta_meta[3]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if vcm_cn_cid[i] == cid { return u64(1) << (VCM_CN_BASE + i) }
+        i = i + 1
+    }
+    if n >= VCM_CN_CAP { return VCM_OBJ_CN_OVF }
+    vcm_cn_cid[n] = cid
+    vcm_pta_meta[3] = n + 1
+    u64(1) << (VCM_CN_BASE + n)
+
+fn vcm_pta_lookup_const(cid: u32) cap(io) -> u64 =
+    let n: u64 = vcm_pta_meta[3]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if vcm_cn_cid[i] == cid { return u64(1) << (VCM_CN_BASE + i) }
+        i = i + 1
+    }
+    VCM_OBJ_CN_OVF
+
+fn vcm_tok_match(t1: u32, t2: u32) cap(io) -> u64 =
+    if t1 == t2 { return 1 }
+    if t1 < 2097152 and t2 < 2097152 and tok_eq_tok(t1, t2) == 1 { return 1 }
+    0
+
+fn vcm_pta_intern_lbuf(fid: u32, tok: u32) cap(io) -> u64 =
+    let n: u64 = vcm_pta_meta[4]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if vcm_lb_fid[i] == fid and vcm_tok_match(vcm_lb_tok[i], tok) == 1 {
+            return u64(1) << (VCM_LB_BASE + i)
+        }
+        i = i + 1
+    }
+    if n >= VCM_LB_CAP { return VCM_OBJ_LB_OVF }
+    vcm_lb_fid[n] = fid
+    vcm_lb_tok[n] = tok
+    vcm_pta_meta[4] = n + 1
+    u64(1) << (VCM_LB_BASE + n)
+
+fn vcm_pta_lookup_lbuf(fid: u32, tok: u32) cap(io) -> u64 =
+    let n: u64 = vcm_pta_meta[4]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if vcm_lb_fid[i] == fid and vcm_tok_match(vcm_lb_tok[i], tok) == 1 {
+            return u64(1) << (VCM_LB_BASE + i)
+        }
+        i = i + 1
+    }
+    VCM_OBJ_LB_OVF
+
+fn vcm_loc_find(tok: u32) cap(io) -> u64 =
+    let n: u64 = vcm_loc_cnt[0]
+    let i: u64 = n
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if vcm_tok_match(vcm_loc_tok[i], tok) == 1 { return i }
+    }
+    999
+
+fn vcm_loc_add(tok: u32, pts: u64) cap(io) -> u64 =
+    let ex: u64 = vcm_loc_find(tok)
+    if ex < 32 {
+        // Strictly directional inclusion: dst |= src
+        vcm_loc_pts[ex] = vcm_loc_pts[ex] | pts
+        return 1
+    }
+    let n: u64 = vcm_loc_cnt[0]
+    if n >= 32 { return 0 }
+    vcm_loc_tok[n] = tok
+    vcm_loc_pts[n] = pts
+    vcm_loc_cnt[0] = n + 1
+    1
+
+// Iterative AST expression evaluator for pointer/view arguments (depth <= 8, zero recursion!).
+// Supports identifiers (param/state/const/lbuf/local-view), view/ptr wrappers, and `if c { a } else { b }`.
+fn vcm_pta_eval_arg_pts(caller_fid: u32, arg_nd: u32) cap(io) -> u64 =
+    if arg_nd == 0 or arg_nd >= 4194304 { return VCM_OBJ_ESC }
+    let stk: [u32; 16]
+    stk[0] = arg_nd
+    let sp: u64 = 1
+    let acc: u64 = 0
+    let steps: u64 = 0
+    loop {
+        if sp == 0 { break }
+        steps = steps + 1
+        if steps > 32 { return VCM_OBJ_ESC }
+        sp = sp - 1
+        let nd: u32 = stk[sp]
+        if nd == 0 or nd >= 4194304 { return VCM_OBJ_ESC }
+        let nk: u8 = ast_kind[nd]
+        if nk == 32 {
+            if sp < 16 { stk[sp] = ast_a[nd]; sp = sp + 1 } else { return VCM_OBJ_ESC }
+            continue
+        }
+        if nk == 6 {
+            // Conditional expression `if c { t } else { e }`: directional union of both arms!
+            if sp + 2 <= 16 {
+                stk[sp] = ast_b[nd]
+                stk[sp + 1] = ast_c[nd]
+                sp = sp + 2
+                continue
+            }
+            return VCM_OBJ_ESC
+        }
+        // Detect dynamic pointer arithmetic (single-object field collapse on base!)
+        let dyn_off: u64 = 0
+        if nk == 7 and ast_op[nd] == 0 {
+            let ft0: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+            let wb0: u32 = match_w34_ptr_bi(ft0)
+            if wb0 == 3 or wb0 == 4 or wb0 == 8 {
+                let off_a: u32 = ipa_get_arg_k(ast_b[nd], 1)
+                if off_a == 0 or off_a >= 4194304 or ast_kind[off_a] != 1 { dyn_off = 1 }
+            }
+        }
+        let tok: u32 = ipa_unwrap_base_tok(nd)
+        if tok == IPA_NONE_U32 { return VCM_OBJ_ESC }
+        let cur_pts: u64 = 0
+        let pk: u32 = ipa_find_param_idx(caller_fid, tok)
+        if pk < 32 {
+            if u64(pk) < VCM_MAX_PARAMS and caller_fid < 16384 {
+                let csl: u16 = vcm_fn_slot[caller_fid]
+                if csl != VCM_NONE_U16 and u64(csl) < VCM_PTA_FNS {
+                    let pp: u64 = vcm_pta_pts[u64(csl) * VCM_MAX_PARAMS + u64(pk)]
+                    // For closed functions (`valid==1`), 0 means bottom during monotone fixpoint!
+                    if pp != 0 { cur_pts = pp }
+                    else if vcm_pta_valid[u64(csl)] == 0 { cur_pts = VCM_OBJ_ESC }
+                } else {
+                    cur_pts = VCM_OBJ_ESC
+                }
+            } else {
+                cur_pts = VCM_OBJ_ESC
+            }
+        } else {
+            let li: u64 = vcm_loc_find(tok)
+            if li < 32 {
+                cur_pts = vcm_loc_pts[li]
+            } else {
+                let sid: u32 = lookup_state(tok)
+                if sid < 16384 {
+                    cur_pts = vcm_pta_intern_state(sid)
+                } else {
+                    let cid: u32 = lookup_const(tok)
+                    if cid < 16384 {
+                        cur_pts = vcm_pta_intern_const(cid)
+                    } else {
+                        cur_pts = VCM_OBJ_ESC
+                    }
+                }
+            }
+        }
+        if dyn_off == 1 and cur_pts != 0 and (cur_pts & VCM_OBJ_ESC) == 0 {
+            _ = vcm_pta_mark_collapsed(cur_pts)
+        }
+        acc = acc | cur_pts
+    }
+    acc
+
+// Bounded iterative scan of caller `fid` AST to collect local `lbuf` decls (`nk == 25`),
+// local view bindings (`nk == 10/11`), and pointer escapes (unknown calls / `ptr_of`).
+fn vcm_pta_scan_caller_locals(fid: u32) cap(io) -> u64 =
+    vcm_loc_cnt[0] = 0
+    if fid >= 16384 or fn_is_forbid[fid] != 0 { return 0 }
+    let sp: u64 = 0
+    if fn_body_head[fid] != 0 and fn_body_head[fid] < 4194304 {
+        vcm_ast_stk[0] = fn_body_head[fid]
+        vcm_ast_tag[0] = 1
+        sp = 1
+    } else if fn_pure_expr[fid] != 0 and fn_pure_expr[fid] < 4194304 {
+        vcm_ast_stk[0] = fn_pure_expr[fid]
+        vcm_ast_tag[0] = 0
+        sp = 1
+    }
+    let steps: u64 = 0
+    loop {
+        if sp == 0 { break }
+        steps = steps + 1
+        if steps > 4096 { break }
+        sp = sp - 1
+        let nd: u32 = vcm_ast_stk[sp]
+        let tag: u8 = vcm_ast_tag[sp]
+        if nd == 0 or nd >= 4194304 { continue }
+        let nk: u8 = ast_kind[nd]
+        if tag == 1 {
+            let nxt: u32 = ast_d[nd]
+            if nxt != 0 and nxt < 4194304 and sp < 256 {
+                vcm_ast_stk[sp] = nxt; vcm_ast_tag[sp] = 1; sp = sp + 1
+            }
+            if nk == 25 {
+                let ltok: u32 = ast_a[nd]
+                if ltok < 2097152 {
+                    let lpts: u64 = vcm_pta_intern_lbuf(fid, ltok)
+                    _ = vcm_loc_add(ltok, lpts)
+                }
+            } else if nk == 10 or nk == 11 {
+                let vtok: u32 = ast_a[nd]
+                if vtok < 2097152 {
+                    let is_v: u64 = if nk == 10 { u64(is_view_ty(ast_op[nd])) } else { (if vcm_loc_find(vtok) < 32 { 1 } else { 0 }) }
+                    if is_v == 1 and ast_b[nd] != 0 {
+                        let epts: u64 = vcm_pta_eval_arg_pts(fid, ast_b[nd])
+                        _ = vcm_loc_add(vtok, epts)
+                    }
+                }
+                if ast_b[nd] != 0 and sp < 256 {
+                    vcm_ast_stk[sp] = ast_b[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1
+                }
+            } else if nk == 12 {
+                if ast_b[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_b[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+                if ast_c[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_c[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+            } else if nk == 13 {
+                if ast_a[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_a[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+                if ast_c[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_c[nd]; vcm_ast_tag[sp] = 1; sp = sp + 1 }
+                if ast_b[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_b[nd]; vcm_ast_tag[sp] = 1; sp = sp + 1 }
+            } else if nk == 14 {
+                if ast_c[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_c[nd]; vcm_ast_tag[sp] = 1; sp = sp + 1 }
+            } else if nk == 15 {
+                if ast_a[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_a[nd]; vcm_ast_tag[sp] = 1; sp = sp + 1 }
+            } else if nk == 17 {
+                if ast_a[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_a[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+            } else if nk == 24 {
+                let ma: u32 = ast_b[nd]
+                let mn: u64 = 0
+                loop {
+                    if ma == 0 or ma >= 4194304 or mn >= 32 { break }
+                    if ast_b[ma] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_b[ma]; vcm_ast_tag[sp] = 1; sp = sp + 1 }
+                    ma = ast_d[ma]
+                    mn = mn + 1
+                }
+            }
+        } else {
+            // Expression: recursively traverse subexpressions & detect address-escapes (`ptr_of`, syscall, FFI, indirect call)
+            if nk == 3 {
+                if ast_a[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_a[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+                if ast_b[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_b[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+            } else if nk == 4 or nk == 5 or nk == 18 or nk == 32 {
+                if ast_a[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_a[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+            } else if nk == 6 {
+                if ast_a[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_a[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+                if ast_b[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_b[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+                if ast_c[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_c[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+            } else if nk == 8 {
+                if ast_b[nd] != 0 and sp < 256 { vcm_ast_stk[sp] = ast_b[nd]; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+            } else if nk == 7 {
+                // Push all call arguments for nested escape scanning
+                let ac_p: u32 = if ast_c[nd] <= 8 { ast_c[nd] } else { 8 }
+                let ak_p: u32 = 0
+                loop {
+                    if ak_p >= ac_p { break }
+                    let ae_p: u32 = ipa_get_arg_k(ast_b[nd], ak_p)
+                    if ae_p != 0 and sp < 256 { vcm_ast_stk[sp] = ae_p; vcm_ast_tag[sp] = 0; sp = sp + 1 }
+                    ak_p = ak_p + 1
+                }
+                if ast_op[nd] == 0 {
+                    let ft: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+                    let bi: u32 = match_any_builtin(ft)
+                    let escapes_args: u64 = 0
+                    if bi == u32(BI_PTR_OF) or (bi >= u32(BI_SYS_SYSCALL) and bi <= u32(BI_FFI_INVOKE)) {
+                        escapes_args = 1
+                    } else if bi == 0 and match_w34_ptr_bi(ft) == 0 {
+                        let cfi: u32 = lookup_func(ft)
+                        if cfi >= 16384 or fn_is_forbid[cfi] != 0 {
+                            if not ((tok_len[ft] == 5 and tok_eq_cstr(ft, "slice") == 1)
+                                    or (tok_len[ft] == 9 and tok_eq_cstr(ft, "slice_raw") == 1)) {
+                                escapes_args = 1
+                            }
+                        }
+                    }
+                    if escapes_args == 1 {
+                        let ak: u32 = 0
+                        loop {
+                            if ak >= ac_p { break }
+                            let ae: u32 = ipa_get_arg_k(ast_b[nd], ak)
+                            let apts: u64 = vcm_pta_eval_arg_pts(fid, ae)
+                            if apts != 0 { _ = vcm_pta_mark_escaped(apts) }
+                            ak = ak + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    1
+
+fn vcm_pta_fn_closed(fid: u32) cap(io) -> u64 =
+    if vcir_mode[2] != 0 or ipa_ovf[0] != 0 or g[16] != 1 { return 0 }
+    if fid >= 16384 or u64(fid) >= ipa_meta[1] { return 0 }
+    if fn_is_forbid[fid] != 0 or fn_vir_id[fid] == IPA_NONE_U32 { return 0 }
+    if fn_vir_id[fid] == g[17] { return 0 }
+    if (ipa_fn_flags[fid] & IPA_FLG_ADDR_TAKEN) != 0 { return 0 }
+    if ipa_fn_callers[fid] == 0 { return 0 }
+    if fn_nparams[fid] == 0 or u64(fn_nparams[fid]) > VCM_MAX_PARAMS { return 0 }
+    1
+
+fn vcm_fn_has_ptr_param(fid: u32) cap(io) -> u64 =
+    if fid >= 16384 { return 0 }
+    let ps: u32 = fn_p_start[fid]
+    let np: u32 = if u64(fn_nparams[fid]) <= VCM_MAX_PARAMS { fn_nparams[fid] } else { u32(VCM_MAX_PARAMS) }
+    let k: u32 = 0
+    loop {
+        if k >= np { break }
+        if ps + k < 65536 and is_view_ty(par_ty[ps + k]) == 1 { return 1 }
+        k = k + 1
+    }
+    0
+
+fn vcm_pta_run_module(n_sccs: u64) cap(io) -> u64 =
+    if vcir_mode[2] != 0 or ipa_ovf[0] != 0 or g[16] != 1 { return 0 }
+    let nf: u64 = ipa_meta[1]
+    if nf == 0 or n_sccs == 0 { return 0 }
+    _ = vcm_pta_reset()
+
+    // Phase 1: Assign bounded PTA slots (prioritize functions with pointer/view params)
+    let n_slots: u64 = 0
+    let f: u64 = 0
+    loop {
+        if f >= nf or n_slots >= VCM_PTA_FNS { break }
+        if vcm_fn_has_ptr_param(u32(f)) == 1 {
+            vcm_fn_slot[f] = u16(n_slots)
+            vcm_slot_fid[n_slots] = u16(f)
+            let cl: u64 = vcm_pta_fn_closed(u32(f))
+            vcm_pta_valid[n_slots] = u8(cl)
+            if cl == 0 {
+                let k: u64 = 0
+                loop {
+                    if k >= VCM_MAX_PARAMS { break }
+                    vcm_pta_pts[n_slots * VCM_MAX_PARAMS + k] = VCM_OBJ_ESC
+                    k = k + 1
+                }
+            }
+            n_slots = n_slots + 1
+        }
+        f = f + 1
+    }
+    vcm_pta_meta[1] = n_slots
+
+    // Phase 2: Bounded directional inclusion fixpoint (top-down over SCC DAG: n_sccs-1 .. 0)
+    let iter: u64 = 0
+    let converged: u64 = 0
+    loop {
+        if iter >= VCM_PTA_MAX_ITER { break }
+        let changed: u64 = 0
+        let sid: u64 = n_sccs
+        loop {
+            if sid == 0 { break }
+            sid = sid - 1
+            let s0: u64 = u64(ipa_scc_head[sid])
+            let s1: u64 = u64(ipa_scc_head[sid + 1])
+            let mi: u64 = s0
+            loop {
+                if mi >= s1 { break }
+                let u: u32 = u32(ipa_rtopo[mi])
+                let e: u32 = ipa_cg_head[u]
+                let e_end: u32 = ipa_cg_head[u + 1]
+                if e < e_end or (ipa_fn_flags[u] & IPA_FLG_HAS_UNKNOWN_CALL) != 0 {
+                    _ = vcm_pta_scan_caller_locals(u)
+                }
+                loop {
+                    if e >= e_end { break }
+                    let v: u32 = u32(ipa_cg_dst[u64(e)])
+                    let call_nd: u32 = ipa_cg_call_ast[u64(e)]
+                    if v < 16384 and call_nd != 0 and call_nd < 4194304 {
+                        let vsl: u16 = vcm_fn_slot[v]
+                        let np: u64 = u64(fn_nparams[v])
+                        if np > VCM_MAX_PARAMS { np = VCM_MAX_PARAMS }
+                        let ps_v: u32 = fn_p_start[v]
+                        let ah: u32 = ast_b[call_nd]
+                        if vsl != VCM_NONE_U16 and u64(vsl) < VCM_PTA_FNS and vcm_pta_valid[u64(vsl)] == 1 {
+                            let sl_u: u64 = u64(vsl)
+                            if iter == 0 {
+                                let sc: u64 = u64(vcm_pta_seen[sl_u])
+                                if sc < 65535 { vcm_pta_seen[sl_u] = u16(sc + 1) }
+                            }
+                            let k: u64 = 0
+                            loop {
+                                if k >= np { break }
+                                if ps_v + u32(k) < 65536 and is_view_ty(par_ty[ps_v + u32(k)]) == 1 {
+                                    let ae: u32 = ipa_get_arg_k(ah, u32(k))
+                                    let apts: u64 = vcm_pta_eval_arg_pts(u, ae)
+                                    let idx_p: u64 = sl_u * VCM_MAX_PARAMS + k
+                                    let old_p: u64 = vcm_pta_pts[idx_p]
+                                    let new_p: u64 = old_p | apts
+                                    if new_p != old_p {
+                                        vcm_pta_pts[idx_p] = new_p
+                                        changed = 1
+                                    }
+                                }
+                                k = k + 1
+                            }
+                        } else if (ipa_fn_flags[v] & (IPA_FLG_HAS_UNKNOWN_CALL | IPA_FLG_ADDR_TAKEN)) != 0
+                                  or vsl == VCM_NONE_U16 {
+                            // Unslotted or unknown-call callee: conservatively mark passed view args escaped!
+                            let k: u64 = 0
+                            loop {
+                                if k >= np { break }
+                                if ps_v + u32(k) < 65536 and is_view_ty(par_ty[ps_v + u32(k)]) == 1 {
+                                    let ae: u32 = ipa_get_arg_k(ah, u32(k))
+                                    let apts: u64 = vcm_pta_eval_arg_pts(u, ae)
+                                    let old_e: u64 = vcm_obj_esc[0]
+                                    if (old_e | apts) != old_e {
+                                        _ = vcm_pta_mark_escaped(apts)
+                                        changed = 1
+                                    }
+                                }
+                                k = k + 1
+                            }
+                        }
+                    }
+                    e = e + 1
+                }
+                mi = mi + 1
+            }
+        }
+        iter = iter + 1
+        vcm_pta_meta[6] = iter
+        if changed == 0 {
+            converged = 1
+            break
+        }
+    }
+
+    // Phase 3: Fail-closed validation (non-convergence or missing call-sites invalidate slot!)
+    let valid_cnt: u64 = 0
+    let sl: u64 = 0
+    loop {
+        if sl >= n_slots { break }
+        let fid_s: u32 = u32(vcm_slot_fid[sl])
+        if converged == 0 or vcm_pta_valid[sl] == 0
+           or vcm_pta_seen[sl] == 0 or vcm_pta_seen[sl] != ipa_fn_callers[fid_s] {
+            vcm_pta_valid[sl] = 0
+            let k: u64 = 0
+            loop {
+                if k >= VCM_MAX_PARAMS { break }
+                vcm_pta_pts[sl * VCM_MAX_PARAMS + k] = VCM_OBJ_ESC
+                k = k + 1
+            }
+        } else {
+            valid_cnt = valid_cnt + 1
+        }
+        sl = sl + 1
+    }
+    if converged == 0 { vcm_pta_meta[5] = 1 }
+    vcm_pta_meta[0] = 1
+    valid_cnt
+
+// Sound points-to disjointness with Escape Separation (`vcm_obj_esc`):
+//   - Empty/unknown set (0) fails closed (returns 0).
+//   - Direct bit overlap returns 0.
+//   - VCM_OBJ_ESC on one side conflicts ONLY with escaped objects (`vcm_obj_esc[0]`) on the other!
+fn vcm_pts_disjoint(pts1: u64, pts2: u64) cap(io) -> u64 =
+    if pts1 == 0 or pts2 == 0 { return 0 }
+    if (pts1 & pts2) != 0 { return 0 }
+    let esc: u64 = vcm_obj_esc[0]
+    if (pts1 & VCM_OBJ_ESC) != 0 and (pts2 & esc) != 0 { return 0 }
+    if (pts2 & VCM_OBJ_ESC) != 0 and (pts1 & esc) != 0 { return 0 }
+    1
+
+fn vcm_pta_params_disjoint(fid: u32, pi: u32, pj: u32) cap(io) -> u64 =
+    if vcir_mode[2] != 0 or vcm_pta_meta[0] == 0 or vcm_pta_meta[5] != 0 { return 0 }
+    if fid >= 16384 or pi == pj or u64(pi) >= VCM_MAX_PARAMS or u64(pj) >= VCM_MAX_PARAMS { return 0 }
+    let sl: u16 = vcm_fn_slot[fid]
+    if sl == VCM_NONE_U16 or u64(sl) >= VCM_PTA_FNS or vcm_pta_valid[u64(sl)] == 0 { return 0 }
+    let p1: u64 = vcm_pta_pts[u64(sl) * VCM_MAX_PARAMS + u64(pi)]
+    let p2: u64 = vcm_pta_pts[u64(sl) * VCM_MAX_PARAMS + u64(pj)]
+    if vcm_pts_disjoint(p1, p2) == 1 {
+        vcm_pta_meta[7] = vcm_pta_meta[7] + 1
+        return 1
+    }
+    0
+
+fn vcm_lbuf_escaped(root: u32) cap(io) -> u64 =
+    if (root & 0x40000000) == 0 { return 0 }
+    let lb: u64 = u64(root & 0x3FFFFFFF)
+    if lb >= 128 { return 1 }
+    if (vcm_fn_lbuf_esc[lb >> 6] & (u64(1) << (lb & 63))) != 0 { 1 } else { 0 }
+
+// Scan current VCIR function's `VC_OP_ARR_ADDR`/`VC_OP_ADDR_OF` values to map provenance roots
+// AND record any local `lbuf` whose raw address escapes (`VC_OP_ADDR_OF(2, lb)` / call arg / `PTR_ADD`).
+fn vcm_scan_fn_roots() cap(io) -> u64 =
+    vcm_root_cnt[0] = 0
+    vcm_fn_lbuf_esc[0] = 0
+    vcm_fn_lbuf_esc[1] = 0
+    let nv: u64 = vc_meta[0]
+    let i: u64 = 0
+    loop {
+        if i >= nv { break }
+        if (vc_flags[i] & VC_FLG_DEAD) == 0 {
+            let op: u8 = vc_op[i]
+            if op == VC_OP_ADDR_OF and vc_a[i] == 2 {
+                let elb: u64 = u64(vc_b[i])
+                if elb < 128 {
+                    vcm_fn_lbuf_esc[elb >> 6] = vcm_fn_lbuf_esc[elb >> 6] | (u64(1) << (elb & 63))
+                }
+            } else if op == VC_OP_CALL or op == VC_OP_INTRINSIC {
+                let as0: u64 = u64(vc_b[i])
+                let na: u64 = u64(vc_c[i])
+                let k: u64 = 0
+                loop {
+                    if k >= na or as0 + k >= VC_MAX_CALL_ARGS { break }
+                    let av: u32 = vc_resolve(vc_call_args[as0 + k])
+                    if av != VC_NONE and u64(av) < nv {
+                        let ar: u32 = vc_prov_root[u64(av)]
+                        if (ar & 0x40000000) != 0 {
+                            let elb: u64 = u64(ar & 0x3FFFFFFF)
+                            if elb < 128 {
+                                vcm_fn_lbuf_esc[elb >> 6] = vcm_fn_lbuf_esc[elb >> 6] | (u64(1) << (elb & 63))
+                            }
+                        }
+                    }
+                    k = k + 1
+                }
+            }
+            if op == VC_OP_ARR_ADDR or op == VC_OP_ADDR_OF {
+                let pr: u32 = vc_prov_root[i]
+                if pr != 0 {
+                    let n: u64 = vcm_root_cnt[0]
+                    let dup: u64 = 0
+                    let k: u64 = 0
+                    loop {
+                        if k >= n { break }
+                        if vcm_root_pr[k] == pr { dup = 1; break }
+                        k = k + 1
+                    }
+                    if dup == 0 and n < 64 {
+                        vcm_root_pr[n] = pr
+                        vcm_root_kind[n] = u8(vc_a[i] & 255)
+                        vcm_root_id[n] = vc_b[i]
+                        vcm_root_cnt[0] = n + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    vcm_root_cnt[0]
+
+fn vcm_root_to_pts(fid: u32, root: u32) cap(io) -> u64 =
+    if root == 0 { return 0 }
+    // Parameter provenance root: 0x80000000 | param_idx
+    if (root & 0x80000000) != 0 {
+        let pidx: u64 = u64(root & 0x7FFFFFFF)
+        if vcir_mode[2] == 0 and vcm_pta_meta[0] != 0 and vcm_pta_meta[5] == 0
+           and fid < 16384 and pidx < VCM_MAX_PARAMS {
+            let sl: u16 = vcm_fn_slot[fid]
+            if sl != VCM_NONE_U16 and u64(sl) < VCM_PTA_FNS and vcm_pta_valid[u64(sl)] == 1 {
+                let p: u64 = vcm_pta_pts[u64(sl) * VCM_MAX_PARAMS + pidx]
+                if p != 0 { return p }
+            }
+        }
+        return VCM_OBJ_ESC
+    }
+    // Local buffer (`lbuf`) provenance root: 0x40000000 | lb_id
+    if (root & 0x40000000) != 0 {
+        let lb: u32 = root & 0x3FFFFFFF
+        if lb < 128 and lbuf_name_tok[lb] < 2097152 and lbuf_name_tok[lb] != 0 {
+            return vcm_pta_lookup_lbuf(fid, lbuf_name_tok[lb])
+        }
+        return VCM_OBJ_LB_OVF
+    }
+    // Global state / const provenance root: lookup in current function's ARR_ADDR cache
+    let nr: u64 = vcm_root_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= nr { break }
+        if vcm_root_pr[i] == root {
+            let kd: u8 = vcm_root_kind[i]
+            let oid: u32 = vcm_root_id[i]
+            if kd == 0 { return vcm_pta_lookup_state(oid) }
+            if kd == 1 { return vcm_pta_lookup_const(oid) }
+            if kd == 2 { return VCM_OBJ_LB_OVF }
+            return VCM_OBJ_ESC
+        }
+        i = i + 1
+    }
+    // Fallback for direct synthetic state roots (`root == sid + 1`)
+    vcm_pta_lookup_state(root - 1)
+
+fn vcm_prov_roots_disjoint(fid: u32, r1: u32, r2: u32) cap(io) -> u64 =
+    if r1 == 0 or r2 == 0 or r1 == r2 { return 0 }
+    if vc_roots_marked_disjoint(r1, r2) == 1 { return 1 }
+    if (r1 & 0x40000000) != 0 or (r2 & 0x40000000) != 0 { return 1 }
+    if ((r1 | r2) & 0x80000000) == 0 { return 1 }
+    if vcir_mode[2] == 0 and vcm_pta_meta[0] != 0 and vcm_pta_meta[5] == 0 {
+        let p1: u64 = vcm_root_to_pts(fid, r1)
+        let p2: u64 = vcm_root_to_pts(fid, r2)
+        if vcm_pts_disjoint(p1, p2) == 1 { return 1 }
+    }
+    0
+
+// ===========================================================================
+// PART 2: Cross-Block Memory SSA, Cross-Block Forwarding & Post-Dom DSE
+// ===========================================================================
+
+fn vcm_alloc_mnode(kind: u8, blk: u16, def_vid: u32, prev_m: u16) cap(io) -> u16 =
+    let n: u64 = vcm_m_meta[0]
+    if n >= VCM_MAX_MNODES {
+        vcm_m_meta[2] = 1
+        return VCM_NONE_U16
+    }
+    vcm_mn_kind[n] = kind
+    vcm_mn_blk[n] = blk
+    vcm_mn_def_vid[n] = def_vid
+    vcm_mn_prev[n] = prev_m
+    vcm_mn_vis[n] = 0
+    vcm_m_meta[0] = n + 1
+    u16(n)
+
+fn vcm_alloc_mphi(blk: u16) cap(io) -> u16 =
+    let mp: u64 = vcm_m_meta[1]
+    if mp >= VCM_MAX_MPHIS {
+        vcm_m_meta[2] = 1
+        return VCM_NONE_U16
+    }
+    let mn: u16 = vcm_alloc_mnode(VCM_MK_PHI, blk, u32(mp), VCM_NONE_U16)
+    if mn == VCM_NONE_U16 { return VCM_NONE_U16 }
+    vcm_mp_node[mp] = mn
+    vcm_mp_blk[mp] = blk
+    vcm_mp_cnt[mp] = 0
+    vcm_m_meta[1] = mp + 1
+    mn
+
+fn vcm_mphi_add_in(phi_mn: u16, pred_blk: u16, in_m: u16) cap(io) -> u64 =
+    if phi_mn == VCM_NONE_U16 or u64(phi_mn) >= vcm_m_meta[0] { return 0 }
+    if vcm_mn_kind[u64(phi_mn)] != VCM_MK_PHI { return 0 }
+    let mp: u64 = u64(vcm_mn_def_vid[u64(phi_mn)])
+    if mp >= vcm_m_meta[1] { return 0 }
+    let cnt: u64 = u64(vcm_mp_cnt[mp])
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        if vcm_mp_in_b[mp * VC_MAX_PREDS + i] == pred_blk {
+            vcm_mp_in_m[mp * VC_MAX_PREDS + i] = in_m
+            return 1
+        }
+        i = i + 1
+    }
+    if cnt >= VC_MAX_PREDS {
+        vcm_m_meta[2] = 1
+        return 0
+    }
+    vcm_mp_in_b[mp * VC_MAX_PREDS + cnt] = pred_blk
+    vcm_mp_in_m[mp * VC_MAX_PREDS + cnt] = in_m
+    vcm_mp_cnt[mp] = u8(cnt + 1)
+    1
+
+// Build Cross-Block Memory SSA:
+//   Step A: Mark blocks containing STORE/CALL defs
+//   Step B: Cytron Iterated Dominance Frontier (IDF) `MemPhi` placement
+//   Step C: Strictly iterative dominator-tree preorder DFS renaming
+fn vcm_build_memssa(fid: u32) cap(io) -> u64 =
+    let nb: u64 = vc_meta[1]
+    let nv: u64 = vc_meta[0]
+    let nr: u64 = vc_meta[8]
+    if nb == 0 or nv == 0 or nr == 0 or nb > 512 or nv > 4096 { return 0 }
+
+    // Node 0 = LIVE_ON_ENTRY
+    // NOTE: Do NOT reset `vcm_m_meta[3]` (vis_gen) or `vcm_m_meta[4]` (bfs_gen) here!
+    // Both are monotonic generation stamps across functions; resetting them without
+    // zeroing `vcm_mn_vis`/`vcm_bfs_vis` would collide with stale stamps from prior fns!
+    vcm_m_meta[0] = 1
+    vcm_m_meta[1] = 0
+    vcm_m_meta[2] = 0
+    vcm_m_meta[5] = 0
+    vcm_m_meta[6] = 0
+    vcm_m_meta[7] = u64(fid)
+
+    vcm_mn_kind[0] = VCM_MK_ENTRY
+    vcm_mn_blk[0] = 0
+    vcm_mn_def_vid[0] = VC_NONE
+    vcm_mn_prev[0] = VCM_NONE_U16
+    vcm_mn_vis[0] = 0
+
+    let i: u64 = 0
+    loop {
+        if i >= nb { break }
+        vcm_blk_phi[i] = VCM_NONE_U16
+        vcm_blk_def[i] = 0
+        vcm_blk_out[i] = 0
+        vcm_idf_has[i] = 0
+        vcm_idf_inw[i] = 0
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= nv { break }
+        vcm_val_mdef[i] = VCM_NONE_U16
+        i = i + 1
+    }
+
+    _ = vcm_scan_fn_roots()
+
+    // Step A: Collect blocks with memory-modifying instructions (STORE / CALL)
+    let wl_n: u64 = 0
+    let ri: u64 = 0
+    loop {
+        if ri >= nr { break }
+        let b: u16 = vc_rpo_list[ri]
+        let bi: u64 = u64(b)
+        let v: u32 = vc_blk_head[bi]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 {
+                let op: u8 = vc_op[vi]
+                if op == VC_OP_STORE or op == VC_OP_CALL or op == VC_OP_INTRINSIC {
+                    vcm_blk_def[bi] = 1
+                    break
+                }
+            }
+            v = vc_next[vi]
+        }
+        if vcm_blk_def[bi] == 1 {
+            vcm_idf_inw[bi] = 1
+            vcm_idf_wl[wl_n] = b
+            wl_n = wl_n + 1
+        }
+        ri = ri + 1
+    }
+
+    // Step B: Cytron IDF `MemPhi` placement (y in DF(x) iff exists pred p of y: x dom p && !(x sdom y))
+    let w_pos: u64 = 0
+    loop {
+        if w_pos >= wl_n or vcm_m_meta[2] != 0 { break }
+        let x: u16 = vcm_idf_wl[w_pos]
+        w_pos = w_pos + 1
+        let yri: u64 = 0
+        loop {
+            if yri >= nr or vcm_m_meta[2] != 0 { break }
+            let y: u16 = vc_rpo_list[yri]
+            let yi: u64 = u64(y)
+            if vcm_idf_has[yi] == 0 and vc_blk_pred_n[yi] >= 2 {
+                // Check NOT (x strictly dominates y)
+                if x == y or vc_dominates(x, y) == 0 {
+                    let pn: u64 = u64(vc_blk_pred_n[yi])
+                    let in_df: u64 = 0
+                    let pk: u64 = 0
+                    loop {
+                        if pk >= pn { break }
+                        let p: u16 = vc_blk_preds[yi * VC_MAX_PREDS + pk]
+                        if p != VC_BLK_NONE and vc_blk_reach[u64(p)] != 0 and vc_dominates(x, p) == 1 {
+                            in_df = 1
+                            break
+                        }
+                        pk = pk + 1
+                    }
+                    if in_df == 1 {
+                        let pmn: u16 = vcm_alloc_mphi(y)
+                        if pmn == VCM_NONE_U16 { return 0 }
+                        vcm_blk_phi[yi] = pmn
+                        vcm_idf_has[yi] = 1
+                        if vcm_idf_inw[yi] == 0 and wl_n < 512 {
+                            vcm_idf_inw[yi] = 1
+                            vcm_idf_wl[wl_n] = y
+                            wl_n = wl_n + 1
+                        }
+                    }
+                }
+            }
+            yri = yri + 1
+        }
+    }
+    if vcm_m_meta[2] != 0 { return 0 }
+
+    // Step C: Strictly iterative dominator-tree preorder DFS renaming.
+    // Invariant: `idom(blk)` is always processed before `blk`, so entering `blk`
+    // starts from `cur_m = (blk == 0) ? 0 : vcm_blk_out[vc_blk_idom[blk]]`.
+    vcm_ren_blk[0] = 0
+    let sp: u64 = 1
+    loop {
+        if sp == 0 or vcm_m_meta[2] != 0 { break }
+        sp = sp - 1
+        let blk: u16 = vcm_ren_blk[sp]
+        let bi: u64 = u64(blk)
+        let cur_m: u16 = if blk == 0 { 0 } else { vcm_blk_out[u64(vc_blk_idom[bi])] }
+        if vcm_blk_phi[bi] != VCM_NONE_U16 {
+            cur_m = vcm_blk_phi[bi]
+        }
+        let v: u32 = vc_blk_head[bi]
+        loop {
+            if v == VC_NONE or vcm_m_meta[2] != 0 { break }
+            let vi: u64 = u64(v)
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 {
+                let op: u8 = vc_op[vi]
+                if op == VC_OP_LOAD {
+                    vcm_val_mdef[vi] = cur_m
+                } else if op == VC_OP_STORE or op == VC_OP_CALL or op == VC_OP_INTRINSIC {
+                    let mk: u8 = if op == VC_OP_STORE { VCM_MK_STORE } else { VCM_MK_CALL }
+                    let nm: u16 = vcm_alloc_mnode(mk, blk, v, cur_m)
+                    if nm == VCM_NONE_U16 { return 0 }
+                    vcm_val_mdef[vi] = nm
+                    cur_m = nm
+                }
+            }
+            v = vc_next[vi]
+        }
+        vcm_blk_out[bi] = cur_m
+
+        // Patch MemPhi operands in CFG successors of `blk`
+        let term: u8 = vc_blk_term[bi]
+        if term == VC_TERM_JMP or term == VC_TERM_BR {
+            let s0: u16 = vc_blk_s0[bi]
+            if s0 != VC_BLK_NONE and u64(s0) < nb and vcm_blk_phi[u64(s0)] != VCM_NONE_U16 {
+                _ = vcm_mphi_add_in(vcm_blk_phi[u64(s0)], blk, cur_m)
+            }
+            if term == VC_TERM_BR {
+                let s1: u16 = vc_blk_s1[bi]
+                if s1 != VC_BLK_NONE and u64(s1) < nb and s1 != s0 and vcm_blk_phi[u64(s1)] != VCM_NONE_U16 {
+                    _ = vcm_mphi_add_in(vcm_blk_phi[u64(s1)], blk, cur_m)
+                }
+            }
+        }
+
+        // Push dominator-tree children
+        let ch: u16 = vc_blk_dom_c0[bi]
+        loop {
+            if ch == VC_BLK_NONE { break }
+            if sp >= 512 { vcm_m_meta[2] = 1; return 0 }
+            vcm_ren_blk[sp] = ch
+            sp = sp + 1
+            ch = vc_blk_dom_nx[u64(ch)]
+        }
+    }
+    if vcm_m_meta[2] != 0 { return 0 }
+    1
+
+// ---- Selective Call Clobber / Read Analysis (`vcm_call_clobbers`) ----
+// Returns 1 if calling `cfi` at `call_vid` MAY clobber (`is_read_check == 0`)
+// or MAY read (`is_read_check == 1`) memory at `(root, sid, pts)`, or 0 if provably disjoint!
+fn vcm_call_clobbers(cfi: u32, call_vid: u32, root: u32, sid: u32, pts: u64, is_read_check: u64) cap(io) -> u64 =
+    if ipa_meta[0] == 0 or cfi >= 16384 or u64(cfi) >= ipa_meta[1] { return 1 }
+    if (ipa_fn_flags[cfi] & IPA_FLG_HAS_UNKNOWN_CALL) != 0 { return 1 }
+    let cur_fid: u32 = u32(vcm_m_meta[7])
+
+    let lb_esc: u64 = vcm_lbuf_escaped(root)
+    if is_read_check == 0 {
+        if vc_ipa_is_pure(cfi) == 1 { return 0 }
+        // 1. Check global state writes (note: raw `ptr_write_*` sets `IPA_FLG_WRITES_STATE` + bloom=ALL1,
+        //    so escaped local `lbuf`s MUST check `ipa_fn_w_st_bloom`!)
+        if (ipa_fn_flags[cfi] & IPA_FLG_WRITES_STATE) != 0 {
+            if sid != VCM_NONE_U32 {
+                if vc_ipa_clobbers_state(cfi, sid) == 1 { return 1 }
+            } else if (root & 0x40000000) != 0 and lb_esc == 0 {
+                // Non-escaped local lbuf is disjoint from global state & raw-ptr writes
+                let _lb_ok: u64 = 0
+            } else if lb_esc == 0 and pts != 0 and (pts & VCM_MASK_STATES) == 0 and (pts & VCM_OBJ_ESC) == 0 {
+                let _nst_ok: u64 = 0
+            } else if lb_esc == 0 and pts != 0 and (pts & VCM_OBJ_ST_OVF) == 0 and (pts & VCM_OBJ_ESC) == 0 {
+                let nst: u64 = vcm_pta_meta[2]
+                let si: u64 = 0
+                loop {
+                    if si >= nst { break }
+                    if (pts & (u64(1) << (VCM_ST_BASE + si))) != 0 {
+                        if vc_ipa_clobbers_state(cfi, vcm_st_sid[si]) == 1 { return 1 }
+                    }
+                    si = si + 1
+                }
+            } else {
+                if ipa_fn_w_st_bloom[cfi] != 0 { return 1 }
+            }
+        }
+        // 2. Check mutable pointer/slice parameters
+        let wpm: u32 = ipa_fn_w_ptr_mask[cfi]
+        if wpm != 0 {
+            if call_vid == VC_NONE or u64(call_vid) >= vc_meta[0] { return 1 }
+            let as0: u64 = u64(vc_b[u64(call_vid)])
+            let na: u64 = u64(vc_c[u64(call_vid)])
+            let np: u32 = fn_nparams[cfi]
+            let ps: u32 = fn_p_start[cfi]
+            if np > 0 and u64(np) <= VCM_MAX_PARAMS and ps + np <= 65536 {
+                let abi_i: u64 = 0
+                let pk: u32 = 0
+                loop {
+                    if pk >= np { break }
+                    let pty: u8 = par_ty[ps + pk]
+                    let pm: u8 = par_elem_ty[ps + pk]
+                    if is_view_ty(pty) == 1 {
+                        if (wpm & (u32(1) << pk)) != 0 {
+                            if abi_i >= na or as0 + abi_i >= VC_MAX_CALL_ARGS { return 1 }
+                            let av: u32 = vc_resolve(vc_call_args[as0 + abi_i])
+                            let ar: u32 = if av != VC_NONE and u64(av) < vc_meta[0] { vc_prov_root[u64(av)] } else { 0 }
+                            if ar == 0 or vcm_prov_roots_disjoint(cur_fid, root, ar) == 0 { return 1 }
+                        }
+                        abi_i = abi_i + 2
+                    } else if pty == 13 and u32(pm) < 256 and enum_has_pay[u32(pm)] == 1 {
+                        abi_i = abi_i + 2
+                    } else {
+                        abi_i = abi_i + 1
+                    }
+                    pk = pk + 1
+                }
+            } else {
+                // Conservative fallback when callee param table is unavailable
+                let ak: u64 = 0
+                loop {
+                    if ak >= na { break }
+                    if as0 + ak >= VC_MAX_CALL_ARGS { return 1 }
+                    let av: u32 = vc_resolve(vc_call_args[as0 + ak])
+                    let ar: u32 = if av != VC_NONE and u64(av) < vc_meta[0] { vc_prov_root[u64(av)] } else { 0 }
+                    if ar == 0 or vcm_prov_roots_disjoint(cur_fid, root, ar) == 0 { return 1 }
+                    ak = ak + 1
+                }
+            }
+        }
+        return 0
+    }
+
+    // is_read_check == 1: Check whether `cfi` MAY read `(root, sid, pts)`!
+    if (ipa_fn_flags[cfi] & IPA_FLG_READS_STATE) != 0 {
+        if sid != VCM_NONE_U32 {
+            if vc_ipa_reads_state(cfi, sid) == 1 { return 1 }
+        } else if (root & 0x40000000) != 0 and lb_esc == 0 {
+            let _lb_r: u64 = 0
+        } else if lb_esc == 0 and pts != 0 and (pts & VCM_MASK_STATES) == 0 and (pts & VCM_OBJ_ESC) == 0 {
+            let _nst_r: u64 = 0
+        } else if lb_esc == 0 and pts != 0 and (pts & VCM_OBJ_ST_OVF) == 0 and (pts & VCM_OBJ_ESC) == 0 {
+            let nst: u64 = vcm_pta_meta[2]
+            let si: u64 = 0
+            loop {
+                if si >= nst { break }
+                if (pts & (u64(1) << (VCM_ST_BASE + si))) != 0 {
+                    if vc_ipa_reads_state(cfi, vcm_st_sid[si]) == 1 { return 1 }
+                }
+                si = si + 1
+            }
+        } else {
+            if ipa_fn_r_st_bloom[cfi] != 0 { return 1 }
+        }
+    }
+    if call_vid == VC_NONE or u64(call_vid) >= vc_meta[0] { return 1 }
+    let as0_r: u64 = u64(vc_b[u64(call_vid)])
+    let na_r: u64 = u64(vc_c[u64(call_vid)])
+    if na_r > 0 {
+        // Check EVERY raw/view argument passed to `cfi` (including `ptr_of(x)` passed as `u64`!)
+        let ak_all: u64 = 0
+        loop {
+            if ak_all >= na_r { break }
+            if as0_r + ak_all >= VC_MAX_CALL_ARGS { return 1 }
+            let av_a: u32 = vc_resolve(vc_call_args[as0_r + ak_all])
+            if av_a != VC_NONE and u64(av_a) < vc_meta[0] {
+                let ar_a: u32 = vc_prov_root[u64(av_a)]
+                if ar_a != 0 and vcm_prov_roots_disjoint(cur_fid, root, ar_a) == 0 { return 1 }
+            }
+            ak_all = ak_all + 1
+        }
+        let np_r: u32 = fn_nparams[cfi]
+        let ps_r: u32 = fn_p_start[cfi]
+        if np_r > 0 and u64(np_r) <= VCM_MAX_PARAMS and ps_r + np_r <= 65536 {
+            let abi_i: u64 = 0
+            let pk: u32 = 0
+            loop {
+                if pk >= np_r { break }
+                let pty: u8 = par_ty[ps_r + pk]
+                let pm: u8 = par_elem_ty[ps_r + pk]
+                if is_view_ty(pty) == 1 {
+                    if abi_i >= na_r or as0_r + abi_i >= VC_MAX_CALL_ARGS { return 1 }
+                    let av: u32 = vc_resolve(vc_call_args[as0_r + abi_i])
+                    let ar: u32 = if av != VC_NONE and u64(av) < vc_meta[0] { vc_prov_root[u64(av)] } else { 0 }
+                    if ar == 0 or vcm_prov_roots_disjoint(cur_fid, root, ar) == 0 { return 1 }
+                    abi_i = abi_i + 2
+                } else if pty == 13 and u32(pm) < 256 and enum_has_pay[u32(pm)] == 1 {
+                    abi_i = abi_i + 2
+                } else {
+                    abi_i = abi_i + 1
+                }
+                pk = pk + 1
+            }
+        } else {
+            let ak: u64 = 0
+            loop {
+                if ak >= na_r { break }
+                if as0_r + ak >= VC_MAX_CALL_ARGS { return 1 }
+                let av: u32 = vc_resolve(vc_call_args[as0_r + ak])
+                let ar: u32 = if av != VC_NONE and u64(av) < vc_meta[0] { vc_prov_root[u64(av)] } else { 0 }
+                if ar != 0 and vcm_prov_roots_disjoint(cur_fid, root, ar) == 0 { return 1 }
+                ak = ak + 1
+            }
+        }
+    }
+    0
+
+// ---- Span Disjointness & Exact Match Helpers ----
+
+fn vcm_spans_disjoint(fid: u32, r1: u32, lo1: i64, hi1: i64, sz1: u8,
+                      r2: u32, lo2: i64, hi2: i64, sz2: u8) cap(io) -> u64 =
+    if r1 == 0 or r2 == 0 { return 0 }
+    if r1 != r2 { return vcm_prov_roots_disjoint(fid, r1, r2) }
+    // Same provenance root: check exact non-overlapping byte intervals [lo1, hi1+sz1) vs [lo2, hi2+sz2)
+    let (e1: i64, o1: u64) = vc_i64_add_exact(hi1, i64(sz1))
+    let (e2: i64, o2: u64) = vc_i64_add_exact(hi2, i64(sz2))
+    if o1 == 0 or o2 == 0 { return 0 }
+    if e1 <= lo2 or e2 <= lo1 { return 1 }
+    0
+
+fn vcm_spans_exact_match(a1: u32, i1: u32, r1: u32, lo1: i64, hi1: i64, sz1: u8, sgn1: u8,
+                         a2: u32, i2: u32, r2: u32, lo2: i64, hi2: i64, sz2: u8, sgn2: u8,
+                         check_sgn: u64, allow_sym: u64) cap(io) -> u64 =
+    if r1 == 0 or r1 != r2 or sz1 != sz2 { return 0 }
+    if check_sgn == 1 and sgn1 != sgn2 { return 0 }
+    let (_e1: i64, o1: u64) = vc_i64_add_exact(hi1, i64(sz1))
+    if o1 == 0 { return 0 }
+    if lo1 == hi1 and lo2 == hi2 and lo1 == lo2 { return 1 }
+    if allow_sym == 1 and vc_resolve(a1) == vc_resolve(a2) and vc_resolve(i1) == vc_resolve(i2)
+       and lo1 == lo2 and hi1 == hi2 {
+        return 1
+    }
+    0
+
+// Verify a stored SSA value `sval` can soundly replace `ld_v` without narrow truncation or FP/int mismatch!
+fn vcm_fwd_val_safe(sval: u32, ld_v: u32, ld_esz: u8, ld_sgn: u8) cap(io) -> u64 =
+    if sval == VC_NONE or u64(sval) >= vc_meta[0] or sval == ld_v { return 0 }
+    let si: u64 = u64(sval)
+    let li: u64 = u64(ld_v)
+    let sty: u8 = vc_ty[si]
+    let lty: u8 = vc_ty[li]
+    // Float / integer domain parity
+    if (sty == 7) != (lty == 7) or (sty == 10) != (lty == 10) { return 0 }
+    if lty == 7 or lty == 10 { return 1 }
+    if ld_esz >= 8 { return 1 }
+    let bw: u64 = u64(ld_esz) * 8
+    let mask: u64 = vc_bw_mask(bw)
+    if vc_op[si] == VC_OP_CONST {
+        let cv: u64 = vc_imm[si]
+        if ld_sgn == 0 { return if cv <= mask { 1 } else { 0 } }
+        let half: i64 = i64(u64(1) << (bw - 1))
+        let ci: i64 = i64(cv)
+        return if ci >= (0 - half) and ci <= (half - 1) { 1 } else { 0 }
+    }
+    if ld_sgn == 0 {
+        if vc_uhi[si] <= mask { return 1 }
+        if sty == lty and (vc_op[si] == VC_OP_LOAD or vc_op[si] == VC_OP_ZEXT) { return 1 }
+        return 0
+    }
+    let half_s: i64 = i64(u64(1) << (bw - 1))
+    if vc_slo[si] >= (0 - half_s) and vc_shi[si] <= (half_s - 1) { return 1 }
+    if sty == lty and (vc_op[si] == VC_OP_LOAD or vc_op[si] == VC_OP_SEXT) { return 1 }
+    0
+
+fn vcm_val_dominates_inst(def_v: u32, use_v: u32, use_blk: u16) cap(io) -> u64 =
+    if def_v == VC_NONE or u64(def_v) >= vc_meta[0] or def_v == use_v { return 0 }
+    let db: u16 = vc_blk[u64(def_v)]
+    if db != use_blk { return vc_dominates(db, use_blk) }
+    // Same block: verify `def_v` strictly precedes `use_v`
+    let cur: u32 = vc_prev[u64(use_v)]
+    let guard: u64 = 0
+    loop {
+        if cur == VC_NONE or guard >= 4096 { break }
+        if cur == def_v { return 1 }
+        cur = vc_prev[u64(cur)]
+        guard = guard + 1
+    }
+    0
+
+// ---- Iterative Cross-Block Memory SSA Forwarding Walk (`vcm_walk_fwd`) ----
+// Uses `vcm_vis_gen` cycle guard (`VCM_RES_SELF` on backedges to visited MemPhis).
+// Returns `(status, fwd_vid, is_const, const_val)`:
+//   `VCM_RES_HIT` ONLY when ALL non-self arms agree on the exact same dominating SSA vid
+//   OR identical `VC_OP_CONST` immediate value!
+fn vcm_walk_fwd(fid: u32, start_m: u16, ld_v: u32, ld_blk: u16,
+                ld_addr: u32, ld_idx: u32, ld_root: u32, ld_lo: i64, ld_hi: i64,
+                ld_esz: u8, ld_sgn: u8, ld_sid: u32, ld_pts: u64) cap(io) -> (u64, u32, u64, u64) =
+    if start_m == VCM_NONE_U16 or u64(start_m) >= vcm_m_meta[0] or ld_root == 0 {
+        return (VCM_RES_MISS, VC_NONE, 0, 0)
+    }
+    let gen: u32 = u32(vcm_m_meta[3] + 1)
+    if gen == 0 {
+        let z: u64 = 0
+        loop {
+            if z >= VCM_MAX_MNODES { break }
+            vcm_mn_vis[z] = 0
+            z = z + 1
+        }
+        gen = 1
+    }
+    vcm_m_meta[3] = u64(gen)
+
+    vcm_wk_m[0] = start_m
+    vcm_wk_back[0] = 0
+    let sp: u64 = 1
+    let budget: u64 = 0
+    let has_hit: u64 = 0
+    let hit_vid: u32 = VC_NONE
+    let hit_is_c: u64 = 0
+    let hit_cval: u64 = 0
+
+    loop {
+        if sp == 0 { break }
+        sp = sp - 1
+        let m: u16 = vcm_wk_m[sp]
+        let on_back: u8 = vcm_wk_back[sp]
+
+        loop {
+            budget = budget + 1
+            if budget > VCM_WALK_BUDGET { return (VCM_RES_MISS, VC_NONE, 0, 0) }
+            if m == VCM_NONE_U16 or u64(m) >= vcm_m_meta[0] { return (VCM_RES_MISS, VC_NONE, 0, 0) }
+            let mi: u64 = u64(m)
+            let mk: u8 = vcm_mn_kind[mi]
+
+            if vcm_mn_vis[mi] == gen {
+                // Already visited: MemPhi backedge -> VCM_RES_SELF; non-phi with on_back==0 already verified HIT
+                if mk == VCM_MK_PHI or on_back == 0 { break }
+            }
+            if mk == VCM_MK_PHI or on_back == 0 {
+                vcm_mn_vis[mi] = gen
+            }
+
+            if mk == VCM_MK_ENTRY {
+                return (VCM_RES_MISS, VC_NONE, 0, 0)
+            }
+
+            if mk == VCM_MK_PHI {
+                let mp: u64 = u64(vcm_mn_def_vid[mi])
+                if mp >= vcm_m_meta[1] { return (VCM_RES_MISS, VC_NONE, 0, 0) }
+                let cnt: u64 = u64(vcm_mp_cnt[mp])
+                if cnt == 0 { return (VCM_RES_MISS, VC_NONE, 0, 0) }
+                let mp_blk: u16 = vcm_mp_blk[mp]
+                let k: u64 = 0
+                loop {
+                    if k >= cnt { break }
+                    let in_b: u16 = vcm_mp_in_b[mp * VC_MAX_PREDS + k]
+                    let in_m: u16 = vcm_mp_in_m[mp * VC_MAX_PREDS + k]
+                    if in_m != m and (in_m == VCM_NONE_U16 or u64(in_m) >= vcm_m_meta[0] or vcm_mn_vis[u64(in_m)] != gen) {
+                        let is_be: u8 = if vc_dominates(mp_blk, in_b) == 1 { 1 } else { 0 }
+                        if sp >= VCM_WALK_BUDGET { return (VCM_RES_MISS, VC_NONE, 0, 0) }
+                        vcm_wk_m[sp] = in_m
+                        vcm_wk_back[sp] = on_back | is_be
+                        sp = sp + 1
+                    }
+                    k = k + 1
+                }
+                break
+            }
+
+            if mk == VCM_MK_CALL {
+                let cv: u32 = vcm_mn_def_vid[mi]
+                if cv != VC_NONE and u64(cv) < vc_meta[0] and (vc_flags[u64(cv)] & VC_FLG_DEAD) == 0 {
+                    if vc_op[u64(cv)] == VC_OP_INTRINSIC {
+                        return (VCM_RES_MISS, VC_NONE, 0, 0)
+                    }
+                    if vcm_call_clobbers(vc_a[u64(cv)], cv, ld_root, ld_sid, ld_pts, 0) == 1 {
+                        return (VCM_RES_MISS, VC_NONE, 0, 0)
+                    }
+                }
+                m = vcm_mn_prev[mi]
+                continue
+            }
+
+            // mk == VCM_MK_STORE
+            let sv: u32 = vcm_mn_def_vid[mi]
+            if sv == VC_NONE or u64(sv) >= vc_meta[0] or (vc_flags[u64(sv)] & VC_FLG_DEAD) != 0 {
+                m = vcm_mn_prev[mi]
+                continue
+            }
+            let svi: u64 = u64(sv)
+            let sa: u32 = vc_resolve(vc_a[svi])
+            let si: u32 = vc_resolve(vc_b[svi])
+            let sval: u32 = vc_resolve(vc_c[svi])
+            let spk: u64 = vc_imm[svi]
+            let skind_w: u32 = u32((spk >> 8) & 15)
+            if skind_w >= 6 { return (VCM_RES_MISS, VC_NONE, 0, 0) }
+            let sesz: u8 = u8(spk & 15)
+            let ssgn: u8 = u8((spk >> 4) & 1)
+            let (sroot: u32, slo: i64, shi: i64) = vc_mem_access_span(sa, si, sesz)
+            let st_blk: u16 = vcm_mn_blk[mi]
+
+            // Symbolic index match across a backedge is only sound if `st_blk` dominates `ld_blk`!
+            let allow_sym: u64 = if on_back == 0 or vc_dominates(st_blk, ld_blk) == 1 { 1 } else { 0 }
+            if vcm_spans_exact_match(ld_addr, ld_idx, ld_root, ld_lo, ld_hi, ld_esz, ld_sgn,
+                                     sa, si, sroot, slo, shi, sesz, ssgn, 1, allow_sym) == 1 {
+                if vcm_fwd_val_safe(sval, ld_v, ld_esz, ld_sgn) == 0 {
+                    return (VCM_RES_MISS, VC_NONE, 0, 0)
+                }
+                let is_c: u64 = if vc_op[u64(sval)] == VC_OP_CONST { 1 } else { 0 }
+                let dom_ok: u64 = vcm_val_dominates_inst(sval, ld_v, ld_blk)
+                if is_c == 0 and dom_ok == 0 {
+                    return (VCM_RES_MISS, VC_NONE, 0, 0)
+                }
+                if has_hit == 0 {
+                    has_hit = 1
+                    hit_vid = if dom_ok == 1 { sval } else { VC_NONE }
+                    hit_is_c = is_c
+                    hit_cval = if is_c == 1 { vc_imm[u64(sval)] } else { 0 }
+                } else {
+                    if hit_vid != VC_NONE and sval == hit_vid {
+                        let _agree: u64 = 1
+                    } else if hit_is_c == 1 and is_c == 1 and vc_imm[u64(sval)] == hit_cval {
+                        if hit_vid != VC_NONE and vcm_val_dominates_inst(hit_vid, ld_v, ld_blk) == 0 {
+                            hit_vid = VC_NONE
+                        }
+                    } else {
+                        return (VCM_RES_MISS, VC_NONE, 0, 0)
+                    }
+                }
+                break
+            }
+
+            // Not an exact match: must prove definite non-overlap to walk past!
+            if vcm_spans_disjoint(fid, ld_root, ld_lo, ld_hi, ld_esz, sroot, slo, shi, sesz) == 0 {
+                return (VCM_RES_MISS, VC_NONE, 0, 0)
+            }
+            m = vcm_mn_prev[mi]
+        }
+    }
+
+    if has_hit == 1 {
+        return (VCM_RES_HIT, hit_vid, hit_is_c, hit_cval)
+    }
+    (VCM_RES_MISS, VC_NONE, 0, 0)
+
+fn vcm_pass_xblk_forward(fid: u32) cap(io) -> u64 =
+    if vcir_mode[2] != 0 or vcm_m_meta[2] != 0 { return 0 }
+    let nr: u64 = vc_meta[8]
+    let forwarded: u64 = 0
+    let ri: u64 = 0
+    loop {
+        if ri >= nr { break }
+        let blk: u16 = vc_rpo_list[ri]
+        let v: u32 = vc_blk_head[u64(blk)]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            let nxt: u32 = vc_next[vi]
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 and vc_op[vi] == VC_OP_LOAD {
+                let start_m: u16 = vcm_val_mdef[vi]
+                if start_m != VCM_NONE_U16 and start_m != 0 {
+                    let la: u32 = vc_resolve(vc_a[vi])
+                    let li: u32 = vc_resolve(vc_b[vi])
+                    let esz: u8 = u8(vc_c[vi] & 15)
+                    let sgn: u8 = u8((vc_c[vi] >> 4) & 1)
+                    let lkind: u32 = (vc_c[vi] >> 8) & 15
+                    let lsid: u32 = if lkind == 0 or lkind == 4 { u32(vc_imm[vi] & 0xFFFFFFFF) } else { VCM_NONE_U32 }
+                    let (lroot_raw: u32, llo: i64, lhi: i64) = vc_mem_access_span(la, li, esz)
+                    let lroot: u32 = if lkind >= 6 { 0 } else { lroot_raw }
+                    if lroot != 0 {
+                        let lpts: u64 = vcm_root_to_pts(fid, lroot)
+                        let (st: u64, fv: u32, is_c: u64, cval: u64) = vcm_walk_fwd(
+                            fid, start_m, v, blk, la, li, lroot, llo, lhi, esz, sgn, lsid, lpts
+                        )
+                        if st == VCM_RES_HIT {
+                            let use_v: u32 = fv
+                            if use_v == VC_NONE and is_c == 1 {
+                                use_v = vc_emit_const_before(v, vc_ty[vi], cval)
+                            }
+                            if use_v != VC_NONE and use_v != v {
+                                _ = vc_replace_val(v, use_v)
+                                vcir_stats[20] = vcir_stats[20] + 1
+                                forwarded = forwarded + 1
+                            }
+                        }
+                    }
+                }
+            }
+            v = nxt
+        }
+        ri = ri + 1
+    }
+    forwarded
+
+// ---- Post-Dominators Rooted at Synthetic `VCM_EXIT_BLK = 512` ----
+// Connects `VCM_EXIT_BLK` to ALL reachable `VC_TERM_RET` and `VC_TERM_TRAP` blocks
+// so trapping paths are NEVER skipped by post-dominance!
+
+fn vcm_pdom_intersect(b1_in: u16, b2_in: u16) cap(io) -> u16 =
+    let f1: u16 = b1_in
+    let f2: u16 = b2_in
+    let guard: u64 = 0
+    loop {
+        if f1 == f2 or guard >= 1024 { break }
+        guard = guard + 1
+        loop {
+            if f1 == VCM_NONE_U16 or f2 == VCM_NONE_U16 { return VCM_EXIT_BLK }
+            let r1: u16 = vcm_pdom_rpo[u64(f1)]
+            let r2: u16 = vcm_pdom_rpo[u64(f2)]
+            if r1 <= r2 { break }
+            let id1: u16 = vcm_pdom_idom[u64(f1)]
+            if id1 == f1 or id1 == VCM_NONE_U16 { return VCM_EXIT_BLK }
+            f1 = id1
+        }
+        loop {
+            if f1 == VCM_NONE_U16 or f2 == VCM_NONE_U16 { return VCM_EXIT_BLK }
+            let r1: u16 = vcm_pdom_rpo[u64(f1)]
+            let r2: u16 = vcm_pdom_rpo[u64(f2)]
+            if r2 <= r1 { break }
+            let id2: u16 = vcm_pdom_idom[u64(f2)]
+            if id2 == f2 or id2 == VCM_NONE_U16 { return VCM_EXIT_BLK }
+            f2 = id2
+        }
+    }
+    f1
+
+fn vcm_compute_postdom() cap(io) -> u64 =
+    let nb: u64 = vc_meta[1]
+    let nr: u64 = vc_meta[8]
+    vcm_m_meta[5] = 0
+    vcm_m_meta[6] = 0
+    if nb == 0 or nr == 0 or nb > 512 or vc_meta[0] > 4096 { return 0 }
+
+    let i: u64 = 0
+    loop {
+        if i > u64(VCM_EXIT_BLK) { break }
+        vcm_pdom_idom[i] = VCM_NONE_U16
+        vcm_pdom_rpo[i] = VCM_NONE_U16
+        vcm_pdom_reach[i] = 0
+        vcm_pdom_vis[i] = 0
+        i = i + 1
+    }
+
+    // Iterative post-order DFS on reverse CFG rooted at VCM_EXIT_BLK (512)
+    vcm_pdom_stk_b[0] = VCM_EXIT_BLK
+    vcm_pdom_stk_s[0] = 0
+    vcm_pdom_vis[u64(VCM_EXIT_BLK)] = 1
+    let sp: u64 = 1
+    let post_n: u64 = 0
+
+    loop {
+        if sp == 0 { break }
+        let top: u64 = sp - 1
+        let cur: u16 = vcm_pdom_stk_b[top]
+        let st: u64 = u64(vcm_pdom_stk_s[top])
+        if cur == VCM_EXIT_BLK {
+            let found_ex: u64 = 0
+            let ri: u64 = st
+            loop {
+                if ri >= nr { break }
+                let b: u16 = vc_rpo_list[ri]
+                let t: u8 = vc_blk_term[u64(b)]
+                if t == VC_TERM_RET or t == VC_TERM_TRAP {
+                    vcm_pdom_stk_s[top] = u16(ri + 1)
+                    if vcm_pdom_vis[u64(b)] == 0 and sp <= u64(VCM_EXIT_BLK) {
+                        vcm_pdom_vis[u64(b)] = 1
+                        vcm_pdom_stk_b[sp] = b
+                        vcm_pdom_stk_s[sp] = 0
+                        sp = sp + 1
+                    }
+                    found_ex = 1
+                    break
+                }
+                ri = ri + 1
+            }
+            if found_ex == 0 {
+                sp = sp - 1
+                vcm_pdom_reach[u64(VCM_EXIT_BLK)] = 1
+                vcm_pdom_list[post_n] = VCM_EXIT_BLK
+                post_n = post_n + 1
+            }
+        } else {
+            let ci: u64 = u64(cur)
+            let pn: u64 = u64(vc_blk_pred_n[ci])
+            if st < pn {
+                vcm_pdom_stk_s[top] = u16(st + 1)
+                let p: u16 = vc_blk_preds[ci * VC_MAX_PREDS + st]
+                if p != VC_BLK_NONE and u64(p) < nb and vc_blk_reach[u64(p)] != 0
+                   and vcm_pdom_vis[u64(p)] == 0 and sp <= u64(VCM_EXIT_BLK) {
+                    vcm_pdom_vis[u64(p)] = 1
+                    vcm_pdom_stk_b[sp] = p
+                    vcm_pdom_stk_s[sp] = 0
+                    sp = sp + 1
+                }
+            } else {
+                sp = sp - 1
+                vcm_pdom_reach[ci] = 1
+                vcm_pdom_list[post_n] = cur
+                post_n = post_n + 1
+            }
+        }
+    }
+
+    if post_n <= 1 { return 0 }
+
+    // Reverse post-order in place (`vcm_pdom_list[0] == VCM_EXIT_BLK`)
+    let l: u64 = 0
+    let r: u64 = post_n - 1
+    loop {
+        if l >= r { break }
+        let tmp: u16 = vcm_pdom_list[l]
+        vcm_pdom_list[l] = vcm_pdom_list[r]
+        vcm_pdom_list[r] = tmp
+        l = l + 1
+        r = r - 1
+    }
+    i = 0
+    loop {
+        if i >= post_n { break }
+        vcm_pdom_rpo[u64(vcm_pdom_list[i])] = u16(i)
+        i = i + 1
+    }
+
+    // Cooper-Harvey-Kennedy iterative post-dominators
+    vcm_pdom_idom[u64(VCM_EXIT_BLK)] = VCM_EXIT_BLK
+    let iter: u64 = 0
+    loop {
+        if iter >= 64 { break }
+        let changed: u64 = 0
+        let ri: u64 = 1
+        loop {
+            if ri >= post_n { break }
+            let blk: u16 = vcm_pdom_list[ri]
+            let bi: u64 = u64(blk)
+            let term: u8 = vc_blk_term[bi]
+            let new_id: u16 = VCM_NONE_U16
+            if term == VC_TERM_RET or term == VC_TERM_TRAP {
+                new_id = VCM_EXIT_BLK
+            } else if term == VC_TERM_JMP {
+                let s0: u16 = vc_blk_s0[bi]
+                if s0 != VC_BLK_NONE and u64(s0) < nb and vcm_pdom_idom[u64(s0)] != VCM_NONE_U16 {
+                    new_id = s0
+                }
+            } else if term == VC_TERM_BR {
+                let s0: u16 = vc_blk_s0[bi]
+                let s1: u16 = vc_blk_s1[bi]
+                if s0 != VC_BLK_NONE and u64(s0) < nb and vcm_pdom_idom[u64(s0)] != VCM_NONE_U16 {
+                    new_id = s0
+                }
+                if s1 != VC_BLK_NONE and u64(s1) < nb and vcm_pdom_idom[u64(s1)] != VCM_NONE_U16 {
+                    if new_id == VCM_NONE_U16 { new_id = s1 }
+                    else { new_id = vcm_pdom_intersect(s1, new_id) }
+                }
+            }
+            if new_id != VCM_NONE_U16 and vcm_pdom_idom[bi] != new_id {
+                vcm_pdom_idom[bi] = new_id
+                changed = 1
+            }
+            ri = ri + 1
+        }
+        if changed == 0 { break }
+        iter = iter + 1
+    }
+
+    vcm_m_meta[5] = post_n
+    vcm_m_meta[6] = 1
+    post_n
+
+// Returns 1 iff block `a` post-dominates block `b` (fail-closed if `b` cannot reach exit).
+fn vcm_post_dominates(a: u16, b: u16) cap(io) -> u64 =
+    if vcm_m_meta[6] == 0 { return 0 }
+    if a == VCM_NONE_U16 or b == VCM_NONE_U16 or u64(a) > u64(VCM_EXIT_BLK) or u64(b) > u64(VCM_EXIT_BLK) {
+        return 0
+    }
+    if vcm_pdom_reach[u64(a)] == 0 or vcm_pdom_reach[u64(b)] == 0 { return 0 }
+    if a == b { return 1 }
+    let cur: u16 = b
+    let steps: u64 = 0
+    loop {
+        if cur == VCM_NONE_U16 or steps > u64(VCM_EXIT_BLK) { break }
+        if cur == a { return 1 }
+        if cur == VCM_EXIT_BLK { break }
+        let p: u16 = vcm_pdom_idom[u64(cur)]
+        if p == cur or p == VCM_NONE_U16 { break }
+        cur = p
+        steps = steps + 1
+    }
+    0
+
+// ---- Dead Store Elimination (`vcm_pass_dse`) ----
+
+fn vcm_inst_blocks_dse(fid: u32, v: u32, sroot: u32, slo: i64, shi: i64,
+                       esz: u8, sid: u32, spts: u64, check_traps: u64) cap(io) -> u64 =
+    if v == VC_NONE or u64(v) >= vc_meta[0] { return 0 }
+    let vi: u64 = u64(v)
+    if (vc_flags[vi] & VC_FLG_DEAD) != 0 { return 0 }
+    let op: u8 = vc_op[vi]
+    if check_traps == 1 {
+        if op == VC_OP_BOUNDS_CHK { return 1 }
+        if op == VC_OP_UDIV or op == VC_OP_SDIV or op == VC_OP_UREM or op == VC_OP_SREM {
+            let dv: u32 = vc_resolve(vc_b[vi])
+            if dv == VC_NONE or vc_ulo[u64(dv)] == 0 { return 1 }
+        }
+    }
+    if op == VC_OP_LOAD {
+        let lkind_d: u32 = (vc_c[vi] >> 8) & 15
+        if lkind_d >= 6 { return 1 }
+        let la: u32 = vc_resolve(vc_a[vi])
+        let li: u32 = vc_resolve(vc_b[vi])
+        let lesz: u8 = u8(vc_c[vi] & 15)
+        let (lroot: u32, llo: i64, lhi: i64) = vc_mem_access_span(la, li, lesz)
+        if vcm_spans_disjoint(fid, sroot, slo, shi, esz, lroot, llo, lhi, lesz) == 0 {
+            return 1
+        }
+        return 0
+    }
+    if op == VC_OP_INTRINSIC { return 1 }
+    if op == VC_OP_CALL {
+        let cfi: u32 = vc_a[vi]
+        if vcm_call_clobbers(cfi, v, sroot, sid, spts, 1) == 1 { return 1 }
+        if check_traps == 1 and (cfi >= 16384 or fn_has_cap[cfi] != 0) { return 1 }
+        return 0
+    }
+    0
+
+fn vcm_next_bfs_gen() cap(io) -> u32 =
+    let gen: u32 = u32(vcm_m_meta[4] + 1)
+    if gen == 0 {
+        let z: u64 = 0
+        loop {
+            if z >= 512 { break }
+            vcm_bfs_vis[z] = 0
+            z = z + 1
+        }
+        gen = 1
+    }
+    vcm_m_meta[4] = u64(gen)
+    gen
+
+// Bounded forward-BFS from `st_blk`'s successors verifying zero blockers up to `stop_blk`
+// (`stop_blk == VCM_EXIT_BLK` for Case 2 dead-at-exit `lbuf`, or a post-dominating block for Case 1).
+fn vcm_dse_bfs_clean(fid: u32, st_blk: u16, st_v: u32, stop_blk: u16,
+                     sroot: u32, slo: i64, shi: i64, esz: u8, sid: u32, spts: u64,
+                     check_traps: u64) cap(io) -> u64 =
+    let nb: u64 = vc_meta[1]
+    let bgen: u32 = vcm_next_bfs_gen()
+    let qh: u64 = 0
+    let qt: u64 = 0
+
+    // Seed successors of `st_blk` (do NOT pre-mark `st_blk` so loop backedges re-check prefix!)
+    let st_term: u8 = vc_blk_term[u64(st_blk)]
+    if st_term == VC_TERM_JMP or st_term == VC_TERM_BR {
+        let s0: u16 = vc_blk_s0[u64(st_blk)]
+        if s0 != VC_BLK_NONE and u64(s0) < nb {
+            if s0 != stop_blk {
+                vcm_bfs_vis[u64(s0)] = bgen
+                vcm_bfs_q[qt] = s0
+                qt = qt + 1
+            }
+        }
+        if st_term == VC_TERM_BR {
+            let s1: u16 = vc_blk_s1[u64(st_blk)]
+            if s1 != VC_BLK_NONE and u64(s1) < nb and s1 != s0 {
+                if s1 != stop_blk {
+                    vcm_bfs_vis[u64(s1)] = bgen
+                    vcm_bfs_q[qt] = s1
+                    qt = qt + 1
+                }
+            }
+        }
+    } else if stop_blk != VCM_EXIT_BLK {
+        // Reached RET/TRAP before `stop_blk`
+        return 0
+    }
+
+    let visited_cnt: u64 = 0
+    loop {
+        if qh >= qt { break }
+        visited_cnt = visited_cnt + 1
+        if visited_cnt > VCM_DSE_BUDGET { return 0 }
+        let u: u16 = vcm_bfs_q[qh]
+        qh = qh + 1
+        let ui: u64 = u64(u)
+
+        // For Case 1 with symbolic index (`slo != shi`), fail-closed if a loop backedge
+        // reaches a block dominating `st_blk` before hitting `stop_blk`.
+        if stop_blk != VCM_EXIT_BLK and slo != shi and vc_dominates(u, st_blk) == 1 {
+            return 0
+        }
+
+        // Scan instructions in `u` (if `u == st_blk`, scan prefix up to `st_v`)
+        let cur: u32 = vc_blk_head[ui]
+        loop {
+            if cur == VC_NONE { break }
+            if u == st_blk and cur == st_v { break }
+            if vcm_inst_blocks_dse(fid, cur, sroot, slo, shi, esz, sid, spts, check_traps) == 1 {
+                return 0
+            }
+            cur = vc_next[u64(cur)]
+        }
+
+        // Enqueue successors of `u` (unless `u == st_blk`, whose suffix & successors were already seeded)
+        if u != st_blk {
+            let ut: u8 = vc_blk_term[ui]
+            if ut == VC_TERM_RET or ut == VC_TERM_TRAP {
+                if stop_blk != VCM_EXIT_BLK { return 0 }
+            } else if ut == VC_TERM_JMP or ut == VC_TERM_BR {
+                let s0: u16 = vc_blk_s0[ui]
+                if s0 != VC_BLK_NONE and u64(s0) < nb and s0 != stop_blk and vcm_bfs_vis[u64(s0)] != bgen {
+                    if qt >= 512 { return 0 }
+                    vcm_bfs_vis[u64(s0)] = bgen
+                    vcm_bfs_q[qt] = s0
+                    qt = qt + 1
+                }
+                if ut == VC_TERM_BR {
+                    let s1: u16 = vc_blk_s1[ui]
+                    if s1 != VC_BLK_NONE and u64(s1) < nb and s1 != stop_blk and vcm_bfs_vis[u64(s1)] != bgen {
+                        if qt >= 512 { return 0 }
+                        vcm_bfs_vis[u64(s1)] = bgen
+                        vcm_bfs_q[qt] = s1
+                        qt = qt + 1
+                    }
+                }
+            } else {
+                if stop_blk != VCM_EXIT_BLK { return 0 }
+            }
+        }
+    }
+    1
+
+fn vcm_kill_store(st_v: u32) cap(io) -> u64 =
+    let vi: u64 = u64(st_v)
+    vc_flags[vi] = vc_flags[vi] | VC_FLG_DEAD
+    vc_op[vi] = VC_OP_NOP
+    vcir_stats[21] = vcir_stats[21] + 1
+    1
+
+fn vcm_pass_dse(fid: u32) cap(io) -> u64 =
+    if vcir_mode[2] != 0 or vcm_m_meta[2] != 0 { return 0 }
+    if vcm_m_meta[6] == 0 {
+        if vcm_compute_postdom() == 0 { return 0 }
+    }
+    let nr: u64 = vc_meta[8]
+    let eliminated: u64 = 0
+    let ri: u64 = nr
+    loop {
+        if ri == 0 { break }
+        ri = ri - 1
+        let st_blk: u16 = vc_rpo_list[ri]
+        let v: u32 = vc_blk_tail[u64(st_blk)]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            let prv: u32 = vc_prev[vi]
+            if (vc_flags[vi] & (VC_FLG_DEAD | VC_FLG_PINNED)) == 0 and vc_op[vi] == VC_OP_STORE {
+                let sa: u32 = vc_resolve(vc_a[vi])
+                let si: u32 = vc_resolve(vc_b[vi])
+                let spk: u64 = vc_imm[vi]
+                let esz: u8 = u8(spk & 15)
+                let sgn: u8 = u8((spk >> 4) & 1)
+                let skind: u32 = u32((spk >> 8) & 15)
+                let sid: u32 = if skind == 0 or skind == 4 { u32((spk >> 16) & 0xFFFFFFFF) } else { VCM_NONE_U32 }
+                let (sroot_raw: u32, slo: i64, shi: i64) = vc_mem_access_span(sa, si, esz)
+                let sroot: u32 = if skind >= 6 { 0 } else { sroot_raw }
+                if sroot != 0 {
+                    let spts: u64 = vcm_root_to_pts(fid, sroot)
+                    let killed: u64 = 0
+
+                    // Case 1A: Intra-block exact overwrite after `v` in `st_blk`
+                    let suffix_blk_c1: u64 = 0
+                    let suffix_blk_c2: u64 = 0
+                    let cur: u32 = vc_next[vi]
+                    loop {
+                        if cur == VC_NONE { break }
+                        let ci: u64 = u64(cur)
+                        if (vc_flags[ci] & VC_FLG_DEAD) == 0 {
+                            if suffix_blk_c1 == 0 and vc_op[ci] == VC_OP_STORE {
+                                let ca: u32 = vc_resolve(vc_a[ci])
+                                let cix: u32 = vc_resolve(vc_b[ci])
+                                let cpk: u64 = vc_imm[ci]
+                                let ckind: u32 = u32((cpk >> 8) & 15)
+                                let cesz: u8 = u8(cpk & 15)
+                                let csgn: u8 = u8((cpk >> 4) & 1)
+                                let (croot_raw: u32, clo: i64, chi: i64) = vc_mem_access_span(ca, cix, cesz)
+                                let croot: u32 = if ckind >= 6 { 0 } else { croot_raw }
+                                if vcm_spans_exact_match(sa, si, sroot, slo, shi, esz, sgn,
+                                                         ca, cix, croot, clo, chi, cesz, csgn, 0, 1) == 1 {
+                                    _ = vcm_kill_store(v)
+                                    eliminated = eliminated + 1
+                                    killed = 1
+                                    break
+                                }
+                            }
+                            if suffix_blk_c1 == 0 and vcm_inst_blocks_dse(fid, cur, sroot, slo, shi, esz, sid, spts, 1) == 1 {
+                                suffix_blk_c1 = 1
+                            }
+                            if suffix_blk_c2 == 0 and vcm_inst_blocks_dse(fid, cur, sroot, slo, shi, esz, sid, spts, 0) == 1 {
+                                suffix_blk_c2 = 1
+                            }
+                            if suffix_blk_c1 == 1 and suffix_blk_c2 == 1 { break }
+                        }
+                        cur = vc_next[ci]
+                    }
+
+                    // Case 1B: Cross-block post-dominating exact overwrite
+                    if killed == 0 and suffix_blk_c1 == 0 and vcm_pdom_reach[u64(st_blk)] != 0 {
+                        let pd_b: u16 = vcm_pdom_idom[u64(st_blk)]
+                        let hops: u64 = 0
+                        loop {
+                            if pd_b == VCM_NONE_U16 or pd_b == VCM_EXIT_BLK or pd_b == st_blk or hops >= 32 { break }
+                            hops = hops + 1
+                            // Search `pd_b` for first blocking op or exact-matching overwrite
+                            let found_ov: u32 = VC_NONE
+                            let pd_blocked: u64 = 0
+                            let pv: u32 = vc_blk_head[u64(pd_b)]
+                            loop {
+                                if pv == VC_NONE { break }
+                                let pvi: u64 = u64(pv)
+                                if (vc_flags[pvi] & VC_FLG_DEAD) == 0 {
+                                    if vc_op[pvi] == VC_OP_STORE {
+                                        let ca: u32 = vc_resolve(vc_a[pvi])
+                                        let cix: u32 = vc_resolve(vc_b[pvi])
+                                        let cpk: u64 = vc_imm[pvi]
+                                        let ckind: u32 = u32((cpk >> 8) & 15)
+                                        let cesz: u8 = u8(cpk & 15)
+                                        let csgn: u8 = u8((cpk >> 4) & 1)
+                                        let (croot_raw: u32, clo: i64, chi: i64) = vc_mem_access_span(ca, cix, cesz)
+                                        let croot: u32 = if ckind >= 6 { 0 } else { croot_raw }
+                                        let allow_sym: u64 = if slo == shi or vc_dominates(st_blk, pd_b) == 1 { 1 } else { 0 }
+                                        if vcm_spans_exact_match(sa, si, sroot, slo, shi, esz, sgn,
+                                                                 ca, cix, croot, clo, chi, cesz, csgn, 0, allow_sym) == 1 {
+                                            found_ov = pv
+                                            break
+                                        }
+                                    }
+                                    if vcm_inst_blocks_dse(fid, pv, sroot, slo, shi, esz, sid, spts, 1) == 1 {
+                                        pd_blocked = 1
+                                        break
+                                    }
+                                }
+                                pv = vc_next[pvi]
+                            }
+                            if found_ov != VC_NONE {
+                                if vcm_post_dominates(pd_b, st_blk) == 1
+                                   and vcm_dse_bfs_clean(fid, st_blk, v, pd_b, sroot, slo, shi, esz, sid, spts, 1) == 1 {
+                                    _ = vcm_kill_store(v)
+                                    eliminated = eliminated + 1
+                                    killed = 1
+                                }
+                                break
+                            }
+                            if pd_blocked == 1 { break }
+                            let nxt_pd: u16 = vcm_pdom_idom[u64(pd_b)]
+                            if nxt_pd == pd_b { break }
+                            pd_b = nxt_pd
+                        }
+                    }
+
+                    // Case 2: Dead-at-exit non-escaped local `lbuf` store
+                    if killed == 0 and suffix_blk_c2 == 0 and (sroot & 0x40000000) != 0 and vcm_lbuf_escaped(sroot) == 0 {
+                        if vcm_dse_bfs_clean(fid, st_blk, v, VCM_EXIT_BLK, sroot, slo, shi, esz, sid, spts, 0) == 1 {
+                            _ = vcm_kill_store(v)
+                            eliminated = eliminated + 1
+                        }
+                    }
+                }
+            }
+            v = prv
+        }
+    }
+    eliminated
+
+// Top-level Cross-Block Memory SSA Pass Driver (strictly isolated from `--cert`!)
+fn vcm_pass_memssa(fid: u32) cap(io) -> u64 =
+    if vcir_mode[2] != 0 { return 0 }
+    if vc_meta[0] > 4096 or vc_meta[1] > 512 { return 0 }
+    if vcm_build_memssa(fid) == 0 { return 0 }
+    let fwd: u64 = vcm_pass_xblk_forward(fid)
+    let dse: u64 = vcm_pass_dse(fid)
+    fwd + dse
+
+// ===========================================================================
+// PART 3: Built-in 7-Test Soundness Verification Suite (`vcm_self_test`)
+// Returns `0` on PASS, non-zero test error code on failure.
+// ===========================================================================
+
+fn vcm_self_test() cap(io) -> u64 =
+    let saved_cert: u64 = vcir_mode[2]
+    let saved_st20: u64 = vcir_stats[20]
+    let saved_st21: u64 = vcir_stats[21]
+    vcir_mode[2] = 0
+
+    // ---- Test 1: Directional Non-Merge (Andersen |= vs Steensgaard union) ----
+    _ = vcm_pta_reset()
+    let s0_bit: u64 = vcm_pta_intern_state(10)
+    let s1_bit: u64 = vcm_pta_intern_state(11)
+    let s2_bit: u64 = vcm_pta_intern_state(12)
+    if s0_bit != 1 or s1_bit != 2 or s2_bit != 4 { vcir_mode[2] = saved_cert; return 1 }
+    // Slot 0 (fid 1): p0 -> {s0}, p1 -> {s1}
+    // Slot 1 (fid 2): r  -> {s0} |= {s1} = {s0, s1} (must NOT merge fid 1's p0 and p1!)
+    // Slot 2 (fid 3): x  -> {s0, s2}, y -> {s1, s2} (shares s2 -> MUST NOT be disjoint!)
+    vcm_fn_slot[1] = 0; vcm_slot_fid[0] = 1; vcm_pta_valid[0] = 1
+    vcm_fn_slot[2] = 1; vcm_slot_fid[1] = 2; vcm_pta_valid[1] = 1
+    vcm_fn_slot[3] = 2; vcm_slot_fid[2] = 3; vcm_pta_valid[2] = 1
+    vcm_pta_pts[0 * VCM_MAX_PARAMS + 0] = s0_bit
+    vcm_pta_pts[0 * VCM_MAX_PARAMS + 1] = s1_bit
+    vcm_pta_pts[1 * VCM_MAX_PARAMS + 0] = vcm_pta_pts[0 * VCM_MAX_PARAMS + 0] | vcm_pta_pts[0 * VCM_MAX_PARAMS + 1]
+    vcm_pta_pts[2 * VCM_MAX_PARAMS + 0] = s0_bit | s2_bit
+    vcm_pta_pts[2 * VCM_MAX_PARAMS + 1] = s1_bit | s2_bit
+    vcm_pta_meta[0] = 1
+    vcm_pta_meta[1] = 3
+    if vcm_pta_params_disjoint(1, 0, 1) != 1 { vcir_mode[2] = saved_cert; return 2 }
+    if vcm_pta_params_disjoint(3, 0, 1) != 0 { vcir_mode[2] = saved_cert; return 3 }
+    if vcm_pts_disjoint(0, s0_bit) != 0 { vcir_mode[2] = saved_cert; return 4 }
+
+    // ---- Test 2: Escape Separation (`vcm_obj_esc`) & Single-Object Field Collapse ----
+    _ = vcm_pta_reset()
+    let sp_bit: u64 = vcm_pta_intern_state(20)
+    let se_bit: u64 = vcm_pta_intern_state(21)
+    let lb_bit: u64 = vcm_pta_intern_lbuf(5, 777)
+    _ = vcm_pta_mark_escaped(se_bit)
+    if vcm_pts_disjoint(VCM_OBJ_ESC, sp_bit) != 1 { vcir_mode[2] = saved_cert; return 5 }
+    if vcm_pts_disjoint(VCM_OBJ_ESC, lb_bit) != 1 { vcir_mode[2] = saved_cert; return 6 }
+    if vcm_pts_disjoint(VCM_OBJ_ESC, se_bit) != 0 { vcir_mode[2] = saved_cert; return 7 }
+    if vcm_pts_disjoint(VCM_OBJ_ESC, VCM_OBJ_ESC) != 0 { vcir_mode[2] = saved_cert; return 8 }
+    _ = vcm_pta_mark_collapsed(se_bit)
+    if vcm_obj_is_collapsed(se_bit) != 1 or vcm_obj_is_collapsed(sp_bit) != 0 {
+        vcir_mode[2] = saved_cert; return 9
+    }
+
+    // ---- Test 3: Diamond Cross-Block Forward (dominating SSA vid + identical CONST arms) ----
+    _ = vcm_pta_reset()
+    _ = vc_reset_ir()
+    let b0: u16 = vc_new_blk()
+    let b1: u16 = vc_new_blk()
+    let b2: u16 = vc_new_blk()
+    let b3: u16 = vc_new_blk()
+    let p_cond: u32 = vc_emit_val(b0, VC_OP_PARAM, 4, 0, 0, 0, VC_NONE, 0)
+    let p_x: u32 = vc_emit_val(b0, VC_OP_PARAM, 0, 0, 1, 1, VC_NONE, 0)
+    let a_addr: u32 = vc_emit_val(b0, VC_OP_ARR_ADDR, 0, 0, 0, 0, VC_NONE, 0)
+    let b_addr: u32 = vc_emit_val(b0, VC_OP_ARR_ADDR, 0, 0, 0, 1, VC_NONE, 0)
+    vc_prov_root[u64(a_addr)] = 1
+    vc_prov_root[u64(b_addr)] = 2
+    let c0: u32 = vc_emit_const(b0, 0, 0)
+    let c1: u32 = vc_emit_const(b0, 0, 1)
+    let c77: u32 = vc_emit_const(b0, 0, 77)
+    let c88: u32 = vc_emit_const(b0, 0, 88)
+    _ = vc_emit_val(b0, VC_OP_STORE, 0, 0, a_addr, c0, p_x, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_br(b0, p_cond, b1, b2)
+    // Both diamond arms write disjoint state `b[0]` AND store identical CONST(42) to `a[1]`
+    let c42_a: u32 = vc_emit_const(b1, 0, 42)
+    _ = vc_emit_val(b1, VC_OP_STORE, 0, 0, b_addr, c0, c77, 8 | (0 << 8) | (1 << 16))
+    _ = vc_emit_val(b1, VC_OP_STORE, 0, 0, a_addr, c1, c42_a, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_jmp(b1, b3)
+    let c42_b: u32 = vc_emit_const(b2, 0, 42)
+    _ = vc_emit_val(b2, VC_OP_STORE, 0, 0, b_addr, c0, c88, 8 | (0 << 8) | (1 << 16))
+    _ = vc_emit_val(b2, VC_OP_STORE, 0, 0, a_addr, c1, c42_b, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_jmp(b2, b3)
+    let ld_x: u32 = vc_emit_val(b3, VC_OP_LOAD, 0, 0, a_addr, c0, 8 | (0 << 8), 0)
+    let ld_42: u32 = vc_emit_val(b3, VC_OP_LOAD, 0, 0, a_addr, c1, 8 | (0 << 8), 0)
+    let sm3: u32 = vc_emit_val(b3, VC_OP_ADD, 0, 0, ld_x, ld_42, VC_NONE, 0)
+    _ = vc_set_term_ret(b3, sm3)
+    _ = vc_compute_rpo_and_dom()
+    _ = vc_pass_lattice()
+    let st20_b3: u64 = vcir_stats[20]
+    _ = vcm_pass_memssa(0)
+    if vc_resolve(ld_x) != p_x { vcir_mode[2] = saved_cert; return 10 }
+    let r42: u32 = vc_resolve(ld_42)
+    if vc_op[u64(r42)] != VC_OP_CONST or vc_imm[u64(r42)] != 42 { vcir_mode[2] = saved_cert; return 11 }
+    if vcir_stats[20] < st20_b3 + 2 { vcir_mode[2] = saved_cert; return 12 }
+
+    // ---- Test 4: Negative Diamond Clobber (must NOT forward!) ----
+    _ = vc_reset_ir()
+    let d0: u16 = vc_new_blk()
+    let d1: u16 = vc_new_blk()
+    let d2: u16 = vc_new_blk()
+    let d3: u16 = vc_new_blk()
+    let dcnd: u32 = vc_emit_val(d0, VC_OP_PARAM, 4, 0, 0, 0, VC_NONE, 0)
+    let da: u32 = vc_emit_val(d0, VC_OP_ARR_ADDR, 0, 0, 0, 0, VC_NONE, 0)
+    vc_prov_root[u64(da)] = 1
+    let dc0: u32 = vc_emit_const(d0, 0, 0)
+    let dc10: u32 = vc_emit_const(d0, 0, 10)
+    let dc20: u32 = vc_emit_const(d0, 0, 20)
+    _ = vc_emit_val(d0, VC_OP_STORE, 0, 0, da, dc0, dc10, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_br(d0, dcnd, d1, d2)
+    _ = vc_emit_val(d1, VC_OP_STORE, 0, 0, da, dc0, dc20, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_jmp(d1, d3)
+    _ = vc_set_term_jmp(d2, d3)
+    let ld_clob: u32 = vc_emit_val(d3, VC_OP_LOAD, 0, 0, da, dc0, 8 | (0 << 8), 0)
+    _ = vc_set_term_ret(d3, ld_clob)
+    _ = vc_compute_rpo_and_dom()
+    _ = vc_pass_lattice()
+    _ = vcm_pass_memssa(0)
+    if vc_resolve(ld_clob) != ld_clob or (vc_flags[u64(ld_clob)] & VC_FLG_DEAD) != 0 {
+        vcir_mode[2] = saved_cert; return 13
+    }
+
+    // ---- Test 5: Loop-Invariant Cross-Block Forward (MemPhi cycle guard -> VCM_RES_SELF) ----
+    _ = vc_reset_ir()
+    let l0: u16 = vc_new_blk()
+    let l1: u16 = vc_new_blk()
+    let l2: u16 = vc_new_blk()
+    let l3: u16 = vc_new_blk()
+    let lx: u32 = vc_emit_val(l0, VC_OP_PARAM, 0, 0, 0, 0, VC_NONE, 0)
+    let la_a: u32 = vc_emit_val(l0, VC_OP_ARR_ADDR, 0, 0, 0, 0, VC_NONE, 0)
+    let lb_a: u32 = vc_emit_val(l0, VC_OP_ARR_ADDR, 0, 0, 0, 1, VC_NONE, 0)
+    vc_prov_root[u64(la_a)] = 1
+    vc_prov_root[u64(lb_a)] = 2
+    let lc0: u32 = vc_emit_const(l0, 0, 0)
+    let lc1: u32 = vc_emit_const(l0, 0, 1)
+    let lc10: u32 = vc_emit_const(l0, 0, 10)
+    _ = vc_emit_val(l0, VC_OP_STORE, 0, 0, la_a, lc0, lx, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_jmp(l0, l1)
+    let liv: u32 = vc_emit_phi(l1, 0, 0)
+    let lcmp: u32 = vc_emit_val(l1, VC_OP_ULT, 4, 0, liv, lc10, VC_NONE, 0)
+    _ = vc_set_term_br(l1, lcmp, l2, l3)
+    let ld_inv: u32 = vc_emit_val(l2, VC_OP_LOAD, 0, 0, la_a, lc0, 8 | (0 << 8), 0)
+    _ = vc_emit_val(l2, VC_OP_STORE, 0, 0, lb_a, liv, ld_inv, 8 | (0 << 8) | (1 << 16))
+    let liv_n: u32 = vc_emit_val(l2, VC_OP_ADD, 0, 0, liv, lc1, VC_NONE, 0)
+    _ = vc_phi_add_in(liv, l0, lc0)
+    _ = vc_phi_add_in(liv, l2, liv_n)
+    _ = vc_set_term_jmp(l2, l1)
+    _ = vc_set_term_ret(l3, lc0)
+    _ = vc_compute_rpo_and_dom()
+    _ = vc_pass_lattice()
+    _ = vcm_pass_memssa(0)
+    if vc_resolve(ld_inv) != lx { vcir_mode[2] = saved_cert; return 14 }
+
+    // ---- Test 6: DSE Positive & Negative ----
+    // 6a: Positive Case 1 — Post-dominating exact overwrite across diamond
+    _ = vc_reset_ir()
+    let e0: u16 = vc_new_blk()
+    let e1: u16 = vc_new_blk()
+    let e2: u16 = vc_new_blk()
+    let e3: u16 = vc_new_blk()
+    let ecnd: u32 = vc_emit_val(e0, VC_OP_PARAM, 4, 0, 0, 0, VC_NONE, 0)
+    let ea: u32 = vc_emit_val(e0, VC_OP_ARR_ADDR, 0, 0, 0, 0, VC_NONE, 0)
+    let eb: u32 = vc_emit_val(e0, VC_OP_ARR_ADDR, 0, 0, 0, 1, VC_NONE, 0)
+    vc_prov_root[u64(ea)] = 1
+    vc_prov_root[u64(eb)] = 2
+    let ec0: u32 = vc_emit_const(e0, 0, 0)
+    let ec10: u32 = vc_emit_const(e0, 0, 10)
+    let ec99: u32 = vc_emit_const(e0, 0, 99)
+    let st_dead1: u32 = vc_emit_val(e0, VC_OP_STORE, 0, 0, ea, ec0, ec10, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_br(e0, ecnd, e1, e2)
+    _ = vc_emit_val(e1, VC_OP_STORE, 0, 0, eb, ec0, ec10, 8 | (0 << 8) | (1 << 16))
+    _ = vc_set_term_jmp(e1, e3)
+    _ = vc_emit_val(e2, VC_OP_STORE, 0, 0, eb, ec0, ec99, 8 | (0 << 8) | (1 << 16))
+    _ = vc_set_term_jmp(e2, e3)
+    let st_live2: u32 = vc_emit_val(e3, VC_OP_STORE, 0, 0, ea, ec0, ec99, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_ret(e3, ec0)
+    _ = vc_compute_rpo_and_dom()
+    _ = vc_pass_lattice()
+    let st21_b6: u64 = vcir_stats[21]
+    _ = vcm_pass_memssa(0)
+    if (vc_flags[u64(st_dead1)] & VC_FLG_DEAD) == 0 or (vc_flags[u64(st_live2)] & VC_FLG_DEAD) != 0 {
+        vcir_mode[2] = saved_cert; return 15
+    }
+    if vcir_stats[21] <= st21_b6 { vcir_mode[2] = saved_cert; return 16 }
+
+    // 6b: Negative Case 1 — Trap path prevents post-dominance!
+    _ = vc_reset_ir()
+    let t0: u16 = vc_new_blk()
+    let t1: u16 = vc_new_blk()
+    let t_tr: u16 = vc_new_blk()
+    let tcnd: u32 = vc_emit_val(t0, VC_OP_PARAM, 4, 0, 0, 0, VC_NONE, 0)
+    let ta: u32 = vc_emit_val(t0, VC_OP_ARR_ADDR, 0, 0, 0, 0, VC_NONE, 0)
+    vc_prov_root[u64(ta)] = 1
+    let tc0: u32 = vc_emit_const(t0, 0, 0)
+    let tc1: u32 = vc_emit_const(t0, 0, 1)
+    let tc2: u32 = vc_emit_const(t0, 0, 2)
+    let st_trap_keep: u32 = vc_emit_val(t0, VC_OP_STORE, 0, 0, ta, tc0, tc1, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_br(t0, tcnd, t1, t_tr)
+    _ = vc_set_term_trap(t_tr)
+    _ = vc_emit_val(t1, VC_OP_STORE, 0, 0, ta, tc0, tc2, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_ret(t1, tc0)
+    _ = vc_compute_rpo_and_dom()
+    _ = vc_pass_lattice()
+    _ = vcm_pass_memssa(0)
+    if vcm_post_dominates(t1, t0) != 0 or (vc_flags[u64(st_trap_keep)] & VC_FLG_DEAD) != 0 {
+        vcir_mode[2] = saved_cert; return 17
+    }
+
+    // 6c: Positive Case 2 — Dead-at-exit local `lbuf` store
+    _ = vc_reset_ir()
+    let u0: u16 = vc_new_blk()
+    let u_lb: u32 = vc_emit_val(u0, VC_OP_ARR_ADDR, 0, 0, 2, 0, VC_NONE, 0)
+    vc_prov_root[u64(u_lb)] = 0x40000000
+    let uc0: u32 = vc_emit_const(u0, 0, 0)
+    let uc42: u32 = vc_emit_const(u0, 0, 42)
+    let st_lb_dead: u32 = vc_emit_val(u0, VC_OP_STORE, 0, 0, u_lb, uc0, uc42, 8 | (2 << 8) | (0 << 16))
+    _ = vc_set_term_ret(u0, uc0)
+    _ = vc_compute_rpo_and_dom()
+    _ = vc_pass_lattice()
+    _ = vcm_pass_memssa(0)
+    if (vc_flags[u64(st_lb_dead)] & VC_FLG_DEAD) == 0 {
+        vcir_mode[2] = saved_cert; return 18
+    }
+
+    // 6d: Negative Case 2 — Local `lbuf` store read on loop backedge (MUST keep!)
+    _ = vc_reset_ir()
+    let k0: u16 = vc_new_blk()
+    let k1: u16 = vc_new_blk()
+    let k2: u16 = vc_new_blk()
+    let kcnd: u32 = vc_emit_val(k0, VC_OP_PARAM, 4, 0, 0, 0, VC_NONE, 0)
+    let k_lb: u32 = vc_emit_val(k0, VC_OP_ARR_ADDR, 0, 0, 2, 0, VC_NONE, 0)
+    vc_prov_root[u64(k_lb)] = 0x40000000
+    let kc0: u32 = vc_emit_const(k0, 0, 0)
+    let kc1: u32 = vc_emit_const(k0, 0, 1)
+    let kc2: u32 = vc_emit_const(k0, 0, 2)
+    _ = vc_emit_val(k0, VC_OP_STORE, 0, 0, k_lb, kc0, kc1, 8 | (2 << 8) | (0 << 16))
+    _ = vc_set_term_jmp(k0, k1)
+    let ld_lb_loop: u32 = vc_emit_val(k1, VC_OP_LOAD, 0, 0, k_lb, kc0, 8 | (2 << 8), 0)
+    let st_lb_loop: u32 = vc_emit_val(k1, VC_OP_STORE, 0, 0, k_lb, kc0, kc2, 8 | (2 << 8) | (0 << 16))
+    _ = vc_set_term_br(k1, kcnd, k1, k2)
+    _ = vc_set_term_ret(k2, ld_lb_loop)
+    _ = vc_compute_rpo_and_dom()
+    _ = vc_pass_lattice()
+    _ = vcm_pass_memssa(0)
+    if (vc_flags[u64(st_lb_loop)] & VC_FLG_DEAD) != 0 {
+        vcir_mode[2] = saved_cert; return 19
+    }
+
+    // 6e: Negative Case 1 — Intervening `BOUNDS_CHK` on diamond arm blocks post-dom DSE!
+    _ = vc_reset_ir()
+    let q0: u16 = vc_new_blk()
+    let q1: u16 = vc_new_blk()
+    let q2: u16 = vc_new_blk()
+    let q3: u16 = vc_new_blk()
+    let qcnd: u32 = vc_emit_val(q0, VC_OP_PARAM, 4, 0, 0, 0, VC_NONE, 0)
+    let qidx: u32 = vc_emit_val(q0, VC_OP_PARAM, 0, 0, 1, 1, VC_NONE, 0)
+    let qa: u32 = vc_emit_val(q0, VC_OP_ARR_ADDR, 0, 0, 0, 0, VC_NONE, 0)
+    vc_prov_root[u64(qa)] = 1
+    let qc0: u32 = vc_emit_const(q0, 0, 0)
+    let qc1: u32 = vc_emit_const(q0, 0, 1)
+    let qc2: u32 = vc_emit_const(q0, 0, 2)
+    let st_bc_keep: u32 = vc_emit_val(q0, VC_OP_STORE, 0, 0, qa, qc0, qc1, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_br(q0, qcnd, q1, q2)
+    _ = vc_emit_val(q1, VC_OP_BOUNDS_CHK, 0, 0, qidx, VC_NONE, VC_NONE, 4)
+    _ = vc_set_term_jmp(q1, q3)
+    _ = vc_set_term_jmp(q2, q3)
+    _ = vc_emit_val(q3, VC_OP_STORE, 0, 0, qa, qc0, qc2, 8 | (0 << 8) | (0 << 16))
+    _ = vc_set_term_ret(q3, qc0)
+    _ = vc_compute_rpo_and_dom()
+    _ = vc_pass_lattice()
+    _ = vcm_pass_memssa(0)
+    if (vc_flags[u64(st_bc_keep)] & VC_FLG_DEAD) != 0 {
+        vcir_mode[2] = saved_cert; return 24
+    }
+
+    // ---- Test 7: `--cert` Isolation (`vcir_mode[2] != 0`) ----
+    vcir_mode[2] = 1
+    _ = vc_reset_ir()
+    let z0: u16 = vc_new_blk()
+    let z_lb: u32 = vc_emit_val(z0, VC_OP_ARR_ADDR, 0, 0, 2, 0, VC_NONE, 0)
+    vc_prov_root[u64(z_lb)] = 0x40000000
+    let zc0: u32 = vc_emit_const(z0, 0, 0)
+    let zc9: u32 = vc_emit_const(z0, 0, 9)
+    let z_st: u32 = vc_emit_val(z0, VC_OP_STORE, 0, 0, z_lb, zc0, zc9, 8 | (2 << 8) | (0 << 16))
+    let z_ld: u32 = vc_emit_val(z0, VC_OP_LOAD, 0, 0, z_lb, zc0, 8 | (2 << 8), 0)
+    _ = vc_set_term_ret(z0, z_ld)
+    _ = vc_compute_rpo_and_dom()
+    _ = vc_pass_lattice()
+    if vcm_pass_memssa(0) != 0 { vcir_mode[2] = saved_cert; return 20 }
+    if vc_resolve(z_ld) != z_ld or (vc_flags[u64(z_st)] & VC_FLG_DEAD) != 0 {
+        vcir_mode[2] = saved_cert; return 21
+    }
+    // Re-seed slot 0 to ensure PTA query is also blocked under `--cert`
+    vcm_fn_slot[1] = 0; vcm_slot_fid[0] = 1; vcm_pta_valid[0] = 1
+    vcm_pta_pts[0] = 1; vcm_pta_pts[1] = 2; vcm_pta_meta[0] = 1; vcm_pta_meta[5] = 0
+    if vcm_pta_params_disjoint(1, 0, 1) != 0 { vcir_mode[2] = saved_cert; return 22 }
+    if vcm_pta_run_module(1) != 0 { vcir_mode[2] = saved_cert; return 23 }
+
+    // Cleanly restore state
+    _ = vcm_pta_reset()
+    _ = vc_reset_ir()
+    vcir_mode[2] = saved_cert
+    vcir_stats[20] = saved_st20
+    vcir_stats[21] = saved_st21
+    0

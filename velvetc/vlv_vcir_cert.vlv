@@ -39,6 +39,7 @@ const VC_CW_DISC_CALC:         u8 = 2
 const VC_CW_HOWELL:            u8 = 3
 const VC_CW_EGRAPH:            u8 = 4
 const VC_CW_MCCARTHY:          u8 = 5
+const VC_CW_ISEL:              u8 = 6
 
 // Canonical E-Graph Rule IDs (1..24)
 const VC_EGR_ADD_ZERO:         u8 = 1
@@ -90,8 +91,11 @@ const VC_COP_LSHR:             u8 = 16
 const VC_COP_ASHR:             u8 = 17
 const VC_COP_NEG:              u8 = 18
 const VC_COP_NOT:              u8 = 19
+const VC_COP_ADD_SCALED:       u8 = 33
 const VC_COP_SELECT:           u8 = 34
 const VC_COP_LOAD:             u8 = 38
+const VC_COP_FMA:              u8 = 54
+const VC_COP_BITTILE:          u8 = 55
 
 // Magic bytes (`.rodata`); SHA-256 provided by `std/sha256_freestanding.vlv`
 const VC_CERT_MAGIC: [u8; 8] = [0x56, 0x43, 0x49, 0x52, 0x31, 0, 0, 0] // "VCIR1\0\0\0"
@@ -103,8 +107,8 @@ state vc_cert_enabled:         [u8; 2]
 //               [3]=mod_n_fns, [4]=mod_n_recs, [5]=mod_ovf, [6]=mod_active, [7]=last_fail_code
 state vc_cert_meta:            [u32; 8]
 // vc_cert_stats: [0]=logged, [1]=verified, [2]=failed,
-//                [3]=farkas, [4]=dc, [5]=howell, [6]=egraph, [7]=mccarthy
-state vc_cert_stats:           [u64; 8]
+//                [3]=farkas, [4]=dc, [5]=howell, [6]=egraph, [7]=mccarthy, [8]=isel
+state vc_cert_stats:           [u64; 9]
 
 state vc_cert_rec_kind:        [u8; 1024]
 state vc_cert_rec_vid:         [u32; 1024]
@@ -203,7 +207,7 @@ fn vc_cert_reset_fn() cap(io) -> u64 =
 fn vc_cert_reset_stats() cap(io) -> u64 =
     let i: u64 = 0
     loop {
-        if i >= 8 { break }
+        if i >= 9 { break }
         vc_cert_stats[i] = 0
         i = i + 1
     }
@@ -231,6 +235,7 @@ fn vc_cw_alloc_rec(kind: u8, vid: u32, pay_len: u64) cap(io) -> u64 =
     else if kind == VC_CW_HOWELL { vc_cert_stats[5] = vc_cert_stats[5] + 1 }
     else if kind == VC_CW_EGRAPH { vc_cert_stats[6] = vc_cert_stats[6] + 1 }
     else if kind == VC_CW_MCCARTHY { vc_cert_stats[7] = vc_cert_stats[7] + 1 }
+    else if kind == VC_CW_ISEL { vc_cert_stats[8] = vc_cert_stats[8] + 1 }
     ptr_of(vc_cert_pool) + off
 
 // Logger 1: `VC_CW_FARKAS (1)`
@@ -392,6 +397,18 @@ fn vc_cw_log_mccarthy(load_vid: u32, store_vid: u32, ld_root: u32, ld_lo: i64, l
             i = i + 1
         }
     }
+    1
+
+// Logger 6: `VC_CW_ISEL (6)` (fixed 16 B payload: op, sub, is_cert, rsv=0, rsv2=0, imm: u64)
+fn vc_cw_log_isel(vid: u32, op: u8, sub: u8, imm: u64, is_cert: u8) cap(io) -> u64 =
+    let dst: u64 = vc_cw_alloc_rec(VC_CW_ISEL, vid, 16)
+    if dst == 0 { return 0 }
+    _ = vc_cw_wr_u8(dst,      op)
+    _ = vc_cw_wr_u8(dst + 1,  sub)
+    _ = vc_cw_wr_u8(dst + 2,  is_cert)
+    _ = vc_cw_wr_u8(dst + 3,  0)
+    _ = vc_cw_wr_u32(dst + 4, 0)
+    _ = vc_cw_wr_u64(dst + 8, imm)
     1
 
 // Helper to pack a single 24-byte McCarthy barrier entry into caller scratch at `dst`
@@ -792,12 +809,60 @@ fn vc_cw_verify_mccarthy(ptr: u64, len: u64) cap(io) -> u64 =
     }
     1
 
+// Verifier 6: Standalone Fail-Closed Target-ISA Tile Legality Check (`VC_CW_ISEL`)
+fn vc_cw_verify_isel(ptr: u64, len: u64) cap(io) -> u64 =
+    if len != 16 { return 0 }
+    let op: u8 = vc_cw_rd_u8(ptr)
+    let sub: u64 = u64(vc_cw_rd_u8(ptr + 1))
+    let is_cert: u64 = u64(vc_cw_rd_u8(ptr + 2))
+    let rsv: u8 = vc_cw_rd_u8(ptr + 3)
+    let rsv2: u32 = vc_cw_rd_u32(ptr + 4)
+    let imm: u64 = vc_cw_rd_u64(ptr + 8)
+    if is_cert > 1 or rsv != 0 or rsv2 != 0 { return 0 }
+    if op == VC_COP_FMA {
+        // FMA contraction is strictly forbidden under `--cert`!
+        if is_cert != 0 { return 0 }
+        let mode: u64 = imm & 3
+        let is_f32: u64 = (imm >> 8) & 1
+        let rest: u64 = imm & 0xFFFFFFFFFFFFFEFC
+        if rest != 0 or sub != mode or is_f32 > 1 { return 0 }
+        return 1
+    }
+    if op == VC_COP_BITTILE {
+        let isub: u64 = imm & 255
+        if sub != isub { return 0 }
+        if sub == 0 or sub == 3 or sub == 4 {
+            return if (imm >> 8) == 0 { 1 } else { 0 }
+        }
+        if sub == 1 or sub == 2 {
+            let k: u64 = (imm >> 8) & 255
+            let bw: u64 = (imm >> 16) & 255
+            if (imm >> 24) != 0 { return 0 }
+            if (bw == 32 or bw == 64) and k >= 1 and k < bw { return 1 }
+            return 0
+        }
+        return 0
+    }
+    if op == VC_COP_SELECT {
+        if (imm & 255) != 1 or (imm >> 16) != 0 { return 0 }
+        let cc: u64 = (imm >> 8) & 255
+        if cc <= 9 and sub == cc { return 1 }
+        return 0
+    }
+    if op == VC_COP_ADD_SCALED {
+        let ci: i64 = i64(imm)
+        if sub <= 3 and ci >= -2147483648 and ci <= 2147483647 { return 1 }
+        return 0
+    }
+    0
+
 fn vc_cw_verify_record(kind: u8, ptr: u64, len: u64) cap(io) -> u64 =
     if kind == VC_CW_FARKAS    { return vc_cw_verify_farkas(ptr, len) }
     if kind == VC_CW_DISC_CALC { return vc_cw_verify_disc_calc(ptr, len) }
     if kind == VC_CW_HOWELL    { return vc_cw_verify_howell(ptr, len) }
     if kind == VC_CW_EGRAPH    { return vc_cw_verify_egraph(ptr, len) }
     if kind == VC_CW_MCCARTHY  { return vc_cw_verify_mccarthy(ptr, len) }
+    if kind == VC_CW_ISEL      { return vc_cw_verify_isel(ptr, len) }
     0
 
 // ===========================================================================
@@ -869,9 +934,15 @@ fn vc_cert_append_fn(fid: u32) cap(io) -> u64 =
     let out_base: u64 = ptr_of(vc_cert_out)
     let pool_base: u64 = ptr_of(vc_cert_pool)
     let cur: u64 = u64(vc_cert_out_len[0])
+    let emitted: u64 = 0
     let i: u64 = 0
     loop {
         if i >= n { break }
+        if vc_cert_rec_kind[i] == VC_CW_ISEL {
+            // Verified fail-closed in-compiler by `vc_cert_verify_fn`; `prover/prover_cert.vlv` VCRT v1 wire schema parses kinds 1..5
+            i = i + 1
+            continue
+        }
         let rlen: u64 = u64(vc_cert_rec_len[i])
         let roff: u64 = u64(vc_cert_rec_off[i])
         if cur + VC_CERT_REC_HDR_BYTES + rlen > VC_CERT_OUT_CAP or roff + rlen > VC_CERT_POOL_CAP {
@@ -891,11 +962,14 @@ fn vc_cert_append_fn(fid: u32) cap(io) -> u64 =
             b = b + 1
         }
         cur = cur + VC_CERT_REC_HDR_BYTES + rlen
+        emitted = emitted + 1
         i = i + 1
     }
-    vc_cert_out_len[0] = u32(cur)
-    vc_cert_meta[3] = vc_cert_meta[3] + 1
-    vc_cert_meta[4] = vc_cert_meta[4] + u32(n)
+    if emitted > 0 {
+        vc_cert_out_len[0] = u32(cur)
+        vc_cert_meta[3] = vc_cert_meta[3] + 1
+        vc_cert_meta[4] = vc_cert_meta[4] + u32(emitted)
+    }
     1
 
 // Finalize `"VCIR1\0\0\0"` header with `n_fns`, `n_records`, and SHA-256(vir4) (or 32 zero bytes if ptr==0).

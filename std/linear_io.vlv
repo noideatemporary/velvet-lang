@@ -1,0 +1,95 @@
+// ===========================================================================
+// Velvet Standard Library: Linear Resource I/O & Lock Handles (`std/linear_io.vlv`)
+// ---------------------------------------------------------------------------
+// Wave 46 — Pillar 4 (Linear Resource Typestate & Algebraic Lock-Order Calculus):
+//   * `linear struct LinFd { raw_fd: i64 }` — move-only OS file descriptor
+//   * `linear struct LinBuf { ptr: u64, len: u64 }` — 2-slot move-only mmap region
+//   * `linear struct LinLock { rank: u8, lock_id: u64 }` — ranked linear lock token
+//   * Borrowed operations (`read_lin`, `write_lin`) keep ownership in the caller
+//   * Consuming operations (`close_lin`, `munmap_lin`) take `consume` ownership
+//     and destroy the resource via zero-cost compile-time `linear_consume(...)`!
+// ===========================================================================
+
+include "std/io_safe.vlv"
+
+linear struct LinFd {
+    raw_fd: i64
+}
+
+linear struct LinBuf {
+    ptr: u64,
+    len: u64
+}
+
+linear struct LinLock {
+    rank: u8,
+    lock_id: u64
+}
+
+// Wrap a validated non-negative fd (e.g., from `io_pipe`) into a linear handle.
+fn lin_fd_from_i64(raw: i64) with RawIo, Linear -> LinFd ! IoErr =
+    if raw < 0 { return Err(IoErr.BadFd) }
+    Ok(LinFd { raw_fd: raw })
+
+// Audited `openat(AT_FDCWD, path, flags, mode)` -> `LinFd ! IoErr`.
+fn open_lin(path: u64, flags: u64, mode: u64) with RawIo, Linear cap(io) -> LinFd ! IoErr =
+    if path == 0 { return Err(IoErr.Fault) }
+    let r: i64 = sys_open_file(path, flags, mode)
+    if r < 0 { return Err(io_err_from_neg(r)) }
+    Ok(LinFd { raw_fd: r })
+
+// Borrowed single `read(2)` on a `LinFd` (does NOT consume `fd`).
+fn read_lin(fd: LinFd, buf: MutPtr[u8]) with RawIo, Linear cap(io) -> ReadState =
+    if buf.len == 0 { return ReadState.Err(IoErr.InvalidArg) }
+    let raw_fd: i64 = fd.raw_fd
+    if raw_fd < 0 { return ReadState.Err(IoErr.BadFd) }
+    let r: i64 = sys_read_buf(raw_fd, ptr_of(buf), 0, buf.len)
+    if r == 0 { return ReadState.Eof }
+    if r == -11 { return ReadState.WouldBlock }
+    if r == -4 { return ReadState.Interrupted }
+    if r < 0 { return ReadState.Err(io_err_from_neg(r)) }
+    let n: u64 = u64(r)
+    if n > buf.len { n = buf.len }
+    ReadState.Ok(n)
+
+// Borrowed single `write(2)` on a `LinFd` (does NOT consume `fd`).
+fn write_lin(fd: LinFd, buf: Ptr[u8]) with RawIo, Linear cap(io) -> WriteState =
+    if buf.len == 0 { return WriteState.Err(IoErr.InvalidArg) }
+    let raw_fd: i64 = fd.raw_fd
+    if raw_fd < 0 { return WriteState.Err(IoErr.BadFd) }
+    let r: i64 = sys_write_buf(raw_fd, ptr_of(buf), 0, buf.len)
+    if r == -11 { return WriteState.WouldBlock }
+    if r == -4 { return WriteState.Interrupted }
+    if r == -32 { return WriteState.BrokenPipe }
+    if r <= 0 { return WriteState.Err(io_err_from_neg(r)) }
+    let n: u64 = u64(r)
+    if n > buf.len { n = buf.len }
+    WriteState.Ok(n)
+
+// Consuming `close(2)` — transfers ownership of `fd` and closes it exactly once.
+fn close_lin(consume fd: LinFd) with RawIo, Linear cap(io) -> CloseState =
+    let r: i64 = sys_close(fd.raw_fd)
+    _ = linear_consume(fd)
+    if r == 0 { return CloseState.Closed }
+    if r == -4 { return CloseState.Interrupted }
+    CloseState.Failed(io_err_from_neg(r))
+
+// Audited anonymous `mmap(2)` returning a 2-slot `LinBuf ! IoErr` linear mapping.
+fn mmap_lin(len: u64) with RawIo, Linear cap(io) -> LinBuf ! IoErr =
+    if len == 0 { return Err(IoErr.InvalidArg) }
+    let p_raw: i64 = sys_mmap_anon_rw(len)
+    if p_raw < 0 { return Err(io_err_from_neg(p_raw)) }
+    let p: u64 = u64(p_raw)
+    if p < 4096 { return Err(IoErr.NoMem) }
+    if (p & 4095) != 0 { return Err(IoErr.Fault) }
+    Ok(LinBuf { ptr: p, len: len })
+
+// Consuming `munmap(2)` — transfers ownership of `buf` and unmaps it exactly once.
+fn munmap_lin(consume buf: LinBuf) with RawIo, Linear cap(io) -> () ! IoErr =
+    let p: u64 = buf.ptr
+    let n: u64 = buf.len
+    _ = linear_consume(buf)
+    if p == 0 or n == 0 { return Err(IoErr.InvalidArg) }
+    let r: i64 = sys_munmap(p, n)
+    if r < 0 { return Err(io_err_from_neg(r)) }
+    Ok

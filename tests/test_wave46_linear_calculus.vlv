@@ -1,0 +1,208 @@
+// ===========================================================================
+// Wave 46 — Pillar 4: Linear Resource Typestate & Algebraic Lock-Order Calculus
+// (`tests/test_wave46_linear_calculus.vlv`)
+// ---------------------------------------------------------------------------
+// Covers ALL 6 positive runtime & compile-time verification goals:
+//   1. `open_lin` / `write_lin` / `read_lin` / `close_lin` live Linux I/O
+//   2. Ownership move chain (`let fd2 = fd; take_and_close(fd2)`)
+//   3. Balanced `if` and `match` branch consumption
+//   4. Loop-local `LinFd` open/close + outer `LinFd` borrow inside loop
+//   5. 2-slot `LinBuf ! IoErr` via `mmap_lin` / `munmap_lin` (both `b.ptr` & `b.len`)
+//   6. Ascending `LockOrder(10)` -> `LockOrder(20)` + `modifier SafeLock = LockOrder(10) + Linear`
+// ===========================================================================
+
+include "std/linear_io.vlv"
+
+const DEV_NULL_PATH: [u8; 10] = "/dev/null\0"
+
+// --- Test 1: Live pipe + open_lin / write_lin / read_lin / close_lin ---
+
+fn test_pipe_linear_io() with StrictIo, Linear cap(io) -> u64 ! IoErr =
+    let fds: [i64; 2]
+    fds[0] = -1; fds[1] = -1
+    try io_pipe(mut_ptr_from(fds))
+    let rfd: LinFd = try lin_fd_from_i64(fds[0])
+    let wfd: LinFd = lin_fd_from_i64(fds[1]) catch |e| {
+        _ = close_helper(rfd)
+        return Err(e)
+    }
+    let msg: [u8; 4]
+    msg[0] = 11; msg[1] = 22; msg[2] = 33; msg[3] = 44
+    let w_ok: u64 = match write_lin(wfd, ptr_from(msg)) {
+        WriteState.Ok(n) => n,
+        WriteState.WouldBlock => 0,
+        WriteState.Interrupted => 0,
+        WriteState.BrokenPipe => 0,
+        WriteState.Err(_e) => 0
+    }
+    let rbuf: [u8; 8]
+    let r_sum: u64 = match read_lin(rfd, mut_ptr_from(rbuf)) {
+        ReadState.Ok(n) => if n >= 4 { u64(rbuf[0]) + u64(rbuf[1]) + u64(rbuf[2]) + u64(rbuf[3]) } else { 0 },
+        ReadState.Eof => 0,
+        ReadState.WouldBlock => 0,
+        ReadState.Interrupted => 0,
+        ReadState.Err(_e) => 0
+    }
+    let c1: u64 = match close_lin(rfd) {
+        CloseState.Closed => 1,
+        CloseState.Interrupted => 1,
+        CloseState.Failed(_e) => 0
+    }
+    let c2: u64 = match close_lin(wfd) {
+        CloseState.Closed => 1,
+        CloseState.Interrupted => 1,
+        CloseState.Failed(_e) => 0
+    }
+    if c1 == 0 or c2 == 0 or w_ok != 4 { return Err(IoErr.IoHardware) }
+    Ok(r_sum)
+
+// --- Test 2: Move chain across let bindings and functions ---
+
+fn forward_fd(consume fd: LinFd) with Linear -> LinFd =
+    let moved: LinFd = fd
+    moved
+
+fn close_helper(consume fd: LinFd) with StrictIo, Linear cap(io) -> u64 =
+    match close_lin(fd) {
+        CloseState.Closed => 1,
+        CloseState.Interrupted => 1,
+        CloseState.Failed(_e) => 0
+    }
+
+fn test_move_chain() with StrictIo, Linear cap(io) -> u64 ! IoErr =
+    let fd0: LinFd = try open_lin(ptr_of(DEV_NULL_PATH), 0, 0)
+    let fd1: LinFd = fd0
+    let fd2: LinFd = forward_fd(fd1)
+    Ok(close_helper(fd2))
+
+// --- Test 3: Balanced `if` and `match` branch consumption ---
+
+fn test_balanced_branches(flag: u64) with StrictIo, Linear cap(io) -> u64 ! IoErr =
+    let fd: LinFd = try open_lin(ptr_of(DEV_NULL_PATH), 0, 0)
+    let out: u64 = 0
+    if flag == 1 {
+        out = close_helper(fd) + 10
+    } else {
+        out = close_helper(fd) + 20
+    }
+    let fd_m: LinFd = try open_lin(ptr_of(DEV_NULL_PATH), 0, 0)
+    let m_out: u64 = match flag {
+        0 => close_helper(fd_m) + 100,
+        1 => close_helper(fd_m) + 200,
+        _ => close_helper(fd_m) + 300
+    }
+    Ok(out + m_out)
+
+// --- Test 4: Loop-local `LinFd` + outer `LinFd` borrow inside loop ---
+
+fn test_loop_borrow_and_local() with StrictIo, Linear cap(io) -> u64 ! IoErr =
+    let fds: [i64; 2]
+    fds[0] = -1; fds[1] = -1
+    try io_pipe(mut_ptr_from(fds))
+    let rfd: LinFd = try lin_fd_from_i64(fds[0])
+    let wfd: LinFd = lin_fd_from_i64(fds[1]) catch |e| {
+        _ = close_helper(rfd)
+        return Err(e)
+    }
+    let total: u64 = 0
+    let b1: [u8; 1]
+    let r1: [u8; 1]
+    for i in 0..3 max 3 {
+        b1[0] = u8((i + 5) & 255)
+        let _w: WriteState = write_lin(wfd, ptr_from(b1))
+        match _w {
+            WriteState.Ok(_n) => { total = total + 1 },
+            WriteState.WouldBlock => {},
+            WriteState.Interrupted => {},
+            WriteState.BrokenPipe => {},
+            WriteState.Err(_e) => {}
+        }
+        match read_lin(rfd, mut_ptr_from(r1)) {
+            ReadState.Ok(_n) => { total = total + u64(r1[0]) },
+            ReadState.Eof => {},
+            ReadState.WouldBlock => {},
+            ReadState.Interrupted => {},
+            ReadState.Err(_e) => {}
+        }
+        // Loop-local linear handle opened AND closed inside the loop body
+        match open_lin(ptr_of(DEV_NULL_PATH), 0, 0) {
+            Ok(loc_fd) => { total = total + close_helper(loc_fd) },
+            Err(_e) => {}
+        }
+    }
+    let _c1: u64 = close_helper(rfd)
+    let _c2: u64 = close_helper(wfd)
+    // total = 3*(1) + (5+6+7) + 3*(1) = 3 + 18 + 3 = 24
+    Ok(total)
+
+// --- Test 5: 2-slot `LinBuf ! IoErr` via `mmap_lin` / `munmap_lin` ---
+
+fn test_mmap_lin_2slot() with StrictIo, Linear cap(io) -> u64 ! IoErr =
+    let buf: LinBuf = try mmap_lin(4096)
+    let p: u64 = buf.ptr
+    let n: u64 = buf.len
+    _ = ptr_write_u64(p, 0x123456789ABCDEF0)
+    let v: u64 = ptr_read_u64(p)
+    let aligned_ok: u64 = if p >= 4096 and (p & 4095) == 0 and n == 4096 and v == 0x123456789ABCDEF0 { 1 } else { 0 }
+    try munmap_lin(buf)
+    Ok(aligned_ok)
+
+// --- Test 6: Algebraic Lock-Order Calculus + Bundle `SafeLock = LockOrder(10) + Linear` ---
+
+modifier SafeLock = LockOrder(10) + Linear
+
+fn lock_leaf_0() with LockOrder(0) -> u64 =
+    42
+
+fn lock_inner_20() with LockOrder(20) -> u64 =
+    _ = lock_acquire(20)
+    let v: u64 = lock_leaf_0()
+    _ = lock_release(20)
+    v + 20
+
+fn lock_outer_10(consume lk: LinLock) with SafeLock -> u64 =
+    let lid: u64 = lk.lock_id
+    _ = lock_acquire(10)
+    let sub: u64 = lock_inner_20()
+    _ = lock_release(10)
+    _ = linear_consume(lk)
+    sub + lid
+
+fn test_lock_hierarchy() with Linear -> u64 =
+    let lk: LinLock = LinLock { rank: 10, lock_id: 7 }
+    let r1: u64 = lock_outer_10(lk)
+    let lk2: LinLock = LinLock { rank: 15, lock_id: 3 }
+    _ = lock_acquire(lk2)
+    let r2: u64 = lock_inner_20()
+    _ = lock_release(lk2)
+    _ = linear_consume(lk2)
+    // r1 = 62 + 7 = 69, r2 = 62 -> 131
+    r1 + r2
+
+fn main() cap(io) -> i64 =
+    // 1. Live pipe linear I/O: 11+22+33+44 = 110
+    let t1: u64 = test_pipe_linear_io() catch |_e| { return 1 }
+    if t1 != 110 { return 11 }
+
+    // 2. Move chain
+    let t2: u64 = test_move_chain() catch |_e| { return 2 }
+    if t2 != 1 { return 12 }
+
+    // 3. Balanced if + match branches
+    let t3a: u64 = test_balanced_branches(1) catch |_e| { return 3 }
+    let t3b: u64 = test_balanced_branches(0) catch |_e| { return 4 }
+    if t3a != 212 or t3b != 122 { return 13 }
+
+    // 4. Loop-local LinFd + outer borrow
+    let t4: u64 = test_loop_borrow_and_local() catch |_e| { return 5 }
+    if t4 != 24 { return 14 }
+
+    // 5. 2-slot LinBuf ! IoErr (mmap_lin / munmap_lin)
+    let t5: u64 = test_mmap_lin_2slot() catch |_e| { return 6 }
+    if t5 != 1 { return 15 }
+
+    // 6. Algebraic Lock-Order Calculus + SafeLock bundle
+    let t6: u64 = test_lock_hierarchy()
+    if t6 != 131 { return 16 }
+
+    0

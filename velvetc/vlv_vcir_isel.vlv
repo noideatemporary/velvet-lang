@@ -1,0 +1,1999 @@
+// ===========================================================================
+// Velvet Wave 43 (Pillar 3A): Target-ISA Calculus Tile Selection (ISel) &
+// SSA-Interference Graph Coloring Register Allocator
+// (`velvetc/vlv_vcir_isel.vlv`) — 100% Pure Velvet, ZERO Syscalls!
+// ===========================================================================
+// Static `.bss` footprint: 90,528 B (~88.4 KiB <= 128 KiB ceiling).
+// Strictly iterative (zero recursion), fail-closed on any capacity overflow,
+// Wasm-safe (zero `sys_*` calls), all symbols prefixed `VCI_` / `vci_`.
+//
+// Part A — Calculus Target-ISA Tile Selection (`vci_pass_isel`):
+//   1. Scalar FMA Fusion (`VCI_OP_FMA = 54`, modes 0..3: MADD/MSUB/NMADD/NMSUB),
+//      strictly gated off under `--cert` (`vcir_mode[2] != 0`).
+//   2. Bit-Manipulation / Rotate / ANDN / Integer MADD (`VCI_OP_BITTILE = 55`):
+//        sub=0: ANDN (`~x & y`)
+//        sub=1/2: ROTL_IMM / ROTR_IMM (64-bit & 32-bit; ARM64 -> ROTR_IMM)
+//        sub=3: BLSR (`x & (x - 1)`)
+//        sub=4: MADD (`a * b + c`) or canonical `VC_OP_ADD_SCALED` for LEA scales
+//   3. Branchless Fused-Cmp `VC_OP_SELECT` Tiles (`vc_imm = 1 | (cc_id << 8)`)
+//      matching `select_ct_cc_byte` (`EQ=0, NE=1, SLT=2, SGE=3, SLE=4, SGT=5,
+//      ULT=6, UGE=7, ULE=8, UGT=9`) -> `cmp + opc 243 mode=0` (0 branches!).
+//
+// Part B — Calculus SSA-Interference Graph Coloring (`vci_pass_regalloc`):
+//   - Natural loop nesting depth (`vci_blk_depth`) & `10^min(depth, 6)` spill cost
+//   - Exact backward SSA liveness (`vci_live_in` / `vci_live_out`, PHI-edge exact)
+//   - Symmetric 512x512 interference bitmatrix (`vci_adj`) + `VCI_NF_CROSS_CALL`
+//   - Briggs/George conservative PHI/COPY move coalescing
+//   - Chaitin-Briggs simplify / optimistic spill / select over target `K`
+//   - Pre-colored `VC_OP_PARAM` fixed ABI slots + spill-cost-sorted slot hints
+// ===========================================================================
+
+// ---- Self-Contained Local Opcode & Witness Aliases ----
+// Numeric values match Phase 3 `VC_OP_FMA = 54`, `VC_OP_BITTILE = 55`, `VC_CW_ISEL = 6`
+// with ZERO duplicate-const collision when added to `vlv_vcir_types.vlv` / `vlv_vcir_cert.vlv`.
+const VCI_OP_FMA:          u8  = 54  // a=x, b=y, c=z, imm=(mode & 3) | (is_f32 << 8)
+const VCI_OP_BITTILE:      u8  = 55  // a=x, b=y/VC_NONE, c=z/VC_NONE, imm=sub | (k << 8) | (bw << 16)
+const VCI_CW_ISEL:         u8  = 6
+
+// FMA Modes (`imm & 3`)
+const VCI_FMA_MADD:        u64 = 0   // +(a * b) + c
+const VCI_FMA_MSUB:        u64 = 1   // +(a * b) - c
+const VCI_FMA_NMADD:       u64 = 2   // -(a * b) + c
+const VCI_FMA_NMSUB:       u64 = 3   // -(a * b) - c
+
+// Bit-Tile Sub-Opcodes (`imm & 255`)
+const VCI_BT_ANDN:         u64 = 0   // (~a) & b
+const VCI_BT_ROTL_IMM:     u64 = 1   // rotl_bw(a, k)
+const VCI_BT_ROTR_IMM:     u64 = 2   // rotr_bw(a, k)
+const VCI_BT_BLSR:         u64 = 3   // a & (a - 1)
+const VCI_BT_MADD:         u64 = 4   // a * b + c
+
+// Graph Coloring Capacities & Sentinels
+const VCI_MAX_NODES:       u64 = 512
+const VCI_MAX_BLKS:        u64 = 256
+const VCI_MAX_MOVES:       u64 = 512
+const VCI_MAX_SLOTS:       u64 = 192
+const VCI_ALLOC_LIM:       u32 = 176
+const VCI_ND_NONE:         u16 = 0xFFFF
+const VCI_COST_CAP:        u32 = 1000000000
+
+// Node Flags (`vci_nd_flags`)
+const VCI_NF_PRECOLOR:     u8  = 1
+const VCI_NF_CROSS_CALL:   u8  = 2
+const VCI_NF_COALESCED:    u8  = 4
+const VCI_NF_ON_STK:       u8  = 8
+const VCI_NF_SPILL_CAND:   u8  = 16
+const VCI_NF_FLOAT:        u8  = 32
+const VCI_NF_PHI_EDGE:     u8  = 64
+const VCI_NF_PINNED:       u8  = 128 // Slice-param slot referenced directly by LOAD/STORE kind==3
+
+// Slot Hint Flags (`vci_slot_flags`)
+const VCI_SF_CALLEE_SAVED: u8  = 1
+const VCI_SF_CALLER_SAVED: u8  = 2
+const VCI_SF_PRECOLOR:     u8  = 4
+const VCI_SF_FLOAT:        u8  = 8
+const VCI_SF_HAS_PEER:     u8  = 16
+
+// ---- Static `.bss` Tables (90,528 B = ~88.4 KiB <= 128 KiB) ----
+state vci_vid_to_nd:       [u16; 4096]
+state vci_nd_to_vid:       [u32; 512]
+state vci_live_in:         [u64; 2048]   // 256 blks * 8 u64 words (512-bit set)
+state vci_live_out:        [u64; 2048]   // 256 blks * 8 u64 words (512-bit set)
+state vci_adj:             [u64; 4096]   // 512 nodes * 8 u64 words (symmetric bitmatrix)
+state vci_mv_u:            [u16; 512]
+state vci_mv_v:            [u16; 512]
+state vci_mv_w:            [u32; 512]
+state vci_blk_depth:       [u8; 512]
+state vci_loop_vis:        [u8; 512]
+state vci_loop_stk:        [u16; 512]
+state vci_nd_cost:         [u32; 512]
+state vci_nd_deg:          [u16; 512]
+state vci_nd_alias:        [u16; 512]
+state vci_nd_color:        [u16; 512]
+state vci_nd_flags:        [u8; 512]
+state vci_sel_stk:         [u16; 512]
+state vci_slot_cost:       [u32; 192]
+state vci_slot_order:      [u16; 192]
+state vci_slot_flags:      [u8; 192]
+state vci_slot_pref:       [u8; 192]
+state vci_slot_peer:       [u8; 192]
+state vci_cur_live:        [u64; 8]
+state vci_used_clr:        [u64; 4]
+// vci_meta:
+//   [0]=ra_ready, [1]=n_nodes, [2]=n_moves, [3]=base_sl,
+//   [4]=max_sl_used, [5]=target_k, [6]=n_hints, [7]=ra_ovf,
+//   [8]=isel_fma (Phase 3 -> vcir_stats[24]),
+//   [9]=isel_bittile (Phase 3 -> vcir_stats[25]),
+//   [10]=isel_cmov_tiles (Phase 3 -> vcir_stats[26]),
+//   [11]=regalloc_coalesced (Phase 3 -> vcir_stats[27]),
+//   [12]=ra_spills, [13]=ra_fn_coalesced, [14]=isel_fn_tiles, [15]=reserved
+state vci_meta:            [u64; 16]
+
+// ===========================================================================
+// 1. Pure Helpers & Certificate Tile Validator
+// ===========================================================================
+
+fn vci_sat_add_u32(a: u32, b: u32) -> u32 =
+    let s: u64 = u64(a) + u64(b)
+    if s >= u64(VCI_COST_CAP) { VCI_COST_CAP } else { u32(s) }
+
+fn vci_depth_weight(d: u8) -> u32 =
+    if d == 0 { 1 }
+    else if d == 1 { 10 }
+    else if d == 2 { 100 }
+    else if d == 3 { 1000 }
+    else if d == 4 { 10000 }
+    else if d == 5 { 100000 }
+    else { 1000000 }
+
+fn vci_target_k(tgt: u64) -> u64 =
+    if tgt == VC_TGT_X86_64 { 10 }
+    else if tgt == VC_TGT_ARM64 { 12 }
+    else { 16 }
+
+fn vci_is_i32_disp(c: u64) -> u64 =
+    let ci: i64 = i64(c)
+    if ci >= -2147483648 and ci <= 2147483647 { 1 } else { 0 }
+
+// Exact `cc_id` mapping matching `select_ct_cc_byte` in `vlv_x86_backend_core.vlv`,
+// `arm_sel_cond` in `vlv_arm64_backend.vlv`, and `vlv_wasm_backend_core.vlv` (opc 243):
+//   0=EQ(0x04), 1=NE(0x05), 2=SLT(0x0C), 3=SGE(0x0D), 4=SLE(0x0E),
+//   5=SGT(0x0F), 6=ULT(0x02), 7=UGE(0x03), 8=ULE(0x06), 9=UGT(0x07).
+fn vci_cmp_op_to_cc_id(op: u8) -> u64 =
+    if op == VC_OP_EQ  { 0 }
+    else if op == VC_OP_NE  { 1 }
+    else if op == VC_OP_SLT { 2 }
+    else if op == VC_OP_SGE { 3 }
+    else if op == VC_OP_SLE { 4 }
+    else if op == VC_OP_SGT { 5 }
+    else if op == VC_OP_ULT { 6 }
+    else if op == VC_OP_UGE { 7 }
+    else if op == VC_OP_ULE { 8 }
+    else if op == VC_OP_UGT { 9 }
+    else { 255 }
+
+// Zero-trust certificate helper: validates legality of an ISel tile encoding.
+// Returns 1 iff `(op, sub, imm)` is a legal tile under `is_cert` (0=normal, 1=--cert).
+fn vci_isel_is_valid_tile(op: u8, sub: u64, imm: u64, is_cert: u64) -> u64 =
+    if op == VCI_OP_FMA {
+        // FMA contraction is strictly forbidden under `--cert`!
+        if is_cert != 0 { return 0 }
+        let mode: u64 = imm & 3
+        let is_f32: u64 = (imm >> 8) & 1
+        let rest: u64 = imm & 0xFFFFFFFFFFFFFEFC
+        if rest != 0 or sub != mode or is_f32 > 1 { return 0 }
+        return 1
+    }
+    if op == VCI_OP_BITTILE {
+        let isub: u64 = imm & 255
+        if sub != isub { return 0 }
+        if sub == VCI_BT_ANDN or sub == VCI_BT_BLSR or sub == VCI_BT_MADD {
+            return if (imm >> 8) == 0 { 1 } else { 0 }
+        }
+        if sub == VCI_BT_ROTL_IMM or sub == VCI_BT_ROTR_IMM {
+            let k: u64 = (imm >> 8) & 255
+            let bw: u64 = (imm >> 16) & 255
+            if (imm >> 24) != 0 { return 0 }
+            if (bw == 32 or bw == 64) and k >= 1 and k < bw { return 1 }
+            return 0
+        }
+        return 0
+    }
+    if op == VC_OP_SELECT {
+        if (imm & 255) != 1 or (imm >> 16) != 0 { return 0 }
+        let cc: u64 = (imm >> 8) & 255
+        if cc <= 9 and sub == cc { return 1 }
+        return 0
+    }
+    if op == VC_OP_ADD_SCALED {
+        if sub <= 3 and vci_is_i32_disp(imm) == 1 { return 1 }
+        return 0
+    }
+    0
+
+fn vci_reset_telemetry() cap(io) -> u64 =
+    vci_meta[8] = 0
+    vci_meta[9] = 0
+    vci_meta[10] = 0
+    vci_meta[11] = 0
+    vci_meta[12] = 0
+    1
+
+// ===========================================================================
+// 2. Part A — Calculus Target-ISA Tile Selection (`vci_pass_isel`)
+// ===========================================================================
+
+fn vci_is_const_u64(v0: u32, want: u64) cap(io) -> u64 =
+    let v: u32 = vc_resolve(v0)
+    if v == VC_NONE or u64(v) >= vc_meta[0] { return 0 }
+    if vc_op[u64(v)] == VC_OP_CONST and vc_imm[u64(v)] == want { 1 } else { 0 }
+
+fn vci_is_bitnot(v0: u32, bw: u64) cap(io) -> u32 =
+    let v: u32 = vc_resolve(v0)
+    if v == VC_NONE or u64(v) >= vc_meta[0] { return VC_NONE }
+    let vi: u64 = u64(v)
+    if vc_op[vi] == VC_OP_NOT and vc_b[vi] == 1 { return vc_resolve(vc_a[vi]) }
+    if vc_op[vi] == VC_OP_XOR {
+        let all1: u64 = if bw == 32 { 0xFFFFFFFF } else if bw == 64 { VC_U64_MAX } else { 0 }
+        if all1 != 0 {
+            let la: u32 = vc_resolve(vc_a[vi])
+            let rb: u32 = vc_resolve(vc_b[vi])
+            if vci_is_const_u64(rb, all1) == 1 { return la }
+            if vci_is_const_u64(la, all1) == 1 { return rb }
+        }
+    }
+    VC_NONE
+
+// Check if `cand` computes `x - 1` (unchecked `SUB(x, 1)` or `ADD(x, -1)`).
+fn vci_is_sub_one(cand0: u32, x: u32, bw: u64) cap(io) -> u64 =
+    let c: u32 = vc_resolve(cand0)
+    if c == VC_NONE or x == VC_NONE or u64(c) >= vc_meta[0] { return 0 }
+    let ci: u64 = u64(c)
+    if (vc_flags[ci] & (VC_FLG_DEAD | VC_FLG_CHECKED)) != 0 { return 0 }
+    let op: u8 = vc_op[ci]
+    if op == VC_OP_SUB {
+        if vc_resolve(vc_a[ci]) == x and vci_is_const_u64(vc_b[ci], 1) == 1 { return 1 }
+        return 0
+    }
+    if op == VC_OP_ADD {
+        let a: u32 = vc_resolve(vc_a[ci])
+        let b: u32 = vc_resolve(vc_b[ci])
+        if a == x and vci_is_const_u64(b, VC_U64_MAX) == 1 { return 1 }
+        if b == x and vci_is_const_u64(a, VC_U64_MAX) == 1 { return 1 }
+        if bw == 32 and vc_uhi[u64(x)] <= 0xFFFFFFFF {
+            if a == x and vci_is_const_u64(b, 0xFFFFFFFF) == 1 { return 1 }
+            if b == x and vci_is_const_u64(a, 0xFFFFFFFF) == 1 { return 1 }
+        }
+    }
+    0
+
+// Unwrap optional 32-bit mask `AND(s, 0xFFFFFFFF)` or `TRUNC(s, 32)` on SHL branch.
+fn vci_unwrap_shl32(v0: u32) cap(io) -> (u32, u64) =
+    let v: u32 = vc_resolve(v0)
+    if v == VC_NONE or u64(v) >= vc_meta[0] { return (VC_NONE, 0) }
+    let vi: u64 = u64(v)
+    if vc_op[vi] == VC_OP_SHL { return (v, 0) }
+    if vc_op[vi] == VC_OP_TRUNC and vc_b[vi] == 32 {
+        let iv: u32 = vc_resolve(vc_a[vi])
+        if iv != VC_NONE and vc_op[u64(iv)] == VC_OP_SHL { return (iv, 1) }
+    }
+    if vc_op[vi] == VC_OP_AND {
+        let la: u32 = vc_resolve(vc_a[vi])
+        let rb: u32 = vc_resolve(vc_b[vi])
+        if vci_is_const_u64(rb, 0xFFFFFFFF) == 1 and la != VC_NONE and vc_op[u64(la)] == VC_OP_SHL {
+            return (la, 1)
+        }
+        if vci_is_const_u64(la, 0xFFFFFFFF) == 1 and rb != VC_NONE and vc_op[u64(rb)] == VC_OP_SHL {
+            return (rb, 1)
+        }
+    }
+    (VC_NONE, 0)
+
+// Attempt to match `(SHL(x, k1), LSHR(x, k2))` rotate pair.
+// Returns `(ok, x, k1, bw)` (`k2 == bw - k1`).
+fn vci_match_rot_pair(lhs0: u32, rhs0: u32, dst_bw: u64) cap(io) -> (u64, u32, u64, u64) =
+    let rhs: u32 = vc_resolve(rhs0)
+    if rhs == VC_NONE or u64(rhs) >= vc_meta[0] or vc_op[u64(rhs)] != VC_OP_LSHR {
+        return (0, VC_NONE, 0, 0)
+    }
+    let (shl_v: u32, masked32: u64) = vci_unwrap_shl32(lhs0)
+    if shl_v == VC_NONE { return (0, VC_NONE, 0, 0) }
+    let x1: u32 = vc_resolve(vc_a[u64(shl_v)])
+    let k1v: u32 = vc_resolve(vc_b[u64(shl_v)])
+    let x2: u32 = vc_resolve(vc_a[u64(rhs)])
+    let k2v: u32 = vc_resolve(vc_b[u64(rhs)])
+    if x1 == VC_NONE or x1 != x2 or k1v == VC_NONE or k2v == VC_NONE {
+        return (0, VC_NONE, 0, 0)
+    }
+    if vc_op[u64(k1v)] != VC_OP_CONST or vc_op[u64(k2v)] != VC_OP_CONST {
+        return (0, VC_NONE, 0, 0)
+    }
+    let k1: u64 = vc_imm[u64(k1v)]
+    let k2: u64 = vc_imm[u64(k2v)]
+    if k1 == 0 or k2 == 0 or k1 >= 64 or k2 >= 64 { return (0, VC_NONE, 0, 0) }
+    let sum_k: u64 = k1 + k2
+    if sum_k == 64 and dst_bw == 64 and masked32 == 0 {
+        return (1, x1, k1, 64)
+    }
+    if sum_k == 32 and (dst_bw == 32 or masked32 == 1 or vc_uhi[u64(x1)] <= 0xFFFFFFFF) {
+        return (1, x1, k1, 32)
+    }
+    (0, VC_NONE, 0, 0)
+
+// Attempt Scalar FMA fusion on `v` (`FADD` or `FSUB`), rewriting `v` in-place.
+fn vci_try_fuse_fma(v: u32) cap(io) -> u64 =
+    let vi: u64 = u64(v)
+    let op: u8 = vc_op[vi]
+    let ty: u8 = vc_ty[vi]
+    if ty != 7 and ty != 10 { return 0 }
+    let is_f32: u64 = if ty == 10 { 1 } else { 0 }
+    let a: u32 = vc_resolve(vc_a[vi])
+    let b: u32 = vc_resolve(vc_b[vi])
+    if a == VC_NONE or b == VC_NONE { return 0 }
+    let ai: u64 = u64(a)
+    let bi: u64 = u64(b)
+
+    if op == VC_OP_FADD {
+        // Mode 0: FADD(FMUL(x, y), c)
+        if vc_op[ai] == VC_OP_FMUL and vc_ty[ai] == ty {
+            let x: u32 = vc_resolve(vc_a[ai])
+            let y: u32 = vc_resolve(vc_b[ai])
+            if x != VC_NONE and y != VC_NONE {
+                vc_op[vi] = VCI_OP_FMA
+                vc_a[vi] = x; vc_b[vi] = y; vc_c[vi] = b
+                vc_imm[vi] = VCI_FMA_MADD | (is_f32 << 8)
+                vc_flags[vi] = vc_flags[vi] | (vc_flags[ai] & VC_FLG_SECRET)
+                return 1
+            }
+        }
+        // Mode 0 (commuted): FADD(c, FMUL(x, y))
+        if vc_op[bi] == VC_OP_FMUL and vc_ty[bi] == ty {
+            let x: u32 = vc_resolve(vc_a[bi])
+            let y: u32 = vc_resolve(vc_b[bi])
+            if x != VC_NONE and y != VC_NONE {
+                vc_op[vi] = VCI_OP_FMA
+                vc_a[vi] = x; vc_b[vi] = y; vc_c[vi] = a
+                vc_imm[vi] = VCI_FMA_MADD | (is_f32 << 8)
+                vc_flags[vi] = vc_flags[vi] | (vc_flags[bi] & VC_FLG_SECRET)
+                return 1
+            }
+        }
+        // Mode 3: FADD(FNEG(FMUL(x, y)), FNEG(c)) or commuted
+        if vc_op[ai] == VC_OP_FNEG and vc_op[bi] == VC_OP_FNEG and vc_ty[ai] == ty and vc_ty[bi] == ty {
+            let ia: u32 = vc_resolve(vc_a[ai])
+            let ib: u32 = vc_resolve(vc_a[bi])
+            if ia != VC_NONE and ib != VC_NONE {
+                if vc_op[u64(ia)] == VC_OP_FMUL and vc_ty[u64(ia)] == ty {
+                    let x: u32 = vc_resolve(vc_a[u64(ia)])
+                    let y: u32 = vc_resolve(vc_b[u64(ia)])
+                    if x != VC_NONE and y != VC_NONE {
+                        vc_op[vi] = VCI_OP_FMA
+                        vc_a[vi] = x; vc_b[vi] = y; vc_c[vi] = ib
+                        vc_imm[vi] = VCI_FMA_NMSUB | (is_f32 << 8)
+                        vc_flags[vi] = vc_flags[vi] | ((vc_flags[ai] | vc_flags[bi] | vc_flags[u64(ia)]) & VC_FLG_SECRET)
+                        return 1
+                    }
+                }
+                if vc_op[u64(ib)] == VC_OP_FMUL and vc_ty[u64(ib)] == ty {
+                    let x: u32 = vc_resolve(vc_a[u64(ib)])
+                    let y: u32 = vc_resolve(vc_b[u64(ib)])
+                    if x != VC_NONE and y != VC_NONE {
+                        vc_op[vi] = VCI_OP_FMA
+                        vc_a[vi] = x; vc_b[vi] = y; vc_c[vi] = ia
+                        vc_imm[vi] = VCI_FMA_NMSUB | (is_f32 << 8)
+                        vc_flags[vi] = vc_flags[vi] | ((vc_flags[ai] | vc_flags[bi] | vc_flags[u64(ib)]) & VC_FLG_SECRET)
+                        return 1
+                    }
+                }
+            }
+        }
+        return 0
+    }
+
+    if op == VC_OP_FSUB {
+        // Mode 1: FSUB(FMUL(x, y), c)
+        if vc_op[ai] == VC_OP_FMUL and vc_ty[ai] == ty {
+            let x: u32 = vc_resolve(vc_a[ai])
+            let y: u32 = vc_resolve(vc_b[ai])
+            if x != VC_NONE and y != VC_NONE {
+                vc_op[vi] = VCI_OP_FMA
+                vc_a[vi] = x; vc_b[vi] = y; vc_c[vi] = b
+                vc_imm[vi] = VCI_FMA_MSUB | (is_f32 << 8)
+                vc_flags[vi] = vc_flags[vi] | (vc_flags[ai] & VC_FLG_SECRET)
+                return 1
+            }
+        }
+        // Mode 2: FSUB(c, FMUL(x, y))
+        if vc_op[bi] == VC_OP_FMUL and vc_ty[bi] == ty {
+            let x: u32 = vc_resolve(vc_a[bi])
+            let y: u32 = vc_resolve(vc_b[bi])
+            if x != VC_NONE and y != VC_NONE {
+                vc_op[vi] = VCI_OP_FMA
+                vc_a[vi] = x; vc_b[vi] = y; vc_c[vi] = a
+                vc_imm[vi] = VCI_FMA_NMADD | (is_f32 << 8)
+                vc_flags[vi] = vc_flags[vi] | (vc_flags[bi] & VC_FLG_SECRET)
+                return 1
+            }
+        }
+        // Mode 3: FSUB(FNEG(FMUL(x, y)), c)
+        if vc_op[ai] == VC_OP_FNEG and vc_ty[ai] == ty {
+            let ia: u32 = vc_resolve(vc_a[ai])
+            if ia != VC_NONE and vc_op[u64(ia)] == VC_OP_FMUL and vc_ty[u64(ia)] == ty {
+                let x: u32 = vc_resolve(vc_a[u64(ia)])
+                let y: u32 = vc_resolve(vc_b[u64(ia)])
+                if x != VC_NONE and y != VC_NONE {
+                    vc_op[vi] = VCI_OP_FMA
+                    vc_a[vi] = x; vc_b[vi] = y; vc_c[vi] = b
+                    vc_imm[vi] = VCI_FMA_NMSUB | (is_f32 << 8)
+                    vc_flags[vi] = vc_flags[vi] | ((vc_flags[ai] | vc_flags[u64(ia)]) & VC_FLG_SECRET)
+                    return 1
+                }
+            }
+        }
+    }
+    0
+
+// Attempt integer MADD (`ADD(MUL(x, y), c)`) or canonical `VC_OP_ADD_SCALED` fusion.
+fn vci_try_fuse_int_madd(v: u32, mul_v: u32, add_c: u32) cap(io) -> u64 =
+    let vi: u64 = u64(v)
+    let mi: u64 = u64(mul_v)
+    if (vc_flags[vi] & VC_FLG_CHECKED) != 0 or (vc_flags[mi] & (VC_FLG_DEAD | VC_FLG_CHECKED)) != 0 {
+        return 0
+    }
+    if vc_ty_bw(vc_ty[mi]) != vc_ty_bw(vc_ty[vi]) { return 0 }
+    let x: u32 = vc_resolve(vc_a[mi])
+    let y: u32 = vc_resolve(vc_b[mi])
+    if x == VC_NONE or y == VC_NONE or add_c == VC_NONE { return 0 }
+    // Preserve pointer provenance boundaries
+    let rm: u32 = vc_prov_root[mi]
+    let rc: u32 = vc_prov_root[u64(add_c)]
+    if rm != 0 and rc != 0 and rm != rc { return 0 }
+
+    let sec: u8 = vc_flags[mi] & VC_FLG_SECRET
+    // Check if either MUL operand is an LEA-friendly small constant {1,2,3,4,5,8,9}
+    let var_v: u32 = VC_NONE
+    let k_val: u64 = 0
+    if vc_op[u64(y)] == VC_OP_CONST {
+        var_v = x; k_val = vc_imm[u64(y)]
+    } else if vc_op[u64(x)] == VC_OP_CONST {
+        var_v = y; k_val = vc_imm[u64(x)]
+    }
+    if var_v != VC_NONE and (k_val == 1 or k_val == 2 or k_val == 4 or k_val == 8) {
+        let sc: u32 = if k_val == 1 { 0 } else if k_val == 2 { 1 } else if k_val == 4 { 2 } else { 3 }
+        if vc_op[u64(add_c)] == VC_OP_CONST and vci_is_i32_disp(vc_imm[u64(add_c)]) == 1 and sc >= 1 {
+            vc_op[vi] = VC_OP_ADD_SCALED
+            vc_a[vi] = VC_NONE; vc_b[vi] = var_v; vc_c[vi] = sc
+            vc_imm[vi] = vc_imm[u64(add_c)]
+            vc_flags[vi] = vc_flags[vi] | sec
+            return 1
+        }
+        vc_op[vi] = VC_OP_ADD_SCALED
+        vc_a[vi] = add_c; vc_b[vi] = var_v; vc_c[vi] = sc
+        vc_imm[vi] = 0
+        vc_flags[vi] = vc_flags[vi] | sec
+        return 1
+    }
+    if var_v != VC_NONE and (k_val == 3 or k_val == 5 or k_val == 9)
+       and vc_op[u64(add_c)] == VC_OP_CONST and vci_is_i32_disp(vc_imm[u64(add_c)]) == 1
+       and (vcir_mode[2] == 0 or vc_imm[u64(add_c)] != 0) {
+        let ls: u32 = if k_val == 3 { 1 } else if k_val == 5 { 2 } else { 3 }
+        vc_op[vi] = VC_OP_ADD_SCALED
+        vc_a[vi] = var_v; vc_b[vi] = var_v; vc_c[vi] = ls
+        vc_imm[vi] = vc_imm[u64(add_c)]
+        vc_flags[vi] = vc_flags[vi] | sec
+        return 1
+    }
+
+    // General 3-operand integer MADD tile (`a * b + c`)
+    vc_op[vi] = VCI_OP_BITTILE
+    vc_a[vi] = x; vc_b[vi] = y; vc_c[vi] = add_c
+    vc_imm[vi] = VCI_BT_MADD
+    vc_flags[vi] = vc_flags[vi] | sec
+    1
+
+// Top-level Calculus Target-ISA Tile Selection Pass (`vci_pass_isel`).
+// Returns total tiles selected in function `fid`.
+fn vci_blk_is_vec_body(blk: u16) cap(io) -> u64 =
+    let nloops: u64 = vc_meta[6]
+    let li: u64 = 0
+    loop {
+        if li >= nloops { break }
+        if vc_loop_vec_ok[li] == 1 and vc_loop_body[li] == blk { return 1 }
+        li = li + 1
+    }
+    0
+
+fn vci_pass_isel(fid: u32) cap(io) -> u64 =
+    if vcir_mode[2] != 0 { vci_meta[14] = 0; return 0 }
+    _ = vc_canon_operands()
+    _ = vc_count_uses()
+    let nr: u64 = vc_meta[8]
+    if nr == 0 { vci_meta[14] = 0; return 0 }
+
+    let allow_fma: u64 =
+        if vcir_mode[2] == 0
+           and ((fid < 16384 and ((fn_mod_bits[fid] & 16) != 0 or (fn_mod_bits[fid] & 32768) != 0))
+                or vcir_mode[0] >= 2) { 1 } else { 0 }
+    let tgt: u64 = vcir_mode[4]
+    let log_cert: u64 = if vc_cert_enabled[0] != 0 or vc_cert_enabled[1] != 0 { 1 } else { 0 }
+    let is_c_u8: u8 = u8(vcir_mode[2] & 1)
+    let matched: u64 = 0
+
+    let ri: u64 = 0
+    loop {
+        if ri >= nr { break }
+        let blk: u16 = vc_rpo_list[ri]
+        if vci_blk_is_vec_body(blk) == 1 {
+            ri = ri + 1
+            continue
+        }
+        let v: u32 = vc_blk_head[u64(blk)]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            let nxt_v: u32 = vc_next[vi]
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 {
+                let op: u8 = vc_op[vi]
+
+                // 1. Scalar FMA Fusion (modes 0..3)
+                if allow_fma == 1 and (op == VC_OP_FADD or op == VC_OP_FSUB) {
+                    if vci_try_fuse_fma(v) == 1 {
+                        if log_cert == 1 { _ = vc_cw_log_isel(v, VCI_OP_FMA, u8(vc_imm[vi] & 3), vc_imm[vi], is_c_u8) }
+                        vci_meta[8] = vci_meta[8] + 1
+                        matched = matched + 1
+                    }
+                } else if op == VC_OP_AND {
+                    // 2a. ANDN (`~x & y`) and 2b. BLSR (`x & (x - 1)`)
+                    let a: u32 = vc_resolve(vc_a[vi])
+                    let b: u32 = vc_resolve(vc_b[vi])
+                    if a != VC_NONE and b != VC_NONE {
+                        let ai: u64 = u64(a)
+                        let bi: u64 = u64(b)
+                        let bw: u64 = vc_ty_bw(vc_ty[vi])
+                        let bna: u32 = vci_is_bitnot(a, bw)
+                        let bnb: u32 = vci_is_bitnot(b, bw)
+                        if bna != VC_NONE {
+                            vc_op[vi] = VCI_OP_BITTILE
+                            vc_a[vi] = bna; vc_b[vi] = b; vc_c[vi] = VC_NONE
+                            vc_imm[vi] = VCI_BT_ANDN
+                            vc_flags[vi] = vc_flags[vi] | (vc_flags[ai] & VC_FLG_SECRET)
+                            if log_cert == 1 { _ = vc_cw_log_isel(v, VCI_OP_BITTILE, u8(VCI_BT_ANDN), vc_imm[vi], is_c_u8) }
+                            vci_meta[9] = vci_meta[9] + 1
+                            matched = matched + 1
+                        } else if bnb != VC_NONE {
+                            vc_op[vi] = VCI_OP_BITTILE
+                            vc_a[vi] = bnb; vc_b[vi] = a; vc_c[vi] = VC_NONE
+                            vc_imm[vi] = VCI_BT_ANDN
+                            vc_flags[vi] = vc_flags[vi] | (vc_flags[bi] & VC_FLG_SECRET)
+                            if log_cert == 1 { _ = vc_cw_log_isel(v, VCI_OP_BITTILE, u8(VCI_BT_ANDN), vc_imm[vi], is_c_u8) }
+                            vci_meta[9] = vci_meta[9] + 1
+                            matched = matched + 1
+                        } else if vci_is_sub_one(b, a, bw) == 1 {
+                            vc_op[vi] = VCI_OP_BITTILE
+                            vc_a[vi] = a; vc_b[vi] = VC_NONE; vc_c[vi] = VC_NONE
+                            vc_imm[vi] = VCI_BT_BLSR
+                            vc_flags[vi] = vc_flags[vi] | (vc_flags[bi] & VC_FLG_SECRET)
+                            if log_cert == 1 { _ = vc_cw_log_isel(v, VCI_OP_BITTILE, u8(VCI_BT_BLSR), vc_imm[vi], is_c_u8) }
+                            vci_meta[9] = vci_meta[9] + 1
+                            matched = matched + 1
+                        } else if vci_is_sub_one(a, b, bw) == 1 {
+                            vc_op[vi] = VCI_OP_BITTILE
+                            vc_a[vi] = b; vc_b[vi] = VC_NONE; vc_c[vi] = VC_NONE
+                            vc_imm[vi] = VCI_BT_BLSR
+                            vc_flags[vi] = vc_flags[vi] | (vc_flags[ai] & VC_FLG_SECRET)
+                            if log_cert == 1 { _ = vc_cw_log_isel(v, VCI_OP_BITTILE, u8(VCI_BT_BLSR), vc_imm[vi], is_c_u8) }
+                            vci_meta[9] = vci_meta[9] + 1
+                            matched = matched + 1
+                        }
+                    }
+                } else if op == VC_OP_OR or op == VC_OP_XOR {
+                    // 2c. Constant-distance 32/64-bit Rotate (`ROTL_IMM` / `ROTR_IMM`)
+                    let a: u32 = vc_resolve(vc_a[vi])
+                    let b: u32 = vc_resolve(vc_b[vi])
+                    if a != VC_NONE and b != VC_NONE {
+                        let dst_bw: u64 = vc_ty_bw(vc_ty[vi])
+                        let (ok1: u64, rx1: u32, rk1: u64, rbw1: u64) = vci_match_rot_pair(a, b, dst_bw)
+                        let rok: u64 = ok1
+                        let rx: u32 = rx1
+                        let k_l: u64 = rk1
+                        let rbw: u64 = rbw1
+                        if rok == 0 {
+                            let (ok2: u64, rx2: u32, lk1: u64, rbw2: u64) = vci_match_rot_pair(b, a, dst_bw)
+                            rok = ok2; rx = rx2; k_l = lk1; rbw = rbw2
+                        }
+                        if rok == 1 {
+                            let k_r: u64 = rbw - k_l
+                            let rsub: u64 = if tgt == VC_TGT_ARM64 { VCI_BT_ROTR_IMM } else { VCI_BT_ROTL_IMM }
+                            let rdist: u64 = if tgt == VC_TGT_ARM64 { k_r } else { k_l }
+                            vc_op[vi] = VCI_OP_BITTILE
+                            vc_a[vi] = rx; vc_b[vi] = VC_NONE; vc_c[vi] = VC_NONE
+                            vc_imm[vi] = rsub | (rdist << 8) | (rbw << 16)
+                            vc_flags[vi] = vc_flags[vi] | ((vc_flags[u64(a)] | vc_flags[u64(b)]) & VC_FLG_SECRET)
+                            if log_cert == 1 { _ = vc_cw_log_isel(v, VCI_OP_BITTILE, u8(rsub), vc_imm[vi], is_c_u8) }
+                            vci_meta[9] = vci_meta[9] + 1
+                            matched = matched + 1
+                        }
+                    }
+                } else if op == VC_OP_ADD and (vc_flags[vi] & VC_FLG_CHECKED) == 0 {
+                    // 2d. Integer MADD / Scaled-Add (`ADD(MUL(a, b), c)`)
+                    let a: u32 = vc_resolve(vc_a[vi])
+                    let b: u32 = vc_resolve(vc_b[vi])
+                    if a != VC_NONE and b != VC_NONE {
+                        let did_m: u64 = 0
+                        if vc_op[u64(a)] == VC_OP_MUL {
+                            did_m = vci_try_fuse_int_madd(v, a, b)
+                        }
+                        if did_m == 0 and vc_op[u64(b)] == VC_OP_MUL {
+                            did_m = vci_try_fuse_int_madd(v, b, a)
+                        }
+                        if did_m == 1 {
+                            if log_cert == 1 {
+                                let msub: u8 = if vc_op[vi] == VC_OP_ADD_SCALED { u8(vc_c[vi] & 3) } else { u8(VCI_BT_MADD) }
+                                _ = vc_cw_log_isel(v, vc_op[vi], msub, vc_imm[vi], is_c_u8)
+                            }
+                            vci_meta[9] = vci_meta[9] + 1
+                            matched = matched + 1
+                        }
+                    }
+                } else if op == VC_OP_SELECT and (vc_flags[vi] & VC_FLG_CT_CLAMP) == 0 and vc_imm[vi] == 0 {
+                    // 3. Branchless Fused-Cmp SELECT Tile (`min`/`max`/`abs`/`cond-inc`)
+                    let cmp_v: u32 = vc_resolve(vc_a[vi])
+                    if cmp_v != VC_NONE and u64(cmp_v) < vc_meta[0] {
+                        let ci: u64 = u64(cmp_v)
+                        if (vc_flags[ci] & VC_FLG_DEAD) == 0 and vc_blk[ci] == blk {
+                            let cc: u64 = vci_cmp_op_to_cc_id(vc_op[ci])
+                            if cc <= 9 and vc_resolve(vc_a[ci]) != VC_NONE and vc_resolve(vc_b[ci]) != VC_NONE {
+                                vc_imm[vi] = 1 | (cc << 8)
+                                if log_cert == 1 { _ = vc_cw_log_isel(v, VC_OP_SELECT, u8(cc), vc_imm[vi], is_c_u8) }
+                                vci_meta[10] = vci_meta[10] + 1
+                                matched = matched + 1
+                            }
+                        }
+                    }
+                }
+            }
+            v = nxt_v
+        }
+        ri = ri + 1
+    }
+    vci_meta[14] = matched
+    matched
+
+// ===========================================================================
+// 3. Part B — Calculus SSA-Interference Graph Coloring (`vci_pass_regalloc`)
+// ===========================================================================
+
+fn vci_cur_set_vid(v0: u32) cap(io) -> u64 =
+    let v: u32 = vc_resolve(v0)
+    if v == VC_NONE or u64(v) >= vc_meta[0] { return 0 }
+    let nd: u16 = vci_vid_to_nd[u64(v)]
+    if nd == VCI_ND_NONE { return 0 }
+    let w: u64 = u64(nd) >> 6
+    let b: u64 = u64(nd) & 63
+    vci_cur_live[w] = vci_cur_live[w] | (u64(1) << b)
+    1
+
+fn vci_cur_clr_nd(nd: u16) cap(io) -> u64 =
+    if nd == VCI_ND_NONE { return 0 }
+    let w: u64 = u64(nd) >> 6
+    let b: u64 = u64(nd) & 63
+    vci_cur_live[w] = vci_cur_live[w] & ((u64(1) << b) ^ VC_U64_MAX)
+    1
+
+fn vci_cur_set_nd(nd: u16) cap(io) -> u64 =
+    if nd == VCI_ND_NONE { return 0 }
+    let w: u64 = u64(nd) >> 6
+    let b: u64 = u64(nd) & 63
+    vci_cur_live[w] = vci_cur_live[w] | (u64(1) << b)
+    1
+
+fn vci_bump_vid_cost(v0: u32, w: u32) cap(io) -> u64 =
+    let v: u32 = vc_resolve(v0)
+    if v == VC_NONE or u64(v) >= vc_meta[0] { return 0 }
+    let nd: u16 = vci_vid_to_nd[u64(v)]
+    if nd == VCI_ND_NONE { return 0 }
+    vci_nd_cost[u64(nd)] = vci_sat_add_u32(vci_nd_cost[u64(nd)], w)
+    1
+
+// Add all non-PHI SSA operand uses of instruction `v` into `vci_cur_live` (mode=0)
+// OR add `w` to their spill costs (mode=1).
+fn vci_visit_opnds(v: u32, mode: u64, w: u32) cap(io) -> u64 =
+    let vi: u64 = u64(v)
+    let op: u8 = vc_op[vi]
+    if op == VC_OP_NOP or op == VC_OP_PHI or op == VC_OP_CONST or op == VC_OP_FCONST
+       or op == VC_OP_PARAM or op == VC_OP_ARR_ADDR or op == VC_OP_ADDR_OF {
+        return 0
+    }
+    if op == VC_OP_CALL or op == VC_OP_INTRINSIC {
+        let as0: u64 = u64(vc_b[vi])
+        let na: u64 = u64(vc_c[vi])
+        let k: u64 = 0
+        loop {
+            if k >= na or as0 + k >= VC_MAX_CALL_ARGS { break }
+            if mode == 0 { _ = vci_cur_set_vid(vc_call_args[as0 + k]) }
+            else { _ = vci_bump_vid_cost(vc_call_args[as0 + k], w) }
+            k = k + 1
+        }
+        return 1
+    }
+    if op == VC_OP_PURE_BI {
+        if mode == 0 {
+            _ = vci_cur_set_vid(vc_b[vi])
+            _ = vci_cur_set_vid(vc_c[vi])
+        } else {
+            _ = vci_bump_vid_cost(vc_b[vi], w)
+            _ = vci_bump_vid_cost(vc_c[vi], w)
+        }
+        return 1
+    }
+    if op == VCI_OP_FMA or op == VCI_OP_BITTILE {
+        if mode == 0 {
+            _ = vci_cur_set_vid(vc_a[vi])
+            _ = vci_cur_set_vid(vc_b[vi])
+            _ = vci_cur_set_vid(vc_c[vi])
+        } else {
+            _ = vci_bump_vid_cost(vc_a[vi], w)
+            _ = vci_bump_vid_cost(vc_b[vi], w)
+            _ = vci_bump_vid_cost(vc_c[vi], w)
+        }
+        return 1
+    }
+    if op == VC_OP_FSQRT or op == VC_OP_FNEG or op == VC_OP_FCVT
+       or op == VC_OP_NEG or op == VC_OP_NOT or op == VC_OP_COPY
+       or op == VC_OP_ZEXT or op == VC_OP_SEXT or op == VC_OP_TRUNC
+       or op == VC_OP_CALL_HI {
+        if mode == 0 { _ = vci_cur_set_vid(vc_a[vi]) }
+        else { _ = vci_bump_vid_cost(vc_a[vi], w) }
+        return 1
+    }
+    if op == VC_OP_SELECT {
+        if mode == 0 {
+            _ = vci_cur_set_vid(vc_a[vi])
+            _ = vci_cur_set_vid(vc_b[vi])
+            _ = vci_cur_set_vid(vc_c[vi])
+            // Fused-cmp SELECT keeps comparison operands live right up to SELECT!
+            if (vc_imm[vi] & 1) != 0 {
+                let cv: u32 = vc_resolve(vc_a[vi])
+                if cv != VC_NONE and u64(cv) < vc_meta[0] {
+                    _ = vci_cur_set_vid(vc_a[u64(cv)])
+                    _ = vci_cur_set_vid(vc_b[u64(cv)])
+                }
+            }
+        } else {
+            _ = vci_bump_vid_cost(vc_a[vi], w)
+            _ = vci_bump_vid_cost(vc_b[vi], w)
+            _ = vci_bump_vid_cost(vc_c[vi], w)
+        }
+        return 1
+    }
+    if op == VC_OP_STORE {
+        if mode == 0 {
+            _ = vci_cur_set_vid(vc_a[vi])
+            _ = vci_cur_set_vid(vc_b[vi])
+            _ = vci_cur_set_vid(vc_c[vi])
+        } else {
+            _ = vci_bump_vid_cost(vc_a[vi], w)
+            _ = vci_bump_vid_cost(vc_b[vi], w)
+            _ = vci_bump_vid_cost(vc_c[vi], w)
+        }
+        return 1
+    }
+    // Default binary / address / comparison ops (`a` and `b`)
+    if mode == 0 {
+        _ = vci_cur_set_vid(vc_a[vi])
+        _ = vci_cur_set_vid(vc_b[vi])
+    } else {
+        _ = vci_bump_vid_cost(vc_a[vi], w)
+        _ = vci_bump_vid_cost(vc_b[vi], w)
+    }
+    1
+
+fn vci_visit_term_uses(b: u64, mode: u64, w: u32) cap(io) -> u64 =
+    let t: u8 = vc_blk_term[b]
+    if t == VC_TERM_BR {
+        if mode == 0 { _ = vci_cur_set_vid(vc_blk_cond[b]) }
+        else { _ = vci_bump_vid_cost(vc_blk_cond[b], w) }
+    } else if t == VC_TERM_RET {
+        if vc_ret_arity[b] >= 2 {
+            let rk: u64 = 0
+            loop {
+                if rk >= u64(vc_ret_arity[b]) { break }
+                if mode == 0 { _ = vci_cur_set_vid(vc_ret_vids[b * 4 + rk]) }
+                else { _ = vci_bump_vid_cost(vc_ret_vids[b * 4 + rk], w) }
+                rk = rk + 1
+            }
+        } else {
+            if mode == 0 { _ = vci_cur_set_vid(vc_blk_cond[b]) }
+            else { _ = vci_bump_vid_cost(vc_blk_cond[b], w) }
+        }
+    }
+    1
+
+// Step B1: Compute natural loop nesting depth for all reachable blocks (0..6).
+fn vci_compute_loop_depths() cap(io) -> u64 =
+    let nb: u64 = vc_meta[1]
+    let nr: u64 = vc_meta[8]
+    let b: u64 = 0
+    loop {
+        if b >= nb { break }
+        vci_blk_depth[b] = 0
+        b = b + 1
+    }
+    let ri: u64 = 0
+    loop {
+        if ri >= nr { break }
+        let latch: u16 = vc_rpo_list[ri]
+        let li: u64 = u64(latch)
+        let t: u8 = vc_blk_term[li]
+        let si: u64 = 0
+        loop {
+            if si >= 2 { break }
+            let hdr: u16 =
+                if si == 0 and (t == VC_TERM_JMP or t == VC_TERM_BR) { vc_blk_s0[li] }
+                else if si == 1 and t == VC_TERM_BR { vc_blk_s1[li] }
+                else { VC_BLK_NONE }
+            if hdr != VC_BLK_NONE and u64(hdr) < nb and vc_dominates(hdr, latch) == 1 {
+                // Backward natural-loop membership walk from `latch` up to `hdr`
+                let z: u64 = 0
+                loop {
+                    if z >= nb { break }
+                    vci_loop_vis[z] = 0
+                    z = z + 1
+                }
+                vci_loop_vis[u64(hdr)] = 1
+                let sp: u64 = 0
+                if latch != hdr {
+                    vci_loop_vis[li] = 1
+                    vci_loop_stk[0] = latch
+                    sp = 1
+                }
+                loop {
+                    if sp == 0 { break }
+                    sp = sp - 1
+                    let cur: u16 = vci_loop_stk[sp]
+                    let ci: u64 = u64(cur)
+                    let pn: u64 = u64(vc_blk_pred_n[ci])
+                    let k: u64 = 0
+                    loop {
+                        if k >= pn { break }
+                        let p: u16 = vc_blk_preds[ci * VC_MAX_PREDS + k]
+                        if p != VC_BLK_NONE and u64(p) < nb and vc_blk_reach[u64(p)] != 0
+                           and vci_loop_vis[u64(p)] == 0 and vc_dominates(hdr, p) == 1 {
+                            vci_loop_vis[u64(p)] = 1
+                            if sp < 512 { vci_loop_stk[sp] = p; sp = sp + 1 }
+                        }
+                        k = k + 1
+                    }
+                }
+                z = 0
+                loop {
+                    if z >= nb { break }
+                    if vci_loop_vis[z] != 0 and vci_blk_depth[z] < 6 {
+                        vci_blk_depth[z] = vci_blk_depth[z] + 1
+                    }
+                    z = z + 1
+                }
+            }
+            si = si + 1
+        }
+        ri = ri + 1
+    }
+    1
+
+// Interference Graph & Coalescing Primitives
+fn vci_get_alias(u0: u16) cap(io) -> u16 =
+    let cur: u16 = u0
+    let guard: u64 = 0
+    loop {
+        if guard >= VCI_MAX_NODES or u64(cur) >= VCI_MAX_NODES { break }
+        let nx: u16 = vci_nd_alias[u64(cur)]
+        if nx == cur { break }
+        cur = nx
+        guard = guard + 1
+    }
+    if cur != u0 and u64(u0) < VCI_MAX_NODES { vci_nd_alias[u64(u0)] = cur }
+    cur
+
+fn vci_is_adj(u: u16, v: u16) cap(io) -> u64 =
+    let w: u64 = u64(v) >> 6
+    let b: u64 = u64(v) & 63
+    if (vci_adj[u64(u) * 8 + w] & (u64(1) << b)) != 0 { 1 } else { 0 }
+
+fn vci_add_edge(u: u16, v: u16, n_nodes: u64) cap(io) -> u64 =
+    if u == v or u64(u) >= n_nodes or u64(v) >= n_nodes { return 0 }
+    let wv: u64 = u64(v) >> 6
+    let bv: u64 = u64(1) << (u64(v) & 63)
+    if (vci_adj[u64(u) * 8 + wv] & bv) != 0 { return 0 }
+    vci_adj[u64(u) * 8 + wv] = vci_adj[u64(u) * 8 + wv] | bv
+    let wu: u64 = u64(u) >> 6
+    let bu: u64 = u64(1) << (u64(u) & 63)
+    vci_adj[u64(v) * 8 + wu] = vci_adj[u64(v) * 8 + wu] | bu
+    vci_nd_deg[u64(u)] = vci_nd_deg[u64(u)] + 1
+    vci_nd_deg[u64(v)] = vci_nd_deg[u64(v)] + 1
+    1
+
+fn vci_del_edge(u: u16, v: u16) cap(io) -> u64 =
+    let wv: u64 = u64(v) >> 6
+    let bv: u64 = u64(1) << (u64(v) & 63)
+    if (vci_adj[u64(u) * 8 + wv] & bv) == 0 { return 0 }
+    vci_adj[u64(u) * 8 + wv] = vci_adj[u64(u) * 8 + wv] & (bv ^ VC_U64_MAX)
+    let wu: u64 = u64(u) >> 6
+    let bu: u64 = u64(1) << (u64(u) & 63)
+    vci_adj[u64(v) * 8 + wu] = vci_adj[u64(v) * 8 + wu] & (bu ^ VC_U64_MAX)
+    if vci_nd_deg[u64(u)] > 0 { vci_nd_deg[u64(u)] = vci_nd_deg[u64(u)] - 1 }
+    if vci_nd_deg[u64(v)] > 0 { vci_nd_deg[u64(v)] = vci_nd_deg[u64(v)] - 1 }
+    1
+
+// Add interference edges from `du` to every node currently set in `vci_cur_live` (except `skip_nd`).
+fn vci_interfere_with_live(du: u16, skip_nd: u16, nw: u64, n_nodes: u64) cap(io) -> u64 =
+    if du == VCI_ND_NONE { return 0 }
+    let w: u64 = 0
+    loop {
+        if w >= nw { break }
+        let bits: u64 = vci_cur_live[w]
+        loop {
+            if bits == 0 { break }
+            let bit_i: u64 = ctz_u64(bits)
+            let nd: u16 = u16((w << 6) + bit_i)
+            if nd != du and nd != skip_nd and u64(nd) < n_nodes {
+                _ = vci_add_edge(du, nd, n_nodes)
+            }
+            bits = bits & (bits - 1)
+        }
+        w = w + 1
+    }
+    1
+
+fn vci_add_move(u0: u16, v0: u16, w: u32, n_nodes: u64) cap(io) -> u64 =
+    if u0 == VCI_ND_NONE or v0 == VCI_ND_NONE or u0 == v0 { return 0 }
+    if u64(u0) >= n_nodes or u64(v0) >= n_nodes { return 0 }
+    let a: u16 = if u0 < v0 { u0 } else { v0 }
+    let b: u16 = if u0 < v0 { v0 } else { u0 }
+    vci_nd_flags[u64(a)] = vci_nd_flags[u64(a)] | VCI_NF_PHI_EDGE
+    vci_nd_flags[u64(b)] = vci_nd_flags[u64(b)] | VCI_NF_PHI_EDGE
+    let nm: u64 = vci_meta[2]
+    let i: u64 = 0
+    loop {
+        if i >= nm { break }
+        if vci_mv_u[i] == a and vci_mv_v[i] == b {
+            vci_mv_w[i] = vci_sat_add_u32(vci_mv_w[i], w)
+            return 1
+        }
+        i = i + 1
+    }
+    if nm >= VCI_MAX_MOVES { return 0 }
+    vci_mv_u[nm] = a
+    vci_mv_v[nm] = b
+    vci_mv_w[nm] = w
+    vci_meta[2] = nm + 1
+    1
+
+// George conservative coalescing test when `u` is precolored and `v` is non-precolored.
+fn vci_can_coalesce_george(u: u16, v: u16, nw: u64, n_nodes: u64, k_lim: u64) cap(io) -> u64 =
+    let w: u64 = 0
+    loop {
+        if w >= nw { break }
+        let bits: u64 = vci_adj[u64(v) * 8 + w]
+        loop {
+            if bits == 0 { break }
+            let bi: u64 = ctz_u64(bits)
+            let t: u16 = u16((w << 6) + bi)
+            if u64(t) < n_nodes and (vci_nd_flags[u64(t)] & VCI_NF_COALESCED) == 0 {
+                if (vci_nd_flags[u64(t)] & VCI_NF_PRECOLOR) == 0
+                   and vci_is_adj(t, u) == 0 and u64(vci_nd_deg[u64(t)]) >= k_lim {
+                    return 0
+                }
+            }
+            bits = bits & (bits - 1)
+        }
+        w = w + 1
+    }
+    1
+
+// Briggs conservative coalescing test for two non-precolored nodes `(u, v)`.
+fn vci_can_coalesce_briggs(u: u16, v: u16, nw: u64, n_nodes: u64, k_lim: u64) cap(io) -> u64 =
+    let hi_cnt: u64 = 0
+    let w: u64 = 0
+    loop {
+        if w >= nw { break }
+        let bu: u64 = vci_adj[u64(u) * 8 + w]
+        let bv: u64 = vci_adj[u64(v) * 8 + w]
+        let un: u64 = bu | bv
+        let cm: u64 = bu & bv
+        loop {
+            if un == 0 { break }
+            let bi: u64 = ctz_u64(un)
+            let t: u16 = u16((w << 6) + bi)
+            if u64(t) < n_nodes and (vci_nd_flags[u64(t)] & VCI_NF_COALESCED) == 0 {
+                let d: u64 = u64(vci_nd_deg[u64(t)])
+                let eff_d: u64 = if (cm & (u64(1) << bi)) != 0 and d > 0 { d - 1 } else { d }
+                if eff_d >= k_lim or (vci_nd_flags[u64(t)] & VCI_NF_PRECOLOR) != 0 {
+                    hi_cnt = hi_cnt + 1
+                    if hi_cnt >= k_lim { return 0 }
+                }
+            }
+            un = un & (un - 1)
+        }
+        w = w + 1
+    }
+    1
+
+// Assign a graph node to SSA value `v` (if not already assigned). Returns 1 on ok, 0 on overflow.
+fn vci_alloc_node(v: u32) cap(io) -> u64 =
+    let vi: u64 = u64(v)
+    if vci_vid_to_nd[vi] != VCI_ND_NONE { return 1 }
+    let nn: u64 = vci_meta[1]
+    if nn >= VCI_MAX_NODES { vci_meta[7] = 1; return 0 }
+    let nd: u16 = u16(nn)
+    vci_vid_to_nd[vi] = nd
+    vci_nd_to_vid[nn] = v
+    vci_nd_cost[nn] = vci_depth_weight(vci_blk_depth[u64(vc_blk[vi])])
+    vci_nd_deg[nn] = 0
+    vci_nd_alias[nn] = nd
+    vci_nd_color[nn] = VCI_ND_NONE
+    let flg: u8 = 0
+    if vc_ty[vi] == 7 or vc_ty[vi] == 10 { flg = flg | VCI_NF_FLOAT }
+    if vc_op[vi] == VC_OP_PARAM {
+        flg = flg | VCI_NF_PRECOLOR
+        vci_nd_color[nn] = u16(vc_b[vi])
+    } else if vc_op[vi] == VC_OP_CALL_HI {
+        flg = flg | VCI_NF_PINNED
+    }
+    vci_nd_flags[nn] = flg
+    vci_meta[1] = nn + 1
+    1
+
+// Top-level Calculus SSA-Interference Graph Coloring Pass (`vci_pass_regalloc`).
+// Returns `1` on clean coloring (`vci_ra_ready() == 1`), or `0` on fail-closed bailout.
+fn vci_pass_regalloc(fid: u32, base_sl: u32) cap(io) -> u64 =
+    let _fid_u: u32 = fid
+    vci_meta[0] = 0
+    vci_meta[1] = 0
+    vci_meta[2] = 0
+    vci_meta[3] = u64(base_sl)
+    vci_meta[4] = u64(base_sl)
+    vci_meta[5] = vci_target_k(vcir_mode[4])
+    vci_meta[6] = 0
+    vci_meta[7] = 0
+    vci_meta[13] = 0
+
+    let nr: u64 = vc_meta[8]
+    let nb: u64 = vc_meta[1]
+    let nv: u64 = vc_meta[0]
+    if nr == 0 or nb == 0 or nb > VCI_MAX_BLKS or nv > 4096 or base_sl >= VCI_ALLOC_LIM {
+        vci_meta[0] = 0
+        vci_meta[2] = 0
+        vci_meta[7] = 1
+        return 0
+    }
+
+    _ = vc_canon_operands()
+    _ = vci_compute_loop_depths()
+
+    // Step B2: Allocate graph nodes for all slot-bearing SSA values
+    let i: u64 = 0
+    loop {
+        if i >= nv { break }
+        vci_vid_to_nd[i] = VCI_ND_NONE
+        i = i + 1
+    }
+    let ri: u64 = 0
+    loop {
+        if ri >= nr { break }
+        let b: u64 = u64(vc_rpo_list[ri])
+        let v: u32 = vc_blk_head[b]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 {
+                let op: u8 = vc_op[vi]
+                if op == VC_OP_PARAM {
+                    if vci_alloc_node(v) == 0 { return 0 }
+                } else if op == VC_OP_CONST or op == VC_OP_FCONST {
+                    if (vc_imm[vi] >> 32) != 0 and vc_uses[vi] > 0 {
+                        if vci_alloc_node(v) == 0 { return 0 }
+                    }
+                } else if op == VC_OP_CALL or op == VC_OP_INTRINSIC or op == VC_OP_CALL_HI {
+                    if vc_uses[vi] > 0 {
+                        if vci_alloc_node(v) == 0 { return 0 }
+                    }
+                } else if op != VC_OP_NOP and op != VC_OP_STORE and op != VC_OP_BOUNDS_CHK and op != VC_OP_ARR_ADDR {
+                    if vci_alloc_node(v) == 0 { return 0 }
+                }
+            }
+            v = vc_next[vi]
+        }
+        ri = ri + 1
+    }
+    // Also allocate nodes for any small constants consumed by `VC_OP_SELECT`
+    ri = 0
+    loop {
+        if ri >= nr { break }
+        let b: u64 = u64(vc_rpo_list[ri])
+        let v: u32 = vc_blk_head[b]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 and vc_op[vi] == VC_OP_SELECT {
+                let oa: u32 = vc_resolve(vc_a[vi])
+                let ob: u32 = vc_resolve(vc_b[vi])
+                let oc: u32 = vc_resolve(vc_c[vi])
+                if oa != VC_NONE and (vc_op[u64(oa)] == VC_OP_CONST or vc_op[u64(oa)] == VC_OP_FCONST) {
+                    if vci_alloc_node(oa) == 0 { return 0 }
+                }
+                if ob != VC_NONE and (vc_op[u64(ob)] == VC_OP_CONST or vc_op[u64(ob)] == VC_OP_FCONST) {
+                    if vci_alloc_node(ob) == 0 { return 0 }
+                }
+                if oc != VC_NONE and (vc_op[u64(oc)] == VC_OP_CONST or vc_op[u64(oc)] == VC_OP_FCONST) {
+                    if vci_alloc_node(oc) == 0 { return 0 }
+                }
+            }
+            v = vc_next[vi]
+        }
+        ri = ri + 1
+    }
+
+    let n_nodes: u64 = vci_meta[1]
+    if n_nodes == 0 {
+        vci_meta[0] = 1
+        return 1
+    }
+    let nw: u64 = (n_nodes + 63) >> 6
+
+    // Step B3a: Accumulate loop-weighted use costs across all reachable blocks
+    ri = 0
+    loop {
+        if ri >= nr { break }
+        let b: u64 = u64(vc_rpo_list[ri])
+        let bw_cost: u32 = vci_depth_weight(vci_blk_depth[b])
+        let v: u32 = vc_blk_head[b]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 {
+                let op: u8 = vc_op[vi]
+                if op == VC_OP_PHI {
+                    let pid: u64 = u64(vc_a[vi])
+                    let pc: u64 = u64(vc_phi_cnt[pid])
+                    let k: u64 = 0
+                    loop {
+                        if k >= pc { break }
+                        let pb: u16 = vc_phi_in_b[pid * VC_MAX_PREDS + k]
+                        if pb != VC_BLK_NONE and u64(pb) < nb and vc_blk_reach[u64(pb)] != 0 {
+                            let pw: u32 = vci_depth_weight(vci_blk_depth[u64(pb)])
+                            _ = vci_bump_vid_cost(vc_phi_in_v[pid * VC_MAX_PREDS + k], pw)
+                        }
+                        k = k + 1
+                    }
+                } else {
+                    _ = vci_visit_opnds(v, 1, bw_cost)
+                }
+            }
+            v = vc_next[vi]
+        }
+        _ = vci_visit_term_uses(b, 1, bw_cost)
+        ri = ri + 1
+    }
+
+    // Step B3b: Exact backward SSA liveness dataflow fixed point (`vci_live_in` / `vci_live_out`)
+    let z: u64 = 0
+    loop {
+        if z >= nb * 8 { break }
+        vci_live_in[z] = 0
+        vci_live_out[z] = 0
+        z = z + 1
+    }
+    let iter: u64 = 0
+    loop {
+        if iter >= 64 { break }
+        let changed: u64 = 0
+        ri = nr
+        loop {
+            if ri == 0 { break }
+            ri = ri - 1
+            let blk: u16 = vc_rpo_list[ri]
+            let b: u64 = u64(blk)
+            let w: u64 = 0
+            loop {
+                if w >= nw { break }
+                vci_cur_live[w] = 0
+                w = w + 1
+            }
+            // Union `live_in[s]` and PHI incoming uses along edge `b -> s`
+            let t: u8 = vc_blk_term[b]
+            let si: u64 = 0
+            loop {
+                if si >= 2 { break }
+                let s_blk: u16 =
+                    if si == 0 and (t == VC_TERM_JMP or t == VC_TERM_BR) { vc_blk_s0[b] }
+                    else if si == 1 and t == VC_TERM_BR { vc_blk_s1[b] }
+                    else { VC_BLK_NONE }
+                if s_blk != VC_BLK_NONE and u64(s_blk) < nb {
+                    let s: u64 = u64(s_blk)
+                    w = 0
+                    loop {
+                        if w >= nw { break }
+                        vci_cur_live[w] = vci_cur_live[w] | vci_live_in[s * 8 + w]
+                        w = w + 1
+                    }
+                    // Add PHI incoming values for edge `blk -> s_blk`
+                    let pv: u32 = vc_blk_head[s]
+                    loop {
+                        if pv == VC_NONE { break }
+                        let pvi: u64 = u64(pv)
+                        if (vc_flags[pvi] & VC_FLG_DEAD) == 0 and vc_op[pvi] == VC_OP_PHI {
+                            let pid: u64 = u64(vc_a[pvi])
+                            let pc: u64 = u64(vc_phi_cnt[pid])
+                            let k: u64 = 0
+                            loop {
+                                if k >= pc { break }
+                                if vc_phi_in_b[pid * VC_MAX_PREDS + k] == blk {
+                                    _ = vci_cur_set_vid(vc_phi_in_v[pid * VC_MAX_PREDS + k])
+                                }
+                                k = k + 1
+                            }
+                        }
+                        pv = vc_next[pvi]
+                    }
+                }
+                si = si + 1
+            }
+
+            // Update `vci_live_out[b]`
+            w = 0
+            loop {
+                if w >= nw { break }
+                if vci_live_out[b * 8 + w] != vci_cur_live[w] {
+                    vci_live_out[b * 8 + w] = vci_cur_live[w]
+                    changed = 1
+                }
+                w = w + 1
+            }
+
+            // Walk block backward through terminator & instructions to compute `live_in[b]`
+            _ = vci_visit_term_uses(b, 0, 0)
+            let v: u32 = vc_blk_tail[b]
+            loop {
+                if v == VC_NONE { break }
+                let vi: u64 = u64(v)
+                if (vc_flags[vi] & VC_FLG_DEAD) == 0 and vc_op[vi] != VC_OP_NOP {
+                    let op: u8 = vc_op[vi]
+                    let du: u16 = vci_vid_to_nd[vi]
+                    if op == VC_OP_PHI {
+                        _ = vci_cur_clr_nd(du)
+                    } else {
+                        _ = vci_cur_clr_nd(du)
+                        _ = vci_visit_opnds(v, 0, 0)
+                    }
+                }
+                v = vc_prev[vi]
+            }
+
+            // Update `vci_live_in[b]`
+            w = 0
+            loop {
+                if w >= nw { break }
+                if vci_live_in[b * 8 + w] != vci_cur_live[w] {
+                    vci_live_in[b * 8 + w] = vci_cur_live[w]
+                    changed = 1
+                }
+                w = w + 1
+            }
+        }
+        if changed == 0 { break }
+        iter = iter + 1
+    }
+
+    // Step B4: Build symmetric interference bitmatrix, cross-call flags & move affinities
+    z = 0
+    loop {
+        if z >= n_nodes * 8 { break }
+        vci_adj[z] = 0
+        z = z + 1
+    }
+    // Pre-colored ABI parameters of distinct slots mutually interfere
+    let p1: u64 = 0
+    loop {
+        if p1 >= n_nodes { break }
+        if (vci_nd_flags[p1] & VCI_NF_PRECOLOR) != 0 {
+            let p2: u64 = p1 + 1
+            loop {
+                if p2 >= n_nodes { break }
+                if (vci_nd_flags[p2] & VCI_NF_PRECOLOR) != 0 and vci_nd_color[p1] != vci_nd_color[p2] {
+                    _ = vci_add_edge(u16(p1), u16(p2), n_nodes)
+                }
+                p2 = p2 + 1
+            }
+        }
+        p1 = p1 + 1
+    }
+
+    ri = 0
+    loop {
+        if ri >= nr { break }
+        let b: u64 = u64(vc_rpo_list[ri])
+        let w: u64 = 0
+        loop {
+            if w >= nw { break }
+            vci_cur_live[w] = vci_live_out[b * 8 + w]
+            w = w + 1
+        }
+        _ = vci_visit_term_uses(b, 0, 0)
+        let v: u32 = vc_blk_tail[b]
+        loop {
+            if v == VC_NONE { break }
+            let vi: u64 = u64(v)
+            if (vc_flags[vi] & VC_FLG_DEAD) == 0 and vc_op[vi] != VC_OP_NOP {
+                let op: u8 = vc_op[vi]
+                let du: u16 = vci_vid_to_nd[vi]
+                if op == VC_OP_PHI {
+                    // Simultaneous PHI defs interfere with all live-after-PHI values AND each other
+                    _ = vci_interfere_with_live(du, VCI_ND_NONE, nw, n_nodes)
+                    _ = vci_cur_set_nd(du)
+                    // Record PHI move affinities weighted by predecessor loop depth
+                    let pid: u64 = u64(vc_a[vi])
+                    let pc: u64 = u64(vc_phi_cnt[pid])
+                    let k: u64 = 0
+                    loop {
+                        if k >= pc { break }
+                        let pb: u16 = vc_phi_in_b[pid * VC_MAX_PREDS + k]
+                        if pb != VC_BLK_NONE and u64(pb) < nb and vc_blk_reach[u64(pb)] != 0 {
+                            let iv: u32 = vc_resolve(vc_phi_in_v[pid * VC_MAX_PREDS + k])
+                            if iv != VC_NONE and u64(iv) < nv {
+                                let su: u16 = vci_vid_to_nd[u64(iv)]
+                                let mw: u32 = vci_depth_weight(vci_blk_depth[u64(pb)])
+                                _ = vci_add_move(du, su, mw, n_nodes)
+                            }
+                        }
+                        k = k + 1
+                    }
+                } else if op == VC_OP_COPY {
+                    let av: u32 = vc_resolve(vc_a[vi])
+                    let su: u16 = if av != VC_NONE and u64(av) < nv { vci_vid_to_nd[u64(av)] } else { VCI_ND_NONE }
+                    _ = vci_interfere_with_live(du, su, nw, n_nodes)
+                    _ = vci_cur_clr_nd(du)
+                    _ = vci_cur_set_nd(su)
+                    if du != VCI_ND_NONE and su != VCI_ND_NONE {
+                        _ = vci_add_move(du, su, vci_depth_weight(vci_blk_depth[b]), n_nodes)
+                    }
+                } else {
+                    _ = vci_interfere_with_live(du, VCI_ND_NONE, nw, n_nodes)
+                    _ = vci_cur_clr_nd(du)
+                    // Pin any precolored slice-param slot referenced directly by LOAD/STORE kind==3
+                    if op == VC_OP_LOAD and ((vc_c[vi] >> 8) & 15) == 3 {
+                        let sl_id: u16 = u16(vc_imm[vi] & 0xFFFF)
+                        let pk: u64 = 0
+                        loop {
+                            if pk >= n_nodes { break }
+                            if (vci_nd_flags[pk] & VCI_NF_PRECOLOR) != 0 and vci_nd_color[pk] == sl_id {
+                                vci_nd_flags[pk] = vci_nd_flags[pk] | VCI_NF_PINNED
+                            }
+                            pk = pk + 1
+                        }
+                    } else if op == VC_OP_STORE and ((vc_imm[vi] >> 8) & 15) == 3 {
+                        let sl_id: u16 = u16((vc_imm[vi] >> 16) & 0xFFFF)
+                        let pk: u64 = 0
+                        loop {
+                            if pk >= n_nodes { break }
+                            if (vci_nd_flags[pk] & VCI_NF_PRECOLOR) != 0 and vci_nd_color[pk] == sl_id {
+                                vci_nd_flags[pk] = vci_nd_flags[pk] | VCI_NF_PINNED
+                            }
+                            pk = pk + 1
+                        }
+                    }
+                    if op == VC_OP_CALL or op == VC_OP_INTRINSIC {
+                        // Every node still live in `vci_cur_live` crosses this CALL / INTRINSIC!
+                        let cw: u64 = 0
+                        loop {
+                            if cw >= nw { break }
+                            let bits: u64 = vci_cur_live[cw]
+                            loop {
+                                if bits == 0 { break }
+                                let bi: u64 = ctz_u64(bits)
+                                let xnd: u64 = (cw << 6) + bi
+                                if xnd < n_nodes {
+                                    vci_nd_flags[xnd] = vci_nd_flags[xnd] | VCI_NF_CROSS_CALL
+                                }
+                                bits = bits & (bits - 1)
+                            }
+                            cw = cw + 1
+                        }
+                    }
+                    _ = vci_visit_opnds(v, 0, 0)
+                }
+            }
+            v = vc_prev[vi]
+        }
+        ri = ri + 1
+    }
+
+    // Step B5: Sort moves by descending weight & run Briggs/George conservative coalescing
+    let nm: u64 = vci_meta[2]
+    let mi: u64 = 1
+    loop {
+        if mi >= nm { break }
+        let ku: u16 = vci_mv_u[mi]
+        let kv: u16 = vci_mv_v[mi]
+        let kw: u32 = vci_mv_w[mi]
+        let mj: u64 = mi
+        loop {
+            if mj == 0 or vci_mv_w[mj - 1] >= kw { break }
+            vci_mv_u[mj] = vci_mv_u[mj - 1]
+            vci_mv_v[mj] = vci_mv_v[mj - 1]
+            vci_mv_w[mj] = vci_mv_w[mj - 1]
+            mj = mj - 1
+        }
+        vci_mv_u[mj] = ku
+        vci_mv_v[mj] = kv
+        vci_mv_w[mj] = kw
+        mi = mi + 1
+    }
+
+    let k_lim: u64 = vci_meta[5]
+    mi = 0
+    loop {
+        if mi >= nm { break }
+        let u: u16 = vci_get_alias(vci_mv_u[mi])
+        let v: u16 = vci_get_alias(vci_mv_v[mi])
+        if u != v and vci_is_adj(u, v) == 0 {
+            let fu: u8 = vci_nd_flags[u64(u)]
+            let fv: u8 = vci_nd_flags[u64(v)]
+            let both_pre: u64 = if (fu & VCI_NF_PRECOLOR) != 0 and (fv & VCI_NF_PRECOLOR) != 0 { 1 } else { 0 }
+            let any_pin: u64 = if ((fu | fv) & VCI_NF_PINNED) != 0 { 1 } else { 0 }
+            let same_cls: u64 = if (fu & VCI_NF_FLOAT) == (fv & VCI_NF_FLOAT) { 1 } else { 0 }
+            if both_pre == 0 and any_pin == 0 and same_cls == 1 {
+                // Keep precolored node (if any) as `u`
+                let dst_u: u16 = if (fv & VCI_NF_PRECOLOR) != 0 { v } else { u }
+                let src_v: u16 = if (fv & VCI_NF_PRECOLOR) != 0 { u } else { v }
+                let ok_coal: u64 =
+                    if (vci_nd_flags[u64(dst_u)] & VCI_NF_PRECOLOR) != 0 {
+                        vci_can_coalesce_george(dst_u, src_v, nw, n_nodes, k_lim)
+                    } else {
+                        vci_can_coalesce_briggs(dst_u, src_v, nw, n_nodes, k_lim)
+                    }
+                if ok_coal == 1 {
+                    vci_nd_alias[u64(src_v)] = dst_u
+                    vci_nd_flags[u64(src_v)] = vci_nd_flags[u64(src_v)] | VCI_NF_COALESCED
+                    vci_nd_flags[u64(dst_u)] = vci_nd_flags[u64(dst_u)]
+                        | (vci_nd_flags[u64(src_v)] & (VCI_NF_CROSS_CALL | VCI_NF_PHI_EDGE))
+                    vci_nd_cost[u64(dst_u)] = vci_sat_add_u32(vci_nd_cost[u64(dst_u)], vci_nd_cost[u64(src_v)])
+                    // Redirect all edges of `src_v` to `dst_u`
+                    let ew: u64 = 0
+                    loop {
+                        if ew >= nw { break }
+                        let bits: u64 = vci_adj[u64(src_v) * 8 + ew]
+                        loop {
+                            if bits == 0 { break }
+                            let bi: u64 = ctz_u64(bits)
+                            let t: u16 = u16((ew << 6) + bi)
+                            _ = vci_del_edge(src_v, t)
+                            if t != dst_u and u64(t) < n_nodes {
+                                _ = vci_add_edge(dst_u, t, n_nodes)
+                            }
+                            bits = bits & (bits - 1)
+                        }
+                        ew = ew + 1
+                    }
+                    vci_nd_deg[u64(src_v)] = 0
+                    vci_meta[11] = vci_meta[11] + 1
+                    vci_meta[13] = vci_meta[13] + 1
+                }
+            }
+        }
+        mi = mi + 1
+    }
+
+    // Step B6: Chaitin-Briggs Simplify / Optimistic Spill / Select
+    let rem: u64 = 0
+    i = 0
+    loop {
+        if i >= n_nodes { break }
+        if (vci_nd_flags[i] & (VCI_NF_COALESCED | VCI_NF_PRECOLOR)) == 0 {
+            rem = rem + 1
+        }
+        i = i + 1
+    }
+    let stk_top: u64 = 0
+    loop {
+        if rem == 0 { break }
+        // Try simplify: find node with deg < K
+        let pick: u16 = VCI_ND_NONE
+        i = 0
+        loop {
+            if i >= n_nodes { break }
+            if (vci_nd_flags[i] & (VCI_NF_COALESCED | VCI_NF_PRECOLOR | VCI_NF_ON_STK)) == 0
+               and u64(vci_nd_deg[i]) < k_lim {
+                pick = u16(i)
+                break
+            }
+            i = i + 1
+        }
+        if pick == VCI_ND_NONE {
+            // Potential spill: pick node minimizing `cost / max(deg, 1)`
+            let best_cost: u64 = 0
+            let best_deg: u64 = 1
+            i = 0
+            loop {
+                if i >= n_nodes { break }
+                if (vci_nd_flags[i] & (VCI_NF_COALESCED | VCI_NF_PRECOLOR | VCI_NF_ON_STK)) == 0 {
+                    let c_i: u64 = u64(vci_nd_cost[i])
+                    let d_i: u64 = if vci_nd_deg[i] == 0 { 1 } else { u64(vci_nd_deg[i]) }
+                    if pick == VCI_ND_NONE or c_i * best_deg < best_cost * d_i {
+                        pick = u16(i)
+                        best_cost = c_i
+                        best_deg = d_i
+                    }
+                }
+                i = i + 1
+            }
+            if pick == VCI_ND_NONE { vci_meta[7] = 1; return 0 }
+            vci_nd_flags[u64(pick)] = vci_nd_flags[u64(pick)] | VCI_NF_SPILL_CAND
+        }
+        vci_nd_flags[u64(pick)] = vci_nd_flags[u64(pick)] | VCI_NF_ON_STK
+        vci_sel_stk[stk_top] = pick
+        stk_top = stk_top + 1
+        rem = rem - 1
+        // Decrement active degrees of neighbors (keeping `vci_adj` intact for Select!)
+        let ew: u64 = 0
+        loop {
+            if ew >= nw { break }
+            let bits: u64 = vci_adj[u64(pick) * 8 + ew]
+            loop {
+                if bits == 0 { break }
+                let bi: u64 = ctz_u64(bits)
+                let t: u64 = (ew << 6) + bi
+                if t < n_nodes and (vci_nd_flags[t] & (VCI_NF_COALESCED | VCI_NF_ON_STK)) == 0 {
+                    if vci_nd_deg[t] > 0 { vci_nd_deg[t] = vci_nd_deg[t] - 1 }
+                }
+                bits = bits & (bits - 1)
+            }
+            ew = ew + 1
+        }
+    }
+
+    // Select phase: pop select stack and assign lowest non-interfering slot in `[base_sl, 176)`
+    let max_sl_used: u32 = base_sl
+    loop {
+        if stk_top == 0 { break }
+        stk_top = stk_top - 1
+        let u: u16 = vci_sel_stk[stk_top]
+        vci_nd_flags[u64(u)] = vci_nd_flags[u64(u)] & (VCI_NF_ON_STK ^ 255)
+        vci_used_clr[0] = 0; vci_used_clr[1] = 0; vci_used_clr[2] = 0; vci_used_clr[3] = 0
+        let ew: u64 = 0
+        loop {
+            if ew >= nw { break }
+            let bits: u64 = vci_adj[u64(u) * 8 + ew]
+            loop {
+                if bits == 0 { break }
+                let bi: u64 = ctz_u64(bits)
+                let t: u64 = (ew << 6) + bi
+                if t < n_nodes and (vci_nd_flags[t] & VCI_NF_COALESCED) == 0 {
+                    let tc: u16 = vci_nd_color[t]
+                    if tc < 256 {
+                        let cw: u64 = u64(tc) >> 6
+                        let cb: u64 = u64(tc) & 63
+                        vci_used_clr[cw] = vci_used_clr[cw] | (u64(1) << cb)
+                    }
+                }
+                bits = bits & (bits - 1)
+            }
+            ew = ew + 1
+        }
+        let chosen: u32 = 0xFFFF
+        let sl: u32 = base_sl
+        loop {
+            if sl >= VCI_ALLOC_LIM { break }
+            let cw: u64 = u64(sl) >> 6
+            let cb: u64 = u64(sl) & 63
+            if (vci_used_clr[cw] & (u64(1) << cb)) == 0 {
+                chosen = sl
+                break
+            }
+            sl = sl + 1
+        }
+        if chosen >= VCI_ALLOC_LIM {
+            vci_meta[7] = 1
+            return 0
+        }
+        if u64(chosen - base_sl) >= k_lim {
+            vci_meta[12] = vci_meta[12] + 1
+        }
+        vci_nd_color[u64(u)] = u16(chosen)
+        if chosen + 1 > max_sl_used { max_sl_used = chosen + 1 }
+    }
+
+    // Propagate colors & cross-call flags to coalesced nodes
+    i = 0
+    loop {
+        if i >= n_nodes { break }
+        if (vci_nd_flags[i] & VCI_NF_COALESCED) != 0 {
+            let r: u16 = vci_get_alias(u16(i))
+            vci_nd_color[i] = vci_nd_color[u64(r)]
+            vci_nd_flags[i] = vci_nd_flags[i] | (vci_nd_flags[u64(r)] & VCI_NF_CROSS_CALL)
+        }
+        if vci_nd_color[i] >= u16(VCI_ALLOC_LIM) or vci_nd_color[i] >= 224 {
+            vci_meta[0] = 0
+            vci_meta[2] = 0
+            vci_meta[7] = 1
+            return 0
+        }
+        if u32(vci_nd_color[i]) + 1 > max_sl_used { max_sl_used = u32(vci_nd_color[i]) + 1 }
+        i = i + 1
+    }
+    if max_sl_used >= 224 {
+        vci_meta[0] = 0
+        vci_meta[2] = 0
+        vci_meta[7] = 1
+        return 0
+    }
+
+    // Step B7: Global spill-cost slot sorting & register-preference hints (`vci_slot_*`)
+    let s: u64 = 0
+    loop {
+        if s >= VCI_MAX_SLOTS { break }
+        vci_slot_cost[s] = 0
+        vci_slot_order[s] = 0
+        vci_slot_flags[s] = 0
+        vci_slot_pref[s] = 255
+        vci_slot_peer[s] = 255
+        s = s + 1
+    }
+    i = 0
+    loop {
+        if i >= n_nodes { break }
+        if (vci_nd_flags[i] & VCI_NF_COALESCED) == 0 {
+            let sl: u64 = u64(vci_nd_color[i])
+            if sl < VCI_MAX_SLOTS {
+                vci_slot_cost[sl] = vci_sat_add_u32(vci_slot_cost[sl], vci_nd_cost[i])
+                if (vci_nd_flags[i] & VCI_NF_CROSS_CALL) != 0 {
+                    vci_slot_flags[sl] = vci_slot_flags[sl] | VCI_SF_CALLEE_SAVED
+                }
+                if (vci_nd_flags[i] & VCI_NF_PRECOLOR) != 0 {
+                    vci_slot_flags[sl] = vci_slot_flags[sl] | VCI_SF_PRECOLOR
+                }
+                if (vci_nd_flags[i] & VCI_NF_FLOAT) != 0 {
+                    vci_slot_flags[sl] = vci_slot_flags[sl] | VCI_SF_FLOAT
+                }
+            }
+        }
+        i = i + 1
+    }
+    // Record strongest uncoalesced move peer for each slot (moves already sorted descending by weight)
+    mi = 0
+    loop {
+        if mi >= nm { break }
+        let su: u16 = vci_nd_color[u64(vci_get_alias(vci_mv_u[mi]))]
+        let sv: u16 = vci_nd_color[u64(vci_get_alias(vci_mv_v[mi]))]
+        if su != sv and u64(su) < VCI_MAX_SLOTS and u64(sv) < VCI_MAX_SLOTS {
+            if vci_slot_peer[u64(su)] == 255 {
+                vci_slot_peer[u64(su)] = u8(sv)
+                vci_slot_flags[u64(su)] = vci_slot_flags[u64(su)] | VCI_SF_HAS_PEER
+            }
+            if vci_slot_peer[u64(sv)] == 255 {
+                vci_slot_peer[u64(sv)] = u8(su)
+                vci_slot_flags[u64(sv)] = vci_slot_flags[u64(sv)] | VCI_SF_HAS_PEER
+            }
+        }
+        mi = mi + 1
+    }
+
+    // Collect active slots & sort by descending spill cost (tie-break: callee-saved, lower slot)
+    let n_hints: u64 = 0
+    s = 0
+    loop {
+        if s >= u64(max_sl_used) or s >= VCI_MAX_SLOTS { break }
+        if vci_slot_cost[s] > 0 {
+            if (vci_slot_flags[s] & VCI_SF_CALLEE_SAVED) == 0 {
+                vci_slot_flags[s] = vci_slot_flags[s] | VCI_SF_CALLER_SAVED
+            }
+            vci_slot_order[n_hints] = u16(s)
+            n_hints = n_hints + 1
+        }
+        s = s + 1
+    }
+    let hi: u64 = 1
+    loop {
+        if hi >= n_hints { break }
+        let key_s: u16 = vci_slot_order[hi]
+        let key_c: u32 = vci_slot_cost[u64(key_s)]
+        let key_cs: u8 = vci_slot_flags[u64(key_s)] & VCI_SF_CALLEE_SAVED
+        let hj: u64 = hi
+        loop {
+            if hj == 0 { break }
+            let ps: u16 = vci_slot_order[hj - 1]
+            let pc: u32 = vci_slot_cost[u64(ps)]
+            let pcs: u8 = vci_slot_flags[u64(ps)] & VCI_SF_CALLEE_SAVED
+            let better: u64 =
+                if key_c > pc { 1 }
+                else if key_c == pc and key_cs > pcs { 1 }
+                else { 0 }
+            if better == 0 { break }
+            vci_slot_order[hj] = ps
+            hj = hj - 1
+        }
+        vci_slot_order[hj] = key_s
+        hi = hi + 1
+    }
+
+    // Assign preferred physical register classes:
+    //   - Cross-call integer slots get callee-saved slots `0..3` first (in spill-cost order!)
+    //   - Non-cross-call integer slots get caller-saved `4..K-1` first, then free callee-saved
+    //   - Float slots get `0..7`
+    let next_callee: u8 = 0
+    let next_caller: u8 = 4
+    let next_flt: u8 = 0
+    hi = 0
+    loop {
+        if hi >= n_hints { break }
+        let sl: u64 = u64(vci_slot_order[hi])
+        let sf: u8 = vci_slot_flags[sl]
+        if (sf & VCI_SF_FLOAT) != 0 {
+            if next_flt < 8 {
+                vci_slot_pref[sl] = next_flt
+                next_flt = next_flt + 1
+            }
+        } else if (sf & VCI_SF_CALLEE_SAVED) != 0 {
+            if next_callee < 4 {
+                vci_slot_pref[sl] = next_callee
+                next_callee = next_callee + 1
+            } else if u64(next_caller) < k_lim {
+                vci_slot_pref[sl] = next_caller
+                next_caller = next_caller + 1
+            }
+        } else {
+            if u64(next_caller) < k_lim {
+                vci_slot_pref[sl] = next_caller
+                next_caller = next_caller + 1
+            } else if next_callee < 4 {
+                vci_slot_pref[sl] = next_callee
+                next_callee = next_callee + 1
+            }
+        }
+        hi = hi + 1
+    }
+
+    vci_meta[0] = 1
+    vci_meta[4] = u64(max_sl_used)
+    vci_meta[6] = n_hints
+    1
+
+// ---- Query Helpers for `vcir_emit_vir4` ----
+
+fn vci_ra_ready() cap(io) -> u64 = vci_meta[0]
+
+fn vci_ra_max_slot() cap(io) -> u32 = u32(vci_meta[4])
+
+fn vci_ra_slot_of(vid: u32) cap(io) -> u32 =
+    if vci_meta[0] == 0 or vid == VC_NONE { return 0xFFFF }
+    let rv: u32 = vc_resolve(vid)
+    if rv == VC_NONE or u64(rv) >= 4096 { return 0xFFFF }
+    let nd: u16 = vci_vid_to_nd[u64(rv)]
+    if nd == VCI_ND_NONE or u64(nd) >= vci_meta[1] { return 0xFFFF }
+    let cl: u16 = vci_nd_color[u64(nd)]
+    if cl >= u16(VCI_MAX_SLOTS) { 0xFFFF } else { u32(cl) }
+
+fn vci_ra_hint_count() cap(io) -> u64 =
+    if vci_meta[0] == 0 { 0 } else { vci_meta[6] }
+
+// Returns `(slot, pref_reg, flags, spill_cost)` for sorted hint entry `idx`.
+fn vci_ra_get_hint(idx: u64) cap(io) -> (u8, u8, u8, u32) =
+    if vci_meta[0] == 0 or idx >= vci_meta[6] { return (255, 255, 0, 0) }
+    let sl: u64 = u64(vci_slot_order[idx])
+    (u8(sl), vci_slot_pref[sl], vci_slot_flags[sl], vci_slot_cost[sl])
+
+fn vci_ra_peer_of(sl: u8) cap(io) -> u8 =
+    if vci_meta[0] == 0 or u64(sl) >= VCI_MAX_SLOTS { 255 } else { vci_slot_peer[u64(sl)] }
+
+// ===========================================================================
+// 4. Built-in Self-Test (`vci_self_test() -> 0` on 100% PASS)
+// ===========================================================================
+
+fn vci_self_test() cap(io) -> u64 =
+    // Save caller mode & fn_mod_bits[0]
+    let sm0: u64 = vcir_mode[0]
+    let sm2: u64 = vcir_mode[2]
+    let sm4: u64 = vcir_mode[4]
+    let sf0: u32 = fn_mod_bits[0]
+    _ = vci_reset_telemetry()
+
+    // ---- Test 1: Scalar FMA Fusion (modes 0/1/2/3, f64 & f32) under `fma` flag ----
+    vcir_mode[0] = 1; vcir_mode[2] = 0; vcir_mode[4] = VC_TGT_X86_64
+    fn_mod_bits[0] = 16
+    _ = vc_reset_ir()
+    let b0: u16 = vc_new_blk()
+    let fa: u32 = vc_emit_val(b0, VC_OP_PARAM, 7, 0, 0, 0, VC_NONE, 0)
+    let fb: u32 = vc_emit_val(b0, VC_OP_PARAM, 7, 0, 1, 1, VC_NONE, 0)
+    let fc: u32 = vc_emit_val(b0, VC_OP_PARAM, 7, 0, 2, 2, VC_NONE, 0)
+    let fm0: u32 = vc_emit_val(b0, VC_OP_FMUL, 7, 0, fa, fb, VC_NONE, 0)
+    let r0: u32 = vc_emit_val(b0, VC_OP_FADD, 7, 0, fm0, fc, VC_NONE, 0)
+    let fm0c: u32 = vc_emit_val(b0, VC_OP_FMUL, 7, 0, fa, fb, VC_NONE, 0)
+    let r0c: u32 = vc_emit_val(b0, VC_OP_FADD, 7, 0, fc, fm0c, VC_NONE, 0)
+    let fm1: u32 = vc_emit_val(b0, VC_OP_FMUL, 7, 0, fa, fb, VC_NONE, 0)
+    let r1: u32 = vc_emit_val(b0, VC_OP_FSUB, 7, 0, fm1, fc, VC_NONE, 0)
+    let fm2: u32 = vc_emit_val(b0, VC_OP_FMUL, 7, 0, fa, fb, VC_NONE, 0)
+    let r2: u32 = vc_emit_val(b0, VC_OP_FSUB, 7, 0, fc, fm2, VC_NONE, 0)
+    let fm3: u32 = vc_emit_val(b0, VC_OP_FMUL, 7, 0, fa, fb, VC_NONE, 0)
+    let fnm3: u32 = vc_emit_val(b0, VC_OP_FNEG, 7, 0, fm3, VC_NONE, VC_NONE, 0)
+    let fnc: u32 = vc_emit_val(b0, VC_OP_FNEG, 7, 0, fc, VC_NONE, VC_NONE, 0)
+    let r3: u32 = vc_emit_val(b0, VC_OP_FADD, 7, 0, fnm3, fnc, VC_NONE, 0)
+    let f32a: u32 = vc_emit_val(b0, VC_OP_PARAM, 10, 0, 3, 3, VC_NONE, 0)
+    let f32b: u32 = vc_emit_val(b0, VC_OP_PARAM, 10, 0, 4, 4, VC_NONE, 0)
+    let f32c: u32 = vc_emit_val(b0, VC_OP_PARAM, 10, 0, 5, 5, VC_NONE, 0)
+    let f32m: u32 = vc_emit_val(b0, VC_OP_FMUL, 10, 0, f32a, f32b, VC_NONE, 1)
+    let r32: u32 = vc_emit_val(b0, VC_OP_FADD, 10, 0, f32m, f32c, VC_NONE, 1)
+    _ = vc_set_term_ret(b0, r0)
+    _ = vc_compute_rpo_and_dom()
+    let n_fma: u64 = vci_pass_isel(0)
+    if n_fma != 6 or vci_meta[8] != 6 { return 1 }
+    if vc_op[u64(r0)] != VCI_OP_FMA or vc_imm[u64(r0)] != 0 or vc_a[u64(r0)] != fa or vc_c[u64(r0)] != fc { return 2 }
+    if vc_op[u64(r0c)] != VCI_OP_FMA or vc_imm[u64(r0c)] != 0 { return 3 }
+    if vc_op[u64(r1)] != VCI_OP_FMA or vc_imm[u64(r1)] != 1 { return 4 }
+    if vc_op[u64(r2)] != VCI_OP_FMA or vc_imm[u64(r2)] != 2 { return 5 }
+    if vc_op[u64(r3)] != VCI_OP_FMA or vc_imm[u64(r3)] != 3 or vc_c[u64(r3)] != fc { return 6 }
+    if vc_op[u64(r32)] != VCI_OP_FMA or vc_imm[u64(r32)] != (0 | (1 << 8)) { return 7 }
+    if vci_isel_is_valid_tile(VCI_OP_FMA, 0, vc_imm[u64(r0)], 0) != 1 { return 8 }
+    if vci_isel_is_valid_tile(VCI_OP_FMA, 0, vc_imm[u64(r0)], 1) != 0 { return 9 }
+
+    // ---- Test 2: FMA Strictly Blocked Under `--cert` ----
+    vcir_mode[2] = 1
+    _ = vc_reset_ir()
+    let bc0: u16 = vc_new_blk()
+    let ca: u32 = vc_emit_val(bc0, VC_OP_PARAM, 7, 0, 0, 0, VC_NONE, 0)
+    let cb: u32 = vc_emit_val(bc0, VC_OP_PARAM, 7, 0, 1, 1, VC_NONE, 0)
+    let cc: u32 = vc_emit_val(bc0, VC_OP_PARAM, 7, 0, 2, 2, VC_NONE, 0)
+    let cm: u32 = vc_emit_val(bc0, VC_OP_FMUL, 7, 0, ca, cb, VC_NONE, 0)
+    let cr: u32 = vc_emit_val(bc0, VC_OP_FADD, 7, 0, cm, cc, VC_NONE, 0)
+    _ = vc_set_term_ret(bc0, cr)
+    _ = vc_compute_rpo_and_dom()
+    let n_cert: u64 = vci_pass_isel(0)
+    if n_cert != 0 or vc_op[u64(cr)] != VC_OP_FADD { return 10 }
+
+    // ---- Test 3: ANDN, 64/32-bit ROTL/ROTR, BLSR, MADD, ADD_SCALED & Fused-Cmp SELECT ----
+    vcir_mode[2] = 0; vcir_mode[4] = VC_TGT_X86_64; fn_mod_bits[0] = 0
+    _ = vc_reset_ir()
+    let bt0: u16 = vc_new_blk()
+    let x: u32 = vc_emit_val(bt0, VC_OP_PARAM, 0, 0, 0, 0, VC_NONE, 0)
+    let y: u32 = vc_emit_val(bt0, VC_OP_PARAM, 0, 0, 1, 1, VC_NONE, 0)
+    let z: u32 = vc_emit_val(bt0, VC_OP_PARAM, 0, 0, 2, 2, VC_NONE, 0)
+    let x32: u32 = vc_emit_val(bt0, VC_OP_PARAM, 1, 0, 3, 3, VC_NONE, 0)
+    // ANDN: (~x) & y
+    let nx: u32 = vc_emit_val(bt0, VC_OP_NOT, 0, 0, x, 1, VC_NONE, 0)
+    let v_andn: u32 = vc_emit_val(bt0, VC_OP_AND, 0, 0, nx, y, VC_NONE, 0)
+    // 64-bit ROTL(x, 13): (x << 13) | (x >> 51)
+    let k13: u32 = vc_emit_const(bt0, 0, 13)
+    let k51: u32 = vc_emit_const(bt0, 0, 51)
+    let shl64: u32 = vc_emit_val(bt0, VC_OP_SHL, 0, 0, x, k13, VC_NONE, 0)
+    let shr64: u32 = vc_emit_val(bt0, VC_OP_LSHR, 0, 0, x, k51, VC_NONE, 0)
+    let v_rot64: u32 = vc_emit_val(bt0, VC_OP_OR, 0, 0, shl64, shr64, VC_NONE, 0)
+    // 32-bit ROTL(x32, 7): (x32 << 7) ^ (x32 >> 25)
+    let k7: u32 = vc_emit_const(bt0, 1, 7)
+    let k25: u32 = vc_emit_const(bt0, 1, 25)
+    let shl32: u32 = vc_emit_val(bt0, VC_OP_SHL, 1, 0, x32, k7, VC_NONE, 0)
+    let shr32: u32 = vc_emit_val(bt0, VC_OP_LSHR, 1, 0, x32, k25, VC_NONE, 0)
+    let v_rot32: u32 = vc_emit_val(bt0, VC_OP_XOR, 1, 0, shl32, shr32, VC_NONE, 0)
+    // BLSR: x & (x - 1)
+    let k1: u32 = vc_emit_const(bt0, 0, 1)
+    let xm1: u32 = vc_emit_val(bt0, VC_OP_SUB, 0, 0, x, k1, VC_NONE, 0)
+    let v_blsr: u32 = vc_emit_val(bt0, VC_OP_AND, 0, 0, x, xm1, VC_NONE, 0)
+    // Integer MADD: x * y + z
+    let mxy: u32 = vc_emit_val(bt0, VC_OP_MUL, 0, 0, x, y, VC_NONE, 0)
+    let v_madd: u32 = vc_emit_val(bt0, VC_OP_ADD, 0, 0, mxy, z, VC_NONE, 0)
+    // Scaled-Add: x * 8 + z -> VC_OP_ADD_SCALED(z, x, 3, 0)
+    let k8: u32 = vc_emit_const(bt0, 0, 8)
+    let mx8: u32 = vc_emit_val(bt0, VC_OP_MUL, 0, 0, x, k8, VC_NONE, 0)
+    let v_sca: u32 = vc_emit_val(bt0, VC_OP_ADD, 0, 0, mx8, z, VC_NONE, 0)
+    // Fused-cmp SELECT tiles: min (SLT), max (SGT), abs (SLT), cond-inc (EQ)
+    let cmp_min: u32 = vc_emit_val(bt0, VC_OP_SLT, 4, 0, x, y, VC_NONE, 0)
+    let sel_min: u32 = vc_emit_val(bt0, VC_OP_SELECT, 0, 0, cmp_min, x, y, 0)
+    let cmp_max: u32 = vc_emit_val(bt0, VC_OP_SGT, 4, 0, x, y, VC_NONE, 0)
+    let sel_max: u32 = vc_emit_val(bt0, VC_OP_SELECT, 0, 0, cmp_max, x, y, 0)
+    let k0: u32 = vc_emit_const(bt0, 0, 0)
+    let cmp_abs: u32 = vc_emit_val(bt0, VC_OP_SLT, 4, 0, x, k0, VC_NONE, 0)
+    let neg_x: u32 = vc_emit_val(bt0, VC_OP_NEG, 0, 0, x, VC_NONE, VC_NONE, 0)
+    let sel_abs: u32 = vc_emit_val(bt0, VC_OP_SELECT, 0, 0, cmp_abs, neg_x, x, 0)
+    let cmp_eq: u32 = vc_emit_val(bt0, VC_OP_EQ, 4, 0, x, y, VC_NONE, 0)
+    let xp1: u32 = vc_emit_val(bt0, VC_OP_ADD, 0, 0, x, k1, VC_NONE, 0)
+    let sel_inc: u32 = vc_emit_val(bt0, VC_OP_SELECT, 0, 0, cmp_eq, xp1, x, 0)
+    _ = vc_set_term_ret(bt0, sel_min)
+    _ = vc_compute_rpo_and_dom()
+    let n_bt: u64 = vci_pass_isel(0)
+    if n_bt != 10 { return 11 }
+    if vc_op[u64(v_andn)] != VCI_OP_BITTILE or vc_imm[u64(v_andn)] != VCI_BT_ANDN or vc_a[u64(v_andn)] != x or vc_b[u64(v_andn)] != y { return 12 }
+    if vc_op[u64(v_rot64)] != VCI_OP_BITTILE or vc_imm[u64(v_rot64)] != (VCI_BT_ROTL_IMM | (13 << 8) | (64 << 16)) { return 13 }
+    if vc_op[u64(v_rot32)] != VCI_OP_BITTILE or vc_imm[u64(v_rot32)] != (VCI_BT_ROTL_IMM | (7 << 8) | (32 << 16)) { return 14 }
+    if vc_op[u64(v_blsr)] != VCI_OP_BITTILE or vc_imm[u64(v_blsr)] != VCI_BT_BLSR or vc_a[u64(v_blsr)] != x { return 15 }
+    if vc_op[u64(v_madd)] != VCI_OP_BITTILE or vc_imm[u64(v_madd)] != VCI_BT_MADD or vc_c[u64(v_madd)] != z { return 16 }
+    if vc_op[u64(v_sca)] != VC_OP_ADD_SCALED or vc_a[u64(v_sca)] != z or vc_b[u64(v_sca)] != x or vc_c[u64(v_sca)] != 3 { return 17 }
+    if vc_imm[u64(sel_min)] != (1 | (2 << 8)) { return 18 }
+    if vc_imm[u64(sel_max)] != (1 | (5 << 8)) { return 19 }
+    if vc_imm[u64(sel_abs)] != (1 | (2 << 8)) { return 20 }
+    if vc_imm[u64(sel_inc)] != (1 | (0 << 8)) { return 21 }
+    if vci_isel_is_valid_tile(VCI_OP_BITTILE, VCI_BT_ROTL_IMM, vc_imm[u64(v_rot64)], 1) != 1 { return 22 }
+    if vci_isel_is_valid_tile(VC_OP_SELECT, 2, vc_imm[u64(sel_min)], 1) != 1 { return 23 }
+
+    // ---- Test 3b: ARM64 selects ROTR_IMM ----
+    vcir_mode[4] = VC_TGT_ARM64
+    _ = vc_reset_ir()
+    let ba0: u16 = vc_new_blk()
+    let ax: u32 = vc_emit_val(ba0, VC_OP_PARAM, 0, 0, 0, 0, VC_NONE, 0)
+    let ak13: u32 = vc_emit_const(ba0, 0, 13)
+    let ak51: u32 = vc_emit_const(ba0, 0, 51)
+    let ashl: u32 = vc_emit_val(ba0, VC_OP_SHL, 0, 0, ax, ak13, VC_NONE, 0)
+    let ashr: u32 = vc_emit_val(ba0, VC_OP_LSHR, 0, 0, ax, ak51, VC_NONE, 0)
+    let arot: u32 = vc_emit_val(ba0, VC_OP_OR, 0, 0, ashl, ashr, VC_NONE, 0)
+    _ = vc_set_term_ret(ba0, arot)
+    _ = vc_compute_rpo_and_dom()
+    _ = vci_pass_isel(0)
+    if vc_op[u64(arot)] != VCI_OP_BITTILE or vc_imm[u64(arot)] != (VCI_BT_ROTR_IMM | (51 << 8) | (64 << 16)) { return 24 }
+
+    // ---- Test 4: SSA Liveness + Interference + PHI Coalescing + Cross-Call + Loop-Depth Spill Order ----
+    vcir_mode[4] = VC_TGT_X86_64
+    _ = vc_reset_ir()
+    let lb0: u16 = vc_new_blk()  // entry (depth 0)
+    let lb1: u16 = vc_new_blk()  // outer header (depth 1)
+    let lb2: u16 = vc_new_blk()  // inner loop (depth 2)
+    let lb3: u16 = vc_new_blk()  // outer latch (depth 1)
+    let lb4: u16 = vc_new_blk()  // call + exit (depth 0)
+
+    let p0: u32 = vc_emit_val(lb0, VC_OP_PARAM, 0, 0, 0, 0, VC_NONE, 0)
+    let p1: u32 = vc_emit_val(lb0, VC_OP_PARAM, 0, 0, 1, 1, VC_NONE, 0)
+    let p2: u32 = vc_emit_val(lb0, VC_OP_PARAM, 0, 0, 2, 2, VC_NONE, 0)
+    let cold_v: u32 = vc_emit_val(lb0, VC_OP_ADD, 0, 0, p0, p1, VC_NONE, 0)
+    _ = vc_set_term_jmp(lb0, lb1)
+
+    let i_phi: u32 = vc_emit_phi(lb1, 0, 0)
+    _ = vc_set_term_jmp(lb1, lb2)
+
+    let j_phi: u32 = vc_emit_phi(lb2, 0, 0)
+    let hot_v: u32 = vc_emit_val(lb2, VC_OP_ADD, 0, 0, j_phi, i_phi, VC_NONE, 0)
+    let j_next: u32 = vc_emit_val(lb2, VC_OP_ADD, 0, 0, hot_v, p2, VC_NONE, 0)
+    let c_in: u32 = vc_emit_val(lb2, VC_OP_ULT, 4, 0, j_next, p0, VC_NONE, 0)
+    _ = vc_set_term_br(lb2, c_in, lb2, lb3)
+
+    let i_next: u32 = vc_emit_val(lb3, VC_OP_ADD, 0, 0, i_phi, j_next, VC_NONE, 0)
+    let c_out: u32 = vc_emit_val(lb3, VC_OP_ULT, 4, 0, i_next, p0, VC_NONE, 0)
+    _ = vc_set_term_br(lb3, c_out, lb1, lb4)
+
+    _ = vc_phi_add_in(i_phi, lb0, p0)
+    _ = vc_phi_add_in(i_phi, lb3, i_next)
+    _ = vc_phi_add_in(j_phi, lb1, p1)
+    _ = vc_phi_add_in(j_phi, lb2, j_next)
+
+    let cross_v: u32 = vc_emit_val(lb4, VC_OP_ADD, 0, 0, i_next, p2, VC_NONE, 0)
+    vc_call_args[0] = i_next
+    vc_meta[7] = 1
+    let call_r: u32 = vc_emit_val(lb4, VC_OP_CALL, 0, 0, 1, 0, 1, 0)
+    let s1: u32 = vc_emit_val(lb4, VC_OP_ADD, 0, 0, cross_v, call_r, VC_NONE, 0)
+    let s2: u32 = vc_emit_val(lb4, VC_OP_ADD, 0, 0, s1, cold_v, VC_NONE, 0)
+    _ = vc_set_term_ret(lb4, s2)
+
+    _ = vc_compute_rpo_and_dom()
+    let ra_ok: u64 = vci_pass_regalloc(0, 3)
+    if ra_ok != 1 or vci_ra_ready() != 1 { return 30 }
+    // Verify exact loop nesting depths
+    if vci_blk_depth[u64(lb0)] != 0 or vci_blk_depth[u64(lb1)] != 1
+       or vci_blk_depth[u64(lb2)] != 2 or vci_blk_depth[u64(lb3)] != 1
+       or vci_blk_depth[u64(lb4)] != 0 { return 31 }
+    // Verify precolored parameters keep fixed ABI slots 0, 1, 2
+    if vci_ra_slot_of(p0) != 0 or vci_ra_slot_of(p1) != 1 or vci_ra_slot_of(p2) != 2 { return 32 }
+    // Verify interfering live ranges receive distinct slots
+    let sl_hot: u32 = vci_ra_slot_of(hot_v)
+    let sl_iphi: u32 = vci_ra_slot_of(i_phi)
+    let sl_cross: u32 = vci_ra_slot_of(cross_v)
+    let sl_call: u32 = vci_ra_slot_of(call_r)
+    let sl_cold: u32 = vci_ra_slot_of(cold_v)
+    if sl_hot >= 176 or sl_iphi >= 176 or sl_cross >= 176 or sl_call >= 176 or sl_cold >= 176 { return 33 }
+    if sl_hot == sl_iphi { return 34 }
+    if sl_cross == sl_call or sl_cross == sl_cold or sl_call == sl_cold { return 35 }
+    // Verify PHI move coalescing fired (>= 1 coalesced pair)
+    if vci_meta[13] == 0 or vci_meta[11] == 0 { return 36 }
+    // Verify cross-call values get `VCI_NF_CROSS_CALL` + `VCI_SF_CALLEE_SAVED` + pref in `0..3`
+    let nd_cross: u16 = vci_vid_to_nd[u64(cross_v)]
+    let nd_cold: u16 = vci_vid_to_nd[u64(cold_v)]
+    if (vci_nd_flags[u64(nd_cross)] & VCI_NF_CROSS_CALL) == 0 { return 37 }
+    if (vci_nd_flags[u64(nd_cold)] & VCI_NF_CROSS_CALL) == 0 { return 38 }
+    if (vci_slot_flags[u64(sl_cross)] & VCI_SF_CALLEE_SAVED) == 0 or vci_slot_pref[u64(sl_cross)] > 3 { return 39 }
+    if (vci_slot_flags[u64(sl_cold)] & VCI_SF_CALLEE_SAVED) == 0 or vci_slot_pref[u64(sl_cold)] > 3 { return 40 }
+    // Verify loop-depth spill-cost ordering (`depth=2` hot_v beats `depth=0` cold_v!)
+    if vci_slot_cost[u64(sl_hot)] <= vci_slot_cost[u64(sl_cold)] { return 41 }
+    let nh: u64 = vci_ra_hint_count()
+    if nh == 0 { return 42 }
+    let pos_hot: u64 = 999
+    let pos_cold: u64 = 999
+    let prev_c: u32 = VCI_COST_CAP
+    let hi: u64 = 0
+    loop {
+        if hi >= nh { break }
+        let (hsl: u8, _hpr: u8, _hfl: u8, hco: u32) = vci_ra_get_hint(hi)
+        if hco > prev_c { return 43 }
+        prev_c = hco
+        if u32(hsl) == sl_hot { pos_hot = hi }
+        if u32(hsl) == sl_cold { pos_cold = hi }
+        hi = hi + 1
+    }
+    if pos_hot >= pos_cold { return 44 }
+
+    // Restore caller state
+    vcir_mode[0] = sm0; vcir_mode[2] = sm2; vcir_mode[4] = sm4
+    fn_mod_bits[0] = sf0
+    0

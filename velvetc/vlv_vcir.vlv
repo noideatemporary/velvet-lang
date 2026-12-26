@@ -25,6 +25,9 @@ include "velvetc/vlv_vcir_cert.vlv"
 include "velvetc/vlv_vcir_ipa.vlv"
 include "velvetc/vlv_vcir_lattice.vlv"
 include "velvetc/vlv_vcir_opts.vlv"
+include "velvetc/vlv_vcir_memssa.vlv"
+include "velvetc/vlv_vcir_poly.vlv"
+include "velvetc/vlv_vcir_isel.vlv"
 include "velvetc/vlv_vcir_lower.vlv"
 
 fn vcir_init() cap(io) -> u64 =
@@ -46,10 +49,11 @@ fn vcir_set_target(t: u64) cap(io) -> u64 =
 fn vcir_reset_stats() cap(io) -> u64 =
     let i: u64 = 0
     loop {
-        if i >= 24 { break }
+        if i >= 32 { break }
         vcir_stats[i] = 0
         i = i + 1
     }
+    _ = vci_reset_telemetry()
     1
 
 // Compile function `fid` through the Wave 38 2-round coupled VCIR calculus pipeline and emit VIR4.
@@ -81,21 +85,24 @@ fn vcir_compile_fn(fid: u64) cap(io) -> u64 =
     // simplify BEFORE LICM / LSR / LoopFuse / Vectorize inspect the loops!
     _ = vc_pass_lattice()
     let r1_gre: u64 = vc_pass_gre_gvn()
+    let r1_mssa: u64 = vcm_pass_memssa(fid32)
     let r1_hw: u64 = vc_pass_howell()
     let r1_licm: u64 = vc_pass_licm()
+    let r1_poly: u64 = vcp_pass_poly(fid32)
     let r1_lsr: u64 = vc_pass_lsr()
     let r1_fuse: u64 = vc_pass_loop_fuse()
     let r1_sel: u64 = vc_recognize_select_diamonds()
     let r1_vec: u64 = vc_pass_vectorize(fid32)
     let r1_eg: u64 = vc_pass_egraph()
     let r1_ad: u64 = vc_pass_autodiff_fp_opt(fid32)
-    let r1_tot: u64 = r1_gre + r1_hw + r1_licm + r1_lsr + r1_fuse + r1_sel + r1_vec + r1_eg + r1_ad
+    let r1_tot: u64 = r1_gre + r1_mssa + r1_hw + r1_licm + r1_poly + r1_lsr + r1_fuse + r1_sel + r1_vec + r1_eg + r1_ad
 
-    // Round 2: Re-run lattice -> Howell -> GRE/GVN -> E-Graph if Round 1 made >= 1 rewrite
+    // Round 2: Re-run lattice -> Howell -> GRE/GVN -> (MemSSA if poly) -> E-Graph if Round 1 made >= 1 rewrite
     if r1_tot > 0 {
         _ = vc_pass_lattice()
         _ = vc_pass_howell()
         _ = vc_pass_gre_gvn()
+        if r1_poly > 0 { _ = vcm_pass_memssa(fid32) }
         _ = vc_pass_egraph()
         _ = vc_pass_autodiff_fp_opt(fid32)
     }
@@ -103,6 +110,15 @@ fn vcir_compile_fn(fid: u64) cap(io) -> u64 =
     // Wave 39: Algebraic Law `ConstantTime ∘ Checked` — branchless masked clamping after bounds elision!
     _ = vc_lower_ct_checked(fid32)
     if g[42] != 0 { return 1 }
+
+    // Pillar 3A: Target-ISA Calculus Tile Selection (FMA / BIT_TILE / Fused-Cmp SELECT)
+    let b_fma: u64 = vci_meta[8]
+    let b_bit: u64 = vci_meta[9]
+    let b_cmv: u64 = vci_meta[10]
+    _ = vci_pass_isel(fid32)
+    vcir_stats[24] = vcir_stats[24] + (vci_meta[8] - b_fma)
+    vcir_stats[25] = vcir_stats[25] + (vci_meta[9] - b_bit)
+    vcir_stats[26] = vcir_stats[26] + (vci_meta[10] - b_cmv)
 
     // Final DCE cleanup before certification & emission
     _ = vc_dce()
@@ -119,6 +135,8 @@ fn vcir_compile_fn(fid: u64) cap(io) -> u64 =
     }
 
     // Stage 6: Emit VIR4 (with full snapshot/rollback on any overflow or bailout!)
+    vci_meta[0] = 0
+    vci_meta[2] = 0
     if vcir_emit_vir4(fid32) == 0 {
         vcir_stats[1] = vcir_stats[1] + 1
         return 0

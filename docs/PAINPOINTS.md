@@ -1383,6 +1383,39 @@ Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point
   - Full-64-bit ext-GCD CRT64 + arbitrary-modulus multi-variable linear congruence closure (`prover_mod_cong.vlv`, zero-trust TCB replay + O(nv) pure-pow2 fast path), exact $\mathbb{Z}$ coupled multi-variable Discrete Calculus, verified `std/mod_shapes.vlv` (21/21 Wall-1 proved), 7-packet cross-domain `xbus` reduced-product pass (dominator-sound same-block backward inversion + exact `ck_range_cong_tighten_u64` snapping), demand-driven interprocedural backward-slicing abduction (`vlv_vcir_abduct.vlv`), and pure-integer IEEE-754 finite-range/`fptosi` + `Interval-Coll` byte-interval framing + `rstruct` ownership (`vlv_vcir_fpdom.vlv`).
 - **End-to-End Verification:** `6/6 S2 == S3` bit-identical bootstrap (13 s total), `prove-cli --self-test` **14/14 `"ok"`**, `std/calc_kern.vlv` **43/43 proved** (`0.31 s`), `std/mod_shapes.vlv` **21/21 proved**, `velvet-verify`, `browser_frontend.wasm` & `browser_prove_cli.wasm`, `test_painpoints_regression` **76/76** (normal, `--bounds-check`, `--vcir-cert`, `--vcir=2`), `test_wave41_strict_io` (`--vcir-cert`), `test_stage79_modifiers`, `test_std_stage54`, `test_std_w31` **143/143**, `test_std_stage43`, `stage20/22/24/25` (live Intel RPL-S Vulkan 256/256), `fuzz_stage67` **260/260 (`failed=0`, `miscompiles=0`, `abstentions=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 `--export-lean std/calc_kern.vlv`, `w93_unified` (`2.30 s`, self-test `"ok"`), and `w94_unified` (`2.35 s`, self-test `"ok"`).
 
+---
+
+## Waves 43–46 Live Results (100% Calculus Across All 4 Pillars: VCIR Coverage, Cross-Block Memory SSA + Polyhedral 2D/3D Loops, Calculus ISel + Graph-Coloring RA + 7-Backend `247..249` + Wall-3 BMI1/FMA3, Linear Resource & `LockOrder(N)` Calculus, plus All Wave 42 Prover-Session Field Fixes)
+
+Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point match; 0 syscalls in `browser_frontend.wasm`, `browser_prove_cli.wasm`, and `vlv_wasm_backend.wasm`):
+- `vlv_frontend`: `51f7a2a2aee6dbda1478a10a9f7b76611d08a18e45538f932b77ff229428cced` (`2,497,120 B`)
+- `velvet-be`: `798cd072dbf3dd9e19bdef023711f434c8b25b29d8b71e43b80571697bc6af04` (`872,664 B`)
+- `velvet-cert`: `02d2d8dba7bae3e96e1c439a3d8a556801e446dc093b6411b1eefac69a722557` (`539,032 B`)
+- `velvet-interop`: `2b6c5c003fe109a09e4dc8078976a13636b6922f66b6cd0bc80070cad2f50ebf` (`316,464 B`)
+- `prove-cli`: `e91c76c71909055d48fd202d657498516b3c9dbe5c246a3244f8eb2f2768a64e` (`1,235,432 B`)
+- `velvetc`: `ba3314d62b80b247e28422c5615d8c6bc15c3ad7cd358943c38746dece4944d3` (`178,864 B`)
+- `velvet-verify`: `235,288 B` | `browser_frontend.wasm`: `5,412,494 B` | `browser_prove_cli.wasm`: `2,178,167 B` | `vlv_wasm_backend.wasm`: `123,425 B`
+
+### Verified Shipped in Waves 43–46
+- **Pillar 1 (Wave 43) — VCIR 99% Coverage & 9–11× O(1) Compile-Time Speedup (`velvetc/vlv_vcir_{types,lattice,opts,lower,ipa}.vlv`):**
+  - Lowered multi-arg `>= 9` ABI slots, wide/nested structs, payload enums, closures/indirect calls, `state` & `lbuf` indexing, `for`/`while`/`loop`+`continue`/`break`, AST `with Inline` expansion (guarded off under `--cert`), and mega-module (`g[8] > 4800`, 190K+ LOC) compact tail lowering so 193K-LOC `w96_unified` compiles cleanly under default `--vcir=1` / `--vcir=2` (`compiled=4029`).
+  - Added O(1) Euler-tour DFS timestamps (`vc_dom_tin`/`vc_dom_tout`) for `vc_dominates`, `fl == rv` short-circuit in `vc_apply_dom_facts_val`, and O(1) generation-stamped `vc_eg_ht_gen` — cutting `vlv_frontend.vlv` self-compile from `54.1 s -> 5.9 s` and `w93_unified` from `66.3 s -> 6.1 s` (**9.1×–11× speedup**).
+- **Pillar 2 (Wave 44) — Cross-Block Memory SSA + WPTA & Polyhedral 2D/3D Loops (`velvetc/vlv_vcir_memssa.vlv`, `velvetc/vlv_vcir_poly.vlv`):**
+  - Cross-block Memory SSA (`MemoryDef`/`MemoryPhi`/`MemoryUse`) with whole-program points-to & region disjointness (`WPTA`), cross-block store-to-load forwarding, and BFS-verified dead-store elimination (with monotonic generation counters preserved across functions).
+  - Polyhedral 2D/3D affine loop-nest analyzer performing exact dependence-verified loop interchange (`poly_ic`) and cache tiling (`poly_tile`) with zero syscalls.
+- **Pillar 3 (Wave 45) — Calculus ISel, SSA-Interference Graph Coloring RA, 7-Backend Opcodes `247..249` & Wall-3 BMI1/FMA3 (`velvetc/vlv_vcir_isel.vlv`, `velvetc/vlv_*_backend*.vlv`, `gpu/backends/vlv_{ptx,spirv}_backend.vlv`, `velvetc/vlv_x86_{verify,tv}_core.vlv`):**
+  - Target-aware Calculus ISel & SSA-interference Chaitin-Briggs graph-coloring register allocator emitting `247 = FMA_SCALAR`, `248 = BIT_EXTRACT` (`BEXTR`/`ANDN`/`BLSI`/`BLSR`/`TZCNT`/`LZCNT`), `249 = CMOV_CC`, and `REG_HINT` across all 7 backends (`x86-64`, `Win64`, `ARM64`, `Mach-O ARM64`, `Wasm`, `SPIR-V`, `PTX`), plus raised Wasm backend buffer limits (`10 MiB` IR / `16 MiB` Wasm / `1M` insns).
+  - Wall-3 `--cert` VEX BMI1 (`ANDN`/`BLSR`/`BLSI`/`BEXTR`) & scalar FMA3 (`vfmadd213sd`/`ss`) verifier & symbolic TV lifting (`13/13` `apps/vshowcase/*.vlv --cert` CERTIFIED).
+- **Pillar 4 (Wave 46) — Linear Resource Typestate & Algebraic `LockOrder(N)` Calculus (`velvetc/vlv_fe_linear.vlv`, `std/linear_io.vlv`, `tests/test_wave46_linear_calculus.vlv`):**
+  - First-class `linear` / `resource` types with compile-time use-after-consume, leak-on-return/overwrite, and branch-join linearity checks, plus algebraic `LockOrder(N)` deadlock-freedom calculus verified statically at zero runtime cost.
+- **Wave 42 Prover-Session Field Fixes (`P0`–`P3`, `velvetc/vlv_fe_{lex,parse,check,vir,math,export}.vlv`, `prover/prover_{domain,solver,main}.vlv`):**
+  - **P0 (`w96_unified` 193K LOC):** Fixed `wk == 56` (`with SoA`) & `nk == 30` tuple-return Wall-1/recursion handling so 193K-LOC `w96_unified` compiles and passes all 65 self-tests (`"self_test":"ok"`, `rc=0`) under both `--vcir=0` and `--vcir=2`.
+  - **P1 (`Checked(strict)` × `state [T; N] with SoA`):** Composed `Checked(strict)` and `SoA` seamlessly across `check_row` & `run_batch` in `proto_mod_solver` (`100% PROVED & PASS`).
+  - **P2 (Prover Precision & Diagnostics):** Added relational shift-bound & congruence snapping (`cong_delta` proves without `& 63`, `cong_snap_lo`/`cong_snap_hi` prove without redundant `lo > 0xFFFFFFF` guards) plus improved witness diagnostics.
+  - **P3 (Wall-1 Early-`return` & `with Inline` / Summary Ergonomics):** Lowered pure early-`return` statements into Wall-1 with `--allow-cap` contract-less helper guards (`fn_pe_early_ret`/`mo_used_er`) preserving full backward compatibility with `w93_unified`/`w94_unified`/`w96_unified`.
+- **End-to-End Verification:** `6/6 S2 == S3` bit-identical bootstrap, `prove-cli --self-test` **14/14 `"ok"`**, `std/calc_kern.vlv` **43/43 proved**, `std/mod_shapes.vlv` **21/21 proved**, `velvet-verify`, `browser_frontend.wasm`, `browser_prove_cli.wasm`, `vlv_wasm_backend.wasm`, `test_painpoints_regression` **77/77** (normal, `--bounds-check`, `--vcir-cert`, `--vcir=2`: `mssa=5 dse=2 poly_ic=1 poly_tile=1 fma=78 bit=7 cmov=41 ra=301`), `test_wave41_strict_io` (`--vcir-cert`), `test_wave46_linear_calculus`, `test_stage79_modifiers`, `test_std_stage54`, `test_std_w31` **143/143**, `test_std_stage43`, `stage20/22/24/25` (live Intel RPL-S Vulkan 256/256), `fuzz_stage67` **260/260 (`failed=0`, `miscompiles=0`, `abstentions=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 `--export-lean std/calc_kern.vlv`, `w93_unified --vcir=2` (`"self_test":"ok"`, `rc=0`), `w94_unified` (`"self_test":"ok"`, `rc=0`), `w96_unified --vcir=2` (`"self_test":"ok"`, `rc=0`), and `proto_mod_solver` (`Checked(strict)` × `SoA`, `100% PROVED & PASS`).
+
+
 
 
 

@@ -18,6 +18,9 @@ include "prover_mod_cong.vlv"
 //   cert[5] = parse_ok (0 or 1)
 //   cert[6] = split_budget_exhausted (0 or 1)
 state cert: [u64; 8]
+// P2-B.3: Abstention diagnostics ([0]=kind: 1=let_ovf,2=assert_ovf,3=assert,4=forbid_ovf,5=forbid;
+// [1]=index; [2]=failing ExprNode id; [3]=failing let VarSlot id or 9999; [4]=innermost ovf ExprNode id)
+state fail_diag: [u64; 6]
 // Stage 17: frame (+1) whose facts `expr_eq_rec` may use; 0 = purely structural
 state eq_frame: [u64; 2]
 state bvar_depth: [u64; 2]
@@ -1189,6 +1192,35 @@ fn expr_to_lin_dir_locked(f: u64, root: u64, buf_id: u64, bound_dir: i64) cap(io
                                 let (s: i64, sok: u64) = dom_i64_add_safe(lin_h[32], cm_d)
                                 if sok == 0 { ok = 0 } else { lin_h[32] = s }
                             }
+                        }
+                    } else if a != 0 and b != 0 and sp < 127 {
+                        // P2-B.2: Sound directional unsigned `BitAnd` bounds: `0 <= (a & b) <= min(a, b)`
+                        let need_ub_ba: u64 = if (mult > 0 and bound_dir > 0) or (mult < 0 and bound_dir < 0) { 1 } else { 0 }
+                        if need_ub_ba == 0 {
+                            // Unsigned `a & b >= 0` unconditionally
+                            ok = ok
+                        } else {
+                            let saved_l1b: u64 = sp_out[1]
+                            sp_out[1] = 1
+                            let (_alo_b, ahi_b, aov_b, asp_b) = abs_eval_expr(f, a)
+                            let (_blo_b, bhi_b, bov_b, bsp_b) = abs_eval_expr(f, b)
+                            sp_out[1] = saved_l1b
+                            if aov_b == 0 and asp_b == 0 and bov_b == 0 and bsp_b == 0 {
+                                let a_ok_b: u64 = if ft_sig(node_val_ty(a)) == 0 and ft_flt(node_val_ty(a)) == 0 and edge_ok(f, a, nty) == 1 { 1 } else { 0 }
+                                let b_ok_b: u64 = if ft_sig(node_val_ty(b)) == 0 and ft_flt(node_val_ty(b)) == 0 and edge_ok(f, b, nty) == 1 { 1 } else { 0 }
+                                if a_ok_b == 1 and b_ok_b == 1 {
+                                    let chosen_b: u64 =
+                                        if bhi_b < ahi_b { b }
+                                        else if ahi_b < bhi_b { a }
+                                        else if ExprNode.get(expr_arena, b, op) == OpKind.Var or ExprNode.get(expr_arena, b, op) == OpKind.ConstInt { b }
+                                        else { a }
+                                    ln_n[sp] = chosen_b; ln_k[sp] = mult; ln_pt[sp] = nty; sp = sp + 1
+                                } else if b_ok_b == 1 {
+                                    ln_n[sp] = b; ln_k[sp] = mult; ln_pt[sp] = nty; sp = sp + 1
+                                } else if a_ok_b == 1 {
+                                    ln_n[sp] = a; ln_k[sp] = mult; ln_pt[sp] = nty; sp = sp + 1
+                                } else { ok = 0 }
+                            } else { ok = 0 }
                         }
                     } else { ok = 0 }
                 } else { ok = 0 }
@@ -3259,6 +3291,7 @@ fn abs_eval_expr_impl(f: u64, root: u64) cap(io) -> (u64, u64, u64, u64) =
                         if sa_lo == smin {
                             if mode == ArithMode.Checked {
                                 ev_lo[vp - 1] = u64(smin); ev_hi[vp - 1] = u64(smax); ev_ovf[vp - 1] = 1
+                                if aov == 0 and fail_diag[4] == 0 { fail_diag[4] = nd }
                             } else if mode == ArithMode.Sat {
                                 let nl: i64 = if sa_hi == smin { smax } else { -sa_hi }
                                 ev_lo[vp - 1] = u64(nl); ev_hi[vp - 1] = u64(smax); ev_ovf[vp - 1] = aov
@@ -3272,6 +3305,7 @@ fn abs_eval_expr_impl(f: u64, root: u64) cap(io) -> (u64, u64, u64, u64) =
                         }
                     } else if mode == ArithMode.Checked and ahi != 0 {
                         ev_lo[vp - 1] = 0; ev_hi[vp - 1] = tmax; ev_ovf[vp - 1] = 1
+                        if aov == 0 and fail_diag[4] == 0 { fail_diag[4] = nd }
                     } else if alo == ahi {
                         let zw: u64.wrap = 0
                         let rv: u64 = (zw - alo) & tmask
@@ -4400,6 +4434,9 @@ fn abs_eval_expr_impl(f: u64, root: u64) cap(io) -> (u64, u64, u64, u64) =
                 ev_om[vp - 1] = rom
                 ev_cm[vp - 1] = rcm
                 ev_cr[vp - 1] = rcr
+                if rovf != 0 and aov == 0 and bov == 0 and fail_diag[4] == 0 {
+                    fail_diag[4] = nd
+                }
                 ev_ovf[vp - 1] = rovf
                 if can_im == 1 and solve_budget[0] < 131072 {
                     let wslot: u64 = nd & 2047
@@ -11575,6 +11612,46 @@ fn mc_sync_frame(f: u64, nv_in: u64) cap(io) -> u64 =
     }
     tightened
 
+// P2-B.2: Record exact DBM relations `vid - mask <= off` for unsigned `let vid = (... & mask & ...)`
+// whenever a leaf of the unsigned `BitAnd` tree extracts to `mv + moff` with `mv <= 0x7FFFFFFFFFFFFFFF`.
+fn env_record_bitand_dbm(f: u64, vid: u64, root: u64, lvty: u64) cap(io) -> u64 =
+    if f >= 64 or vid >= 32 or root == 0 or ft_flt(lvty) != 0 or ft_sig(lvty) != 0 { return 0 }
+    let ba_stk: [u64; 16]
+    ba_stk[0] = root
+    let sp: u64 = 1
+    let steps: u64 = 0
+    let added: u64 = 0
+    loop {
+        if sp == 0 or steps >= 16 { break }
+        steps = steps + 1
+        sp = sp - 1
+        let cur: u64 = ba_stk[sp]
+        if cur != 0 {
+            let cop: u64 = ExprNode.get(expr_arena, cur, op)
+            let cty: u64 = ExprNode.get(expr_arena, cur, ty)
+            if cop == OpKind.BitAnd and ft_flt(cty) == 0 and ft_sig(cty) == 0 and edge_ok(f, cur, lvty) == 1 {
+                let ca: u64 = ExprNode.get(expr_arena, cur, a)
+                let cb: u64 = ExprNode.get(expr_arena, cur, b)
+                if ca != 0 and edge_ok(f, ca, cty) == 1 and sp < 16 {
+                    ba_stk[sp] = ca
+                    sp = sp + 1
+                }
+                if cb != 0 and edge_ok(f, cb, cty) == 1 and sp < 16 {
+                    ba_stk[sp] = cb
+                    sp = sp + 1
+                }
+            } else if edge_ok(f, cur, lvty) == 1 {
+                let (mf: u64, mv: u64, moff: i64) = extract_var_off(f, cur)
+                if mf == 1 and mv < 32 and mv != vid and var_flt_c[mv] == 0 and var_sig_c[mv] == 0
+                   and env_hi[f * 32 + mv] <= 9223372036854775807 {
+                    let _dba: u64 = env_add_dbm(f, vid, mv, moff)
+                    added = 1
+                }
+            }
+        }
+    }
+    added
+
 fn check_frame_complete(f: u64) cap(io) -> u64 =
     hr_active_ok[0] = 0
     sp_out[0] = 0
@@ -11620,7 +11697,9 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
         let lex: u64 = VarSlot.get(var_arena, vid, let_expr)
         let sc: u64 = if if_join_mode[0] == 1 { 0 } else { find_split_cond(f, lex) }
         if sc != 0 { sp_out[0] = sc; return 3 }
+        fail_diag[4] = 0
         let (llo0, lhi0, lovf, lsplit) = abs_eval_expr(f, lex)
+        let let_ovf_nd: u64 = fail_diag[4]
         let lzm: u64 = sp_out[4]
         let lom: u64 = sp_out[5]
         let lcm: u64 = sp_out[6]
@@ -11636,6 +11715,10 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
         }
         if lovf != 0 {
             if try_refute_on_frame(f) == 1 { return 4 }
+            fail_diag[0] = 1
+            fail_diag[1] = li
+            fail_diag[2] = if let_ovf_nd != 0 { let_ovf_nd } else { lex }
+            fail_diag[3] = vid
             return 0
         }
         if vid < 32 {
@@ -11733,6 +11816,11 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                             let _dsx: u64 = env_add_dbm(f, vid, sv_l, soff_l)
                         }
                     }
+                } else {
+                    let lex_u: u64 = peel_expr(f, lex)
+                    if lex_u != 0 and ExprNode.get(expr_arena, lex_u, op) == OpKind.BitAnd and edge_ok(f, lex_u, lvty) == 1 {
+                        let _dba_l: u64 = env_record_bitand_dbm(f, vid, lex_u, lvty)
+                    }
                 }
             }
             let _nhl: u64 = env_apply_ne_holes(f)
@@ -11768,10 +11856,15 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                 sp_out[0] = find_atomic_split(f, ga)
                 return 3
             } else {
+                fail_diag[4] = 0
                 let (_glo, _ghi, govf, gsplit) = abs_eval_expr(f, ga)
+                let ga_ovf_nd: u64 = fail_diag[4]
                 if gsplit != 0 { sp_out[0] = gsplit; return 3 }
                 if govf != 0 {
                     if try_refute_on_frame(f) == 1 { return 4 }
+                    fail_diag[0] = 2; fail_diag[1] = si
+                    fail_diag[2] = if ga_ovf_nd != 0 { ga_ovf_nd } else { ga }
+                    fail_diag[3] = 9999
                     return 0
                 }
                 if pga == 2 {
@@ -11781,16 +11874,22 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                     let gb: u64 = ExprNode.get(expr_arena, ax, b)
                     let scb: u64 = find_split_cond(f, gb)
                     if scb != 0 { sp_out[0] = scb; return 3 }
+                    fail_diag[4] = 0
                     let (_alo, _ahi, aovf, asplit) = abs_eval_expr(f, gb)
+                    let gb_ovf_nd: u64 = fail_diag[4]
                     if asplit != 0 { sp_out[0] = asplit; return 3 }
                     if aovf != 0 {
                         if try_refute_on_frame(f) == 1 { return 4 }
+                        fail_diag[0] = 2; fail_diag[1] = si
+                        fail_diag[2] = if gb_ovf_nd != 0 { gb_ovf_nd } else { gb }
+                        fail_diag[3] = 9999
                         return 0
                     }
                     let prb: u64 = abs_check_pred_nosplit(f, gb)
                     if prb != 1 {
                         if prb == 0 { let gsb: u64 = goal_split_atom(f, gb); if gsb != 0 { sp_out[0] = gsb; return 3 } }
                         if try_refute_on_frame(f) == 1 { return 4 }
+                        fail_diag[0] = 3; fail_diag[1] = si; fail_diag[2] = gb; fail_diag[3] = 9999
                         return 0
                     }
                     si = si + 1
@@ -11799,7 +11898,9 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
         } else {
             let sc: u64 = find_split_cond(f, ax)
             if sc != 0 { sp_out[0] = sc; return 3 }
+            fail_diag[4] = 0
             let (_alo, _ahi, aovf, asplit) = abs_eval_expr(f, ax)
+            let ax_ovf_nd: u64 = fail_diag[4]
             if asplit != 0 { sp_out[0] = asplit; return 3 }
             if aovf != 0 {
                 // Stage 17c (S16-04): short-circuit `A or B` where LHS `A` is undecided and fault-free
@@ -11812,12 +11913,16 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                     }
                 }
                 if try_refute_on_frame(f) == 1 { return 4 }
+                fail_diag[0] = 2; fail_diag[1] = si
+                fail_diag[2] = if ax_ovf_nd != 0 { ax_ovf_nd } else { ax }
+                fail_diag[3] = 9999
                 return 0
             }
             let pr: u64 = abs_check_pred_nosplit(f, ax)
             if pr != 1 {
                 if pr == 0 { let gsa: u64 = goal_split_atom(f, ax); if gsa != 0 { sp_out[0] = gsa; return 3 } }
                 if try_refute_on_frame(f) == 1 { return 4 }
+                fail_diag[0] = 3; fail_diag[1] = si; fail_diag[2] = ax; fail_diag[3] = 9999
                 return 0
             }
             si = si + 1
@@ -11839,10 +11944,15 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                 sp_out[0] = find_atomic_split(f, fa_nd)
                 return 3
             } else {
+                fail_diag[4] = 0
                 let (_falo, _fahi, faovf, fasplit) = abs_eval_expr(f, fa_nd)
+                let fa_ovf_nd: u64 = fail_diag[4]
                 if fasplit != 0 { sp_out[0] = fasplit; return 3 }
                 if faovf != 0 {
                     if try_refute_on_frame(f) == 1 { return 4 }
+                    fail_diag[0] = 4; fail_diag[1] = fi
+                    fail_diag[2] = if fa_ovf_nd != 0 { fa_ovf_nd } else { fa_nd }
+                    fail_diag[3] = 9999
                     return 0
                 }
                 if pfa == 2 {
@@ -11851,32 +11961,44 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                 } else {
                     // Guard is proved TRUE -> evaluate & refute RHS only!
                     let fb_nd: u64 = ExprNode.get(expr_arena, fx, b)
+                    fail_diag[4] = 0
                     let (_flo, _fhi, fovf, fsplit) = abs_eval_expr(f, fb_nd)
+                    let fb_ovf_nd: u64 = fail_diag[4]
                     if fsplit != 0 { sp_out[0] = fsplit; return 3 }
                     if fovf != 0 {
                         if try_refute_on_frame(f) == 1 { return 4 }
+                        fail_diag[0] = 4; fail_diag[1] = fi
+                        fail_diag[2] = if fb_ovf_nd != 0 { fb_ovf_nd } else { fb_nd }
+                        fail_diag[3] = 9999
                         return 0
                     }
                     let prb: u64 = abs_check_pred_nosplit(f, fb_nd)
                     if prb != 2 {
                         if prb == 0 { let gsf: u64 = goal_split_atom(f, fb_nd); if gsf != 0 { sp_out[0] = gsf; return 3 } }
                         if try_refute_on_frame(f) == 1 { return 4 }
+                        fail_diag[0] = 5; fail_diag[1] = fi; fail_diag[2] = fb_nd; fail_diag[3] = 9999
                         return 0
                     }
                     fi = fi + 1
                 }
             }
         } else {
+            fail_diag[4] = 0
             let (_flo, _fhi, fovf, fsplit) = abs_eval_expr(f, fx)
+            let fx_ovf_nd: u64 = fail_diag[4]
             if fsplit != 0 { sp_out[0] = fsplit; return 3 }
             if fovf != 0 {
                 if try_refute_on_frame(f) == 1 { return 4 }
+                fail_diag[0] = 4; fail_diag[1] = fi
+                fail_diag[2] = if fx_ovf_nd != 0 { fx_ovf_nd } else { fx }
+                fail_diag[3] = 9999
                 return 0
             }
             let pr: u64 = abs_check_pred_nosplit(f, fx)
             if pr != 2 {
                 if pr == 0 { let gsx: u64 = goal_split_atom(f, fx); if gsx != 0 { sp_out[0] = gsx; return 3 } }
                 if try_refute_on_frame(f) == 1 { return 4 }
+                fail_diag[0] = 5; fail_diag[1] = fi; fail_diag[2] = fx; fail_diag[3] = 9999
                 return 0
             }
             fi = fi + 1
@@ -12164,6 +12286,7 @@ fn solve_current_query() cap(io) -> u64 =
         cert[4] = 0
         cert[6] = 0
         cert_leaf_cnt[0] = 0
+        fail_diag[0] = 0; fail_diag[1] = 0; fail_diag[2] = 0; fail_diag[3] = 9999; fail_diag[4] = 0
         qm[16] = 0
         pf_val_cnt[0] = 0
         let rst_i: u64 = 0
