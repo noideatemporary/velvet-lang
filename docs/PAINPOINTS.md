@@ -1415,6 +1415,36 @@ Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point
   - **P3 (Wall-1 Early-`return` & `with Inline` / Summary Ergonomics):** Lowered pure early-`return` statements into Wall-1 with `--allow-cap` contract-less helper guards (`fn_pe_early_ret`/`mo_used_er`) preserving full backward compatibility with `w93_unified`/`w94_unified`/`w96_unified`.
 - **End-to-End Verification:** `6/6 S2 == S3` bit-identical bootstrap, `prove-cli --self-test` **14/14 `"ok"`**, `std/calc_kern.vlv` **43/43 proved**, `std/mod_shapes.vlv` **21/21 proved**, `velvet-verify`, `browser_frontend.wasm`, `browser_prove_cli.wasm`, `vlv_wasm_backend.wasm`, `test_painpoints_regression` **77/77** (normal, `--bounds-check`, `--vcir-cert`, `--vcir=2`: `mssa=5 dse=2 poly_ic=1 poly_tile=1 fma=78 bit=7 cmov=41 ra=301`), `test_wave41_strict_io` (`--vcir-cert`), `test_wave46_linear_calculus`, `test_stage79_modifiers`, `test_std_stage54`, `test_std_w31` **143/143**, `test_std_stage43`, `stage20/22/24/25` (live Intel RPL-S Vulkan 256/256), `fuzz_stage67` **260/260 (`failed=0`, `miscompiles=0`, `abstentions=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 `--export-lean std/calc_kern.vlv`, `w93_unified --vcir=2` (`"self_test":"ok"`, `rc=0`), `w94_unified` (`"self_test":"ok"`, `rc=0`), `w96_unified --vcir=2` (`"self_test":"ok"`, `rc=0`), and `proto_mod_solver` (`Checked(strict)` × `SoA`, `100% PROVED & PASS`).
 
+---
+
+## Wave 47 Live Results (All 6 Prover v3 Field Notes: Bare `Ok` Include-Order Fix, `Checked(strict)` × VCIR Compound `and`/`SoA`/Bail Telemetry, Statement `catch`, `LockOrder(N)` Params, 3-Slot `T ! E`, `with Summary` Struct Stacked `mod`s & 8-Field `struct`/`SoA`)
+
+Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point match; 0 syscalls in all 3 browser Wasm targets):
+- `vlv_frontend`: `da319d0a61757f7c49f9a069a6380966c9cc00564d2f8cd8f2bde8c5b685b924` (`2,562,848 B`)
+- `velvet-be`: `0d2df6c04dd76a36d96a50720a41d17a7fa8d89bf01da00e8ed0aac26c7114b3` (`873,224 B`)
+- `velvet-cert`: `43d8b0066913008b24e033c0eaa926ea81f9536f590b45c870b7d1a3e32636cf` (`538,664 B`)
+- `velvet-interop`: `4540da5c7e517a3690d9105b599b7caec1baaeddb0f88f841f564770dfb72e69` (`316,448 B`)
+- `prove-cli`: `b1203ff1aafe11d13686cfe90e6a937733741841c21b952129a15e9c370dd25b` (`1,235,080 B`)
+- `velvetc`: `b6858e95a2c18d7434566e94a93b37914f2f41e3680391a212934791ee614707` (`178,752 B`)
+- `velvet-verify`: `235,128 B` | `browser_frontend.wasm`: `5,528,186 B` | `browser_prove_cli.wasm`: `2,177,556 B` | `vlv_wasm_backend.wasm`: `123,425 B`
+
+### Verified Shipped in Wave 47 (Addressing 100% of `WAVE46_NOTES_AND_PAINPOINTS.md`)
+- **P1-A — Bare `Ok` Include-Order Fix (`velvetc/vlv_fe_parse.vlv`):** Excluded `"Ok"` from `parse_expr()`'s fast-path so `include "std/calc_kern.vlv"` before `include "std/linear_io.vlv"`, `{ return Ok }`, and `Ok;` all flow through `ep_step_val()`.
+- **P1-B — `Checked(strict)` × VCIR Bounds Elision & Structured Bail Telemetry (`velvetc/vlv_fe_{state,lex,vir}.vlv`, `velvetc/vlv_vcir{,_types,_lattice,_lower}.vlv`):**
+  - Fixed speculative auto-vec probing (`av_is_arr_at_i_ty`/`av_match_store_stmt`) poisoning `g[42] = 73` before VCIR ran — plain `state [u64; 8]` and single-field `SoA` single-statement `for` loops now elide 100% of bounds checks under `Checked(strict)`.
+  - Added recursive `vc_record_cond_facts_d` unpacking of `VC_OP_PHI` (short-circuit `and`/`or`), `VC_OP_AND`/`VC_OP_OR`, `VC_OP_SELECT`, plus `VC_OP_SELECT` `min_u`/`max_u` tightening (`for idx in 0..n max K` proves `idx < K` without manual clamps, and compound `if op == 1 and dst < 32` / 3-way `and` guards elide 100% of bounds checks).
+  - Fixed `vcir_snap_restore()` wiping `g[42] = 73` in `vcir_emit_vir4` (exact offending array-access line now reported) and added structured `vcir_fn_bail_reason`/`aux`/`pos` printing `note: function '<name>' bailed from VCIR (reason=..., detail=...) so bounds elision did not run`.
+- **P2-A — Statement-Position `catch` on `() ! E` (`velvetc/vlv_fe_parse.vlv`):** Added `ep_in_arm_top()` and widened newline expr-stmt termination inside braced expression arms (`catch |e| { ... }`, `if { ... }`, `else { ... }`) so `munmap_lin(slab) catch |_e| { ... }\nreturn Err(e)` parses cleanly.
+- **P2-B — `LockOrder(N)` + `consume lk: LinLock` Parameters (`velvetc/vlv_fe_linear.vlv`, `velvetc/vlv_fe_lex.vlv`):** `LinLock` params inherit enclosing `LockOrder(N)` rank, preserve rank across moves, enforce call-site rank compatibility (`linear:lock_order_violation`), and emit an actionable hint when no static rank is present.
+- **P2-C — 3-Slot `T ! E` Payloads & Dedicated `error_union_payload_too_large` Diagnostic (`velvetc/vlv_fe_{state,lex,parse,vir}.vlv`, `velvetc/vlv_vcir_lower.vlv`):** Lifted enum/`T ! E` payload support from `2 → 3` slots (+ 1 tag = 4 ABI regs `(rax, rdx, r8, r9)`), and added `ERR_EU_PAYLOAD_SLOTS` (`g[42] = 98`) for `> 3`-slot payloads and tuple `! E` returns.
+- **Rewrite Multiplier #1 — `with Summary` Value-`struct` Returns Inside Stacked `mod`s (`velvetc/vlv_fe_{state,lex,parse,math}.vlv`, `velvetc/vlv_frontend.vlv`):**
+  - Enabled zero-cost inline modifier fusion (`try_fuse_rt_modifiers`) for `fn_ret_ty == 12`, added `nk == 43/46/26` hoisting & `proceed` rewriting, and fixed latent AST rollback zeroing (`ast_rollback`).
+  - Separated `ast_depth < 128` from `call_depth < 12` in `expand_abs_inlines`, lifted `sc_*` (`16 → 64`), `ml_*`/`cr_cl_*` (`32/64 → 128`), `slc_*` (`512 → 2048`), `jhl_buf` (`256 KiB → 512 KiB`), `json_steps` (`64K → 256K`), added per-field `Summary` frame-equality forwarding + dead-field pruning (guarded off under `--cert-mode` for `x86_tv`), and added per-field `jhl_*` hoisting + `nk == 7` peel + struct-only `law` hoisting (`jhl_allow = 2`, `jhl_cnt <= 84`).
+- **Rewrite Multiplier #2 — 8-Field `struct` & `SoA` Tables (`velvetc/vlv_fe_{state,lex,parse,vir,math,export}.vlv`, `velvetc/vlv_vcir_lower.vlv`):**
+  - Lifted `struct` & `SoA` field cap from `4 → 8` across parser (`st_soa_f_sid[131072]`, 4-bit `fidx & 15`), VCIR (`vc_mval_out[8]`), VIR4 fallback (slots `248..251` + `ts <= 247` + 8-col SoA auto-vec), Wall-1 math, and `--export-smt2` (`& 7`, Z3 100% UNSAT across `_vlv_sf0..7`), with dedicated `ERR_RET_SLOTS` (`g[42] = 97`) for `> 4`-slot return-by-value.
+- **End-to-End Verification:** `6/6 S2 == S3` bit-identical bootstrap, `prove-cli --self-test` **14/14**, `std/calc_kern.vlv` **43/43**, `std/mod_shapes.vlv` **21/21**, new `tests/test_wave47_prover_v3_ergonomics.vlv` (all 5 gates + `--vcir=0` fallback + Z3 SMT2 + 0 `_int_` wrappers + 0 OOB traps + 8/8 negative diagnostic tests), `test_painpoints_regression` **77/77**, `test_wave41_strict_io`, `test_wave46_linear_calculus`, `test_stage79_modifiers`, `test_std_stage54`, `test_std_w31` **143/143**, `test_std_stage43`, live Intel RPL-S Vulkan `stage25` **256/256**, `fuzz_stage67` **260/260 (`failed=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 `--export-lean std/calc_kern.vlv`, `proto_prover_v3` (`bailed=5`), `proto_mod_solver`, `w93_unified --vcir=2`, `w94_unified`, and `w96_unified --vcir=2` all **100% PASS**.
+
+
 
 
 

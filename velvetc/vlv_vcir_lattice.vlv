@@ -735,19 +735,23 @@ fn vc_negate_cmp(op: u8) -> u8 =
     else if op == VC_OP_SGE { VC_OP_SLT }
     else { 0 }
 
-fn vc_record_cond_facts(dom_blk: u16, cond_v0: u32, truth: u64) cap(io) -> u64 =
+fn vc_record_cond_facts_d(dom_blk: u16, cond_v0: u32, truth: u64, depth: u64) cap(io) -> u64 =
+    if depth >= 16 { return 0 }
+    let n_vals: u64 = vc_meta[0]
     let cond: u32 = vc_resolve(cond_v0)
-    if cond == VC_NONE or u64(cond) >= vc_meta[0] { return 0 }
+    if cond == VC_NONE or u64(cond) >= n_vals { return 0 }
     let ci: u64 = u64(cond)
     let op: u8 = vc_op[ci]
     if op == VC_OP_NOT and vc_b[ci] == 0 {
-        return vc_record_cond_facts(dom_blk, vc_a[ci], 1 - truth)
+        return vc_record_cond_facts_d(dom_blk, vc_a[ci], 1 - truth, depth + 1)
     }
     if op >= VC_OP_EQ and op <= VC_OP_SGE {
         let eff_op: u8 = if truth == 1 { op } else { vc_negate_cmp(op) }
         let la: u32 = vc_resolve(vc_a[ci])
         let rb: u32 = vc_resolve(vc_b[ci])
-        if la != VC_NONE and rb != VC_NONE {
+        if la != VC_NONE and rb != VC_NONE and u64(la) < n_vals and u64(rb) < n_vals {
+            let l_is_c: u64 = if vc_op[u64(la)] == VC_OP_CONST { 1 } else { 0 }
+            let l_imm: u64 = if l_is_c == 1 { vc_imm[u64(la)] } else { 0 }
             let r_is_c: u64 = if vc_op[u64(rb)] == VC_OP_CONST { 1 } else { 0 }
             let r_imm: u64 = if r_is_c == 1 { vc_imm[u64(rb)] } else { 0 }
             _ = vc_add_fact(dom_blk, eff_op, la, rb, r_imm)
@@ -755,7 +759,7 @@ fn vc_record_cond_facts(dom_blk: u16, cond_v0: u32, truth: u64) cap(io) -> u64 =
             if eff_op == VC_OP_EQ and r_is_c == 1 and r_imm == 0 and vc_op[u64(la)] == VC_OP_AND {
                 let xa: u32 = vc_resolve(vc_a[u64(la)])
                 let xb: u32 = vc_resolve(vc_b[u64(la)])
-                if xa != VC_NONE and xb != VC_NONE {
+                if xa != VC_NONE and xb != VC_NONE and u64(xa) < n_vals and u64(xb) < n_vals {
                     if vc_op[u64(xb)] == VC_OP_CONST {
                         _ = vc_add_fact(dom_blk, VC_FACT_MASK_ZERO, xa, VC_NONE, vc_imm[u64(xb)])
                     } else if vc_op[u64(xa)] == VC_OP_CONST {
@@ -763,12 +767,126 @@ fn vc_record_cond_facts(dom_blk: u16, cond_v0: u32, truth: u64) cap(io) -> u64 =
                     }
                 }
             }
+            // Unwrap `EQ 0` / `NE 0` to recurse into compound conditions
+            if eff_op == VC_OP_EQ {
+                if r_is_c == 1 and r_imm == 0 and l_is_c == 0 {
+                    _ = vc_record_cond_facts_d(dom_blk, la, 0, depth + 1)
+                } else if l_is_c == 1 and l_imm == 0 and r_is_c == 0 {
+                    _ = vc_record_cond_facts_d(dom_blk, rb, 0, depth + 1)
+                }
+            } else if eff_op == VC_OP_NE {
+                if r_is_c == 1 and r_imm == 0 and l_is_c == 0 {
+                    _ = vc_record_cond_facts_d(dom_blk, la, 1, depth + 1)
+                } else if l_is_c == 1 and l_imm == 0 and r_is_c == 0 {
+                    _ = vc_record_cond_facts_d(dom_blk, rb, 1, depth + 1)
+                }
+            }
         }
         return 1
+    }
+    // Short-circuit `and` / `or` PHI diamond unpacking (pc == 2)
+    if op == VC_OP_PHI {
+        let pid: u64 = u64(vc_a[ci])
+        let n_blks: u64 = vc_meta[1]
+        if pid < vc_meta[2] and u64(vc_phi_cnt[pid]) == 2 {
+            let pb0: u16 = vc_phi_in_b[pid * VC_MAX_PREDS + 0]
+            let iv0: u32 = vc_resolve(vc_phi_in_v[pid * VC_MAX_PREDS + 0])
+            let pb1: u16 = vc_phi_in_b[pid * VC_MAX_PREDS + 1]
+            let iv1: u32 = vc_resolve(vc_phi_in_v[pid * VC_MAX_PREDS + 1])
+            if pb0 != VC_BLK_NONE and pb1 != VC_BLK_NONE and u64(pb0) < n_blks and u64(pb1) < n_blks
+               and iv0 != VC_NONE and iv1 != VC_NONE and u64(iv0) < n_vals and u64(iv1) < n_vals {
+                let phi_blk: u16 = vc_blk[ci]
+                if truth == 1 {
+                    let z0: u64 = if vc_op[u64(iv0)] == VC_OP_CONST and vc_imm[u64(iv0)] == 0 { 1 } else { 0 }
+                    let z1: u64 = if vc_op[u64(iv1)] == VC_OP_CONST and vc_imm[u64(iv1)] == 0 { 1 } else { 0 }
+                    if z0 != z1 {
+                        let pb_c: u16 = if z0 == 1 { pb0 } else { pb1 }
+                        let pb_o: u16 = if z0 == 1 { pb1 } else { pb0 }
+                        let iv_o: u32 = if z0 == 1 { iv1 } else { iv0 }
+                        _ = vc_record_cond_facts_d(dom_blk, iv_o, 1, depth + 1)
+                        if u64(pb_c) < n_blks and u64(pb_o) < n_blks and vc_blk_term[u64(pb_c)] == VC_TERM_BR {
+                            if vc_blk_s1[u64(pb_c)] == phi_blk {
+                                let s0: u16 = vc_blk_s0[u64(pb_c)]
+                                if s0 != VC_BLK_NONE and u64(s0) < n_blks and vc_blk_pred_n[u64(s0)] == 1 and vc_dominates(s0, pb_o) == 1 {
+                                    _ = vc_record_cond_facts_d(dom_blk, vc_blk_cond[u64(pb_c)], 1, depth + 1)
+                                }
+                            } else if vc_blk_s0[u64(pb_c)] == phi_blk {
+                                let s1: u16 = vc_blk_s1[u64(pb_c)]
+                                if s1 != VC_BLK_NONE and u64(s1) < n_blks and vc_blk_pred_n[u64(s1)] == 1 and vc_dominates(s1, pb_o) == 1 {
+                                    _ = vc_record_cond_facts_d(dom_blk, vc_blk_cond[u64(pb_c)], 0, depth + 1)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let nz0: u64 = if vc_op[u64(iv0)] == VC_OP_CONST and vc_imm[u64(iv0)] != 0 { 1 } else { 0 }
+                    let nz1: u64 = if vc_op[u64(iv1)] == VC_OP_CONST and vc_imm[u64(iv1)] != 0 { 1 } else { 0 }
+                    if nz0 != nz1 {
+                        let pb_c: u16 = if nz0 == 1 { pb0 } else { pb1 }
+                        let pb_o: u16 = if nz0 == 1 { pb1 } else { pb0 }
+                        let iv_o: u32 = if nz0 == 1 { iv1 } else { iv0 }
+                        _ = vc_record_cond_facts_d(dom_blk, iv_o, 0, depth + 1)
+                        if u64(pb_c) < n_blks and u64(pb_o) < n_blks and vc_blk_term[u64(pb_c)] == VC_TERM_BR {
+                            if vc_blk_s0[u64(pb_c)] == phi_blk {
+                                let s1: u16 = vc_blk_s1[u64(pb_c)]
+                                if s1 != VC_BLK_NONE and u64(s1) < n_blks and vc_blk_pred_n[u64(s1)] == 1 and vc_dominates(s1, pb_o) == 1 {
+                                    _ = vc_record_cond_facts_d(dom_blk, vc_blk_cond[u64(pb_c)], 0, depth + 1)
+                                }
+                            } else if vc_blk_s1[u64(pb_c)] == phi_blk {
+                                let s0: u16 = vc_blk_s0[u64(pb_c)]
+                                if s0 != VC_BLK_NONE and u64(s0) < n_blks and vc_blk_pred_n[u64(s0)] == 1 and vc_dominates(s0, pb_o) == 1 {
+                                    _ = vc_record_cond_facts_d(dom_blk, vc_blk_cond[u64(pb_c)], 1, depth + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if op == VC_OP_AND and truth == 1 {
+        // `(a & b) != 0` implies `a != 0` and `b != 0`
+        _ = vc_record_cond_facts_d(dom_blk, vc_a[ci], 1, depth + 1)
+        _ = vc_record_cond_facts_d(dom_blk, vc_b[ci], 1, depth + 1)
+    } else if op == VC_OP_OR and truth == 0 {
+        // `(a | b) == 0` implies `a == 0` and `b == 0`
+        _ = vc_record_cond_facts_d(dom_blk, vc_a[ci], 0, depth + 1)
+        _ = vc_record_cond_facts_d(dom_blk, vc_b[ci], 0, depth + 1)
+    } else if op == VC_OP_SELECT {
+        // `a ? b : c` (Round 2 after `vc_recognize_select_diamonds`)
+        let sa: u32 = vc_resolve(vc_a[ci])
+        let sb: u32 = vc_resolve(vc_b[ci])
+        let sc: u32 = vc_resolve(vc_c[ci])
+        if sa != VC_NONE and sb != VC_NONE and sc != VC_NONE
+           and u64(sa) < n_vals and u64(sb) < n_vals and u64(sc) < n_vals {
+            if truth == 1 {
+                let sb_z: u64 = if vc_op[u64(sb)] == VC_OP_CONST and vc_imm[u64(sb)] == 0 { 1 } else { 0 }
+                let sc_z: u64 = if vc_op[u64(sc)] == VC_OP_CONST and vc_imm[u64(sc)] == 0 { 1 } else { 0 }
+                if sc_z == 1 and sb_z == 0 {
+                    _ = vc_record_cond_facts_d(dom_blk, sa, 1, depth + 1)
+                    _ = vc_record_cond_facts_d(dom_blk, sb, 1, depth + 1)
+                } else if sb_z == 1 and sc_z == 0 {
+                    _ = vc_record_cond_facts_d(dom_blk, sa, 0, depth + 1)
+                    _ = vc_record_cond_facts_d(dom_blk, sc, 1, depth + 1)
+                }
+            } else {
+                let sb_nz: u64 = if vc_op[u64(sb)] == VC_OP_CONST and vc_imm[u64(sb)] != 0 { 1 } else { 0 }
+                let sc_nz: u64 = if vc_op[u64(sc)] == VC_OP_CONST and vc_imm[u64(sc)] != 0 { 1 } else { 0 }
+                if sb_nz == 1 and sc_nz == 0 {
+                    _ = vc_record_cond_facts_d(dom_blk, sa, 0, depth + 1)
+                    _ = vc_record_cond_facts_d(dom_blk, sc, 0, depth + 1)
+                } else if sc_nz == 1 and sb_nz == 0 {
+                    _ = vc_record_cond_facts_d(dom_blk, sa, 1, depth + 1)
+                    _ = vc_record_cond_facts_d(dom_blk, sb, 0, depth + 1)
+                }
+            }
+        }
     }
     // Plain bool/int condition: `truth==1` => cond != 0, `truth==0` => cond == 0
     _ = vc_add_fact(dom_blk, if truth == 1 { VC_OP_NE } else { VC_OP_EQ }, cond, VC_NONE, 0)
     1
+
+fn vc_record_cond_facts(dom_blk: u16, cond_v0: u32, truth: u64) cap(io) -> u64 =
+    vc_record_cond_facts_d(dom_blk, cond_v0, truth, 0)
 
 fn vc_collect_branch_facts() cap(io) -> u64 =
     let nr: u64 = vc_meta[8]
@@ -1479,6 +1597,27 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
             vc_shi[vi] = if vc_shi[bi] > vc_shi[ci] { vc_shi[bi] } else { vc_shi[ci] }
             vc_zm[vi] = vc_zm[bi] & vc_zm[ci]
             vc_om[vi] = vc_om[bi] & vc_om[ci]
+            // Unsigned `min_u(b, c)` / `max_u(b, c)` clamp tightening (e.g., `for ... max K`)
+            if vc_ty[vi] != 7 and vc_ty[vi] != 10 and t_ulo <= t_uhi and f_ulo <= f_uhi {
+                let aop: u8 = vc_op[ai]
+                if aop >= VC_OP_ULT and aop <= VC_OP_UGE {
+                    let al: u32 = vc_resolve(vc_a[ai])
+                    let ar: u32 = vc_resolve(vc_b[ai])
+                    let is_min_u: u64 =
+                        if ((aop == VC_OP_ULT or aop == VC_OP_ULE) and al == b and ar == c)
+                           or ((aop == VC_OP_UGT or aop == VC_OP_UGE) and al == c and ar == b) { 1 } else { 0 }
+                    let is_max_u: u64 =
+                        if ((aop == VC_OP_UGT or aop == VC_OP_UGE) and al == b and ar == c)
+                           or ((aop == VC_OP_ULT or aop == VC_OP_ULE) and al == c and ar == b) { 1 } else { 0 }
+                    if is_min_u == 1 {
+                        vc_ulo[vi] = if t_ulo < f_ulo { t_ulo } else { f_ulo }
+                        vc_uhi[vi] = if t_uhi < f_uhi { t_uhi } else { f_uhi }
+                    } else if is_max_u == 1 {
+                        vc_ulo[vi] = if t_ulo > f_ulo { t_ulo } else { f_ulo }
+                        vc_uhi[vi] = if t_uhi > f_uhi { t_uhi } else { f_uhi }
+                    }
+                }
+            }
         }
         // Wave 42C: Pure-integer IEEE-754 clamp & join transfer on float SELECT
         if vc_ty[vi] == 7 or vc_ty[vi] == 10 {

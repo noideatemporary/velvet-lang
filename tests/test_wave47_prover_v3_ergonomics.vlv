@@ -1,0 +1,292 @@
+// Wave 47 Comprehensive Regression Test:
+//   P1-A: include std/calc_kern.vlv BEFORE std/linear_io.vlv (bare `Ok` include-order + `{ return Ok }`)
+//   P1-B: Checked(strict) on plain `state [u64; 8]` loop, dynamic `for 0..n max 8`, compound `and` guards, single-field SoA write
+//   P2-A: Statement-position `catch` on `() ! E` inside braced `catch`/`if` blocks
+//   P2-B: `LockOrder(N)` + `consume lk: LinLock` parameter ergonomics & move propagation
+//   P2-C: 3-slot `T ! E` payload (`Audit3 ! W47Err`)
+//   Multiplier #1: `with Summary -> StoreFact` inside 4-layer stacked `mod` bus + Wall-1 `law`
+//   Multiplier #2: 8-field `struct` & `state [RegRow8; 32] with SoA` + 16-slot struct params + Wall-1 & SMT2
+
+include "std/calc_kern.vlv"
+include "std/linear_io.vlv"
+
+error enum W47Err {
+    IoFailed,
+    BadInput,
+}
+
+// ---------------------------------------------------------------------------
+// P1-A: bare `Ok` followed by `}`, `;`, and top-level contextual decls above
+// ---------------------------------------------------------------------------
+fn w47_bare_ok_brace(x: u64) cap(io) -> () ! W47Err =
+    if x == 0 { return Ok }
+    if x == 1 { return Err(W47Err.BadInput) }
+    Ok
+
+// ---------------------------------------------------------------------------
+// P2-C: 3-slot `T ! E` payload (3 payload slots + 1 tag = 4 ABI regs)
+// ---------------------------------------------------------------------------
+struct Audit3 {
+    proved: u64,
+    bad:    u64,
+    checks: u64,
+}
+
+fn w47_make_audit3(p: u64, b: u64, c: u64, fail: u64) cap(io) -> Audit3 ! W47Err =
+    if fail != 0 { return Err(W47Err.BadInput) }
+    Ok(Audit3 { proved: p, bad: b, checks: c })
+
+fn w47_use_audit3(p: u64, b: u64, c: u64) cap(io) -> u64 ! W47Err =
+    let a: Audit3 = try w47_make_audit3(p, b, c, 0)
+    Ok(a.proved * 100 + a.bad * 10 + a.checks)
+
+// ---------------------------------------------------------------------------
+// P1-B & Multiplier #2: 8-field `RegRow8` + `state ... with SoA` + `Checked(strict)`
+// ---------------------------------------------------------------------------
+struct RegRow8 {
+    lo:     u64,
+    hi:     u64,
+    zm:     u64,
+    om:     u64,
+    obj_id: u64,
+    m:      u64,
+    r:      u64,
+    flags:  u64,
+}
+
+struct ObjRow4 {
+    cap_sz: u64,
+    is_ext: u64,
+    pbd:    u64,
+    tag:    u64,
+}
+
+state w47_counts: [u64; 8]
+state w47_objs:   [ObjRow4; 32] with SoA
+state w47_regs:   [RegRow8; 32] with SoA
+
+// P1-B: plain `state [u64; 8]` single-stmt for loop + single-field SoA single-stmt for loop + 8-field SoA whole-row loop
+fn w47_reset_all() with Checked(strict) cap(io) -> u64 =
+    for k in 0..8 max 8 {
+        w47_counts[k] = 0
+    }
+    for i in 0..32 max 32 {
+        w47_objs[i].is_ext = 0
+    }
+    for j in 0..32 max 32 {
+        w47_objs[j] = ObjRow4 { cap_sz: 64, is_ext: 0, pbd: 64, tag: j }
+        w47_regs[j] = RegRow8 {
+            lo: j,
+            hi: j + 10,
+            zm: 0xFF,
+            om: 1,
+            obj_id: j,
+            m: 8,
+            r: j & 7,
+            flags: j + 100
+        }
+    }
+    1
+
+// P1-B: dynamic `for idx in 0..n max 8` without manual clamp + compound `and` guards + single-field SoA write
+fn w47_checked_compound(n: u64, op: u64, dst: u64, oa: u64, ob: u64) with Checked(strict) cap(io) -> u64 =
+    for idx in 0..n max 8 {
+        w47_counts[idx] = idx + 1
+    }
+    if op == 1 and dst < 32 {
+        w47_objs[dst].is_ext = 1
+        w47_regs[dst].flags = 777
+    }
+    let hit: u64 = 0
+    if oa < 32 and oa == ob and w47_objs[oa].is_ext == 0 {
+        hit = w47_regs[oa].flags + w47_regs[oa].r + w47_regs[oa].m
+    }
+    let sum: u64 = 0
+    for k in 0..8 max 8 {
+        sum = sum + w47_counts[k]
+    }
+    sum + hit
+
+// Multiplier #2: 8-field local struct, `if`, `buf [RegRow8; 4]`, and 2x 8-field params (16 ABI slots -> regs + stack!)
+fn w47_sum_two_rows(a: RegRow8, b: RegRow8) -> u64
+    requires a.lo <= 1000 and a.hi <= 1000 and a.zm <= 1000 and a.om <= 1000
+    requires a.obj_id <= 1000 and a.m <= 1000 and a.r <= 1000 and a.flags <= 1000
+    requires b.lo <= 1000 and b.hi <= 1000 and b.zm <= 1000 and b.om <= 1000
+    requires b.obj_id <= 1000 and b.m <= 1000 and b.r <= 1000 and b.flags <= 1000
+    ensures result == a.lo + a.hi + a.zm + a.om + a.obj_id + a.m + a.r + a.flags
+                    + b.lo + b.hi + b.zm + b.om + b.obj_id + b.m + b.r + b.flags
+=
+    a.lo + a.hi + a.zm + a.om + a.obj_id + a.m + a.r + a.flags
+    + b.lo + b.hi + b.zm + b.om + b.obj_id + b.m + b.r + b.flags
+
+law w47_row8_fields_distinct(a: RegRow8, b: RegRow8)
+    requires a.lo <= 100 and a.hi <= 100 and a.zm <= 100 and a.om <= 100
+    requires a.obj_id <= 100 and a.m <= 100 and a.r <= 100 and a.flags <= 100
+    requires b.lo <= 100 and b.hi <= 100 and b.zm <= 100 and b.om <= 100
+    requires b.obj_id <= 100 and b.m <= 100 and b.r <= 100 and b.flags <= 100
+    requires a.flags > a.om and b.r >= b.zm
+:
+    w47_sum_two_rows(a, b) <= 1600
+
+fn w47_test_row8_local_and_buf(sel: u64) with Checked(strict) cap(io) -> u64 =
+    let tmp8: [RegRow8; 4]
+    let r0: RegRow8 = w47_regs[3]
+    let r1: RegRow8 = if sel != 0 {
+        RegRow8 { lo: 1, hi: 2, zm: 3, om: 4, obj_id: 5, m: 6, r: 7, flags: 8 }
+    } else {
+        RegRow8 { lo: 10, hi: 20, zm: 30, om: 40, obj_id: 50, m: 60, r: 70, flags: 80 }
+    }
+    tmp8[0] = r0
+    tmp8[1] = r1
+    let a: RegRow8 = tmp8[0]
+    let b: RegRow8 = tmp8[1]
+    w47_sum_two_rows(a, b)
+
+// ---------------------------------------------------------------------------
+// Multiplier #1: `with Summary -> StoreFact` inside 4-layer stacked `mod` bus
+// ---------------------------------------------------------------------------
+struct StoreFact {
+    lo:      u64,
+    hi:      u64,
+    eff_cap: u64,
+    status:  u64, // 0 = unknown, 1 = proved, 2 = bad
+}
+
+fn sum_pbd_clamp(f: StoreFact) with Summary -> StoreFact
+    requires f.lo <= f.hi and f.lo <= 100000 and f.hi <= 100000 and f.eff_cap <= 100000 and f.status <= 2
+    ensures result.lo == f.lo
+    ensures result.hi == f.hi
+    ensures result.eff_cap <= f.eff_cap
+    ensures result.status == f.status
+=
+    let c: u64 = if f.eff_cap > 64 { 64 } else { f.eff_cap }
+    StoreFact { lo: f.lo, hi: f.hi, eff_cap: c, status: f.status }
+
+fn sum_tnum_tighten(f: StoreFact) with Summary -> StoreFact
+    requires f.lo <= f.hi and f.lo <= 100000 and f.hi <= 100000 and f.eff_cap <= 100000 and f.status <= 2
+    ensures result.lo >= f.lo
+    ensures result.lo <= result.hi
+    ensures result.hi <= f.hi
+    ensures result.eff_cap == f.eff_cap
+    ensures result.status == f.status
+=
+    let nlo: u64 = if f.lo < f.hi and (f.lo & 1) == 1 { f.lo + 1 } else { f.lo }
+    StoreFact { lo: nlo, hi: f.hi, eff_cap: f.eff_cap, status: f.status }
+
+fn sum_cong_snap(f: StoreFact) with Summary -> StoreFact
+    requires f.lo <= f.hi and f.lo <= 100000 and f.hi <= 100000 and f.eff_cap <= 100000 and f.status <= 2
+    ensures result.lo >= f.lo
+    ensures result.lo <= result.hi
+    ensures result.hi <= f.hi
+    ensures result.eff_cap == f.eff_cap
+    ensures result.status == f.status
+=
+    StoreFact { lo: f.lo, hi: f.hi, eff_cap: f.eff_cap, status: f.status }
+
+mod WithFailClosed(f: StoreFact) -> StoreFact =
+    if f.status == 2 { f } else { proceed(f) }
+
+mod WithPbd(f: StoreFact) -> StoreFact =
+    let f1: StoreFact = sum_pbd_clamp(f)
+    proceed(f1)
+
+mod WithTnum(f: StoreFact) -> StoreFact =
+    let f1: StoreFact = sum_tnum_tighten(f)
+    proceed(f1)
+
+mod WithModCong(f: StoreFact) -> StoreFact =
+    let f1: StoreFact = sum_cong_snap(f)
+    proceed(f1)
+
+mod ProverStoreBus = WithFailClosed + WithPbd + WithTnum + WithModCong
+
+fn w47_solve_store(f: StoreFact) with ProverStoreBus -> StoreFact
+    requires f.lo <= f.hi and f.lo <= 100000 and f.hi <= 100000 and f.eff_cap <= 100000 and f.status <= 2
+    ensures result.lo <= result.hi
+    ensures result.eff_cap <= f.eff_cap
+    ensures result.status <= 2
+=
+    if f.hi < f.eff_cap {
+        StoreFact { lo: f.lo, hi: f.hi, eff_cap: f.eff_cap, status: 1 }
+    } else {
+        StoreFact { lo: f.lo, hi: f.hi, eff_cap: f.eff_cap, status: 0 }
+    }
+
+fn w47_check_bus(f: StoreFact) -> u64
+    requires f.lo <= f.hi and f.lo <= 100000 and f.hi <= 100000 and f.eff_cap <= 100000 and f.status <= 2
+    ensures result == 1
+=
+    let out: StoreFact = w47_solve_store(f)
+    if out.lo <= out.hi and out.eff_cap <= f.eff_cap and out.status <= 2 { 1 } else { 0 }
+
+law w47_bus_preserves_order(f: StoreFact)
+    requires f.lo <= f.hi and f.lo <= 100000 and f.hi <= 100000 and f.eff_cap <= 100000 and f.status <= 2
+:
+    w47_solve_store(f).eff_cap <= f.eff_cap and w47_solve_store(f).status <= 2
+
+// ---------------------------------------------------------------------------
+// P2-A + P2-B: Statement-position `catch` on `() ! E` + `LockOrder(10)` + `consume lk: LinLock`
+// ---------------------------------------------------------------------------
+modifier StagePtaLock = LockOrder(10) + Linear
+
+fn w47_fail_op(trigger: u64) cap(io) -> u64 ! W47Err =
+    if trigger != 0 { return Err(W47Err.BadInput) }
+    Ok(42)
+
+fn w47_linear_lock_and_catch(consume lk10: LinLock, fail_now: u64) with StrictIo, StagePtaLock cap(io) -> u64 ! W47Err =
+    let slab: LinBuf = mmap_lin(4096) catch |_e| {
+        let lk_done: LinLock = lk10
+        _ = lock_acquire(lk_done)
+        _ = lock_release(lk_done)
+        _ = linear_consume(lk_done)
+        return Err(W47Err.IoFailed)
+    }
+    let lk_moved: LinLock = lk10
+    _ = lock_acquire(lk_moved)
+    let v: u64 = w47_fail_op(fail_now) catch |e| {
+        _ = lock_release(lk_moved)
+        _ = linear_consume(lk_moved)
+        munmap_lin(slab) catch |_me| { return Err(W47Err.IoFailed) }
+        return Err(e)
+    }
+    _ = lock_release(lk_moved)
+    _ = linear_consume(lk_moved)
+    munmap_lin(slab) catch |_me2| { return Err(W47Err.IoFailed) }
+    Ok(v)
+
+fn main() cap(io) -> u64 =
+    // P1-A
+    let r_ok: u64 = match w47_bare_ok_brace(0) { Ok => 1, Err(_e) => 0 }
+    if r_ok != 1 { return 1 }
+    let r_ok2: u64 = match w47_bare_ok_brace(2) { Ok => 1, Err(_e) => 0 }
+    if r_ok2 != 1 { return 2 }
+
+    // P2-C
+    let a3: u64 = w47_use_audit3(4, 5, 6) catch |_e| { 0 }
+    if a3 != 456 { return 3 }
+
+    // P1-B + Multiplier #2
+    _ = w47_reset_all()
+    let cc: u64 = w47_checked_compound(100, 1, 5, 2, 2)
+    // counts[0..7] = 1..8 -> sum = 36; objs[2].is_ext == 0 -> regs[2].flags(102) + r(2) + m(8) = 112 -> 148
+    if cc != 148 { return 4 }
+    if w47_objs[5].is_ext != 1 or w47_regs[5].flags != 777 { return 5 }
+
+    let s8: u64 = w47_test_row8_local_and_buf(1)
+    // regs[3]: lo=3, hi=13, zm=255, om=1, obj_id=3, m=8, r=3, flags=103 => 389; r1 = 1+..+8 = 36 => 425
+    if s8 != 425 { return 6 }
+
+    // Multiplier #1
+    let sf_in: StoreFact = StoreFact { lo: 3, hi: 20, eff_cap: 128, status: 0 }
+    let sf_out: StoreFact = w47_solve_store(sf_in)
+    if sf_out.lo != 4 or sf_out.hi != 20 or sf_out.eff_cap != 64 or sf_out.status != 1 { return 7 }
+
+    // P2-A + P2-B
+    let lk_a: LinLock = LinLock { rank: 10, lock_id: 1 }
+    let lv1: u64 = w47_linear_lock_and_catch(lk_a, 0) catch |_e| { 0 }
+    if lv1 != 42 { return 8 }
+    let lk_b: LinLock = LinLock { rank: 10, lock_id: 2 }
+    let lv2: u64 = w47_linear_lock_and_catch(lk_b, 1) catch |_e| { 99 }
+    if lv2 != 99 { return 9 }
+
+    0
