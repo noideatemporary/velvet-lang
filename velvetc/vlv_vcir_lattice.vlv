@@ -37,246 +37,202 @@ state vc_spx_mu:        [i64; 24]
 state vc_spx_piv_n:     [i64; 48]
 state vc_spx_piv_d:     [i64; 48]
 state vc_spx_vmap:      [u32; 24]     // simplex var j -> SSA vid
+state vc_spx_last_dims: [u64; 2]      // [0]=nv, [1]=nr of last proved UNSAT for Farkas witness logging
 
-// ===========================================================================
-// 1. Exact 64-bit & 128-bit Arithmetic Primitives (Self-Contained, Pure)
-// ===========================================================================
+// ---- Wave 42C: Per-Function IEEE-754 Finite-Range Slot Map (`vcfp_*`, 4 KiB) ----
+state vc_fp_slot:       [u8; 4096]    // SSA vid -> vcfp slot 0..63 (255 = unmapped)
+state vc_fp_cnt:        [u64; 1]
 
-fn vc_gcd_u64(a0: u64, b0: u64) cap(io) -> u64 =
-    let a: u64 = a0
-    let b: u64 = b0
+fn vc_fp_reset_map() cap(io) -> u64 =
+    _ = vcfp_reset()
+    vc_fp_cnt[0] = 0
+    let nv: u64 = vc_meta[0]
+    let i: u64 = 0
     loop {
-        if b == 0 { break }
-        let t: u64 = a % b
-        a = b
-        b = t
+        if i >= nv { break }
+        vc_fp_slot[i] = 255
+        i = i + 1
     }
-    a
+    1
 
-fn vc_i64_abs_u64(x: i64) -> u64 =
-    if x >= 0 { u64(x) }
-    else {
-        let z: u64.wrap = 0
-        z - u64(x)
+fn vc_fp_alloc_slot(v: u32, is_f64: u64) cap(io) -> u64 =
+    let vi: u64 = u64(v)
+    let cur: u64 = u64(vc_fp_slot[vi])
+    if cur < VCFP_MAX_SLOTS { return cur }
+    let idx: u64 = vc_fp_cnt[0]
+    if idx >= VCFP_MAX_SLOTS { return 255 }
+    vc_fp_cnt[0] = idx + 1
+    vc_fp_slot[vi] = u8(idx)
+    _ = vcfp_set_top(idx, is_f64)
+    idx
+
+// Sound IEEE-754 SELECT min/max clamp & join transfer into `vcfp_*`.
+// Strictly NaN-sound: NaN-eliminating clamps (`if x >= lo { x } else { lo }` /
+// `if x <= hi { x } else { hi }`) eliminate NaN/Inf even from Top inputs;
+// NaN-preserving clamps (`if x < lo { lo } else { x }`) only clamp when `x` is
+// already proved NaN-free (`MAY_NAN == 0` and `IS_TOP == 0`).
+fn vc_fp_transfer_select(v: u32, f64m: u64, cond: u32, tv: u32, fv: u32) cap(io) -> u64 =
+    let sl: u64 = vc_fp_alloc_slot(v, f64m)
+    if sl >= VCFP_MAX_SLOTS { return 0 }
+    let max_fin: u64 = if f64m == 1 { 0x7FEFFFFFFFFFFFFF } else { 0x7F7FFFFF }
+    let neg_max_fin: u64 = if f64m == 1 { 0xFFEFFFFFFFFFFFFF } else { 0xFF7FFFFF }
+    let ci: u64 = u64(cond)
+    if vc_op[ci] == VC_OP_FCMP {
+        let lhs: u32 = vc_resolve(vc_a[ci])
+        let rhs: u32 = vc_resolve(vc_b[ci])
+        let bop: u32 = vc_c[ci]
+        // Case 1: NaN-eliminating clamp where false arm is finite constant K (`fv == K, tv == X`)
+        if vc_op[u64(fv)] == VC_OP_FCONST and vcfp_is_fin(f64m, vc_imm[u64(fv)]) == 1 {
+            let kb: u64 = if f64m == 1 { vc_imm[u64(fv)] } else { vc_imm[u64(fv)] & 0xFFFFFFFF }
+            let is_lo_clamp: u64 =
+                if ((lhs == tv and rhs == fv and (bop == 15 or bop == 16))
+                    or (lhs == fv and rhs == tv and (bop == 13 or bop == 14))) { 1 } else { 0 }
+            let is_hi_clamp: u64 =
+                if ((lhs == tv and rhs == fv and (bop == 13 or bop == 14))
+                    or (lhs == fv and rhs == tv and (bop == 15 or bop == 16))) { 1 } else { 0 }
+            let sx: u64 = u64(vc_fp_slot[u64(tv)])
+            let xfl: u64 = if sx < VCFP_MAX_SLOTS { vcfp_get_flags(sx) } else { VCFP_IS_TOP | VCFP_MAY_NAN }
+            if is_lo_clamp == 1 {
+                if sx < VCFP_MAX_SLOTS and (xfl & (VCFP_IS_TOP | VCFP_MAY_POS_INF)) == 0 and (xfl & VCFP_IS_FINITE) != 0 {
+                    let xlo: u64 = vcfp_get_lo(sx)
+                    let xhi: u64 = vcfp_get_hi(sx)
+                    let okb: u64 = vcfp_to_ord(f64m, kb)
+                    let nlo: u64 = if (xfl & VCFP_MAY_NEG_INF) != 0 or okb > vcfp_to_ord(f64m, xlo) { kb } else { xlo }
+                    let nhi: u64 = if vcfp_to_ord(f64m, xhi) > okb { xhi } else { kb }
+                    return vcfp_set_range(sl, f64m, nlo, nhi)
+                }
+                return vcfp_write_slot(vcfp_slot_ptr(vcfp_ctx(), sl), f64m, kb, max_fin,
+                                       VCFP_IS_FINITE | VCFP_MAY_POS_INF,
+                                       vcfp_to_ord(f64m, kb), vcfp_to_ord(f64m, max_fin))
+            }
+            if is_hi_clamp == 1 {
+                if sx < VCFP_MAX_SLOTS and (xfl & (VCFP_IS_TOP | VCFP_MAY_NEG_INF)) == 0 and (xfl & VCFP_IS_FINITE) != 0 {
+                    let xlo: u64 = vcfp_get_lo(sx)
+                    let xhi: u64 = vcfp_get_hi(sx)
+                    let okb: u64 = vcfp_to_ord(f64m, kb)
+                    let nhi: u64 = if (xfl & VCFP_MAY_POS_INF) != 0 or okb < vcfp_to_ord(f64m, xhi) { kb } else { xhi }
+                    let nlo: u64 = if vcfp_to_ord(f64m, xlo) < okb { xlo } else { kb }
+                    return vcfp_set_range(sl, f64m, nlo, nhi)
+                }
+                return vcfp_write_slot(vcfp_slot_ptr(vcfp_ctx(), sl), f64m, neg_max_fin, kb,
+                                       VCFP_IS_FINITE | VCFP_MAY_NEG_INF,
+                                       vcfp_to_ord(f64m, neg_max_fin), vcfp_to_ord(f64m, kb))
+            }
+        }
+        // Case 2: NaN-preserving clamp (`tv == K, fv == X`) — sound ONLY when `X` is already NaN-free!
+        if vc_op[u64(tv)] == VC_OP_FCONST and vcfp_is_fin(f64m, vc_imm[u64(tv)]) == 1 {
+            let sx2: u64 = u64(vc_fp_slot[u64(fv)])
+            if sx2 < VCFP_MAX_SLOTS {
+                let xfl2: u64 = vcfp_get_flags(sx2)
+                if (xfl2 & (VCFP_IS_TOP | VCFP_MAY_NAN)) == 0 and (xfl2 & VCFP_IS_FINITE) != 0 {
+                    let kb2: u64 = if f64m == 1 { vc_imm[u64(tv)] } else { vc_imm[u64(tv)] & 0xFFFFFFFF }
+                    let okb2: u64 = vcfp_to_ord(f64m, kb2)
+                    let is_lo2: u64 =
+                        if ((lhs == fv and rhs == tv and (bop == 13 or bop == 14))
+                            or (lhs == tv and rhs == fv and (bop == 15 or bop == 16))) { 1 } else { 0 }
+                    let is_hi2: u64 =
+                        if ((lhs == fv and rhs == tv and (bop == 15 or bop == 16))
+                            or (lhs == tv and rhs == fv and (bop == 13 or bop == 14))) { 1 } else { 0 }
+                    if is_lo2 == 1 {
+                        if (xfl2 & VCFP_MAY_POS_INF) == 0 {
+                            let xhi2: u64 = vcfp_get_hi(sx2)
+                            let hi_cap: u64 = if vcfp_to_ord(f64m, xhi2) > okb2 { xhi2 } else { kb2 }
+                            return vcfp_clamp(sl, sx2, kb2, hi_cap, 1)
+                        }
+                        return vcfp_write_slot(vcfp_slot_ptr(vcfp_ctx(), sl), f64m, kb2, max_fin,
+                                               VCFP_IS_FINITE | VCFP_MAY_POS_INF, okb2, vcfp_to_ord(f64m, max_fin))
+                    }
+                    if is_hi2 == 1 {
+                        if (xfl2 & VCFP_MAY_NEG_INF) == 0 {
+                            let xlo2: u64 = vcfp_get_lo(sx2)
+                            let lo_cap: u64 = if vcfp_to_ord(f64m, xlo2) < okb2 { xlo2 } else { kb2 }
+                            return vcfp_clamp(sl, sx2, lo_cap, kb2, 1)
+                        }
+                        return vcfp_write_slot(vcfp_slot_ptr(vcfp_ctx(), sl), f64m, neg_max_fin, kb2,
+                                               VCFP_IS_FINITE | VCFP_MAY_NEG_INF, vcfp_to_ord(f64m, neg_max_fin), okb2)
+                    }
+                }
+            }
+        }
     }
+    // Generic fallback: join both float arms if mapped
+    let sb: u64 = u64(vc_fp_slot[u64(tv)])
+    let sc: u64 = u64(vc_fp_slot[u64(fv)])
+    if sb < VCFP_MAX_SLOTS and sc < VCFP_MAX_SLOTS {
+        _ = vcfp_set_bot(sl, f64m)
+        _ = vcfp_join(sl, sb)
+        _ = vcfp_join(sl, sc)
+        return 1
+    }
+    vcfp_set_top(sl, f64m)
 
-fn vc_i64_neg_exact(x: i64) -> (i64, u64) =
-    if x == VC_I64_MIN { return (0, 0) }
-    (0 - x, 1)
+// ===========================================================================
+// 1. Exact 64-bit & 128-bit Arithmetic Primitives (delegated to `std/calc_kern*.vlv`)
+// ===========================================================================
 
-fn vc_i64_add_exact(a: i64, b: i64) -> (i64, u64) =
-    let su: u64.wrap = u64(a) + u64(b)
-    let s: i64 = i64(su)
-    if (b > 0 and s < a) or (b < 0 and s > a) { return (0, 0) }
-    (s, 1)
-
-fn vc_i64_sub_exact(a: i64, b: i64) -> (i64, u64) =
-    let du: u64.wrap = u64(a) - u64(b)
-    let d: i64 = i64(du)
-    if (b > 0 and d > a) or (b < 0 and d < a) { return (0, 0) }
-    (d, 1)
-
-fn vc_i64_mul_exact(a: i64, b: i64) -> (i64, u64) =
-    let lo_u: u64.wrap = u64(a) * u64(b)
-    let lo: i64 = i64(lo_u)
-    let hi: i64 = imul_hi_i64(a, b)
-    let exp_hi: i64 = if lo < 0 { -1 } else { 0 }
-    if hi != exp_hi { return (0, 0) }
-    (lo, 1)
-
-fn vc_i128_mul_i64(a: i64, b: i64) -> (u64, i64) =
-    let lo: u64.wrap = u64(a) * u64(b)
-    let hi: i64 = imul_hi_i64(a, b)
-    (lo, hi)
-
-fn vc_i128_add_exact(alo: u64, ahi: i64, blo: u64, bhi: i64) -> (u64, i64, u64) =
-    let slo: u64.wrap = alo + blo
-    let carry: i64 = if slo < alo { 1 } else { 0 }
-    let (h1: i64, o1: u64) = vc_i64_add_exact(ahi, bhi)
-    if o1 == 0 { return (0, 0, 0) }
-    let (h2: i64, o2: u64) = vc_i64_add_exact(h1, carry)
-    if o2 == 0 { return (0, 0, 0) }
-    (slo, h2, 1)
-
-fn vc_i128_gt(alo: u64, ahi: i64, blo: u64, bhi: i64) -> u64 =
-    if ahi > bhi { 1 }
-    else if ahi < bhi { 0 }
-    else if alo > blo { 1 }
-    else { 0 }
+fn vc_gcd_u64(a0: u64, b0: u64) cap(io) -> u64 = ck_gcd64(a0, b0)
+fn vc_i64_abs_u64(x: i64) -> u64 = ck_i64_abs_u64(x)
+fn vc_i64_neg_exact(x: i64) -> (i64, u64) = ck_i64_neg_exact(x)
+fn vc_i64_add_exact(a: i64, b: i64) -> (i64, u64) = ck_i64_add_exact(a, b)
+fn vc_i64_sub_exact(a: i64, b: i64) -> (i64, u64) = ck_i64_sub_exact(a, b)
+fn vc_i64_mul_exact(a: i64, b: i64) -> (i64, u64) = ck_i64_mul_exact(a, b)
+fn vc_i128_mul_i64(a: i64, b: i64) -> (u64, i64) = ck_i128_mul_i64(a, b)
+fn vc_i128_add_exact(alo: u64, ahi: i64, blo: u64, bhi: i64) -> (u64, i64, u64) = ck_i128_add_exact(alo, ahi, blo, bhi)
+fn vc_i128_gt(alo: u64, ahi: i64, blo: u64, bhi: i64) -> u64 = ck_i128_gt(alo, ahi, blo, bhi)
 
 fn vc_u64_add_sat(a: u64, b: u64) -> (u64, u64) =
-    let s: u64.wrap = a + b
-    if s < a { return (VC_U64_MAX, 0) }
-    (s, 1)
+    if a > CK_U64_MAX - b { return (VC_U64_MAX, 0) }
+    (ck_u64_add_sat(a, b), 1)
 
 fn vc_u64_mul_exact(a: u64, b: u64) -> (u64, u64) =
-    if a == 0 or b == 0 { return (0, 1) }
-    let hi: u64 = mul_hi_u64(a, b)
-    if hi != 0 { return (VC_U64_MAX, 0) }
-    let lo: u64.wrap = a * b
+    let (lo: u64, ok: u64) = ck_u64_mul_exact(a, b)
+    if ok == 0 { return (VC_U64_MAX, 0) }
     (lo, 1)
 
-fn vc_u64_ctz(x: u64) -> u64 =
-    if x == 0 { 64 } else { ctz_u64(x) }
-
-fn vc_u64_clz(x: u64) -> u64 =
-    if x == 0 { 64 } else { clz_u64(x) }
+fn vc_u64_ctz(x: u64) -> u64 = ck_ctz64(x)
+fn vc_u64_clz(x: u64) -> u64 = ck_clz64(x)
 
 // ===========================================================================
 // 2. Bounded Dual Simplex (`24x24`, 128 Pivots) + Zero-Trust `i128` Farkas TCB
 // ===========================================================================
 
 fn vc_spx_rat_norm(n0: i64, d0: i64) cap(io) -> (i64, i64) =
-    if d0 == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-    if n0 == 0 { return (0, 1) }
-    let n: i64 = n0
-    let d: i64 = d0
-    if d < 0 {
-        let (nn: i64, on: u64) = vc_i64_neg_exact(n)
-        let (nd: i64, od: u64) = vc_i64_neg_exact(d)
-        if on == 0 or od == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-        n = nn; d = nd
-    }
-    if d == 1 { return (n, 1) }
-    let g: u64 = vc_gcd_u64(vc_i64_abs_u64(n), u64(d))
-    if g <= 1 { return (n, d) }
-    let gi: i64 = i64(g)
-    (n / gi, d / gi)
+    let (rn: i64, rd: i64, ok: u64) = ck_rat_norm(n0, d0)
+    if ok == 0 { vc_spx_rat_ovf[0] = 1 }
+    (rn, rd)
 
 fn vc_spx_rat_add(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64) =
-    if d1 <= 0 or d2 <= 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-    if n1 == 0 { return (n2, d2) }
-    if n2 == 0 { return (n1, d1) }
-    if d1 == d2 {
-        let (sn: i64, os: u64) = vc_i64_add_exact(n1, n2)
-        if os == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-        return vc_spx_rat_norm(sn, d1)
-    }
-    let g: u64 = vc_gcd_u64(u64(d1), u64(d2))
-    let gi: i64 = i64(g)
-    let f1: i64 = d2 / gi
-    let f2: i64 = d1 / gi
-    let (p1: i64, o1: u64) = vc_i64_mul_exact(n1, f1)
-    let (p2: i64, o2: u64) = vc_i64_mul_exact(n2, f2)
-    if o1 == 0 or o2 == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-    let (sn: i64, o3: u64) = vc_i64_add_exact(p1, p2)
-    let (nd: i64, o4: u64) = vc_i64_mul_exact(d1, f1)
-    if o3 == 0 or o4 == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-    vc_spx_rat_norm(sn, nd)
+    let (rn: i64, rd: i64, ok: u64) = ck_rat_add(n1, d1, n2, d2)
+    if ok == 0 { vc_spx_rat_ovf[0] = 1 }
+    (rn, rd)
 
 fn vc_spx_rat_sub(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64) =
-    let (nn2: i64, on: u64) = vc_i64_neg_exact(n2)
-    if on == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-    vc_spx_rat_add(n1, d1, nn2, d2)
+    let (rn: i64, rd: i64, ok: u64) = ck_rat_sub(n1, d1, n2, d2)
+    if ok == 0 { vc_spx_rat_ovf[0] = 1 }
+    (rn, rd)
 
 fn vc_spx_rat_mul(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64) =
-    if d1 <= 0 or d2 <= 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-    if n1 == 0 or n2 == 0 { return (0, 1) }
-    let g1: u64 = vc_gcd_u64(vc_i64_abs_u64(n1), u64(d2))
-    let g2: u64 = vc_gcd_u64(vc_i64_abs_u64(n2), u64(d1))
-    let a: i64 = if g1 > 1 { n1 / i64(g1) } else { n1 }
-    let b: i64 = if g1 > 1 { d2 / i64(g1) } else { d2 }
-    let c: i64 = if g2 > 1 { n2 / i64(g2) } else { n2 }
-    let d: i64 = if g2 > 1 { d1 / i64(g2) } else { d1 }
-    let (rn: i64, on: u64) = vc_i64_mul_exact(a, c)
-    let (rd: i64, od: u64) = vc_i64_mul_exact(d, b)
-    if on == 0 or od == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
+    let (rn: i64, rd: i64, ok: u64) = ck_rat_mul(n1, d1, n2, d2)
+    if ok == 0 { vc_spx_rat_ovf[0] = 1 }
     (rn, rd)
 
 fn vc_spx_rat_div(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64) =
-    if d1 <= 0 or d2 <= 0 or n2 == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-    if n1 == 0 { return (0, 1) }
-    if n2 < 0 {
-        let (nn: i64, o1: u64) = vc_i64_neg_exact(n2)
-        if o1 == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-        let (rn: i64, rd: i64) = vc_spx_rat_mul(n1, d1, d2, nn)
-        let (nrn: i64, on: u64) = vc_i64_neg_exact(rn)
-        if on == 0 { vc_spx_rat_ovf[0] = 1; return (0, 1) }
-        return (nrn, rd)
-    }
-    vc_spx_rat_mul(n1, d1, d2, n2)
+    let (rn: i64, rd: i64, ok: u64) = ck_rat_div(n1, d1, n2, d2)
+    if ok == 0 { vc_spx_rat_ovf[0] = 1 }
+    (rn, rd)
 
 fn vc_spx_rat_gt(n1: i64, d1: i64, n2: i64, d2: i64) -> u64 =
-    let (l_lo: u64, l_hi: i64) = vc_i128_mul_i64(n1, d2)
-    let (r_lo: u64, r_hi: i64) = vc_i128_mul_i64(n2, d1)
-    vc_i128_gt(l_lo, l_hi, r_lo, r_hi)
+    ck_rat_gt(n1, d1, n2, d2)
 
-// Zero-Trust Signed 128-bit Farkas Certificate Verifier (TCB).
-// Independently checks:
-//   mu[i] >= 0, exists mu[i] > 0, valid box bounds, and
-//   min_{x in [lo, hi]} sum_j (sum_i mu[i]*a[i,j])*x_j > sum_i mu[i]*b[i]
-// in exact signed 128-bit arithmetic (fail-closed on any overflow).
+// Zero-Trust Signed 128-bit Farkas Certificate Verifier (TCB, stride 24).
 fn vc_tcb_verify_farkas_i128(nv: u64, nr: u64) cap(io) -> u64 =
     if nr == 0 or nr > VC_SPX_MAX_R or nv > VC_SPX_MAX_V { return 0 }
-    let any_pos: u64 = 0
-    let i: u64 = 0
-    loop {
-        if i >= nr { break }
-        if vc_spx_mu[i] < 0 { return 0 }
-        if vc_spx_mu[i] > 0 { any_pos = 1 }
-        i = i + 1
-    }
-    if any_pos == 0 { return 0 }
-
-    let j: u64 = 0
-    loop {
-        if j >= nv { break }
-        if vc_spx_has_ub[j] == 1 and vc_spx_lo[j] > vc_spx_hi[j] { return 0 }
-        j = j + 1
-    }
-
-    let rhs_lo: u64 = 0
-    let rhs_hi: i64 = 0
-    i = 0
-    loop {
-        if i >= nr { break }
-        if vc_spx_mu[i] > 0 {
-            let (plo: u64, phi: i64) = vc_i128_mul_i64(vc_spx_mu[i], vc_spx_b[i])
-            let (nlo: u64, nhi: i64, ok: u64) = vc_i128_add_exact(rhs_lo, rhs_hi, plo, phi)
-            if ok == 0 { return 0 }
-            rhs_lo = nlo; rhs_hi = nhi
-        }
-        i = i + 1
-    }
-
-    let lhs_lo: u64 = 0
-    let lhs_hi: i64 = 0
-    j = 0
-    loop {
-        if j >= nv { break }
-        let cj: i64 = 0
-        i = 0
-        loop {
-            if i >= nr { break }
-            let m: i64 = vc_spx_mu[i]
-            if m > 0 {
-                let aij: i64 = vc_spx_a[i * VC_SPX_MAX_V + j]
-                if aij != 0 {
-                    let (pr: i64, op: u64) = vc_i64_mul_exact(m, aij)
-                    if op == 0 { return 0 }
-                    let (sm: i64, os: u64) = vc_i64_add_exact(cj, pr)
-                    if os == 0 { return 0 }
-                    cj = sm
-                }
-            }
-            i = i + 1
-        }
-        if cj > 0 {
-            let (plo: u64, phi: i64) = vc_i128_mul_i64(cj, vc_spx_lo[j])
-            let (nlo: u64, nhi: i64, ok: u64) = vc_i128_add_exact(lhs_lo, lhs_hi, plo, phi)
-            if ok == 0 { return 0 }
-            lhs_lo = nlo; lhs_hi = nhi
-        } else if cj < 0 {
-            if vc_spx_has_ub[j] == 0 { return 0 }
-            let (plo: u64, phi: i64) = vc_i128_mul_i64(cj, vc_spx_hi[j])
-            let (nlo: u64, nhi: i64, ok: u64) = vc_i128_add_exact(lhs_lo, lhs_hi, plo, phi)
-            if ok == 0 { return 0 }
-            lhs_lo = nlo; lhs_hi = nhi
-        }
-        j = j + 1
-    }
-
-    vc_i128_gt(lhs_lo, lhs_hi, rhs_lo, rhs_hi)
+    ck_tcb_verify_farkas_i128(
+        nv, nr, VC_SPX_MAX_V,
+        ptr_of(vc_spx_a), ptr_of(vc_spx_b),
+        ptr_of(vc_spx_lo), ptr_of(vc_spx_hi),
+        ptr_of(vc_spx_has_ub), ptr_of(vc_spx_mu)
+    )
 
 fn vc_spx_extract_and_verify(nv: u64, nr: u64, row: u64, dir: i64) cap(io) -> u64 =
     let lcm_d: i64 = 1
@@ -535,7 +491,11 @@ fn vc_spx_solve_unsat(nv: u64, nr: u64) cap(io) -> u64 =
                 iter = iter + 1
             } else {
                 let ok: u64 = vc_spx_extract_and_verify(nv, nr, pick_r, pick_dir)
-                if ok == 1 { vcir_stats[12] = vcir_stats[12] + 1 }
+                if ok == 1 {
+                    vcir_stats[12] = vcir_stats[12] + 1
+                    vc_spx_last_dims[0] = nv
+                    vc_spx_last_dims[1] = nr
+                }
                 return ok
             }
         } else {
@@ -746,53 +706,17 @@ fn vc_np_reduce(v0: u32) cap(io) -> u64 =
     1
 
 // ===========================================================================
-// 4. Sound Tnum Arithmetic Transfer Functions (eBPF / Vishwanathan)
+// 4. Sound Tnum Arithmetic Transfer Functions (delegated to `std/calc_kern*.vlv`)
 // ===========================================================================
 
 fn vc_tnum_add(zm1: u64, om1: u64, zm2: u64, om2: u64) -> (u64, u64) =
-    let m1: u64 = (zm1 | om1) ^ VC_U64_MAX
-    let m2: u64 = (zm2 | om2) ^ VC_U64_MAX
-    let sm: u64.wrap = m1 + m2
-    let sv: u64.wrap = om1 + om2
-    let sigma: u64.wrap = sm + sv
-    let chi: u64 = sigma ^ sv
-    let mu: u64 = chi | m1 | m2
-    let nom: u64 = sv & (mu ^ VC_U64_MAX)
-    let nzm: u64 = (sv ^ VC_U64_MAX) & (mu ^ VC_U64_MAX)
-    (nzm, nom)
+    ck_tnum_add(zm1, om1, zm2, om2, CK_U64_MAX)
 
 fn vc_tnum_sub(zm1: u64, om1: u64, zm2: u64, om2: u64) -> (u64, u64) =
-    let m1: u64 = (zm1 | om1) ^ VC_U64_MAX
-    let m2: u64 = (zm2 | om2) ^ VC_U64_MAX
-    let dv: u64.wrap = om1 - om2
-    let alpha: u64.wrap = dv + m1
-    let beta: u64.wrap = dv - m2
-    let chi: u64 = alpha ^ beta
-    let mu: u64 = chi | m1 | m2
-    let nom: u64 = dv & (mu ^ VC_U64_MAX)
-    let nzm: u64 = (dv ^ VC_U64_MAX) & (mu ^ VC_U64_MAX)
-    (nzm, nom)
+    ck_tnum_sub(zm1, om1, zm2, om2, CK_U64_MAX)
 
 fn vc_tnum_mul_const(zm: u64, om: u64, c: u64) cap(io) -> (u64, u64) =
-    if c == 0 { return (VC_U64_MAX, 0) }
-    if c == 1 { return (zm, om) }
-    let rz: u64 = VC_U64_MAX
-    let ro: u64 = 0
-    let k: u64 = 0
-    let cur: u64 = c
-    loop {
-        if cur == 0 or k >= 64 { break }
-        if (cur & 1) != 0 {
-            let low_z: u64 = if k == 0 { 0 } else { (u64(1) << k) - 1 }
-            let sz: u64 = (zm << k) | low_z
-            let so: u64 = om << k
-            let (nz: u64, no: u64) = vc_tnum_add(rz, ro, sz, so)
-            rz = nz; ro = no
-        }
-        cur = cur >> 1
-        k = k + 1
-    }
-    (rz, ro)
+    ck_tnum_mul_const(zm, om, c)
 
 // ===========================================================================
 // 5. Dominating Branch Predicate Extraction & Simplex Fact Query
@@ -1080,11 +1004,14 @@ fn vc_spx_prove_lt(lhs_v0: u32, rhs_v0: u32, static_len: u64, dom_blk: u16) cap(
             if a_v != VC_NONE and b_v != VC_NONE {
                 // Verify no signed/unsigned wrap via interval bounds before asserting exact Z equality!
                 let lim_w: u64 = 1000000000000000
+                let (au_lo_w: u64, _au_hi_w: u64, _as_lo_w: i64, _as_hi_w: i64) = vc_apply_dom_facts_val(a_v, dom_blk)
                 let no_wrap: u64 =
                     if vc_uhi[u64(a_v)] <= lim_w and vc_uhi[u64(b_v)] <= lim_w {
                         if op == VC_OP_ADD { 1 }
-                        else if vc_ulo[u64(a_v)] >= vc_uhi[u64(b_v)] or vc_slo[u64(a_v)] >= 0 { 1 }
+                        else if au_lo_w >= vc_uhi[u64(b_v)] or vc_slo[u64(a_v)] >= 0 { 1 }
                         else { 0 }
+                    } else if op == VC_OP_SUB and vc_op[u64(b_v)] == VC_OP_CONST and vc_imm[u64(b_v)] <= lim_w and au_lo_w >= vc_imm[u64(b_v)] {
+                        1
                     } else { 0 }
                 if no_wrap == 1 {
                     if vc_op[u64(b_v)] == VC_OP_CONST and vc_imm[u64(b_v)] <= lim_w {
@@ -1171,6 +1098,36 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
             vc_prov_lo[vi] = vc_prov_lo[ai]; vc_prov_hi[vi] = vc_prov_hi[ai]
             vc_prov_len[vi] = vc_prov_len[ai]
             vc_flags[vi] = vc_flags[vi] | (vc_flags[ai] & VC_FLG_SECRET)
+            if vc_fp_slot[ai] < u8(VCFP_MAX_SLOTS) {
+                vc_fp_slot[vi] = vc_fp_slot[ai]
+            }
+        }
+        // Wave 41: Apply dominating branch / `Ok(v)` Pi-node facts at `vc_blk[vi]`!
+        let cblk: u16 = vc_blk[vi]
+        let (d_ulo: u64, d_uhi: u64, d_slo: i64, d_shi: i64) = vc_apply_dom_facts_val(v, cblk)
+        if d_ulo > vc_ulo[vi] and d_ulo <= vc_uhi[vi] { vc_ulo[vi] = d_ulo }
+        if d_uhi < vc_uhi[vi] and d_uhi >= vc_ulo[vi] { vc_uhi[vi] = d_uhi }
+        if d_slo > vc_slo[vi] and d_slo <= vc_shi[vi] { vc_slo[vi] = d_slo }
+        if d_shi < vc_shi[vi] and d_shi >= vc_slo[vi] { vc_shi[vi] = d_shi }
+        let nf_c: u64 = vc_meta[5]
+        let fi_c: u64 = 0
+        loop {
+            if fi_c >= nf_c { break }
+            if vc_fact_op[fi_c] == VC_FACT_MASK_ZERO and vc_resolve(vc_fact_lhs[fi_c]) == v
+               and vc_dominates(vc_fact_blk[fi_c], cblk) == 1 {
+                let fm: u64 = vc_fact_imm[fi_c]
+                if (vc_om[vi] & fm) == 0 {
+                    vc_zm[vi] = vc_zm[vi] | fm
+                    if fm > 0 and (fm & (fm + 1)) == 0 {
+                        let sh_m: u64 = ctz_u64(fm + 1)
+                        if sh_m > u64(vc_aln_sh[vi]) {
+                            vc_aln_sh[vi] = u8(sh_m)
+                            vc_aln_rem[vi] = 0
+                        }
+                    }
+                }
+            }
+            fi_c = fi_c + 1
         }
         _ = vc_np_reduce(v)
         return if vc_ulo[vi] != old_ulo or vc_uhi[vi] != old_uhi or vc_zm[vi] != old_zm or vc_om[vi] != old_om or vc_flags[vi] != old_flg { 1 } else { 0 }
@@ -1231,6 +1188,28 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
             vc_prov_lo[vi] = j_plo; vc_prov_hi[vi] = j_phi
             vc_flags[vi] = vc_flags[vi] | j_sec
             _ = vc_np_reduce(v)
+            // Wave 42C: Join IEEE-754 finite-range slots across reachable float PHI arms
+            if vc_ty[vi] == 7 or vc_ty[vi] == 10 {
+                let f64p: u64 = if vc_ty[vi] == 7 { 1 } else { 0 }
+                let slp: u64 = vc_fp_alloc_slot(v, f64p)
+                if slp < VCFP_MAX_SLOTS {
+                    _ = vcfp_set_bot(slp, f64p)
+                    let ok_p: u64 = 1
+                    let kp: u64 = 0
+                    loop {
+                        if kp >= pc { break }
+                        let pb2: u16 = vc_phi_in_b[pid * VC_MAX_PREDS + kp]
+                        let iv2: u32 = vc_resolve(vc_phi_in_v[pid * VC_MAX_PREDS + kp])
+                        if pb2 != VC_BLK_NONE and vc_blk_reach[u64(pb2)] != 0 and iv2 != VC_NONE and u64(iv2) < vc_meta[0] and iv2 != v {
+                            let sin: u64 = u64(vc_fp_slot[u64(iv2)])
+                            if sin < VCFP_MAX_SLOTS { _ = vcfp_join(slp, sin) }
+                            else { ok_p = 0; break }
+                        }
+                        kp = kp + 1
+                    }
+                    if ok_p == 0 { _ = vcfp_set_top(slp, f64p) }
+                }
+            }
         }
         return if vc_ulo[vi] != old_ulo or vc_uhi[vi] != old_uhi or vc_zm[vi] != old_zm or vc_om[vi] != old_om or vc_flags[vi] != old_flg { 1 } else { 0 }
     }
@@ -1421,14 +1400,28 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
             }
         }
     } else if op == VC_OP_SELECT and has_a == 1 and has_b == 1 and has_c == 1 {
-        let t_ulo: u64 = vc_ulo[bi]; let t_uhi: u64 = vc_uhi[bi]
-        let f_ulo: u64 = vc_ulo[ci]; let f_uhi: u64 = vc_uhi[ci]
-        vc_ulo[vi] = if t_ulo < f_ulo { t_ulo } else { f_ulo }
-        vc_uhi[vi] = if t_uhi > f_uhi { t_uhi } else { f_uhi }
-        vc_slo[vi] = if vc_slo[bi] < vc_slo[ci] { vc_slo[bi] } else { vc_slo[ci] }
-        vc_shi[vi] = if vc_shi[bi] > vc_shi[ci] { vc_shi[bi] } else { vc_shi[ci] }
-        vc_zm[vi] = vc_zm[bi] & vc_zm[ci]
-        vc_om[vi] = vc_om[bi] & vc_om[ci]
+        if a_ulo >= 1 {
+            vc_ulo[vi] = vc_ulo[bi]; vc_uhi[vi] = vc_uhi[bi]
+            vc_slo[vi] = vc_slo[bi]; vc_shi[vi] = vc_shi[bi]
+            vc_zm[vi] = vc_zm[bi]; vc_om[vi] = vc_om[bi]
+        } else if a_uhi == 0 {
+            vc_ulo[vi] = vc_ulo[ci]; vc_uhi[vi] = vc_uhi[ci]
+            vc_slo[vi] = vc_slo[ci]; vc_shi[vi] = vc_shi[ci]
+            vc_zm[vi] = vc_zm[ci]; vc_om[vi] = vc_om[ci]
+        } else {
+            let t_ulo: u64 = vc_ulo[bi]; let t_uhi: u64 = vc_uhi[bi]
+            let f_ulo: u64 = vc_ulo[ci]; let f_uhi: u64 = vc_uhi[ci]
+            vc_ulo[vi] = if t_ulo < f_ulo { t_ulo } else { f_ulo }
+            vc_uhi[vi] = if t_uhi > f_uhi { t_uhi } else { f_uhi }
+            vc_slo[vi] = if vc_slo[bi] < vc_slo[ci] { vc_slo[bi] } else { vc_slo[ci] }
+            vc_shi[vi] = if vc_shi[bi] > vc_shi[ci] { vc_shi[bi] } else { vc_shi[ci] }
+            vc_zm[vi] = vc_zm[bi] & vc_zm[ci]
+            vc_om[vi] = vc_om[bi] & vc_om[ci]
+        }
+        // Wave 42C: Pure-integer IEEE-754 clamp & join transfer on float SELECT
+        if vc_ty[vi] == 7 or vc_ty[vi] == 10 {
+            _ = vc_fp_transfer_select(v, if vc_ty[vi] == 7 { 1 } else { 0 }, a, b, c)
+        }
     } else if op == VC_OP_ADD_SCALED and has_b == 1 {
         let sc: u64 = u64(vc_c[vi]) & 3
         let disp: u64 = vc_imm[vi]
@@ -1519,6 +1512,150 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
             // bswap_u32 -> [0, 0xFFFFFFFF]
             vc_ulo[vi] = 0; vc_uhi[vi] = 0xFFFFFFFF
         }
+    } else if op == VC_OP_CALL {
+        // Wave 38 (Leap #2): Intersect call result with IPA bottom-up return summary!
+        let cfi: u32 = vc_a[vi]
+        if vc_ipa_has_ret_summary(cfi) == 1 {
+            let r_ulo: u64 = vc_ipa_ret_ulo(cfi)
+            let r_uhi: u64 = vc_ipa_ret_uhi(cfi)
+            let r_slo: i64 = vc_ipa_ret_slo(cfi)
+            let r_shi: i64 = vc_ipa_ret_shi(cfi)
+            let r_zm: u64 = vc_ipa_ret_zm(cfi)
+            let r_om: u64 = vc_ipa_ret_om(cfi)
+            let r_sh: u8 = vc_ipa_ret_aln_sh(cfi)
+            let r_rm: u64 = u64(vc_ipa_ret_aln_rem16(cfi))
+            if r_ulo > vc_ulo[vi] and r_ulo <= vc_uhi[vi] { vc_ulo[vi] = r_ulo }
+            if r_uhi < vc_uhi[vi] and r_uhi >= vc_ulo[vi] { vc_uhi[vi] = r_uhi }
+            if r_slo > vc_slo[vi] and r_slo <= vc_shi[vi] { vc_slo[vi] = r_slo }
+            if r_shi < vc_shi[vi] and r_shi >= vc_slo[vi] { vc_shi[vi] = r_shi }
+            let nzm: u64 = vc_zm[vi] | r_zm
+            let nom: u64 = vc_om[vi] | r_om
+            if (nzm & nom) == 0 { vc_zm[vi] = nzm; vc_om[vi] = nom }
+            if r_sh > vc_aln_sh[vi] {
+                vc_aln_sh[vi] = r_sh
+                vc_aln_rem[vi] = r_rm
+            }
+            vcir_stats[19] = vcir_stats[19] + 1
+        }
+    } else if op == VC_OP_FCMP {
+        vc_ulo[vi] = 0; vc_uhi[vi] = 1
+        vc_slo[vi] = 0; vc_shi[vi] = 1
+    } else if op == VC_OP_FCONST {
+        let f64m: u64 = if vc_ty[vi] == 7 { 1 } else { 0 }
+        let sl: u64 = vc_fp_alloc_slot(v, f64m)
+        if sl < VCFP_MAX_SLOTS { _ = vcfp_set_const(sl, f64m, vc_imm[vi]) }
+        return 0
+    } else if (op == VC_OP_FADD or op == VC_OP_FSUB or op == VC_OP_FMUL) and has_a == 1 and has_b == 1 {
+        let f64m: u64 = if vc_ty[vi] == 7 { 1 } else { 0 }
+        let sa: u64 = u64(vc_fp_slot[ai])
+        let sb: u64 = u64(vc_fp_slot[bi])
+        let sl: u64 = vc_fp_alloc_slot(v, f64m)
+        if sl < VCFP_MAX_SLOTS {
+            if sa < VCFP_MAX_SLOTS and sb < VCFP_MAX_SLOTS {
+                if op == VC_OP_FADD { _ = vcfp_fadd(sl, sa, sb) }
+                else if op == VC_OP_FSUB { _ = vcfp_fsub(sl, sa, sb) }
+                else { _ = vcfp_fmul(sl, sa, sb) }
+            } else {
+                _ = vcfp_set_top(sl, f64m)
+            }
+        }
+        return 0
+    } else if op == VC_OP_FNEG and has_a == 1 {
+        let f64m: u64 = if vc_ty[vi] == 7 { 1 } else { 0 }
+        let sa: u64 = u64(vc_fp_slot[ai])
+        let sl: u64 = vc_fp_alloc_slot(v, f64m)
+        if sl < VCFP_MAX_SLOTS {
+            if sa < VCFP_MAX_SLOTS and vcfp_is_finite_slot(sa) == 1 {
+                _ = vcfp_set_range(sl, f64m, vcfp_neg_bits(f64m, vcfp_get_hi(sa)),
+                                   vcfp_neg_bits(f64m, vcfp_get_lo(sa)))
+            } else {
+                _ = vcfp_set_top(sl, f64m)
+            }
+        }
+        return 0
+    } else if op == VC_OP_FCVT and has_a == 1 {
+        // Wave 42C: Exact `fptosi` (`169` = f32->int, `143` = f64->int) feeds `[ilo, ihi]` into integer lattice!
+        let cvt_opc: u32 = vc_b[vi]
+        if cvt_opc == 169 or cvt_opc == 143 {
+            let sa: u64 = u64(vc_fp_slot[ai])
+            if sa < VCFP_MAX_SLOTS {
+                let is_i64: u64 = if vc_ty_bw(vc_ty[vi]) >= 64 { 1 } else { 0 }
+                let (okf: u64, ilo: i64, ihi: i64) = vcfp_fptosi(sa, is_i64)
+                if okf == 1 and ilo <= ihi {
+                    if ilo > vc_slo[vi] and ilo <= vc_shi[vi] { vc_slo[vi] = ilo }
+                    if ihi < vc_shi[vi] and ihi >= vc_slo[vi] { vc_shi[vi] = ihi }
+                    if ilo >= 0 {
+                        let ulo_f: u64 = u64(ilo)
+                        let uhi_f: u64 = u64(ihi)
+                        if ulo_f > vc_ulo[vi] and ulo_f <= vc_uhi[vi] { vc_ulo[vi] = ulo_f }
+                        if uhi_f < vc_uhi[vi] and uhi_f >= vc_ulo[vi] { vc_uhi[vi] = uhi_f }
+                    }
+                }
+            }
+        } else {
+            return 0
+        }
+    } else if vc_is_float_op(op) == 1 {
+        return 0
+    }
+
+    // Wave 38 (Leap #1): Apply proved Wall-1 VPF2 facts attached to `vc_ast[vi]` (RT5B-01 safe!)
+    let ast_id: u32 = vc_ast[vi]
+    if ast_id != 0 and vpf_is_ready() == 1 {
+        let fid_cur: u32 = u32(vc_meta[14])
+        let p3: u64 = vpf_lookup(fid_cur, ast_id, 3)
+        if p3 != 0 {
+            let v_lo: u64 = ptr_read_u64(p3 + 16)
+            let v_hi: u64 = ptr_read_u64(p3 + 24)
+            if v_lo <= v_hi {
+                if v_lo > vc_ulo[vi] and v_lo <= vc_uhi[vi] { vc_ulo[vi] = v_lo }
+                if v_hi < vc_uhi[vi] and v_hi >= vc_ulo[vi] { vc_uhi[vi] = v_hi }
+                vcir_stats[18] = vcir_stats[18] + 1
+            }
+        }
+        let p4: u64 = vpf_lookup(fid_cur, ast_id, 4)
+        if p4 != 0 {
+            let s_lo: i64 = i64(ptr_read_u64(p4 + 16))
+            let s_hi: i64 = i64(ptr_read_u64(p4 + 24))
+            if s_lo <= s_hi {
+                if s_lo > vc_slo[vi] and s_lo <= vc_shi[vi] { vc_slo[vi] = s_lo }
+                if s_hi < vc_shi[vi] and s_hi >= vc_slo[vi] { vc_shi[vi] = s_hi }
+                vcir_stats[18] = vcir_stats[18] + 1
+            }
+        }
+        let p5: u64 = vpf_lookup(fid_cur, ast_id, 5)
+        if p5 != 0 {
+            let v_zm: u64 = ptr_read_u64(p5 + 16)
+            let v_om: u64 = ptr_read_u64(p5 + 24)
+            let nzm: u64 = vc_zm[vi] | v_zm
+            let nom: u64 = vc_om[vi] | v_om
+            if (nzm & nom) == 0 {
+                vc_zm[vi] = nzm; vc_om[vi] = nom
+                vcir_stats[18] = vcir_stats[18] + 1
+            }
+        }
+        let p6: u64 = vpf_lookup(fid_cur, ast_id, 6)
+        if p6 != 0 {
+            let ash: u8 = ptr_read_u8(p6 + 9)
+            let arem: u64 = ptr_read_u64(p6 + 16)
+            if ash > vc_aln_sh[vi] and ash <= 63 {
+                vc_aln_sh[vi] = ash
+                vc_aln_rem[vi] = arem & ((u64(1) << u64(ash)) - 1)
+                vcir_stats[18] = vcir_stats[18] + 1
+            }
+        }
+        let p7: u64 = vpf_lookup(fid_cur, ast_id, 7)
+        if p7 != 0 {
+            if vc_ulo[vi] == 0 and vc_uhi[vi] >= 1 {
+                vc_ulo[vi] = 1
+                vcir_stats[18] = vcir_stats[18] + 1
+            }
+        }
+        let p8: u64 = vpf_lookup(fid_cur, ast_id, 8)
+        if p8 != 0 {
+            vc_flags[vi] = vc_flags[vi] & (VC_FLG_CHECKED ^ 255)
+            vcir_stats[18] = vcir_stats[18] + 1
+        }
     }
 
     _ = vc_np_reduce(v)
@@ -1528,7 +1665,245 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
     }
     0
 
+// Wave 42C: Cross-Domain Reduced-Product Bus (`vlv_vcir_xbus.vlv`) pass inside Pass 1.
+// Runs on compact functions (`vc_meta[0] <= 256`) containing `BOUNDS_CHK`/`UREM`/`SREM`/`MUL`/`PHI`.
+// Seeds <= 32 active values into `vcx_*`, runs `vcx_fixpoint`, snaps ranges with
+// `ck_range_cong_tighten_u64`, and (when `vcir_mode[2] == 0`) marks provably UNSAT branches dead.
+fn vc_pass_xbus() cap(io) -> u64 =
+    let nv: u64 = vc_meta[0]
+    if nv == 0 or nv > 256 { return 0 }
+    let interesting: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= nv { break }
+        if (vc_flags[i] & VC_FLG_DEAD) == 0 {
+            let op: u8 = vc_op[i]
+            if op == VC_OP_BOUNDS_CHK or op == VC_OP_UREM or op == VC_OP_SREM
+               or op == VC_OP_MUL or op == VC_OP_PHI {
+                interesting = 1
+                break
+            }
+        }
+        i = i + 1
+    }
+    if interesting == 0 { return 0 }
+
+    // Map up to 32 active non-float values into xbus variable slots `0..ns-1`
+    let v2s: [u8; 256]
+    let s2v: [u32; 32]
+    i = 0
+    loop {
+        if i >= nv { break }
+        v2s[i] = 255
+        i = i + 1
+    }
+    let ns: u64 = 0
+    i = 0
+    loop {
+        if i >= nv or ns >= VCX_MAX_VARS { break }
+        if (vc_flags[i] & VC_FLG_DEAD) == 0 {
+            let op: u8 = vc_op[i]
+            if op != VC_OP_NOP and op != VC_OP_STORE and op != VC_OP_BOUNDS_CHK
+               and op != VC_OP_CONST and vc_is_float_op(op) == 0
+               and vc_ty[i] != 7 and vc_ty[i] != 10 {
+                v2s[i] = u8(ns)
+                s2v[ns] = u32(i)
+                ns = ns + 1
+            }
+        }
+        i = i + 1
+    }
+    if ns == 0 { return 0 }
+
+    let ctx: u64 = vcx_init(ns, 64)
+    let s: u64 = 0
+    loop {
+        if s >= ns { break }
+        let vi: u64 = u64(s2v[s])
+        let rm: u64 = if vc_prov_root[vi] != 0 { 128 } else { 0xFF }
+        _ = vcx_seed_vcir_val(ctx, s, vc_ulo[vi], vc_uhi[vi], u64(vc_aln_sh[vi]),
+                              vc_aln_rem[vi], u64(vc_prov_root[vi]), 0, rm)
+        // Extract non-power-of-2 congruence & affine relations from MUL / ADD defs (no unsigned wrap!)
+        let op: u8 = vc_op[vi]
+        if op == VC_OP_MUL and vc_ty_bw(vc_ty[vi]) == 64 {
+            let a: u32 = vc_resolve(vc_a[vi])
+            let b: u32 = vc_resolve(vc_b[vi])
+            if a != VC_NONE and b != VC_NONE and u64(a) < nv and u64(b) < nv {
+                let x_v: u32 = VC_NONE
+                let c_v: u64 = 0
+                if vc_op[u64(b)] == VC_OP_CONST { x_v = a; c_v = vc_imm[u64(b)] }
+                else if vc_op[u64(a)] == VC_OP_CONST { x_v = b; c_v = vc_imm[u64(a)] }
+                if x_v != VC_NONE and c_v >= 2 and c_v <= VCX_MOD_CAP {
+                    let is_p2: u64 = if (c_v & (c_v - 1)) == 0 { 1 } else { 0 }
+                    let no_wrap: u64 = if vc_uhi[u64(x_v)] <= VCX_U64_MAX / c_v { 1 } else { 0 }
+                    if is_p2 == 1 or no_wrap == 1 {
+                        _ = vcx_emit_cong(ctx, s, 0, c_v, VCX_DOM_CONG)
+                    }
+                    if no_wrap == 1 and v2s[u64(x_v)] < u8(ns) and vc_blk[vi] == vc_blk[u64(x_v)] {
+                        _ = vcx_emit_disc_poly(ctx, s, u64(v2s[u64(x_v)]), 0, c_v, 0, 0, VCX_DOM_POLY)
+                    }
+                }
+            }
+        } else if op == VC_OP_ADD and vc_ty_bw(vc_ty[vi]) == 64 {
+            let a: u32 = vc_resolve(vc_a[vi])
+            let b: u32 = vc_resolve(vc_b[vi])
+            if a != VC_NONE and b != VC_NONE and u64(a) < nv and u64(b) < nv {
+                let x_v: u32 = VC_NONE
+                let c_v: u64 = 0
+                if vc_op[u64(b)] == VC_OP_CONST { x_v = a; c_v = vc_imm[u64(b)] }
+                else if vc_op[u64(a)] == VC_OP_CONST { x_v = b; c_v = vc_imm[u64(a)] }
+                if x_v != VC_NONE and c_v > 0 and vc_uhi[u64(x_v)] <= VCX_U64_MAX - c_v
+                   and v2s[u64(x_v)] < u8(ns) and vc_blk[vi] == vc_blk[u64(x_v)] {
+                    _ = vcx_emit_disc_poly(ctx, s, u64(v2s[u64(x_v)]), c_v, 1, 0, 0, VCX_DOM_POLY)
+                }
+            }
+        }
+        s = s + 1
+    }
+
+    // Seed function-entry dominating facts (`vc_fact_blk[fi] == 0`) — sound across all blocks!
+    let nf: u64 = vc_meta[5]
+    let fi: u64 = 0
+    loop {
+        if fi >= nf { break }
+        if vc_fact_blk[fi] == 0 {
+            let fop: u8 = vc_fact_op[fi]
+            let fl: u32 = vc_resolve(vc_fact_lhs[fi])
+            let fr: u32 = vc_resolve(vc_fact_rhs[fi])
+            if fl != VC_NONE and u64(fl) < nv {
+                let fli: u64 = u64(fl)
+                if fop == VC_OP_EQ {
+                    let has_c: u64 = 0
+                    let cval: u64 = 0
+                    if fr == VC_NONE { has_c = 1; cval = vc_fact_imm[fi] }
+                    else if u64(fr) < nv and vc_op[u64(fr)] == VC_OP_CONST { has_c = 1; cval = vc_imm[u64(fr)] }
+                    if has_c == 1 and vc_op[fli] == VC_OP_UREM {
+                        // `(x % m) == cval` -> exact arbitrary-modulus congruence `x == cval (mod m)`!
+                        let ux: u32 = vc_resolve(vc_a[fli])
+                        let um: u32 = vc_resolve(vc_b[fli])
+                        if ux != VC_NONE and um != VC_NONE and u64(ux) < nv and u64(um) < nv
+                           and vc_op[u64(um)] == VC_OP_CONST and v2s[u64(ux)] < u8(ns) {
+                            let mv: u64 = vc_imm[u64(um)]
+                            if mv >= 2 and mv <= VCX_MOD_CAP and cval < mv {
+                                _ = vcx_emit_cong(ctx, u64(v2s[u64(ux)]), cval, mv, VCX_DOM_CONG)
+                            }
+                        }
+                    } else if has_c == 1 and v2s[fli] < u8(ns) {
+                        _ = vcx_emit_range(ctx, u64(v2s[fli]), cval, cval, VCX_DOM_RANGE)
+                    } else if fr != VC_NONE and u64(fr) < nv and v2s[fli] < u8(ns) and v2s[u64(fr)] < u8(ns) {
+                        _ = vcx_emit_eq(ctx, u64(v2s[fli]), u64(v2s[u64(fr)]), VCX_DOM_EQ)
+                    }
+                } else if fop == VC_OP_NE and fr != VC_NONE and u64(fr) < nv
+                          and v2s[fli] < u8(ns) and v2s[u64(fr)] < u8(ns) {
+                    _ = vcx_emit_neq(ctx, u64(v2s[fli]), u64(v2s[u64(fr)]), VCX_DOM_EQ)
+                } else if fop == VC_FACT_DISJOINT and fr != VC_NONE and u64(fr) < nv
+                          and v2s[fli] < u8(ns) and v2s[u64(fr)] < u8(ns) {
+                    _ = vcx_emit_disj(ctx, u64(v2s[fli]), u64(v2s[u64(fr)]), 1, 1, 1, VCX_DOM_DISJ)
+                } else if v2s[fli] < u8(ns) {
+                    let sl_f: u64 = u64(v2s[fli])
+                    let has_c2: u64 = 0
+                    let cv2: u64 = 0
+                    if fr == VC_NONE { has_c2 = 1; cv2 = vc_fact_imm[fi] }
+                    else if u64(fr) < nv and vc_op[u64(fr)] == VC_OP_CONST { has_c2 = 1; cv2 = vc_imm[u64(fr)] }
+                    if has_c2 == 1 {
+                        if fop == VC_OP_ULT and cv2 > 0 { _ = vcx_emit_range(ctx, sl_f, 0, cv2 - 1, VCX_DOM_RANGE) }
+                        else if fop == VC_OP_ULE { _ = vcx_emit_range(ctx, sl_f, 0, cv2, VCX_DOM_RANGE) }
+                        else if fop == VC_OP_UGT and cv2 < VCX_U64_MAX { _ = vcx_emit_range(ctx, sl_f, cv2 + 1, VCX_U64_MAX, VCX_DOM_RANGE) }
+                        else if fop == VC_OP_UGE { _ = vcx_emit_range(ctx, sl_f, cv2, VCX_U64_MAX, VCX_DOM_RANGE) }
+                    }
+                }
+            }
+        }
+        fi = fi + 1
+    }
+
+    let fp_rc: u64 = vcx_fixpoint(ctx)
+    let tightened: u64 = 0
+    if fp_rc == VCX_FP_SAT {
+        s = 0
+        loop {
+            if s >= ns { break }
+            let v: u32 = s2v[s]
+            let vi: u64 = u64(v)
+            let (xlo: u64, xhi: u64) = vcx_query_range(ctx, s)
+            let (cr: u64, cm: u64) = vcx_query_cong(ctx, s)
+            let (nlo: u64, nhi: u64, tok: u64) = ck_range_cong_tighten_u64(xlo, xhi, cm, cr)
+            if tok == 1 and nlo <= nhi {
+                let did_v: u64 = 0
+                if nlo > vc_ulo[vi] and nlo <= vc_uhi[vi] { vc_ulo[vi] = nlo; did_v = 1 }
+                if nhi < vc_uhi[vi] and nhi >= vc_ulo[vi] { vc_uhi[vi] = nhi; did_v = 1 }
+                if cm >= 2 and (cm & (cm - 1)) == 0 {
+                    let sh_c: u64 = ck_ctz64(cm)
+                    if sh_c <= 63 and sh_c > u64(vc_aln_sh[vi]) {
+                        vc_aln_sh[vi] = u8(sh_c)
+                        vc_aln_rem[vi] = cr & (cm - 1)
+                        did_v = 1
+                    }
+                }
+                if did_v == 1 {
+                    _ = vc_np_reduce(v)
+                    tightened = tightened + 1
+                }
+            }
+            s = s + 1
+        }
+        // Aggressive cross-domain dead-edge pruning (guarded by `vcir_mode[2] == 0` for --cert safety!)
+        if vcir_mode[2] == 0 {
+            let nb: u64 = vc_meta[1]
+            let bi: u64 = 0
+            loop {
+                if bi >= nb { break }
+                if vc_blk_reach[bi] != 0 and vc_blk_term[bi] == VC_TERM_BR and vc_blk_dead_br[bi] == 2 {
+                    let cond: u32 = vc_resolve(vc_blk_cond[bi])
+                    if cond != VC_NONE and u64(cond) < nv {
+                        let ci: u64 = u64(cond)
+                        let cop: u8 = vc_op[ci]
+                        if cop == VC_OP_EQ or cop == VC_OP_NE {
+                            let cl: u32 = vc_resolve(vc_a[ci])
+                            let cr_v: u32 = vc_resolve(vc_b[ci])
+                            if cl != VC_NONE and cr_v != VC_NONE and u64(cl) < nv and u64(cr_v) < nv {
+                                let xv: u32 = VC_NONE
+                                let cv: u64 = 0
+                                if vc_op[u64(cr_v)] == VC_OP_CONST { xv = cl; cv = vc_imm[u64(cr_v)] }
+                                else if vc_op[u64(cl)] == VC_OP_CONST { xv = cr_v; cv = vc_imm[u64(cl)] }
+                                if xv != VC_NONE and vc_op[u64(xv)] == VC_OP_UREM {
+                                    // Branch on `(y % m) == cv` (or `!= cv`) against `vcx` congruence/range!
+                                    let yv: u32 = vc_resolve(vc_a[u64(xv)])
+                                    let mv_id: u32 = vc_resolve(vc_b[u64(xv)])
+                                    if yv != VC_NONE and mv_id != VC_NONE and u64(yv) < nv and u64(mv_id) < nv
+                                       and vc_op[u64(mv_id)] == VC_OP_CONST and v2s[u64(yv)] < u8(ns) {
+                                        let m_mod: u64 = vc_imm[u64(mv_id)]
+                                        if m_mod >= 2 and m_mod <= VCX_MOD_CAP and cv < m_mod {
+                                            let ys: u64 = u64(v2s[u64(yv)])
+                                            let (ylo: u64, yhi: u64) = vcx_query_range(ctx, ys)
+                                            let (yr: u64, ym: u64) = vcx_query_cong(ctx, ys)
+                                            let (mm: u64, mr: u64, mok: u64) = ck_dom_cong_meet(ym, yr, m_mod, cv)
+                                            let sat_eq: u64 = 1
+                                            if mok == 0 {
+                                                sat_eq = 0
+                                            } else {
+                                                let (_tl: u64, _th: u64, tok2: u64) = ck_range_cong_tighten_u64(ylo, yhi, mm, mr)
+                                                if tok2 == 0 { sat_eq = 0 }
+                                            }
+                                            if sat_eq == 0 {
+                                                // `(y % m) == cv` is provably UNSAT!
+                                                vc_blk_dead_br[bi] = if cop == VC_OP_EQ { 0 } else { 1 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                bi = bi + 1
+            }
+        }
+    }
+    tightened
+
 fn vc_pass_lattice() cap(io) -> u64 =
+    _ = vc_fp_reset_map()
     _ = vc_collect_branch_facts()
     let nr: u64 = vc_meta[8]
     let iter: u64 = 0
@@ -1550,6 +1925,20 @@ fn vc_pass_lattice() cap(io) -> u64 =
         if changed == 0 { break }
         iter = iter + 1
     }
+    if vc_pass_xbus() > 0 {
+        let ri2: u64 = 0
+        loop {
+            if ri2 >= nr { break }
+            let b2: u64 = u64(vc_rpo_list[ri2])
+            let v2: u32 = vc_blk_head[b2]
+            loop {
+                if v2 == VC_NONE { break }
+                _ = vc_transfer_val(v2)
+                v2 = vc_next[u64(v2)]
+            }
+            ri2 = ri2 + 1
+        }
+    }
     1
 
 // ===========================================================================
@@ -1558,11 +1947,26 @@ fn vc_pass_lattice() cap(io) -> u64 =
 
 fn vc_mccarthy_clear() cap(io) -> u64 =
     vc_st_cnt[0] = 0
+    _ = vcic_reset()
     1
 
-fn vc_prov_disjoint(r1: u32, lo1: i64, hi1: i64, sz1: u8, r2: u32, lo2: i64, hi2: i64, sz2: u8) -> u64 =
+fn vc_prov_disjoint(r1: u32, lo1: i64, hi1: i64, sz1: u8, r2: u32, lo2: i64, hi2: i64, sz2: u8) cap(io) -> u64 =
     if r1 == 0 or r2 == 0 { return 0 }
-    if r1 != r2 { return 1 }
+    if r1 != r2 {
+        // Explicit pairwise disjointness (IPA / VPF2 / NoAlias / ptr_disjoint)
+        if vc_roots_marked_disjoint(r1, r2) == 1 { return 1 }
+        // Tag convention:
+        //   0x80000000.. = parameter roots (may alias other params or global state unless marked disjoint)
+        //   0x40000000.. = stack lbuf roots (disjoint from EVERY other distinct root!)
+        //   1..0x3FFFFFFF = global state / const roots (disjoint from each other and from lbufs!)
+        let p1: u32 = r1 & 0x80000000
+        let p2: u32 = r2 & 0x80000000
+        let l1: u32 = r1 & 0x40000000
+        let l2: u32 = r2 & 0x40000000
+        if l1 != 0 or l2 != 0 { return 1 }
+        if p1 == 0 and p2 == 0 { return 1 }
+        return 0
+    }
     // Same provenance root: check non-overlapping byte intervals [lo1, hi1+sz1) vs [lo2, hi2+sz2)
     let (e1: i64, o1: u64) = vc_i64_add_exact(hi1, i64(sz1))
     let (e2: i64, o2: u64) = vc_i64_add_exact(hi2, i64(sz2))
@@ -1592,59 +1996,159 @@ fn vc_mem_access_span(addr_v: u32, idx_v: u32, esz: u8) cap(io) -> (u32, i64, i6
     }
     (root, VC_I64_MIN, VC_I64_MAX)
 
-fn vc_mccarthy_record(addr_v: u32, idx_v: u32, val_v: u32, esz: u8, sgn: u8) cap(io) -> u64 =
+fn vc_mccarthy_record(st_vid: u32, addr_v: u32, idx_v: u32, val_v: u32, esz: u8, sgn: u8, sid: u32) cap(io) -> u64 =
     let (root: u32, lo: i64, hi: i64) = vc_mem_access_span(addr_v, idx_v, esz)
     if root == 0 {
         // Untracked/unknown-root store conservatively clobbers the entire per-block store log!
         vc_st_cnt[0] = 0
+        _ = vcic_reset()
         return 0
+    }
+    // Wave 42C: Track bounded byte-interval writes in `Interval-Coll` (`vcic_*`)
+    _ = vcic_register_root(u64(root), 0x7FFFFFFF)
+    if lo >= 0 and hi >= lo and u64(hi) <= 0x7FFFFFFF - u64(esz) {
+        _ = vcic_record_write(u64(root), u64(lo), u64(hi) + u64(esz), 1)
+    } else {
+        _ = vcic_widen_root(u64(root))
     }
     let n: u64 = vc_st_cnt[0]
     if n >= VC_MAX_STORES {
-        // Shift out oldest entry or reset conservatively
         vc_st_cnt[0] = 0
         n = 0
     }
+    vc_st_kind[n] = 0
     vc_st_root[n] = root
     vc_st_off_lo[n] = lo
     vc_st_off_hi[n] = hi
     vc_st_addr[n] = vc_resolve(addr_v)
     vc_st_idx[n] = vc_resolve(idx_v)
     vc_st_val[n] = vc_resolve(val_v)
+    vc_st_vid[n] = st_vid
+    vc_st_sid[n] = sid
+    vc_st_aux0[n] = 0
+    vc_st_aux1[n] = 0
+    vc_st_cflg[n] = 0
     vc_st_sz[n] = esz
     vc_st_sgn[n] = sgn
     vc_st_cnt[0] = n + 1
     1
 
-fn vc_mccarthy_lookup(addr_v: u32, idx_v: u32, esz: u8, sgn: u8) cap(io) -> u32 =
+// Selective IPA-guided McCarthy call clobbering (Wave 38 Leap #2 + Leap #6).
+// Pure calls and calls with disjoint state/param write sets preserve prior stores and log a CALL barrier!
+fn vc_mccarthy_clobber_call(cfi: u32, arg_start: u64, nargs: u64) cap(io) -> u64 =
+    if vc_st_cnt[0] == 0 { return 1 }
+    if ipa_meta[0] == 0 or cfi >= 16384 or u64(cfi) >= ipa_meta[1] {
+        vc_st_cnt[0] = 0
+        _ = vcic_reset()
+        return 0
+    }
+    let is_pure: u64 = vc_ipa_is_pure(cfi)
+    if is_pure == 0 and (ipa_fn_flags[cfi] & IPA_FLG_HAS_UNKNOWN_CALL) != 0 {
+        vc_st_cnt[0] = 0
+        _ = vcic_reset()
+        return 0
+    }
+    let w_bloom: u64 = if is_pure == 1 { 0 } else { ipa_fn_w_st_bloom[cfi] }
+    let w_pmask: u32 = if is_pure == 1 { 0 } else { ipa_fn_w_ptr_mask[cfi] }
+
+    // Determine whether any mutable pointer/slice arg could alias a logged store
+    let may_clob_ptr: u64 = 0
+    if is_pure == 0 and w_pmask != 0 {
+        may_clob_ptr = 1
+    }
+    let bflg: u16 = 1 | (if may_clob_ptr == 0 { 2 } else { 0 })
+
+    // Append CALL barrier if space allows (else clear conservatively)
+    let n: u64 = vc_st_cnt[0]
+    if n >= VC_MAX_STORES {
+        vc_st_cnt[0] = 0
+        return 0
+    }
+    vc_st_kind[n] = 1
+    vc_st_root[n] = cfi
+    vc_st_off_lo[n] = 0
+    vc_st_off_hi[n] = 0
+    vc_st_addr[n] = VC_NONE
+    vc_st_idx[n] = VC_NONE
+    vc_st_val[n] = VC_NONE
+    vc_st_vid[n] = cfi
+    vc_st_sid[n] = 0xFFFFFFFF
+    vc_st_aux0[n] = w_bloom
+    vc_st_aux1[n] = u64(w_pmask)
+    vc_st_cflg[n] = bflg
+    vc_st_sz[n] = u8(is_pure)
+    vc_st_sgn[n] = 0
+    vc_st_cnt[0] = n + 1
+    let _as_u: u64 = arg_start
+    let _na_u: u64 = nargs
+    1
+
+fn vc_mccarthy_lookup(ld_vid: u32, addr_v: u32, idx_v: u32, esz: u8, sgn: u8, ld_sid: u32) cap(io) -> u32 =
     let ra: u32 = vc_resolve(addr_v)
     let ri: u32 = vc_resolve(idx_v)
     let (root: u32, lo: i64, hi: i64) = vc_mem_access_span(ra, ri, esz)
+    if root == 0 { return VC_NONE }
     let n: u64 = vc_st_cnt[0]
     let i: u64 = n
+    let n_bars: u64 = 0
+    let bar_base: u64 = ptr_of(vc_mc_bar_buf)
     loop {
         if i == 0 { break }
         i = i - 1
+        if vc_st_kind[i] == 1 {
+            // Intervening CALL barrier: verify callee cannot clobber `(root, ld_sid)`
+            let is_p: u8 = vc_st_sz[i]
+            let cflg: u16 = vc_st_cflg[i]
+            let w_bl: u64 = vc_st_aux0[i]
+            if (cflg & 1) == 0 { return VC_NONE }
+            if is_p != 1 {
+                if (cflg & 2) == 0 { return VC_NONE }
+                if ld_sid != 0xFFFFFFFF {
+                    let sbit: u64 = u64(1) << u64(ld_sid & 63)
+                    if (w_bl & sbit) != 0 { return VC_NONE }
+                } else {
+                    if w_bl != 0 { return VC_NONE }
+                }
+            }
+            if n_bars < 64 {
+                _ = vc_cw_pack_barrier(bar_base + n_bars * 24, 1, is_p, cflg, vc_st_vid[i], w_bl, vc_st_aux1[i])
+                n_bars = n_bars + 1
+            } else {
+                return VC_NONE
+            }
+            continue
+        }
         let sr: u32 = vc_st_root[i]
         let slo: i64 = vc_st_off_lo[i]
         let shi: i64 = vc_st_off_hi[i]
         let ssz: u8 = vc_st_sz[i]
         // Exact match check (same root + identical address/index OR identical singleton offset)
-        let exact: u64 = 0
+        let match_k: u8 = 255
         if sr != 0 and sr == root and ssz == esz and vc_st_sgn[i] == sgn {
-            if vc_st_addr[i] == ra and vc_st_idx[i] == ri {
-                exact = 1
-            } else if lo == hi and slo == shi and lo == slo {
-                exact = 1
+            if lo == hi and slo == shi and lo == slo {
+                match_k = 0
+            } else if vc_st_addr[i] == ra and vc_st_idx[i] == ri and lo == slo and hi == shi and ld_vid != vc_st_vid[i] {
+                match_k = 1
             }
         }
-        if exact == 1 {
+        if match_k <= 1 {
+            // Check i64 non-overflow of `hi + esz` for certificate soundness
+            let (_le: i64, ok_le: u64) = vc_i64_add_exact(hi, i64(esz))
+            if ok_le == 0 { return VC_NONE }
+            if vc_cert_enabled[0] != 0 or vc_cert_enabled[1] != 0 {
+                _ = vc_cw_log_mccarthy(ld_vid, vc_st_vid[i], root, lo, hi, sr, slo, shi, esz, sgn, ssz, vc_st_sgn[i], match_k, ld_sid, u8(n_bars), if n_bars > 0 { bar_base } else { 0 })
+            }
             vcir_stats[10] = vcir_stats[10] + 1
             return vc_resolve(vc_st_val[i])
         }
         // Check definite non-overlap via Provenance
         if vc_prov_disjoint(root, lo, hi, esz, sr, slo, shi, ssz) == 0 {
-            // May alias: stop immediately (fail-closed!)
+            return VC_NONE
+        }
+        if n_bars < 64 {
+            _ = vc_cw_pack_barrier(bar_base + n_bars * 24, 0, ssz, 0, sr, u64(slo), u64(shi))
+            n_bars = n_bars + 1
+        } else {
             return VC_NONE
         }
     }

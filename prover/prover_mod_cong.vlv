@@ -1,0 +1,605 @@
+// ===========================================================================
+// Velvet Prover (Wave 42A): Multi-Variable Linear Congruence Closure
+// (`prover/prover_mod_cong.vlv`) — ~11 KiB `.bss`, 0 Syscalls, Wasm-Safe!
+// ===========================================================================
+// Solves `sum_{j=0}^{nv-1} a_j * x_j == b (mod m)` for arbitrary `m >= 2`
+// (primes, composites like mod 6, 12, 100, 4096, and full 64-bit moduli):
+//   - Unit-inverse Gaussian elimination (`mc_mod_inv` via `ck_ext_gcd`)
+//   - Euclidean GCD-step pivots for non-unit composite moduli (`mod 6, 12, ...`)
+//   - 1-variable GCD reduction (`g * c' * x == g * b' (mod g * m')`)
+//   - Cross-modulus CRT combination (`ck_dom_cong_meet`) on 1-var unit rows
+//   - Zero-trust TCB contradiction verifier (`tcb_verify_mod_cong_unsat`):
+//       kind 1: single generator row g-divisibility conflict (`g | a_j, g | m, g ∤ b`)
+//       kind 2: exact linear combination weights `w_i` mod `m` against original rows
+//       kind 3: cross-modulus CRT gcd conflict (`r1 % gcd(m1, m2) != r2 % gcd(m1, m2)`)
+// ===========================================================================
+
+const MC_MAX_V: u64 = 16
+const MC_MAX_R: u64 = 32
+const MC_MAX_G: u64 = 16
+
+state mc_nv:        [u64; 1]
+state mc_nr:        [u64; 1]
+state mc_ng:        [u64; 1]
+state mc_unsat:     [u64; 1]
+state mc_unsat_k:   [u64; 1]   // 1=gcd_row, 2=weighted_lin_comb, 3=crt_conflict
+state mc_unsat_m:   [u64; 1]
+state mc_unsat_a:   [u64; 4]   // witness payload (row/g or m1/r1/m2/r2)
+state mc_bad_wt:    [u64; 16]  // generator weights for unsat_k == 2
+state mc_stats:     [u64; 4]   // [0]=unit_pivots, [1]=euclid_steps, [2]=crt_combines, [3]=unsat_replayed
+
+// Original input generators (read by zero-trust TCB verifier)
+state mc_orig_m:    [u64; 16]
+state mc_orig_c:    [u64; 256]  // 16 * 16
+state mc_orig_b:    [u64; 16]
+
+// Working reduced rows (up to 32 rows x 16 vars)
+state mc_row_m:     [u64; 32]
+state mc_row_c:     [u64; 512]  // 32 * 16
+state mc_row_b:     [u64; 32]
+state mc_row_wt:    [u64; 512]  // 32 * 16 weights in generator space
+state mc_row_alive: [u8; 32]
+
+// Extended Euclidean modular inverse: returns `(ok, inv)` with `(a0 * inv) % m == 1`.
+fn mc_mod_inv(a0: u64, m: u64) cap(io) -> (u64, u64) =
+    if m <= 1 { return (0, 0) }
+    let a: u64 = a0 % m
+    if a == 0 { return (0, 0) }
+    let (g: u64, inv: u64) = ck_ext_gcd(a, m)
+    if g != 1 { return (0, 0) }
+    if ck_mod_mul(a, inv, m) != 1 { return (0, 0) }
+    (1, inv)
+
+fn mc_tcb_cong_conflict_ok(m1: u64, r1: u64, m2: u64, r2: u64) cap(io) -> u64 =
+    if m1 < 2 or m2 < 2 { return 0 }
+    let g: u64 = ck_gcd64(m1, m2)
+    if g <= 1 { return 0 }
+    if ((r1 % m1) % g) != ((r2 % m2) % g) { 1 } else { 0 }
+
+fn mc_reset(nv: u64) cap(io) -> u64 =
+    mc_nv[0] = if nv <= MC_MAX_V { nv } else { MC_MAX_V }
+    mc_nr[0] = 0
+    mc_ng[0] = 0
+    mc_unsat[0] = 0
+    mc_unsat_k[0] = 0
+    mc_unsat_m[0] = 0
+    mc_unsat_a[0] = 0; mc_unsat_a[1] = 0; mc_unsat_a[2] = 0; mc_unsat_a[3] = 0
+    mc_stats[0] = 0; mc_stats[1] = 0; mc_stats[2] = 0; mc_stats[3] = 0
+    let i: u64 = 0
+    loop {
+        if i >= MC_MAX_R { break }
+        mc_row_alive[i] = 0
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= MC_MAX_G { break }
+        mc_bad_wt[i] = 0
+        i = i + 1
+    }
+    0
+
+// Independent zero-trust TCB contradiction verifier!
+fn tcb_verify_mod_cong_unsat() cap(io) -> u64 =
+    if mc_unsat[0] != 1 { return 0 }
+    let uk: u64 = mc_unsat_k[0]
+    let nv: u64 = mc_nv[0]
+    let ng: u64 = mc_ng[0]
+    if uk == 1 {
+        let ri: u64 = mc_unsat_a[0]
+        let g: u64 = mc_unsat_a[1]
+        if ri >= ng or g <= 1 { return 0 }
+        let m: u64 = mc_orig_m[ri]
+        if m < 2 or (m % g) != 0 { return 0 }
+        let j: u64 = 0
+        loop {
+            if j >= nv { break }
+            if (mc_orig_c[ri * 16 + j] % g) != 0 { return 0 }
+            j = j + 1
+        }
+        if (mc_orig_b[ri] % g) != 0 {
+            mc_stats[3] = mc_stats[3] + 1
+            return 1
+        }
+        return 0
+    }
+    if uk == 2 {
+        let m: u64 = mc_unsat_m[0]
+        if m < 2 or ng == 0 or ng > MC_MAX_G { return 0 }
+        let any_w: u64 = 0
+        let g: u64 = 0
+        loop {
+            if g >= ng { break }
+            if (mc_bad_wt[g] % m) != 0 {
+                if mc_orig_m[g] != m { return 0 }
+                any_w = 1
+            }
+            g = g + 1
+        }
+        if any_w == 0 { return 0 }
+        let j: u64 = 0
+        loop {
+            if j >= nv { break }
+            let acc: u64 = 0
+            g = 0
+            loop {
+                if g >= ng { break }
+                let wg: u64 = mc_bad_wt[g] % m
+                if wg != 0 {
+                    acc = ck_mod_add(acc, ck_mod_mul(wg, mc_orig_c[g * 16 + j], m), m)
+                }
+                g = g + 1
+            }
+            if acc != 0 { return 0 }
+            j = j + 1
+        }
+        let acc_b: u64 = 0
+        g = 0
+        loop {
+            if g >= ng { break }
+            let wg: u64 = mc_bad_wt[g] % m
+            if wg != 0 {
+                acc_b = ck_mod_add(acc_b, ck_mod_mul(wg, mc_orig_b[g], m), m)
+            }
+            g = g + 1
+        }
+        if acc_b != 0 {
+            mc_stats[3] = mc_stats[3] + 1
+            return 1
+        }
+        return 0
+    }
+    if uk == 3 {
+        let m1: u64 = mc_unsat_a[0]; let r1: u64 = mc_unsat_a[1]
+        let m2: u64 = mc_unsat_a[2]; let r2: u64 = mc_unsat_a[3]
+        if mc_tcb_cong_conflict_ok(m1, r1, m2, r2) == 1 {
+            mc_stats[3] = mc_stats[3] + 1
+            return 1
+        }
+        return 0
+    }
+    0
+
+// Record certified linear-combination contradiction witness scaled by `scale` mod `m`.
+// When row `r_idx` has `g | c_j` for all `j` and `g ∤ b`, `scale = m / g` annihilates
+// every coefficient mod `m` while leaving `scale * b != 0 (mod m)`.
+fn mc_record_wt_unsat(r_idx: u64, m: u64, scale: u64) cap(io) -> u64 =
+    let sc: u64 = if scale == 0 { 1 } else { scale % m }
+    let g: u64 = 0
+    loop {
+        if g >= MC_MAX_G { break }
+        mc_bad_wt[g] = ck_mod_mul(mc_row_wt[r_idx * 16 + g], sc, m)
+        g = g + 1
+    }
+    mc_unsat[0] = 1
+    mc_unsat_k[0] = 2
+    mc_unsat_m[0] = m
+    1
+
+// Add a linear congruence `sum_j c[j]*x[j] == b (mod m)` for arbitrary `m >= 2`.
+fn mc_add_gen(c_ptr: u64, b_val: u64, m: u64) cap(io) -> u64 =
+    if mc_unsat[0] == 1 { return 1 }
+    let nv: u64 = mc_nv[0]
+    let gid: u64 = mc_ng[0]
+    let rid: u64 = mc_nr[0]
+    if m < 2 or gid >= MC_MAX_G or rid >= MC_MAX_R { return 0 }
+
+    mc_orig_m[gid] = m
+    mc_orig_b[gid] = b_val % m
+    let j: u64 = 0
+    let g_all: u64 = m
+    loop {
+        if j >= nv { break }
+        let cj: u64 = ptr_read_u64(c_ptr + j * 8) % m
+        mc_orig_c[gid * 16 + j] = cj
+        if cj != 0 { g_all = ck_gcd64(g_all, cj) }
+        j = j + 1
+    }
+    mc_ng[0] = gid + 1
+
+    if g_all > 1 and (mc_orig_b[gid] % g_all) != 0 {
+        mc_unsat[0] = 1
+        mc_unsat_k[0] = 1
+        mc_unsat_a[0] = gid
+        mc_unsat_a[1] = g_all
+        return 1
+    }
+
+    mc_row_m[rid] = m
+    mc_row_b[rid] = b_val % m
+    j = 0
+    loop {
+        if j >= nv { break }
+        mc_row_c[rid * 16 + j] = mc_orig_c[gid * 16 + j]
+        j = j + 1
+    }
+    let g: u64 = 0
+    loop {
+        if g >= MC_MAX_G { break }
+        mc_row_wt[rid * 16 + g] = if g == gid { 1 } else { 0 }
+        g = g + 1
+    }
+    mc_row_alive[rid] = 1
+    mc_nr[0] = rid + 1
+
+    mc_saturate()
+
+// Install derived 1-variable unit row `x_v == rem (mod mod_v)` if not already present.
+// Returns: 0 = unchanged/full, 1 = added new row, 2 = CRT conflict detected!
+fn mc_install_unit_row(v: u64, mod_v: u64, rem_in: u64) cap(io) -> u64 =
+    if mod_v < 2 or v >= mc_nv[0] { return 0 }
+    let nv: u64 = mc_nv[0]
+    let rem: u64 = rem_in % mod_v
+    let dr: u64 = 0
+    loop {
+        if dr >= mc_nr[0] { break }
+        if mc_row_alive[dr] == 1 and mc_row_m[dr] == mod_v and mc_row_c[dr * 16 + v] == 1 {
+            let dnz: u64 = 0
+            let dj: u64 = 0
+            loop {
+                if dj >= nv { break }
+                if mc_row_c[dr * 16 + dj] != 0 { dnz = dnz + 1 }
+                dj = dj + 1
+            }
+            if dnz == 1 {
+                if mc_row_b[dr] != rem {
+                    mc_unsat[0] = 1
+                    mc_unsat_k[0] = 3
+                    mc_unsat_a[0] = mod_v; mc_unsat_a[1] = mc_row_b[dr]
+                    mc_unsat_a[2] = mod_v; mc_unsat_a[3] = rem
+                    return 2
+                }
+                return 0
+            }
+        }
+        dr = dr + 1
+    }
+    if mc_nr[0] >= MC_MAX_R { return 0 }
+    let nid: u64 = mc_nr[0]
+    mc_row_m[nid] = mod_v
+    mc_row_b[nid] = rem
+    let j: u64 = 0
+    loop { if j >= nv { break }; mc_row_c[nid * 16 + j] = 0; j = j + 1 }
+    mc_row_c[nid * 16 + v] = 1
+    let g: u64 = 0
+    loop { if g >= MC_MAX_G { break }; mc_row_wt[nid * 16 + g] = 0; g = g + 1 }
+    mc_row_alive[nid] = 1
+    mc_nr[0] = nid + 1
+    1
+
+// Saturation loop:
+//   1. Check zero rows & gcd-divisibility conflicts (producing certified witnesses!).
+//   2. Same-modulus Gaussian elimination (unit inverse pivot OR Euclidean GCD-step).
+//   3. 1-variable non-unit GCD reduction + cross-modulus CRT combination on 1-var unit rows.
+fn mc_saturate() cap(io) -> u64 =
+    let nv: u64 = mc_nv[0]
+    let round: u64 = 0
+    loop {
+        if round >= 64 or mc_unsat[0] == 1 { break }
+        round = round + 1
+        let nr: u64 = mc_nr[0]
+        let changed: u64 = 0
+
+        // 1. Check zero rows & gcd divisibility
+        let r: u64 = 0
+        loop {
+            if r >= nr or mc_unsat[0] == 1 { break }
+            if mc_row_alive[r] == 1 {
+                let m: u64 = mc_row_m[r]
+                let any_nz: u64 = 0
+                let nz_cnt: u64 = 0
+                let last_v: u64 = 0
+                let j: u64 = 0
+                loop {
+                    if j >= nv { break }
+                    let cj: u64 = mc_row_c[r * 16 + j] % m
+                    mc_row_c[r * 16 + j] = cj
+                    if cj != 0 {
+                        any_nz = 1
+                        nz_cnt = nz_cnt + 1
+                        last_v = j
+                    }
+                    j = j + 1
+                }
+                mc_row_b[r] = mc_row_b[r] % m
+                if any_nz == 0 {
+                    if mc_row_b[r] != 0 { return mc_record_wt_unsat(r, m, 1) }
+                    mc_row_alive[r] = 0
+                } else {
+                    let gr: u64 = m
+                    j = 0
+                    loop {
+                        if j >= nv { break }
+                        let cj: u64 = mc_row_c[r * 16 + j]
+                        if cj != 0 { gr = ck_gcd64(gr, cj) }
+                        j = j + 1
+                    }
+                    if gr > 1 and (mc_row_b[r] % gr) != 0 {
+                        return mc_record_wt_unsat(r, m, m / gr)
+                    }
+                    // Derive reduced 1-var unit row from `c*x == b (mod m)` when `g = gcd(c, m) > 1`
+                    if nz_cnt == 1 and gr > 1 and m / gr >= 2 {
+                        let m_red: u64 = m / gr
+                        let c_red: u64 = mc_row_c[r * 16 + last_v] / gr
+                        let b_red: u64 = mc_row_b[r] / gr
+                        let (oki: u64, inv_r: u64) = mc_mod_inv(c_red, m_red)
+                        if oki == 1 {
+                            let ir: u64 = mc_install_unit_row(last_v, m_red, ck_mod_mul(b_red, inv_r, m_red))
+                            if ir == 2 { return 1 }
+                            if ir == 1 { changed = 1 }
+                        }
+                    }
+                }
+            }
+            r = r + 1
+        }
+
+        // 2. Same-modulus elimination (unit-inverse AND Euclidean GCD-step pivots!)
+        let p: u64 = 0
+        loop {
+            if p >= nr or mc_unsat[0] == 1 { break }
+            if mc_row_alive[p] == 1 {
+                let mp: u64 = mc_row_m[p]
+                let lp: u64 = 999
+                let j: u64 = 0
+                loop {
+                    if j >= nv { break }
+                    if mc_row_c[p * 16 + j] != 0 { lp = j; break }
+                    j = j + 1
+                }
+                if lp < nv {
+                    let cp: u64 = mc_row_c[p * 16 + lp]
+                    let (has_inv: u64, inv_cp: u64) = mc_mod_inv(cp, mp)
+                    if has_inv == 1 and cp != 1 {
+                        j = 0
+                        loop {
+                            if j >= nv { break }
+                            mc_row_c[p * 16 + j] = ck_mod_mul(mc_row_c[p * 16 + j], inv_cp, mp)
+                            j = j + 1
+                        }
+                        mc_row_b[p] = ck_mod_mul(mc_row_b[p], inv_cp, mp)
+                        let g: u64 = 0
+                        loop {
+                            if g >= MC_MAX_G { break }
+                            mc_row_wt[p * 16 + g] = ck_mod_mul(mc_row_wt[p * 16 + g], inv_cp, mp)
+                            g = g + 1
+                        }
+                        cp = 1
+                        mc_stats[0] = mc_stats[0] + 1
+                        changed = 1
+                    }
+                    let q: u64 = 0
+                    loop {
+                        if q >= nr or mc_unsat[0] == 1 { break }
+                        if q != p and mc_row_alive[q] == 1 and mc_row_m[q] == mp {
+                            let cq: u64 = mc_row_c[q * 16 + lp]
+                            if cq != 0 {
+                                if has_inv == 1 and cp == 1 {
+                                    j = 0
+                                    loop {
+                                        if j >= nv { break }
+                                        let sub_c: u64 = ck_mod_mul(cq, mc_row_c[p * 16 + j], mp)
+                                        mc_row_c[q * 16 + j] = ck_mod_sub(mc_row_c[q * 16 + j], sub_c, mp)
+                                        j = j + 1
+                                    }
+                                    let sub_b: u64 = ck_mod_mul(cq, mc_row_b[p], mp)
+                                    mc_row_b[q] = ck_mod_sub(mc_row_b[q], sub_b, mp)
+                                    let g: u64 = 0
+                                    loop {
+                                        if g >= MC_MAX_G { break }
+                                        let sub_w: u64 = ck_mod_mul(cq, mc_row_wt[p * 16 + g], mp)
+                                        mc_row_wt[q * 16 + g] = ck_mod_sub(mc_row_wt[q * 16 + g], sub_w, mp)
+                                        g = g + 1
+                                    }
+                                    mc_stats[0] = mc_stats[0] + 1
+                                    changed = 1
+                                } else if cq >= cp and cp > 0 {
+                                    let kq: u64 = cq / cp
+                                    j = 0
+                                    loop {
+                                        if j >= nv { break }
+                                        let sub_c: u64 = ck_mod_mul(kq, mc_row_c[p * 16 + j], mp)
+                                        mc_row_c[q * 16 + j] = ck_mod_sub(mc_row_c[q * 16 + j], sub_c, mp)
+                                        j = j + 1
+                                    }
+                                    let sub_b: u64 = ck_mod_mul(kq, mc_row_b[p], mp)
+                                    mc_row_b[q] = ck_mod_sub(mc_row_b[q], sub_b, mp)
+                                    let g: u64 = 0
+                                    loop {
+                                        if g >= MC_MAX_G { break }
+                                        let sub_w: u64 = ck_mod_mul(kq, mc_row_wt[p * 16 + g], mp)
+                                        mc_row_wt[q * 16 + g] = ck_mod_sub(mc_row_wt[q * 16 + g], sub_w, mp)
+                                        g = g + 1
+                                    }
+                                    mc_stats[1] = mc_stats[1] + 1
+                                    changed = 1
+                                }
+                            }
+                        }
+                        q = q + 1
+                    }
+                }
+            }
+            p = p + 1
+        }
+
+        // 3. Cross-modulus CRT on 1-variable unit rows: `x_v == r1 (mod m1)` & `x_v == r2 (mod m2)`
+        let r1: u64 = 0
+        loop {
+            if r1 >= nr or mc_unsat[0] == 1 { break }
+            if mc_row_alive[r1] == 1 {
+                let nz1: u64 = 0; let v1: u64 = 0
+                let j: u64 = 0
+                loop {
+                    if j >= nv { break }
+                    if mc_row_c[r1 * 16 + j] != 0 { nz1 = nz1 + 1; v1 = j }
+                    j = j + 1
+                }
+                if nz1 == 1 and mc_row_c[r1 * 16 + v1] == 1 {
+                    let m1: u64 = mc_row_m[r1]; let b1: u64 = mc_row_b[r1]
+                    let r2: u64 = r1 + 1
+                    loop {
+                        if r2 >= nr or mc_unsat[0] == 1 { break }
+                        if mc_row_alive[r2] == 1 and mc_row_m[r2] != m1 {
+                            let nz2: u64 = 0; let v2: u64 = 0
+                            j = 0
+                            loop {
+                                if j >= nv { break }
+                                if mc_row_c[r2 * 16 + j] != 0 { nz2 = nz2 + 1; v2 = j }
+                                j = j + 1
+                            }
+                            if nz2 == 1 and v2 == v1 and mc_row_c[r2 * 16 + v2] == 1 {
+                                let m2: u64 = mc_row_m[r2]; let b2: u64 = mc_row_b[r2]
+                                let (lcm: u64, rem: u64, ok: u64) = ck_dom_cong_meet(m1, b1, m2, b2)
+                                if ok == 0 {
+                                    mc_unsat[0] = 1
+                                    mc_unsat_k[0] = 3
+                                    mc_unsat_a[0] = m1; mc_unsat_a[1] = b1
+                                    mc_unsat_a[2] = m2; mc_unsat_a[3] = b2
+                                    return 1
+                                }
+                                mc_stats[2] = mc_stats[2] + 1
+                                if lcm != m1 and lcm != m2 {
+                                    let ir2: u64 = mc_install_unit_row(v1, lcm, rem)
+                                    if ir2 == 2 { return 1 }
+                                    if ir2 == 1 { changed = 1 }
+                                }
+                            }
+                        }
+                        r2 = r2 + 1
+                    }
+                }
+            }
+            r1 = r1 + 1
+        }
+
+        if changed == 0 { break }
+    }
+    mc_unsat[0]
+
+// Extract the tightest 1-variable congruence `(m, r)` derived for variable `v`.
+fn mc_get_var_cong(v: u64) cap(io) -> (u64, u64) =
+    let nv: u64 = mc_nv[0]
+    let nr: u64 = mc_nr[0]
+    let best_m: u64 = 1
+    let best_r: u64 = 0
+    if v >= nv { return (1, 0) }
+    let r: u64 = 0
+    loop {
+        if r >= nr { break }
+        if mc_row_alive[r] == 1 and mc_row_c[r * 16 + v] == 1 {
+            let nz: u64 = 0
+            let j: u64 = 0
+            loop {
+                if j >= nv { break }
+                if mc_row_c[r * 16 + j] != 0 { nz = nz + 1 }
+                j = j + 1
+            }
+            if nz == 1 and mc_row_m[r] > best_m {
+                best_m = mc_row_m[r]
+                best_r = mc_row_b[r]
+            }
+        }
+        r = r + 1
+    }
+    (best_m, best_r)
+
+// Built-in self-test verifying:
+//   - Mixed-modulus CRT + RANGE x CONG snapping (`x % 3 == 2 && x % 5 == 3 && x <= 20 => x == 8`)
+//   - Large-modulus CRT (`x % 4096 == 0 && x % 3 == 0 => x % 12288 == 0`)
+//   - Composite-modulus contradiction (`2*x + 4*y == 3 (mod 6)` -> UNSAT + TCB)
+//   - Multi-variable elimination (`x + y == 1 (mod 6)`, `x - y == 2 (mod 6)` -> UNSAT + TCB + tamper rejection)
+//   - Non-unit Euclidean pivot (`4*x + 2*y == 2 (mod 6)`, `2*x + 4*y == 1 (mod 6)` -> UNSAT + TCB)
+//   - Cross-modulus CRT conflict (`x == 1 (mod 6)`, `x == 2 (mod 9)` -> UNSAT + TCB)
+//   - Positive feasible systems NEVER falsely rejected
+//   - Exact `wide256` arithmetic (`ck_w256_add/sub/mul_i64/cmp`)
+// Returns 0 on pass, nonzero error code on failure.
+fn mc_self_test() cap(io) -> u64 =
+    let r0: [u64; 16]
+    let r1: [u64; 16]
+    let p0: u64 = ptr_of(r0)
+    let p1: u64 = ptr_of(r1)
+    let e: u64 = 0
+    loop {
+        // 1. Modular inverse sanity
+        let (ok1: u64, inv1: u64) = mc_mod_inv(3, 7)
+        if ok1 != 1 or inv1 != 5 { e = 1; break }
+        let (ok2: u64, _inv2: u64) = mc_mod_inv(2, 6)
+        if ok2 != 0 { e = 2; break }
+
+        // 2. Mixed-modulus CRT + RANGE x CONG snapping: x % 3 == 2 && x % 5 == 3 && x <= 20 => x == 8
+        _ = mc_reset(1)
+        _ = ptr_write_u64(p0, 1)
+        if mc_add_gen(p0, 2, 3) != 0 { e = 3; break }
+        if mc_add_gen(p0, 3, 5) != 0 { e = 4; break }
+        let (cm1: u64, cr1: u64) = mc_get_var_cong(0)
+        if cm1 != 15 or cr1 != 8 { e = 5; break }
+        let (tlo: i64, thi: i64, tok: u64) = ck_range_cong_tighten(0, 20, cm1, cr1)
+        if tok != 1 or tlo != 8 or thi != 8 { e = 6; break }
+        let (_elo: i64, _ehi: i64, eok: u64) = ck_range_cong_tighten(1, 7, cm1, cr1)
+        if eok != 0 { e = 7; break }
+
+        // 3. Large-modulus CRT (> 1024): x % 4096 == 0 && x % 3 == 0 => x % 12288 == 0
+        _ = mc_reset(1)
+        _ = ptr_write_u64(p0, 1)
+        if mc_add_gen(p0, 0, 4096) != 0 { e = 8; break }
+        if mc_add_gen(p0, 0, 3) != 0 { e = 9; break }
+        let (cm2: u64, cr2: u64) = mc_get_var_cong(0)
+        if cm2 != 12288 or cr2 != 0 { e = 10; break }
+
+        // 4. Composite-modulus contradiction: 2*x + 4*y == 3 (mod 6) -> UNSAT + TCB
+        _ = mc_reset(2)
+        _ = ptr_write_u64(p0, 2); _ = ptr_write_u64(p0 + 8, 4)
+        if mc_add_gen(p0, 3, 6) != 1 { e = 11; break }
+        if tcb_verify_mod_cong_unsat() != 1 { e = 12; break }
+
+        // 5. Multi-variable elimination: x + y == 1 (mod 6), x - y == 2 (mod 6) -> 2*x == 3 (mod 6) UNSAT!
+        _ = mc_reset(2)
+        _ = ptr_write_u64(p0, 1); _ = ptr_write_u64(p0 + 8, 1)
+        _ = ptr_write_u64(p1, 1); _ = ptr_write_u64(p1 + 8, 5)
+        if mc_add_gen(p0, 1, 6) != 0 { e = 13; break }
+        if mc_add_gen(p1, 2, 6) != 1 { e = 14; break }
+        if tcb_verify_mod_cong_unsat() != 1 { e = 15; break }
+        mc_bad_wt[0] = (mc_bad_wt[0] + 1) % 6
+        if tcb_verify_mod_cong_unsat() != 0 { e = 16; break }
+
+        // 6. Non-unit Euclidean GCD pivot: 4*x + 2*y == 2 (mod 6), 2*x + 4*y == 1 (mod 6) -> UNSAT!
+        _ = mc_reset(2)
+        _ = ptr_write_u64(p0, 4); _ = ptr_write_u64(p0 + 8, 2)
+        _ = ptr_write_u64(p1, 2); _ = ptr_write_u64(p1 + 8, 4)
+        if mc_add_gen(p0, 2, 6) != 0 { e = 17; break }
+        if mc_add_gen(p1, 1, 6) != 1 { e = 18; break }
+        if tcb_verify_mod_cong_unsat() != 1 { e = 19; break }
+
+        // 7. Cross-modulus CRT conflict: x == 1 (mod 6) && x == 2 (mod 9) -> UNSAT!
+        _ = mc_reset(1)
+        _ = ptr_write_u64(p0, 1)
+        if mc_add_gen(p0, 1, 6) != 0 { e = 20; break }
+        if mc_add_gen(p0, 2, 9) != 1 { e = 21; break }
+        if tcb_verify_mod_cong_unsat() != 1 { e = 22; break }
+
+        // 8. Positive feasible cases MUST NEVER be falsely rejected!
+        _ = mc_reset(2)
+        _ = ptr_write_u64(p0, 1); _ = ptr_write_u64(p0 + 8, 1)
+        _ = ptr_write_u64(p1, 1); _ = ptr_write_u64(p1 + 8, 5)
+        if mc_add_gen(p0, 1, 6) != 0 { e = 23; break }
+        if mc_add_gen(p1, 3, 6) != 0 { e = 24; break }
+        _ = mc_reset(2)
+        _ = ptr_write_u64(p0, 2); _ = ptr_write_u64(p0 + 8, 4)
+        if mc_add_gen(p0, 2, 6) != 0 { e = 25; break }
+
+        // 9. Exact wide256 arithmetic check (beyond i128: 2^120 * 2^120 = 2^240)
+        let wa: [u64; 4]; let wb: [u64; 4]; let wc: [u64; 4]; let wd: [u64; 4]
+        let ap: u64 = ptr_of(wa); let bp: u64 = ptr_of(wb); let cp: u64 = ptr_of(wc); let dp: u64 = ptr_of(wd)
+        let hi120: i64 = i64(u64(1) << 56)
+        if ck_w256_mul_i128(ap, 0, hi120, 0, hi120) != 1 { e = 26; break }
+        if ptr_read_u64(ap + 24) != (u64(1) << 48) { e = 27; break }
+        if ck_w256_mul_i64(bp, ap, -1) != 1 { e = 28; break }
+        if ck_w256_add(cp, ap, bp) != 1 or ck_w256_is_zero(cp) != 1 { e = 29; break }
+        if ck_w256_cmp(ap, bp) != 1 or ck_w256_cmp(bp, ap) != -1 { e = 30; break }
+        _ = ck_w256_from_i64(dp, -1)
+        if ck_w256_sub(cp, ap, dp) != 1 or ptr_read_u64(cp) != 1 or ptr_read_u64(cp + 24) != (u64(1) << 48) { e = 31; break }
+        if ck_w256_mul_i64(cp, ap, 1000000) != 0 { e = 32; break }
+        break
+    }
+    e

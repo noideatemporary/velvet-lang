@@ -1,0 +1,931 @@
+// ---------------------------------------------------------------------------
+// Stage 25: Module Namespace Resolver (`import "..." as alias` + `pub`) &
+//           Comptime Specialization (`fn f[const P: T, ...]` + `comptime if`)
+// ---------------------------------------------------------------------------
+
+fn intern_ident_at(pos: u32, ln: u32) cap(io) -> u32 =
+    if ln == 0 or ln > 64 or pos + ln > 16777212 { return 0 }
+    let src_base: u64 = fe_arena[0]
+    let h_id: u32.wrap = 2166136261
+    let k: u32 = 0
+    loop {
+        if k >= ln { break }
+        h_id = (h_id ^ u32(ptr_read_u8(src_base + u64(pos + k)))) * 16777619
+        k = k + 1
+    }
+    sym_intern(pos, ln, h_id)
+
+fn tok_get_nl(t: u32) cap(io) -> u32 =
+    if t >= 2097152 { 0 } else { u32((tok_nl_bits[t >> 6] >> u64(t & 63)) & 1) }
+
+fn tok_set_nl(t: u32, v: u32) cap(io) -> u32 =
+    if t < 2097152 {
+        let w: u32 = t >> 6
+        let bit: u64 = u64(1) << u64(t & 63)
+        if v != 0 { tok_nl_bits[w] = tok_nl_bits[w] | bit }
+        else { tok_nl_bits[w] = tok_nl_bits[w] & (0xFFFFFFFFFFFFFFFF ^ bit) }
+    }
+    0
+
+fn tok_is_comptime(t: u32) cap(io) -> u32 =
+    if t >= 2097152 or tok_kind[t] != 3 or tok_len[t] != 8 { return 0 }
+    let p: u32 = tok_pos[t]
+    if p + 8 > 16777216 { return 0 }
+    if src_b(p) == 99 and src_b(p + 1) == 111 and src_b(p + 2) == 109 and src_b(p + 3) == 112
+        and src_b(p + 4) == 116 and src_b(p + 5) == 105 and src_b(p + 6) == 109 and src_b(p + 7) == 101
+    { 1 } else { 0 }
+
+fn synth_write_u64(v: u64) cap(io) -> u32 =
+    let base: u64 = fe_arena[0]
+    let p: u32 = synth_src_cur[0]
+    if p + 24 >= 16777212 { return 0 }
+    if v == 0 {
+        _ = ptr_write_u8(base + u64(p), 48)
+        synth_src_cur[0] = p + 1
+        return 1
+    }
+    let tmp_p: u32 = p
+    let cur: u64 = v
+    let nd: u32 = 0
+    loop {
+        if cur == 0 or nd >= 20 { break }
+        _ = ptr_write_u8(base + u64(tmp_p + nd), u8((cur % 10) + 48))
+        cur = cur / 10
+        nd = nd + 1
+    }
+    let lo: u32 = 0
+    let hi: u32 = nd - 1
+    loop {
+        if lo >= hi { break }
+        let a: u8 = ptr_read_u8(base + u64(tmp_p + lo))
+        let b: u8 = ptr_read_u8(base + u64(tmp_p + hi))
+        _ = ptr_write_u8(base + u64(tmp_p + lo), b)
+        _ = ptr_write_u8(base + u64(tmp_p + hi), a)
+        lo = lo + 1
+        hi = hi - 1
+    }
+    synth_src_cur[0] = p + nd
+    nd
+
+// --- Comptime Constant Expression Evaluator & Monomorphizer ---
+
+fn ct_lookup_val(sym: u32) cap(io) -> (u64, u8, u32) =
+    let nb: u32 = ct_bind_n[0]
+    let i: u32 = 0
+    loop {
+        if i >= nb { break }
+        if ct_bind_sym[i] == sym { return (ct_bind_val[i], ct_bind_sgn[i], 1) }
+        i = i + 1
+    }
+    if sym != 0 and ct_gc_cnt[0] != 0 {
+        let h_gc: u32.wrap = sym * 2654435761
+        let sl_gc: u32 = h_gc & 32767
+        let st_gc: u32 = 0
+        loop {
+            if st_gc >= 32768 { break }
+            let cur_gc: u32 = ct_gc_ht[sl_gc]
+            if cur_gc == 0 { break }
+            let j: u32 = cur_gc - 1
+            if j < 16384 and ct_gc_sym[j] == sym { return (ct_gc_val[j], ct_gc_sgn[j], 1) }
+            sl_gc = (sl_gc + 1) & 32767
+            st_gc = st_gc + 1
+        }
+    }
+    (0, 0, 0)
+
+fn ct_apply_op(opc: u8, vsp_in: u32) cap(io) -> u32 =
+    let vsp: u32 = vsp_in
+    if opc >= 100 {
+        if vsp < 1 { return 999 }
+        let a: u64 = ct_ev_vstk[vsp - 1]
+        let sa: u8 = ct_ev_sstk[vsp - 1]
+        if opc == 101 {
+            ct_ev_vstk[vsp - 1] = 0 - a
+            ct_ev_sstk[vsp - 1] = 1
+        } else if opc == 102 {
+            ct_ev_vstk[vsp - 1] = if a == 0 { 1 } else { 0 }
+            ct_ev_sstk[vsp - 1] = 0
+        }
+        return vsp
+    }
+    if vsp < 2 { return 999 }
+    let b: u64 = ct_ev_vstk[vsp - 1]
+    let sb: u8 = ct_ev_sstk[vsp - 1]
+    let a: u64 = ct_ev_vstk[vsp - 2]
+    let sa: u8 = ct_ev_sstk[vsp - 2]
+    let sgn: u8 = if sa == 1 or sb == 1 { 1 } else { 0 }
+    let r: u64.wrap = 0
+    let rs: u8 = sgn
+    if opc == 1 { r = a + b }
+    else if opc == 2 { r = a - b }
+    else if opc == 3 { r = a * b }
+    else if opc == 4 {
+        if b == 0 { return 999 }
+        r = if sgn == 1 { u64(i64(a) / i64(b)) } else { a / b }
+    } else if opc == 5 {
+        if b == 0 { return 999 }
+        r = if sgn == 1 { u64(i64(a) % i64(b)) } else { a % b }
+    } else if opc == 6 { r = a & b }
+    else if opc == 7 { r = a | b }
+    else if opc == 8 { r = a ^ b }
+    else if opc == 9 { r = a << (b & 63) }
+    else if opc == 10 { r = if sgn == 1 { u64(i64(a) >> (b & 63)) } else { a >> (b & 63) } }
+    else if opc == 11 { r = if a == b { 1 } else { 0 }; rs = 0 }
+    else if opc == 12 { r = if a != b { 1 } else { 0 }; rs = 0 }
+    else if opc == 13 { r = if (if sgn == 1 { i64(a) < i64(b) } else { a < b }) { 1 } else { 0 }; rs = 0 }
+    else if opc == 14 { r = if (if sgn == 1 { i64(a) <= i64(b) } else { a <= b }) { 1 } else { 0 }; rs = 0 }
+    else if opc == 15 { r = if (if sgn == 1 { i64(a) > i64(b) } else { a > b }) { 1 } else { 0 }; rs = 0 }
+    else if opc == 16 { r = if (if sgn == 1 { i64(a) >= i64(b) } else { a >= b }) { 1 } else { 0 }; rs = 0 }
+    else if opc == 17 { r = if a != 0 and b != 0 { 1 } else { 0 }; rs = 0 }
+    else if opc == 18 { r = if a != 0 or b != 0 { 1 } else { 0 }; rs = 0 }
+    ct_ev_vstk[vsp - 2] = r
+    ct_ev_sstk[vsp - 2] = rs
+    vsp - 1
+
+fn ct_eval_expr(s: u32, e: u32) cap(io) -> u32 =
+    ct_ev_res[0] = 0; ct_ev_res[1] = 0; ct_ev_res[2] = 0; ct_ev_res[3] = if s < 2097152 { u64(tok_pos[s]) } else { 0 }
+    if s >= e { return 0 }
+    let vsp: u32 = 0
+    let osp: u32 = 0
+    let expect_val: u32 = 1
+    let p: u32 = s
+    loop {
+        if p >= e { break }
+        let tk: u8 = tok_kind[p]
+        if expect_val == 1 {
+            if tk == 1 {
+                if vsp >= 64 { return 0 }
+                ct_ev_vstk[vsp] = get_tok_val(p)
+                ct_ev_sstk[vsp] = 0
+                vsp = vsp + 1
+                expect_val = 0
+                p = p + 1
+            } else if tk == 29 or tk == 30 {
+                if vsp >= 64 { return 0 }
+                ct_ev_vstk[vsp] = if tk == 29 { 1 } else { 0 }
+                ct_ev_sstk[vsp] = 0
+                vsp = vsp + 1
+                expect_val = 0
+                p = p + 1
+            } else if tk == 3 {
+                // Allow cast `u64(...)` / `i64(...)` / `u32(...)` / `i32(...)` / `u16(...)` / `u8(...)`
+                let ntk_c: u8 = if p + 1 < e { tok_kind[p + 1] } else { 0 }
+                if ntk_c == 50 and tok_len[p] <= 3 and parse_arb_int_tok(p) != 255 {
+                    let cty: u8 = parse_arb_int_tok(p)
+                    if osp >= 64 { return 0 }
+                    ct_ev_ostk[osp] = if type_is_signed(cty) == 1 { 201 } else { 202 }
+                    ct_ev_pstk[osp] = 0
+                    osp = osp + 1
+                    p = p + 2
+                } else {
+                    let (cv, cs, ok) = ct_lookup_val(tok_sym[p])
+                    if ok == 0 or vsp >= 64 {
+                        ct_ev_res[3] = u64(tok_pos[p])
+                        return 0
+                    }
+                    ct_ev_vstk[vsp] = cv
+                    ct_ev_sstk[vsp] = cs
+                    vsp = vsp + 1
+                    expect_val = 0
+                    p = p + 1
+                }
+            } else if tk == 69 or tk == 28 {
+                if osp >= 64 { return 0 }
+                ct_ev_ostk[osp] = if tk == 69 { 101 } else { 102 }
+                ct_ev_pstk[osp] = 12
+                osp = osp + 1
+                p = p + 1
+            } else if tk == 50 {
+                if osp >= 64 { return 0 }
+                ct_ev_ostk[osp] = 200
+                ct_ev_pstk[osp] = 0
+                osp = osp + 1
+                p = p + 1
+            } else {
+                ct_ev_res[3] = u64(tok_pos[p])
+                return 0
+            }
+        } else {
+            if tk == 51 {
+                loop {
+                    if osp == 0 { return 0 }
+                    let top_op: u8 = ct_ev_ostk[osp - 1]
+                    osp = osp - 1
+                    if top_op == 200 { break }
+                    if top_op == 201 or top_op == 202 {
+                        if vsp >= 1 { ct_ev_sstk[vsp - 1] = if top_op == 201 { 1 } else { 0 } }
+                        break
+                    }
+                    vsp = ct_apply_op(top_op, vsp)
+                    if vsp == 999 { return 0 }
+                }
+                p = p + 1
+            } else {
+                let bop: u8 = binop_code(tk)
+                if bop == 0 {
+                    ct_ev_res[3] = u64(tok_pos[p])
+                    return 0
+                }
+                let prec: u8 = binop_prec(bop)
+                loop {
+                    if osp == 0 { break }
+                    let top_op: u8 = ct_ev_ostk[osp - 1]
+                    if top_op >= 200 or ct_ev_pstk[osp - 1] < prec { break }
+                    osp = osp - 1
+                    vsp = ct_apply_op(top_op, vsp)
+                    if vsp == 999 { return 0 }
+                }
+                if osp >= 64 { return 0 }
+                ct_ev_ostk[osp] = bop
+                ct_ev_pstk[osp] = prec
+                osp = osp + 1
+                expect_val = 1
+                p = p + 1
+            }
+        }
+    }
+    if expect_val == 1 { return 0 }
+    loop {
+        if osp == 0 { break }
+        let top_op: u8 = ct_ev_ostk[osp - 1]
+        osp = osp - 1
+        if top_op >= 200 { return 0 }
+        vsp = ct_apply_op(top_op, vsp)
+        if vsp == 999 { return 0 }
+    }
+    if vsp != 1 { return 0 }
+    ct_ev_res[0] = ct_ev_vstk[0]
+    ct_ev_res[1] = u64(ct_ev_sstk[0])
+    ct_ev_res[2] = 1
+    1
+
+fn ct_tk_r(i: u32) with Inline cap(io) -> u8 = ptr_read_u8(ct_meta[0] + u64(i))
+fn ct_tk_w(i: u32, v: u8) with Inline cap(io) -> u32 =
+    _ = ptr_write_u8(ct_meta[0] + u64(i), v)
+    0
+fn ct_pos_r(i: u32) with Inline cap(io) -> u32 = ptr_read_u32(ct_meta[1] + (u64(i) << 2))
+fn ct_pos_w(i: u32, v: u32) with Inline cap(io) -> u32 =
+    _ = ptr_write_u32(ct_meta[1] + (u64(i) << 2), v)
+    0
+fn ct_len_r(i: u32) with Inline cap(io) -> u32 = ptr_read_u32(ct_meta[2] + (u64(i) << 2))
+fn ct_len_w(i: u32, v: u32) with Inline cap(io) -> u32 =
+    _ = ptr_write_u32(ct_meta[2] + (u64(i) << 2), v)
+    0
+fn ct_sym_r(i: u32) with Inline cap(io) -> u32 = ptr_read_u32(ct_meta[3] + (u64(i) << 2))
+fn ct_sym_w(i: u32, v: u32) with Inline cap(io) -> u32 =
+    _ = ptr_write_u32(ct_meta[3] + (u64(i) << 2), v)
+    0
+fn ct_val_r(i: u32) with Inline cap(io) -> u64 = ptr_read_u64(ct_meta[4] + (u64(i) << 3))
+fn ct_val_w(i: u32, v: u64) with Inline cap(io) -> u32 =
+    _ = ptr_write_u64(ct_meta[4] + (u64(i) << 3), v)
+    0
+fn ct_nl_r(w: u32) with Inline cap(io) -> u64 = ptr_read_u64(ct_meta[5] + (u64(w) << 3))
+fn ct_nl_w(w: u32, v: u64) with Inline cap(io) -> u32 =
+    _ = ptr_write_u64(ct_meta[5] + (u64(w) << 3), v)
+    0
+fn ct_skip_r(i: u32) with Inline cap(io) -> u8 = ptr_read_u8(ct_meta[6] + u64(i))
+fn ct_skip_w(i: u32, v: u8) with Inline cap(io) -> u32 =
+    _ = ptr_write_u8(ct_meta[6] + u64(i), v)
+    0
+
+fn ct_emit_tok(tk: u8, pos: u32, ln: u32, sym: u32, val: u64, nl: u32) cap(io) -> u32 =
+    let n: u32 = ct_out_n[0]
+    if n >= 2097150 {
+        if g[42] == 0 { g[42] = 3; g[43] = pos; err_ovf_tbl[0] = 15 }
+        return n
+    }
+    _ = ct_tk_w(n, tk)
+    _ = ct_pos_w(n, pos)
+    _ = ct_len_w(n, ln)
+    _ = ct_sym_w(n, sym)
+    _ = ct_val_w(n, val)
+    let w: u32 = n >> 6
+    let bit: u64 = u64(1) << u64(n & 63)
+    if nl != 0 { _ = ct_nl_w(w, ct_nl_r(w) | bit) }
+    else { _ = ct_nl_w(w, ct_nl_r(w) & (0xFFFFFFFFFFFFFFFF ^ bit)) }
+    ct_out_n[0] = n + 1
+    n + 1
+
+fn ct_emit_u64_lit(v: u64, pos: u32, nl: u32) cap(io) -> u32 =
+    let sym: u32 = 0
+    let val: u64 = 0
+    if v < 32768 {
+        sym = u16(v)
+    } else {
+        let bni: u32 = big_num_cnt[0]
+        if bni < 32767 {
+            big_num_val[bni] = v
+            big_num_cnt[0] = bni + 1
+            sym = u16(32768 + bni)
+        } else {
+            sym = 65535
+            val = v
+        }
+    }
+    ct_emit_tok(1, pos, 1, sym, val, nl)
+
+fn ct_lookup_tpl(sym: u32) cap(io) -> u32 =
+    let n: u32 = ct_tpl_cnt[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if ct_tpl_sym[i] == sym { return i }
+        i = i + 1
+    }
+    0xFFFFFFFF
+
+fn synth_mangle_ct(orig_pos: u32, orig_len: u32, tid: u32, iid: u32, ncp: u32) cap(io) -> (u32, u32, u32) =
+    let base: u64 = fe_arena[0]
+    let p0: u32 = synth_src_cur[0]
+    if p0 + orig_len + 96 >= 16777212 { return (orig_pos, orig_len, 0) }
+    let copy_l: u32 = if orig_len <= 40 { orig_len } else { 40 }
+    let k: u32 = 0
+    loop {
+        if k >= copy_l { break }
+        _ = ptr_write_u8(base + u64(p0 + k), ptr_read_u8(base + u64(orig_pos + k)))
+        k = k + 1
+    }
+    let cur_p: u32 = p0 + copy_l
+    _ = ptr_write_u8(base + u64(cur_p), 95)
+    _ = ptr_write_u8(base + u64(cur_p + 1), 95)
+    _ = ptr_write_u8(base + u64(cur_p + 2), 99)
+    synth_src_cur[0] = cur_p + 3
+    let ci: u32 = 0
+    loop {
+        if ci >= ncp { break }
+        if ci > 0 {
+            let up: u32 = synth_src_cur[0]
+            _ = ptr_write_u8(base + u64(up), 95)
+            synth_src_cur[0] = up + 1
+        }
+        let v: u64 = ct_inst_vals[(iid * 8) + ci]
+        let sgn: u8 = ct_tpl_cpsgn[(tid * 8) + ci]
+        if sgn == 1 and (v >> 63) != 0 {
+            let mp: u32 = synth_src_cur[0]
+            _ = ptr_write_u8(base + u64(mp), 109)
+            synth_src_cur[0] = mp + 1
+            _ = synth_write_u64(0 - v)
+        } else {
+            _ = synth_write_u64(v)
+        }
+        ci = ci + 1
+    }
+    let mlen: u32 = synth_src_cur[0] - p0
+    if mlen > 64 { mlen = 64 }
+    let msym: u32 = intern_ident_at(p0, mlen)
+    (p0, mlen, msym)
+
+fn ct_get_or_add_inst(tid: u32, ncp: u32) cap(io) -> u32 =
+    let ni: u32 = ct_inst_cnt[0]
+    let i: u32 = 0
+    loop {
+        if i >= ni { break }
+        if u32(ct_inst_tid[i]) == tid {
+            let same: u32 = 1
+            let k: u32 = 0
+            loop {
+                if k >= ncp { break }
+                if ct_inst_vals[(i * 8) + k] != ct_call_vals[k] { same = 0; break }
+                k = k + 1
+            }
+            if same == 1 { return i }
+        }
+        i = i + 1
+    }
+    if ni >= 1024 {
+        if g[42] == 0 {
+            let ct_nt: u32 = if tid < 256 and ct_tpl_ntok[tid] < 2097152 { ct_tpl_ntok[tid] } else { 0 }
+            g[42] = 3
+            g[43] = tok_pos[ct_nt]
+            err_ovf_tbl[0] = 16
+        }
+        return 0
+    }
+    ct_inst_tid[ni] = u16(tid)
+    let k2: u32 = 0
+    loop {
+        if k2 >= ncp { break }
+        ct_inst_vals[(ni * 8) + k2] = ct_call_vals[k2]
+        k2 = k2 + 1
+    }
+    let nt: u32 = ct_tpl_ntok[tid]
+    let (mp, ml, ms) = synth_mangle_ct(tok_pos[nt], tok_len[nt], tid, ni, ncp)
+    ct_inst_mpos[ni] = mp
+    ct_inst_mlen[ni] = ml
+    ct_inst_msym[ni] = ms
+    ct_inst_cnt[0] = ni + 1
+    ni
+
+fn ct_range_is_single_expr(s: u32, e: u32) cap(io) -> u32 =
+    if s >= e { return 0 }
+    let bd: u32 = 0
+    let pd: u32 = 0
+    let kd: u32 = 0
+    let p: u32 = s
+    loop {
+        if p >= e { break }
+        let tk: u8 = tok_kind[p]
+        if bd == 0 and pd == 0 and kd == 0 {
+            if tk == 17 or tk == 21 or tk == 24 or tk == 25 or tk == 34 or tk == 58 or tk == 61 or tk == 85 {
+                return 0
+            }
+            if p > s and tok_get_nl(p) != 0 {
+                let ptk: u8 = tok_kind[p - 1]
+                // Newline after non-operator token at depth 0 means multiple statements
+                let prev_cont: u32 =
+                    if (ptk >= 62 and ptk <= 77) or ptk == 26 or ptk == 27 or ptk == 28 or ptk == 20 or ptk == 57 or ptk == 79 { 1 }
+                    else { 0 }
+                let cur_cont: u32 =
+                    if (tk >= 62 and tk <= 77) or tk == 26 or tk == 27 or tk == 20 { 1 }
+                    else { 0 }
+                if prev_cont == 0 and cur_cont == 0 { return 0 }
+            }
+        }
+        if tk == 54 { bd = bd + 1 }
+        else if tk == 55 and bd > 0 { bd = bd - 1 }
+        else if tk == 50 { pd = pd + 1 }
+        else if tk == 51 and pd > 0 { pd = pd - 1 }
+        else if tk == 52 { kd = kd + 1 }
+        else if tk == 53 and kd > 0 { kd = kd - 1 }
+        p = p + 1
+    }
+    1
+
+fn ct_find_match_brace(open_pos: u32, e: u32) cap(io) -> u32 =
+    let d: u32 = 1
+    let p: u32 = open_pos + 1
+    loop {
+        if p >= e { break }
+        let tk: u8 = tok_kind[p]
+        if tk == 54 { d = d + 1 }
+        else if tk == 55 {
+            d = d - 1
+            if d == 0 { return p }
+        }
+        p = p + 1
+    }
+    e
+
+fn ct_expand_range(s: u32, e: u32, depth: u32) cap(io) -> u32 =
+    if depth >= 16 {
+        if g[42] == 0 { g[42] = 3; g[43] = if s < 2097152 { tok_pos[s] } else { 0 }; err_ovf_tbl[0] = 17 }
+        return 0
+    }
+    let p: u32 = s
+    loop {
+        if p >= e or g[42] != 0 { break }
+        if depth == 0 and ct_skip_r(p) != 0 {
+            p = p + 1
+            continue
+        }
+        let tk: u8 = tok_kind[p]
+        let nl_p: u32 = tok_get_nl(p)
+
+        // 1. `comptime if <cond> { ... } [else if <cond> { ... }]* [else { ... }]`
+        if tk == 3 and tok_is_comptime(p) == 1 and p + 1 < e and tok_kind[p + 1] == 18 {
+            let ct_pos0: u32 = tok_pos[p]
+            let prev_tk: u8 = if ct_out_n[0] > 0 { ct_tk_r(ct_out_n[0] - 1) } else { 0 }
+            let taken_s: u32 = 0
+            let taken_e: u32 = 0
+            let has_taken: u32 = 0
+            let q: u32 = p + 2
+            let chain_done: u32 = 0
+            let is_else_blk: u32 = 0
+            loop {
+                if chain_done == 1 or q >= e or g[42] != 0 { break }
+                let cond_true: u32 = 1
+                if is_else_blk == 0 {
+                    // Scan condition until `{` at paren/bracket depth 0
+                    let cs: u32 = q
+                    let pd_c: u32 = 0
+                    let kd_c: u32 = 0
+                    loop {
+                        if q >= e { break }
+                        let ctk: u8 = tok_kind[q]
+                        if ctk == 54 and pd_c == 0 and kd_c == 0 { break }
+                        if ctk == 50 { pd_c = pd_c + 1 }
+                        else if ctk == 51 and pd_c > 0 { pd_c = pd_c - 1 }
+                        else if ctk == 52 { kd_c = kd_c + 1 }
+                        else if ctk == 53 and kd_c > 0 { kd_c = kd_c - 1 }
+                        q = q + 1
+                    }
+                    let ce: u32 = q
+                    if q >= e or tok_kind[q] != 54 {
+                        if g[42] == 0 { g[42] = 1; g[43] = ct_pos0 }
+                        break
+                    }
+                    if has_taken == 0 {
+                        if ct_eval_expr(cs, ce) == 0 {
+                            if g[42] == 0 { g[42] = 46; g[43] = u32(ct_ev_res[3]) }
+                            break
+                        }
+                        cond_true = if ct_ev_res[0] != 0 { 1 } else { 0 }
+                    } else {
+                        cond_true = 0
+                    }
+                } else {
+                    if q >= e or tok_kind[q] != 54 {
+                        if g[42] == 0 { g[42] = 1; g[43] = ct_pos0 }
+                        break
+                    }
+                    cond_true = if has_taken == 0 { 1 } else { 0 }
+                }
+                let blk_open: u32 = q
+                let blk_close: u32 = ct_find_match_brace(blk_open, e)
+                if blk_close >= e {
+                    if g[42] == 0 { g[42] = 1; g[43] = tok_pos[blk_open] }
+                    break
+                }
+                if cond_true == 1 and has_taken == 0 {
+                    taken_s = blk_open + 1
+                    taken_e = blk_close
+                    has_taken = 1
+                }
+                q = blk_close + 1
+                if is_else_blk == 0 and q < e and tok_kind[q] == 20 {
+                    q = q + 1
+                    if q < e and tok_kind[q] == 18 {
+                        q = q + 1
+                        is_else_blk = 0
+                    } else {
+                        is_else_blk = 1
+                    }
+                } else {
+                    chain_done = 1
+                }
+            }
+            if g[42] != 0 { return 0 }
+            if has_taken == 1 and taken_s < taken_e {
+                let single_e: u32 = ct_range_is_single_expr(taken_s, taken_e)
+                let expr_ctx: u32 =
+                    if prev_tk == 61 or prev_tk == 50 or prev_tk == 57 or prev_tk == 34 or prev_tk == 79
+                        or (prev_tk >= 62 and prev_tk <= 77) or prev_tk == 26 or prev_tk == 27 or prev_tk == 28
+                    { 1 } else { 0 }
+                let wrap_p: u32 = if single_e == 1 and expr_ctx == 1 { 1 } else { 0 }
+                let out_before: u32 = ct_out_n[0]
+                if wrap_p == 1 { _ = ct_emit_tok(50, ct_pos0, 1, 0, 0, nl_p) }
+                _ = ct_expand_range(taken_s, taken_e, depth + 1)
+                if wrap_p == 1 {
+                    _ = ct_emit_tok(51, ct_pos0, 1, 0, 0, 0)
+                } else if ct_out_n[0] > out_before and nl_p != 0 {
+                    let w0: u32 = out_before >> 6
+                    _ = ct_nl_w(w0, ct_nl_r(w0) | (u64(1) << u64(out_before & 63)))
+                }
+            }
+            p = q
+            continue
+        }
+
+        // 2. Generic call site `fn_name[c0, c1, ...](...)`
+        if tk == 3 and p + 1 < e and tok_kind[p + 1] == 52 {
+            let tid: u32 = ct_lookup_tpl(tok_sym[p])
+            if tid < 256 {
+                let ncp: u32 = u32(ct_tpl_ncp[tid])
+                let q: u32 = p + 2
+                let kd_a: u32 = 1
+                let pd_a: u32 = 0
+                let na: u32 = 0
+                let cur_as: u32 = q
+                loop {
+                    if q >= e or kd_a == 0 { break }
+                    let qtk: u8 = tok_kind[q]
+                    if qtk == 52 { kd_a = kd_a + 1 }
+                    else if qtk == 53 {
+                        kd_a = kd_a - 1
+                        if kd_a == 0 {
+                            if na < 8 { ct_call_as[na] = cur_as; ct_call_ae[na] = q; na = na + 1 }
+                            break
+                        }
+                    } else if qtk == 50 { pd_a = pd_a + 1 }
+                    else if qtk == 51 and pd_a > 0 { pd_a = pd_a - 1 }
+                    else if qtk == 57 and kd_a == 1 and pd_a == 0 {
+                        if na < 8 { ct_call_as[na] = cur_as; ct_call_ae[na] = q; na = na + 1 }
+                        cur_as = q + 1
+                    }
+                    q = q + 1
+                }
+                if kd_a != 0 or q + 1 >= e or tok_kind[q + 1] != 50 {
+                    if g[42] == 0 { g[42] = 1; g[43] = tok_pos[p] }
+                    return 0
+                }
+                if na != ncp {
+                    if g[42] == 0 { g[42] = 2; g[43] = tok_pos[p] }
+                    return 0
+                }
+                let ai: u32 = 0
+                loop {
+                    if ai >= na { break }
+                    if ct_eval_expr(ct_call_as[ai], ct_call_ae[ai]) == 0 {
+                        if g[42] == 0 { g[42] = 46; g[43] = u32(ct_ev_res[3]) }
+                        return 0
+                    }
+                    ct_call_vals[ai] = ct_ev_res[0]
+                    ai = ai + 1
+                }
+                let iid: u32 = ct_get_or_add_inst(tid, ncp)
+                if g[42] != 0 { return 0 }
+                if depth == 0 and ct_first_call[0] == 0xFFFFFFFF {
+                    ct_first_call[0] = ct_out_n[0]
+                }
+                _ = ct_emit_tok(3, ct_inst_mpos[iid], ct_inst_mlen[iid], ct_inst_msym[iid], 0, nl_p)
+                p = q + 1
+                continue
+            }
+        }
+
+        // 3. Substitute active `const` generic parameter with literal
+        if tk == 3 and ct_bind_n[0] > 0 {
+            let prev_is_dot: u32 = if ct_out_n[0] > 0 and ct_tk_r(ct_out_n[0] - 1) == 78 { 1 } else { 0 }
+            if prev_is_dot == 0 {
+                let nb: u32 = ct_bind_n[0]
+                let bi: u32 = 0
+                let hit: u32 = 0
+                loop {
+                    if bi >= nb { break }
+                    if ct_bind_sym[bi] == tok_sym[p] {
+                        let bv: u64 = ct_bind_val[bi]
+                        let bs: u8 = ct_bind_sgn[bi]
+                        if bs == 1 and (bv >> 63) != 0 {
+                            _ = ct_emit_tok(50, tok_pos[p], 1, 0, 0, nl_p)
+                            _ = ct_emit_tok(69, tok_pos[p], 1, 0, 0, 0)
+                            _ = ct_emit_u64_lit(0 - bv, tok_pos[p], 0)
+                            _ = ct_emit_tok(51, tok_pos[p], 1, 0, 0, 0)
+                        } else {
+                            _ = ct_emit_u64_lit(bv, tok_pos[p], nl_p)
+                        }
+                        hit = 1
+                        break
+                    }
+                    bi = bi + 1
+                }
+                if hit == 1 { p = p + 1; continue }
+            }
+        }
+
+        _ = ct_emit_tok(tk, tok_pos[p], tok_len[p], tok_sym[p], tok_val[p], nl_p)
+        p = p + 1
+    }
+    0
+
+fn specialize_comptime(ntoks: u32) cap(io) -> u32 =
+    if saw_comptime[0] == 0 { return ntoks }
+    if fe_ct_init() == 0 {
+        if g[42] == 0 { g[42] = 52; g[43] = 0 }
+        return ntoks
+    }
+    let lim: u32 = if ntoks <= 2097151 { ntoks } else { 2097151 }
+    ct_gc_cnt[0] = 0
+    ct_tpl_cnt[0] = 0
+    ct_inst_cnt[0] = 0
+    ct_bind_n[0] = 0
+    ct_out_n[0] = 0
+
+    let zi: u32 = 0
+    loop {
+        if zi >= lim { break }
+        _ = ct_skip_w(zi, 0)
+        zi = zi + 1
+    }
+
+    // Pass 1: Collect global scalar `const`s & generic `fn name[const P: T, ...]` templates
+    let bd: u32 = 0
+    let pd: u32 = 0
+    let kd: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= lim { break }
+        let tk: u8 = tok_kind[i]
+        if bd == 0 and pd == 0 and kd == 0 {
+            if tk == 11 and i + 4 < lim and tok_kind[i + 1] == 3 and tok_kind[i + 2] == 56 and tok_kind[i + 3] != 52 {
+                // Scalar const: `const NAME : TYPE = <expr>`
+                let csym: u32 = tok_sym[i + 1]
+                let eq_p: u32 = i + 3
+                let c_sgn: u8 = 0
+                if tok_kind[eq_p] == 3 and tok_len[eq_p] <= 3 and parse_arb_int_tok(eq_p) != 255 {
+                    c_sgn = type_is_signed(parse_arb_int_tok(eq_p))
+                }
+                loop {
+                    if eq_p >= lim or tok_kind[eq_p] == 61 or is_top_decl(tok_kind[eq_p]) == 1 { break }
+                    eq_p = eq_p + 1
+                }
+                if eq_p < lim and tok_kind[eq_p] == 61 {
+                    let rs: u32 = eq_p + 1
+                    let re: u32 = rs
+                    let rpd: u32 = 0
+                    loop {
+                        if re >= lim { break }
+                        let rtk: u8 = tok_kind[re]
+                        if rpd == 0 and re > rs and (tok_get_nl(re) != 0 or is_top_decl(rtk) == 1) { break }
+                        if rtk == 50 { rpd = rpd + 1 }
+                        else if rtk == 51 and rpd > 0 { rpd = rpd - 1 }
+                        re = re + 1
+                    }
+                    if ct_eval_expr(rs, re) == 1 {
+                        let gci: u32 = ct_gc_cnt[0]
+                        if gci < 16384 {
+                            ct_gc_sym[gci] = csym
+                            ct_gc_val[gci] = ct_ev_res[0]
+                            ct_gc_sgn[gci] = if c_sgn == 1 or ct_ev_res[1] == 1 { 1 } else { 0 }
+                            ct_gc_cnt[0] = gci + 1
+                            if csym != 0 {
+                                let h_gc: u32.wrap = csym * 2654435761
+                                let sl_gc: u32 = h_gc & 32767
+                                let st_gc: u32 = 0
+                                loop {
+                                    if st_gc >= 32768 { break }
+                                    let cur_gc: u32 = ct_gc_ht[sl_gc]
+                                    if cur_gc == 0 {
+                                        ct_gc_ht[sl_gc] = gci + 1
+                                        break
+                                    }
+                                    if cur_gc - 1 < 16384 and ct_gc_sym[cur_gc - 1] == csym { break }
+                                    sl_gc = (sl_gc + 1) & 32767
+                                    st_gc = st_gc + 1
+                                }
+                            }
+                        } else if g[42] == 0 {
+                            g[42] = 3
+                            g[43] = tok_pos[i + 1]
+                            err_ovf_tbl[0] = 44
+                        }
+                    }
+                }
+            } else if tk == 12 and i + 4 < lim and tok_kind[i + 1] == 3 and tok_kind[i + 2] == 52 {
+                // Generic function template: `fn NAME [ const P0 : T0 , ... ] ( ... ) ...`
+                let tid: u32 = ct_tpl_cnt[0]
+                if tid >= 256 {
+                    if g[42] == 0 { g[42] = 3; g[43] = tok_pos[i + 1]; err_ovf_tbl[0] = 45 }
+                } else {
+                    let q: u32 = i + 3
+                    let ncp: u32 = 0
+                    let tpl_ok: u32 = 1
+                    loop {
+                        if q >= lim { tpl_ok = 0; break }
+                        if tok_kind[q] == 53 { q = q + 1; break }
+                        if tok_kind[q] == 57 { q = q + 1; continue }
+                        if tok_kind[q] == 11 and q + 3 < lim and tok_kind[q + 1] == 3 and tok_kind[q + 2] == 56 {
+                            let psym: u32 = tok_sym[q + 1]
+                            let psgn: u8 = 0
+                            if tok_kind[q + 3] == 3 and tok_len[q + 3] <= 3 and parse_arb_int_tok(q + 3) != 255 {
+                                psgn = type_is_signed(parse_arb_int_tok(q + 3))
+                            }
+                            if ncp < 8 {
+                                ct_tpl_cpsym[(tid * 8) + ncp] = psym
+                                ct_tpl_cpsgn[(tid * 8) + ncp] = psgn
+                                ncp = ncp + 1
+                            }
+                            q = q + 4
+                            // Skip optional `.wrap` or `in lo..hi`
+                            loop {
+                                if q >= lim or tok_kind[q] == 57 or tok_kind[q] == 53 { break }
+                                q = q + 1
+                            }
+                        } else {
+                            tpl_ok = 0; break
+                        }
+                    }
+                    if tpl_ok == 1 and ncp >= 1 and q < lim and tok_kind[q] == 50 {
+                        // Find end of template function (next top-level decl at depth 0)
+                        let fe: u32 = q
+                        let fbd: u32 = 0
+                        let fpd: u32 = 0
+                        let fkd: u32 = 0
+                        loop {
+                            if fe >= lim { break }
+                            let ftk: u8 = tok_kind[fe]
+                            if fbd == 0 and fpd == 0 and fkd == 0 and is_top_decl(ftk) == 1 { break }
+                            if ftk == 54 { fbd = fbd + 1 }
+                            else if ftk == 55 and fbd > 0 { fbd = fbd - 1 }
+                            else if ftk == 50 { fpd = fpd + 1 }
+                            else if ftk == 51 and fpd > 0 { fpd = fpd - 1 }
+                            else if ftk == 52 { fkd = fkd + 1 }
+                            else if ftk == 53 and fkd > 0 { fkd = fkd - 1 }
+                            fe = fe + 1
+                        }
+                        ct_tpl_sym[tid] = tok_sym[i + 1]
+                        ct_tpl_ntok[tid] = i + 1
+                        ct_tpl_s[tid] = i
+                        ct_tpl_be[tid] = q
+                        ct_tpl_e[tid] = fe
+                        ct_tpl_ncp[tid] = u8(ncp)
+                        ct_tpl_cnt[0] = tid + 1
+                        let si: u32 = i
+                        loop {
+                            if si >= fe { break }
+                            _ = ct_skip_w(si, 1)
+                            si = si + 1
+                        }
+                        i = fe
+                        continue
+                    }
+                }
+            }
+        }
+        if tk == 54 { bd = bd + 1 }
+        else if tk == 55 and bd > 0 { bd = bd - 1 }
+        else if tk == 50 { pd = pd + 1 }
+        else if tk == 51 and pd > 0 { pd = pd - 1 }
+        else if tk == 52 { kd = kd + 1 }
+        else if tk == 53 and kd > 0 { kd = kd - 1 }
+        i = i + 1
+    }
+
+    // Pass 2: Expand main token stream (skipping raw generic templates)
+    ct_first_call[0] = 0xFFFFFFFF
+    _ = ct_expand_range(0, lim, 0)
+    if g[42] != 0 { return ntoks }
+    let orig_out_end: u32 = ct_out_n[0]
+
+    // Find start of enclosing top-level `fn` before the first generic call site so callees precede callers (vlv_x86_tv!)
+    let insert_at: u32 = orig_out_end
+    if ct_first_call[0] != 0xFFFFFFFF and ct_inst_cnt[0] > 0 {
+        let fbd: u32 = 0
+        let fpd: u32 = 0
+        let fkd: u32 = 0
+        let scan_i: u32 = 0
+        let last_fn_s: u32 = 0
+        loop {
+            if scan_i >= ct_first_call[0] or scan_i >= orig_out_end { break }
+            let stk: u8 = ct_tk_r(scan_i)
+            if fbd == 0 and fpd == 0 and fkd == 0 and (stk == 12 or stk == 33) {
+                last_fn_s = scan_i
+            }
+            if stk == 54 { fbd = fbd + 1 }
+            else if stk == 55 and fbd > 0 { fbd = fbd - 1 }
+            else if stk == 50 { fpd = fpd + 1 }
+            else if stk == 51 and fpd > 0 { fpd = fpd - 1 }
+            else if stk == 52 { fkd = fkd + 1 }
+            else if stk == 53 and fkd > 0 { fkd = fkd - 1 }
+            scan_i = scan_i + 1
+        }
+        insert_at = last_fn_s
+    }
+
+    // Pass 3: Worklist-monomorphize every unique `(template, const_args...)` instantiation
+    let cur_inst: u32 = 0
+    loop {
+        if cur_inst >= ct_inst_cnt[0] or g[42] != 0 { break }
+        let tid: u32 = u32(ct_inst_tid[cur_inst])
+        let ncp: u32 = u32(ct_tpl_ncp[tid])
+        let bi: u32 = 0
+        loop {
+            if bi >= ncp { break }
+            ct_bind_sym[bi] = ct_tpl_cpsym[(tid * 8) + bi]
+            ct_bind_val[bi] = ct_inst_vals[(cur_inst * 8) + bi]
+            ct_bind_sgn[bi] = ct_tpl_cpsgn[(tid * 8) + bi]
+            bi = bi + 1
+        }
+        ct_bind_n[0] = ncp
+        ct_inst_os[cur_inst] = ct_out_n[0]
+        let ts: u32 = ct_tpl_s[tid]
+        _ = ct_emit_tok(12, tok_pos[ts], 2, 0, 0, 1)
+        _ = ct_emit_tok(3, ct_inst_mpos[cur_inst], ct_inst_mlen[cur_inst], ct_inst_msym[cur_inst], 0, 0)
+        _ = ct_expand_range(ct_tpl_be[tid], ct_tpl_e[tid], 1)
+        ct_inst_oe[cur_inst] = ct_out_n[0]
+        ct_bind_n[0] = 0
+        cur_inst = cur_inst + 1
+    }
+    if g[42] != 0 { return ntoks }
+
+    // Copy expanded stream `ct_*` back into `tok_*`:
+    //   [0 .. insert_at), then monomorphized instances in reverse (leaf callees first!), then [insert_at .. orig_out_end)
+    let dst_i: u32 = 0
+    let ci: u32 = 0
+    loop {
+        if ci >= insert_at { break }
+        tok_kind[dst_i] = ct_tk_r(ci); tok_pos[dst_i] = ct_pos_r(ci); tok_len[dst_i] = ct_len_r(ci)
+        tok_sym[dst_i] = ct_sym_r(ci); tok_val[dst_i] = ct_val_r(ci)
+        _ = tok_set_nl(dst_i, u32((ct_nl_r(ci >> 6) >> u64(ci & 63)) & 1))
+        dst_i = dst_i + 1; ci = ci + 1
+    }
+    let ri: u32 = ct_inst_cnt[0]
+    loop {
+        if ri == 0 { break }
+        ri = ri - 1
+        let is0: u32 = ct_inst_os[ri]
+        let ie0: u32 = ct_inst_oe[ri]
+        let k0: u32 = is0
+        loop {
+            if k0 >= ie0 { break }
+            tok_kind[dst_i] = ct_tk_r(k0); tok_pos[dst_i] = ct_pos_r(k0); tok_len[dst_i] = ct_len_r(k0)
+            tok_sym[dst_i] = ct_sym_r(k0); tok_val[dst_i] = ct_val_r(k0)
+            _ = tok_set_nl(dst_i, u32((ct_nl_r(k0 >> 6) >> u64(k0 & 63)) & 1))
+            dst_i = dst_i + 1; k0 = k0 + 1
+        }
+    }
+    ci = insert_at
+    loop {
+        if ci >= orig_out_end { break }
+        tok_kind[dst_i] = ct_tk_r(ci); tok_pos[dst_i] = ct_pos_r(ci); tok_len[dst_i] = ct_len_r(ci)
+        tok_sym[dst_i] = ct_sym_r(ci); tok_val[dst_i] = ct_val_r(ci)
+        _ = tok_set_nl(dst_i, u32((ct_nl_r(ci >> 6) >> u64(ci & 63)) & 1))
+        dst_i = dst_i + 1; ci = ci + 1
+    }
+    let new_n: u32 = dst_i
+    tok_kind[new_n] = 0
+    tok_pos[new_n] = g[0]
+    tok_len[new_n] = 0
+    _ = tok_set_nl(new_n, 0)
+    g[1] = new_n
+    new_n
+

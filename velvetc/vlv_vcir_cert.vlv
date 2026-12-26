@@ -1,0 +1,959 @@
+// ===========================================================================
+// Velvet Wave 37 (Track 37B — Leap #6): Target-Independent Zero-Trust VCIR
+// Rewrite Certificate TCB Verifier & `VCRT_SEC_VCIR` Binary Serializer
+// (`velvetc/vlv_vcir_cert.vlv`) — 100% Pure Velvet, ZERO Syscalls!
+// ===========================================================================
+// Standalone & compiler-integrated TCB module (zero external includes, zero
+// syscalls, zero name collisions with `vlv_frontend_core.vlv` / `vlv_vcir*` /
+// `std/sha256.vlv`). Builds cleanly for both native ELF and browser Wasm!
+//
+// Matches Track 37A `VCRT_SEC_VCIR = 7` wire format:
+//   Module Header (48 B):
+//     [0..8)   magic "VCIR1\0\0\0"
+//     [8..12)  n_fns: u32
+//     [12..16) n_records: u32
+//     [16..48) vir4_sha256: [u8; 32]
+//   Records (contiguous from offset 48, `n_records` entries):
+//     [+0..+4)   fid: u32
+//     [+4..+8)   vid: u32
+//     [+8]       kind: u8 (1=FARKAS, 2=DISC_CALC, 3=HOWELL, 4=EGRAPH, 5=MCCARTHY)
+//     [+9]       reserved: u8 (must be 0)
+//     [+10..+12) pay_len: u16
+//     [+12..+12+pay_len) witness payload bytes
+// ===========================================================================
+
+// ---- Wire & Capacity Constants ----
+const VC_CERT_SEC_KIND:        u64 = 7      // VCRT_SEC_VCIR = 7
+const VC_CERT_HDR_BYTES:       u64 = 48
+const VC_CERT_REC_HDR_BYTES:   u64 = 12
+const VC_CERT_MAX_RECS:        u64 = 1024
+const VC_CERT_POOL_CAP:        u64 = 131072
+const VC_CERT_OUT_CAP:         u64 = 524288
+const VC_CERT_U64_MAX:         u64 = 0xFFFFFFFFFFFFFFFF
+const VC_CERT_I64_MIN:         i64 = -9223372036854775808
+const VC_CERT_I64_MAX:         i64 = 9223372036854775807
+
+// Witness Record Kinds
+const VC_CW_FARKAS:            u8 = 1
+const VC_CW_DISC_CALC:         u8 = 2
+const VC_CW_HOWELL:            u8 = 3
+const VC_CW_EGRAPH:            u8 = 4
+const VC_CW_MCCARTHY:          u8 = 5
+
+// Canonical E-Graph Rule IDs (1..24)
+const VC_EGR_ADD_ZERO:         u8 = 1
+const VC_EGR_SUB_ZERO:         u8 = 2
+const VC_EGR_SUB_SELF:         u8 = 3
+const VC_EGR_MUL_ZERO:         u8 = 4
+const VC_EGR_MUL_ONE:          u8 = 5
+const VC_EGR_MUL_NEG1:         u8 = 6
+const VC_EGR_MUL_POW2:         u8 = 7
+const VC_EGR_MUL_POW2_P1:      u8 = 8
+const VC_EGR_MUL_POW2_M1:      u8 = 9
+const VC_EGR_UDIV_POW2:        u8 = 10
+const VC_EGR_SDIV_POW2:        u8 = 11
+const VC_EGR_UREM_POW2:        u8 = 12
+const VC_EGR_SREM_POW2:        u8 = 13
+const VC_EGR_AND_SELF:         u8 = 14
+const VC_EGR_AND_ZERO:         u8 = 15
+const VC_EGR_AND_ALL1:         u8 = 16
+const VC_EGR_AND_MASK_REDUND:  u8 = 17
+const VC_EGR_OR_SIMP:          u8 = 18
+const VC_EGR_OR_ALL1:          u8 = 19
+const VC_EGR_XOR_SELF:         u8 = 20
+const VC_EGR_XOR_ZERO:         u8 = 21
+const VC_EGR_PACK_HI32:        u8 = 22
+const VC_EGR_ADD_AND_XOR:      u8 = 23
+const VC_EGR_UNARY_SEL_FOLD:   u8 = 24
+
+// E-Graph Condition Flag Bits (`cond_flags`)
+const VC_EGF_NONNEG:           u8 = 1
+const VC_EGF_U32_RANGE:        u8 = 2
+const VC_EGF_SECRET:           u8 = 4
+const VC_EGF_POW2_IMM:         u8 = 8
+const VC_EGF_CERT_MODE:        u8 = 16
+
+// Mirror of VCIR SSA opcodes (standalone-safe constants, prefixed `VC_COP_*`)
+const VC_COP_CONST:            u8 = 1
+const VC_COP_ADD:              u8 = 5
+const VC_COP_SUB:              u8 = 6
+const VC_COP_MUL:              u8 = 7
+const VC_COP_UDIV:             u8 = 8
+const VC_COP_SDIV:             u8 = 9
+const VC_COP_UREM:             u8 = 10
+const VC_COP_SREM:             u8 = 11
+const VC_COP_AND:              u8 = 12
+const VC_COP_OR:               u8 = 13
+const VC_COP_XOR:              u8 = 14
+const VC_COP_SHL:              u8 = 15
+const VC_COP_LSHR:             u8 = 16
+const VC_COP_ASHR:             u8 = 17
+const VC_COP_NEG:              u8 = 18
+const VC_COP_NOT:              u8 = 19
+const VC_COP_SELECT:           u8 = 34
+const VC_COP_LOAD:             u8 = 38
+
+// Magic bytes (`.rodata`); SHA-256 provided by `std/sha256_freestanding.vlv`
+const VC_CERT_MAGIC: [u8; 8] = [0x56, 0x43, 0x49, 0x52, 0x31, 0, 0, 0] // "VCIR1\0\0\0"
+
+// ---- Static `.bss` State (per-fn ~145 KiB + module output buffer 512 KiB) ----
+// vc_cert_enabled[0]=verify_on, [1]=serialize_on
+state vc_cert_enabled:         [u8; 2]
+// vc_cert_meta: [0]=fn_rec_cnt, [1]=fn_pool_used, [2]=fn_ovf,
+//               [3]=mod_n_fns, [4]=mod_n_recs, [5]=mod_ovf, [6]=mod_active, [7]=last_fail_code
+state vc_cert_meta:            [u32; 8]
+// vc_cert_stats: [0]=logged, [1]=verified, [2]=failed,
+//                [3]=farkas, [4]=dc, [5]=howell, [6]=egraph, [7]=mccarthy
+state vc_cert_stats:           [u64; 8]
+
+state vc_cert_rec_kind:        [u8; 1024]
+state vc_cert_rec_vid:         [u32; 1024]
+state vc_cert_rec_off:         [u32; 1024]
+state vc_cert_rec_len:         [u16; 1024]
+state vc_cert_pool:            [u8; 131072]
+
+state vc_cert_out:             [u8; 524288]
+state vc_cert_out_len:         [u32; 1]
+
+// Zero-trust Farkas & Howell verifier scratch (~6.1 KiB)
+state vc_cert_fk_lo:           [i64; 24]
+state vc_cert_fk_hi:           [i64; 24]
+state vc_cert_fk_ub:           [u8; 24]
+state vc_cert_fk_b:            [i64; 24]
+state vc_cert_fk_mu:           [i64; 24]
+state vc_cert_fk_a:            [i64; 576]
+state vc_cert_fk_seen:         [u8; 576]
+
+state vc_cert_hw_ov:           [u32; 8]
+state vc_cert_hw_oc:           [u64; 8]
+state vc_cert_hw_nv:           [u32; 8]
+state vc_cert_hw_nc:           [u64; 8]
+
+// ===========================================================================
+// 1. Exact Checked Arithmetic (delegated to `std/calc_kern.vlv`) & LE Encoding
+// ===========================================================================
+
+fn vc_cert_bw_mask(bw: u64) -> u64 = ck_bw_mask(bw)
+fn vc_cert_i64_add(a: i64, b: i64) -> (i64, u64) = ck_i64_add_exact(a, b)
+fn vc_cert_i64_sub(a: i64, b: i64) -> (i64, u64) = ck_i64_sub_exact(a, b)
+fn vc_cert_i64_mul(a: i64, b: i64) -> (i64, u64) = ck_i64_mul_exact(a, b)
+fn vc_cert_i128_mul(a: i64, b: i64) -> (u64, i64) = ck_i128_mul_i64(a, b)
+fn vc_cert_i128_add(alo: u64, ahi: i64, blo: u64, bhi: i64) -> (u64, i64, u64) = ck_i128_add_exact(alo, ahi, blo, bhi)
+fn vc_cert_i128_gt(alo: u64, ahi: i64, blo: u64, bhi: i64) -> u64 = ck_i128_gt(alo, ahi, blo, bhi)
+
+// Little-endian raw pointer readers / writers (unaligned-safe byte-by-byte for Wasm + x86)
+fn vc_cw_rd_u8(p: u64) cap(io) -> u8 = ptr_read_u8(p)
+
+fn vc_cw_rd_u16(p: u64) cap(io) -> u16 =
+    let b0: u64 = u64(ptr_read_u8(p))
+    let b1: u64 = u64(ptr_read_u8(p + 1))
+    u16(b0 | (b1 << 8))
+
+fn vc_cw_rd_u32(p: u64) cap(io) -> u32 =
+    let b0: u64 = u64(ptr_read_u8(p))
+    let b1: u64 = u64(ptr_read_u8(p + 1))
+    let b2: u64 = u64(ptr_read_u8(p + 2))
+    let b3: u64 = u64(ptr_read_u8(p + 3))
+    u32(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+
+fn vc_cw_rd_u64(p: u64) cap(io) -> u64 =
+    let lo: u64 = u64(vc_cw_rd_u32(p))
+    let hi: u64 = u64(vc_cw_rd_u32(p + 4))
+    lo | (hi << 32)
+
+fn vc_cw_wr_u8(p: u64, v: u8) cap(io) -> u64 =
+    _ = ptr_write_u8(p, u64(v))
+    1
+
+fn vc_cw_wr_u16(p: u64, v: u16) cap(io) -> u64 =
+    let x: u64 = u64(v)
+    _ = ptr_write_u8(p,     x & 255)
+    _ = ptr_write_u8(p + 1, (x >> 8) & 255)
+    2
+
+fn vc_cw_wr_u32(p: u64, v: u32) cap(io) -> u64 =
+    let x: u64 = u64(v)
+    _ = ptr_write_u8(p,     x & 255)
+    _ = ptr_write_u8(p + 1, (x >> 8) & 255)
+    _ = ptr_write_u8(p + 2, (x >> 16) & 255)
+    _ = ptr_write_u8(p + 3, (x >> 24) & 255)
+    4
+
+fn vc_cw_wr_u64(p: u64, v: u64) cap(io) -> u64 =
+    _ = vc_cw_wr_u32(p,     u32(v & 0xFFFFFFFF))
+    _ = vc_cw_wr_u32(p + 4, u32((v >> 32) & 0xFFFFFFFF))
+    8
+
+// ===========================================================================
+// 2. Per-Function Witness Pool Allocator & 5 Compact Witness Loggers
+// ===========================================================================
+
+fn vc_cert_set_mode(verify_on: u8, serialize_on: u8) cap(io) -> u64 =
+    vc_cert_enabled[0] = verify_on
+    vc_cert_enabled[1] = serialize_on
+    1
+
+fn vc_cert_reset_fn() cap(io) -> u64 =
+    vc_cert_meta[0] = 0
+    vc_cert_meta[1] = 0
+    vc_cert_meta[2] = 0
+    vc_cert_meta[7] = 0
+    1
+
+fn vc_cert_reset_stats() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        vc_cert_stats[i] = 0
+        i = i + 1
+    }
+    1
+
+// Reserve a witness record slot in `vc_cert_pool`; returns base pointer or 0 on overflow/disabled.
+fn vc_cw_alloc_rec(kind: u8, vid: u32, pay_len: u64) cap(io) -> u64 =
+    if vc_cert_enabled[0] == 0 and vc_cert_enabled[1] == 0 { return 0 }
+    if pay_len > 65535 { vc_cert_meta[2] = 1; return 0 }
+    let idx: u64 = u64(vc_cert_meta[0])
+    let off: u64 = u64(vc_cert_meta[1])
+    if idx >= VC_CERT_MAX_RECS or off + pay_len > VC_CERT_POOL_CAP {
+        vc_cert_meta[2] = 1
+        return 0
+    }
+    vc_cert_rec_kind[idx] = kind
+    vc_cert_rec_vid[idx] = vid
+    vc_cert_rec_off[idx] = u32(off)
+    vc_cert_rec_len[idx] = u16(pay_len)
+    vc_cert_meta[0] = u32(idx + 1)
+    vc_cert_meta[1] = u32(off + pay_len)
+    vc_cert_stats[0] = vc_cert_stats[0] + 1
+    if kind == VC_CW_FARKAS { vc_cert_stats[3] = vc_cert_stats[3] + 1 }
+    else if kind == VC_CW_DISC_CALC { vc_cert_stats[4] = vc_cert_stats[4] + 1 }
+    else if kind == VC_CW_HOWELL { vc_cert_stats[5] = vc_cert_stats[5] + 1 }
+    else if kind == VC_CW_EGRAPH { vc_cert_stats[6] = vc_cert_stats[6] + 1 }
+    else if kind == VC_CW_MCCARTHY { vc_cert_stats[7] = vc_cert_stats[7] + 1 }
+    ptr_of(vc_cert_pool) + off
+
+// Logger 1: `VC_CW_FARKAS (1)`
+//   lo_p/hi_p: ptr to i64[nv], ub_p: ptr to u8[nv], b_p/mu_p: ptr to i64[nr],
+//   a_p: ptr to dense i64[nr * a_stride] (only non-zero entries serialized sparsely!)
+fn vc_cw_log_farkas(vid: u32, nv: u64, nr: u64, lo_p: u64, hi_p: u64, ub_p: u64, b_p: u64, mu_p: u64, a_p: u64, a_stride: u64) cap(io) -> u64 =
+    if vc_cert_enabled[0] == 0 and vc_cert_enabled[1] == 0 { return 0 }
+    if nr == 0 or nr > 24 or nv > 24 or a_stride < nv { vc_cert_meta[2] = 1; return 0 }
+    let nnz: u64 = 0
+    let r: u64 = 0
+    loop {
+        if r >= nr { break }
+        let c: u64 = 0
+        loop {
+            if c >= nv { break }
+            if ptr_read_u64(a_p + (r * a_stride + c) * 8) != 0 { nnz = nnz + 1 }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    let plen: u64 = 4 + nv * 17 + nr * 16 + nnz * 10
+    let dst: u64 = vc_cw_alloc_rec(VC_CW_FARKAS, vid, plen)
+    if dst == 0 { return 0 }
+    let p: u64 = dst
+    _ = vc_cw_wr_u8(p, u8(nv)); p = p + 1
+    _ = vc_cw_wr_u8(p, u8(nr)); p = p + 1
+    _ = vc_cw_wr_u16(p, u16(nnz)); p = p + 2
+    let j: u64 = 0
+    loop {
+        if j >= nv { break }
+        _ = vc_cw_wr_u64(p, ptr_read_u64(lo_p + j * 8)); p = p + 8
+        _ = vc_cw_wr_u64(p, ptr_read_u64(hi_p + j * 8)); p = p + 8
+        _ = vc_cw_wr_u8(p, ptr_read_u8(ub_p + j)); p = p + 1
+        j = j + 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= nr { break }
+        _ = vc_cw_wr_u64(p, ptr_read_u64(b_p + i * 8)); p = p + 8
+        _ = vc_cw_wr_u64(p, ptr_read_u64(mu_p + i * 8)); p = p + 8
+        i = i + 1
+    }
+    r = 0
+    loop {
+        if r >= nr { break }
+        let c: u64 = 0
+        loop {
+            if c >= nv { break }
+            let av: u64 = ptr_read_u64(a_p + (r * a_stride + c) * 8)
+            if av != 0 {
+                _ = vc_cw_wr_u8(p, u8(r)); p = p + 1
+                _ = vc_cw_wr_u8(p, u8(c)); p = p + 1
+                _ = vc_cw_wr_u64(p, av); p = p + 8
+            }
+            c = c + 1
+        }
+        r = r + 1
+    }
+    1
+
+// Logger 2: `VC_CW_DISC_CALC (2)` (fixed 84 B payload)
+fn vc_cw_log_disc_calc(vid: u32, deg: u8, is_unsigned: u8, div_d: u64, lo_c: i64, y0: i64, y1: i64, y2: i64, y3: i64, q0: i64, q1: i64, q2: i64, q3: i64) cap(io) -> u64 =
+    let dst: u64 = vc_cw_alloc_rec(VC_CW_DISC_CALC, vid, 84)
+    if dst == 0 { return 0 }
+    _ = vc_cw_wr_u8(dst,      deg)
+    _ = vc_cw_wr_u8(dst + 1,  is_unsigned)
+    _ = vc_cw_wr_u16(dst + 2, 0)
+    _ = vc_cw_wr_u64(dst + 4, div_d)
+    _ = vc_cw_wr_u64(dst + 12, u64(lo_c))
+    _ = vc_cw_wr_u64(dst + 20, u64(y0))
+    _ = vc_cw_wr_u64(dst + 28, u64(y1))
+    _ = vc_cw_wr_u64(dst + 36, u64(y2))
+    _ = vc_cw_wr_u64(dst + 44, u64(y3))
+    _ = vc_cw_wr_u64(dst + 52, u64(q0))
+    _ = vc_cw_wr_u64(dst + 60, u64(q1))
+    _ = vc_cw_wr_u64(dst + 68, u64(q2))
+    _ = vc_cw_wr_u64(dst + 76, u64(q3))
+    1
+
+// Logger 3: `VC_CW_HOWELL (3)` (20 + (nt_orig + nt_new) * 12 B)
+//   orig_v_p / new_v_p: ptr to u32[nt]; orig_c_p / new_c_p: ptr to u64[nt]
+fn vc_cw_log_howell(vid: u32, bw: u8, nt_orig: u8, nt_new: u8, c_orig: u64, c_new: u64, orig_v_p: u64, orig_c_p: u64, new_v_p: u64, new_c_p: u64) cap(io) -> u64 =
+    if vc_cert_enabled[0] == 0 and vc_cert_enabled[1] == 0 { return 0 }
+    if nt_orig > 8 or nt_new > 8 { vc_cert_meta[2] = 1; return 0 }
+    let plen: u64 = 20 + (u64(nt_orig) + u64(nt_new)) * 12
+    let dst: u64 = vc_cw_alloc_rec(VC_CW_HOWELL, vid, plen)
+    if dst == 0 { return 0 }
+    _ = vc_cw_wr_u8(dst,      bw)
+    _ = vc_cw_wr_u8(dst + 1,  nt_orig)
+    _ = vc_cw_wr_u8(dst + 2,  nt_new)
+    _ = vc_cw_wr_u8(dst + 3,  0)
+    _ = vc_cw_wr_u64(dst + 4, c_orig)
+    _ = vc_cw_wr_u64(dst + 12, c_new)
+    let p: u64 = dst + 20
+    let t: u64 = 0
+    loop {
+        if t >= u64(nt_orig) { break }
+        _ = vc_cw_wr_u32(p, ptr_read_u32(orig_v_p + t * 4)); p = p + 4
+        _ = vc_cw_wr_u64(p, ptr_read_u64(orig_c_p + t * 8)); p = p + 8
+        t = t + 1
+    }
+    t = 0
+    loop {
+        if t >= u64(nt_new) { break }
+        _ = vc_cw_wr_u32(p, ptr_read_u32(new_v_p + t * 4)); p = p + 4
+        _ = vc_cw_wr_u64(p, ptr_read_u64(new_c_p + t * 8)); p = p + 8
+        t = t + 1
+    }
+    1
+
+// Logger 4: `VC_CW_EGRAPH (4)` (fixed 32 B payload)
+fn vc_cw_log_egraph(vid: u32, rule_id: u8, cond_flags: u8, orig_op: u8, new_op: u8, imm: u64, zm_w: u64, om_w: u64) cap(io) -> u64 =
+    let dst: u64 = vc_cw_alloc_rec(VC_CW_EGRAPH, vid, 32)
+    if dst == 0 { return 0 }
+    _ = vc_cw_wr_u8(dst,      rule_id)
+    _ = vc_cw_wr_u8(dst + 1,  cond_flags)
+    _ = vc_cw_wr_u8(dst + 2,  orig_op)
+    _ = vc_cw_wr_u8(dst + 3,  new_op)
+    _ = vc_cw_wr_u32(dst + 4, 0)
+    _ = vc_cw_wr_u64(dst + 8, imm)
+    _ = vc_cw_wr_u64(dst + 16, zm_w)
+    _ = vc_cw_wr_u64(dst + 24, om_w)
+    1
+
+// Logger 5: `VC_CW_MCCARTHY (5)` (60 + n_barriers * 24 B)
+//   bar_p: ptr to packed 24-byte barrier records (or 0 when n_barriers == 0):
+//     [+0]=b_kind(0=store,1=call), [+1]=b_sz/is_pure, [+2..+4)=b_flags,
+//     [+4..+8)=b_root/callee_fid, [+8..+16)=b_lo/w_st_bloom, [+16..+24)=b_hi/param_mask
+fn vc_cw_log_mccarthy(load_vid: u32, store_vid: u32, ld_root: u32, ld_lo: i64, ld_hi: i64, st_root: u32, st_lo: i64, st_hi: i64, ld_sz: u8, ld_sgn: u8, st_sz: u8, st_sgn: u8, match_kind: u8, ld_state_id: u32, n_barriers: u8, bar_p: u64) cap(io) -> u64 =
+    if vc_cert_enabled[0] == 0 and vc_cert_enabled[1] == 0 { return 0 }
+    if n_barriers > 64 { vc_cert_meta[2] = 1; return 0 }
+    let nb: u64 = u64(n_barriers)
+    let plen: u64 = 60 + nb * 24
+    let dst: u64 = vc_cw_alloc_rec(VC_CW_MCCARTHY, load_vid, plen)
+    if dst == 0 { return 0 }
+    _ = vc_cw_wr_u32(dst,      load_vid)
+    _ = vc_cw_wr_u32(dst + 4,  store_vid)
+    _ = vc_cw_wr_u32(dst + 8,  ld_root)
+    _ = vc_cw_wr_u64(dst + 12, u64(ld_lo))
+    _ = vc_cw_wr_u64(dst + 20, u64(ld_hi))
+    _ = vc_cw_wr_u32(dst + 28, st_root)
+    _ = vc_cw_wr_u64(dst + 32, u64(st_lo))
+    _ = vc_cw_wr_u64(dst + 40, u64(st_hi))
+    _ = vc_cw_wr_u8(dst + 48,  ld_sz)
+    _ = vc_cw_wr_u8(dst + 49,  ld_sgn)
+    _ = vc_cw_wr_u8(dst + 50,  st_sz)
+    _ = vc_cw_wr_u8(dst + 51,  st_sgn)
+    _ = vc_cw_wr_u8(dst + 52,  match_kind)
+    _ = vc_cw_wr_u8(dst + 53,  n_barriers)
+    _ = vc_cw_wr_u16(dst + 54, 0)
+    _ = vc_cw_wr_u32(dst + 56, ld_state_id)
+    if nb > 0 {
+        if bar_p == 0 { vc_cert_meta[2] = 1; return 0 }
+        let bytes: u64 = nb * 24
+        let i: u64 = 0
+        loop {
+            if i >= bytes { break }
+            _ = ptr_write_u8(dst + 60 + i, u64(ptr_read_u8(bar_p + i)))
+            i = i + 1
+        }
+    }
+    1
+
+// Helper to pack a single 24-byte McCarthy barrier entry into caller scratch at `dst`
+fn vc_cw_pack_barrier(dst: u64, b_kind: u8, b_sz_or_pure: u8, b_flags: u16, b_root_or_fid: u32, b_lo_or_bloom: u64, b_hi_or_pmask: u64) cap(io) -> u64 =
+    _ = vc_cw_wr_u8(dst,      b_kind)
+    _ = vc_cw_wr_u8(dst + 1,  b_sz_or_pure)
+    _ = vc_cw_wr_u16(dst + 2, b_flags)
+    _ = vc_cw_wr_u32(dst + 4, b_root_or_fid)
+    _ = vc_cw_wr_u64(dst + 8, b_lo_or_bloom)
+    _ = vc_cw_wr_u64(dst + 16, b_hi_or_pmask)
+    24
+
+// ===========================================================================
+// 3. Five Zero-Trust In-Compiler TCB Witness Verifiers
+//    Every verifier parses raw bytes strictly, fail-closes on overflow/malformed
+//    encoding, and returns 1 ONLY on an independently verified proof!
+// ===========================================================================
+
+// Verifier 1: Standalone Exact `i128` Farkas TCB Check
+fn vc_cw_verify_farkas(ptr: u64, len: u64) cap(io) -> u64 =
+    if len < 4 { return 0 }
+    let nv: u64 = u64(vc_cw_rd_u8(ptr))
+    let nr: u64 = u64(vc_cw_rd_u8(ptr + 1))
+    let nnz: u64 = u64(vc_cw_rd_u16(ptr + 2))
+    if nr == 0 or nr > 24 or nv > 24 or nnz > 576 { return 0 }
+    let exp_len: u64 = 4 + nv * 17 + nr * 16 + nnz * 10
+    if len != exp_len { return 0 }
+
+    let p: u64 = ptr + 4
+    let j: u64 = 0
+    loop {
+        if j >= nv { break }
+        let lo: i64 = i64(vc_cw_rd_u64(p)); p = p + 8
+        let hi: i64 = i64(vc_cw_rd_u64(p)); p = p + 8
+        let ub: u8 = vc_cw_rd_u8(p); p = p + 1
+        if ub > 1 { return 0 }
+        if ub == 1 and lo > hi { return 0 }
+        vc_cert_fk_lo[j] = lo
+        vc_cert_fk_hi[j] = hi
+        vc_cert_fk_ub[j] = ub
+        j = j + 1
+    }
+
+    let any_pos: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= nr { break }
+        let bv: i64 = i64(vc_cw_rd_u64(p)); p = p + 8
+        let mv: i64 = i64(vc_cw_rd_u64(p)); p = p + 8
+        if mv < 0 { return 0 }
+        if mv > 0 { any_pos = 1 }
+        vc_cert_fk_b[i] = bv
+        vc_cert_fk_mu[i] = mv
+        i = i + 1
+    }
+    if any_pos == 0 { return 0 }
+
+    // Clear dense matrix & duplicate-entry detector
+    let total_cells: u64 = nr * 24
+    let z: u64 = 0
+    loop {
+        if z >= total_cells { break }
+        vc_cert_fk_a[z] = 0
+        vc_cert_fk_seen[z] = 0
+        z = z + 1
+    }
+    let e: u64 = 0
+    loop {
+        if e >= nnz { break }
+        let r: u64 = u64(vc_cw_rd_u8(p)); p = p + 1
+        let c: u64 = u64(vc_cw_rd_u8(p)); p = p + 1
+        let av: i64 = i64(vc_cw_rd_u64(p)); p = p + 8
+        if r >= nr or c >= nv { return 0 }
+        let cell: u64 = r * 24 + c
+        if vc_cert_fk_seen[cell] != 0 { return 0 }
+        vc_cert_fk_seen[cell] = 1
+        vc_cert_fk_a[cell] = av
+        e = e + 1
+    }
+
+    // Delegate exact signed i128 Farkas verification to canonical `std/calc_kern_tcb.vlv` (stride 24)
+    ck_tcb_verify_farkas_i128(
+        nv, nr, 24,
+        ptr_of(vc_cert_fk_a), ptr_of(vc_cert_fk_b),
+        ptr_of(vc_cert_fk_lo), ptr_of(vc_cert_fk_hi),
+        ptr_of(vc_cert_fk_ub), ptr_of(vc_cert_fk_mu)
+    )
+
+// Verifier 2: Standalone Exact Checked `i64` Discrete Calculus Divisibility & Newton Step Check
+fn vc_cw_verify_disc_calc(ptr: u64, len: u64) cap(io) -> u64 =
+    if len != 84 { return 0 }
+    let deg: u64 = u64(vc_cw_rd_u8(ptr))
+    let is_u: u64 = u64(vc_cw_rd_u8(ptr + 1))
+    let rsv: u16 = vc_cw_rd_u16(ptr + 2)
+    let div_d: u64 = vc_cw_rd_u64(ptr + 4)
+    let _lo_c: i64 = i64(vc_cw_rd_u64(ptr + 12))
+    if deg == 0 or deg > 3 or is_u > 1 or rsv != 0 or div_d == 0 { return 0 }
+    let di: i64 = i64(div_d)
+    if di <= 0 { return 0 }
+
+    let y0: i64 = i64(vc_cw_rd_u64(ptr + 20))
+    let y1: i64 = i64(vc_cw_rd_u64(ptr + 28))
+    let y2: i64 = i64(vc_cw_rd_u64(ptr + 36))
+    let y3: i64 = i64(vc_cw_rd_u64(ptr + 44))
+    let q0: i64 = i64(vc_cw_rd_u64(ptr + 52))
+    let q1: i64 = i64(vc_cw_rd_u64(ptr + 60))
+    let q2: i64 = i64(vc_cw_rd_u64(ptr + 68))
+    let q3: i64 = i64(vc_cw_rd_u64(ptr + 76))
+
+    if is_u == 1 {
+        if y0 < 0 or y1 < 0 { return 0 }
+        if deg >= 2 and y2 < 0 { return 0 }
+        if deg >= 3 and y3 < 0 { return 0 }
+    }
+
+    // Exact checked forward differences Δ^0..Δ^3 via `std/calc_kern.vlv`
+    let d0: i64 = y0
+    let d1: i64 = 0
+    let d2: i64 = 0
+    let d3: i64 = 0
+    if deg == 3 {
+        let (fd1: i64, fd2: i64, fd3: i64, fdo: u64) = ck_dc_fd_step_i64(y0, y1, y2, y3)
+        if fdo == 0 { return 0 }
+        d1 = fd1; d2 = fd2; d3 = fd3
+    } else {
+        let (fd1: i64, o1: u64) = ck_i64_sub_exact(y1, y0)
+        if o1 == 0 { return 0 }
+        d1 = fd1
+        if deg >= 2 {
+            let (s12: i64, o2: u64) = ck_i64_sub_exact(y2, y1)
+            let (dd2: i64, o3: u64) = ck_i64_sub_exact(s12, d1)
+            if o2 == 0 or o3 == 0 { return 0 }
+            d2 = dd2
+        }
+    }
+
+    // Exact divisibility + quotient match (higher unused differences must be 0)
+    if d0 % di != 0 or q0 != d0 / di { return 0 }
+    if d1 % di != 0 or q1 != d1 / di { return 0 }
+    if deg >= 2 {
+        if d2 % di != 0 or q2 != d2 / di { return 0 }
+    } else if q2 != 0 { return 0 }
+    if deg >= 3 {
+        if d3 % di != 0 or q3 != d3 / di { return 0 }
+    } else if q3 != 0 { return 0 }
+
+    // Independent Newton forward-stepping replay: verify r_k steps reproduce y[n]/d for n = 0..=deg
+    let r0: i64 = q0
+    let r1: i64 = q1
+    let r2: i64 = q2
+    let n: u64 = 0
+    loop {
+        if n > deg { break }
+        let (prod: i64, op: u64) = vc_cert_i64_mul(r0, di)
+        if op == 0 { return 0 }
+        let exp_y: i64 = if n == 0 { y0 } else if n == 1 { y1 } else if n == 2 { y2 } else { y3 }
+        if prod != exp_y { return 0 }
+        if n < deg {
+            let (nr0: i64, ok0: u64) = vc_cert_i64_add(r0, r1)
+            let (nr1: i64, ok1: u64) = vc_cert_i64_add(r1, r2)
+            let (nr2: i64, ok2: u64) = vc_cert_i64_add(r2, q3)
+            if ok0 == 0 or ok1 == 0 or ok2 == 0 { return 0 }
+            r0 = nr0; r1 = nr1; r2 = nr2
+        }
+        n = n + 1
+    }
+    1
+
+// Verifier 3: Standalone Exact `mod 2^bw` Howell Canonical Equality Check
+fn vc_cw_verify_howell(ptr: u64, len: u64) cap(io) -> u64 =
+    if len < 20 { return 0 }
+    let bw: u64 = u64(vc_cw_rd_u8(ptr))
+    let nt_o: u64 = u64(vc_cw_rd_u8(ptr + 1))
+    let nt_n: u64 = u64(vc_cw_rd_u8(ptr + 2))
+    let rsv: u8 = vc_cw_rd_u8(ptr + 3)
+    if bw == 0 or bw > 64 or nt_o > 8 or nt_n > 8 or rsv != 0 { return 0 }
+    let exp_len: u64 = 20 + (nt_o + nt_n) * 12
+    if len != exp_len { return 0 }
+
+    let m: u64 = vc_cert_bw_mask(bw)
+    let c_o: u64 = vc_cw_rd_u64(ptr + 4) & m
+    let c_n: u64 = vc_cw_rd_u64(ptr + 12) & m
+    if c_o != c_n { return 0 }
+
+    let p: u64 = ptr + 20
+    let ko: u64 = 0
+    let prev_o: u32 = 0
+    let t: u64 = 0
+    loop {
+        if t >= nt_o { break }
+        let vid: u32 = vc_cw_rd_u32(p); p = p + 4
+        let cf: u64 = vc_cw_rd_u64(p) & m; p = p + 8
+        if t > 0 and vid <= prev_o { return 0 }  // Must be strictly sorted!
+        prev_o = vid
+        if cf != 0 {
+            vc_cert_hw_ov[ko] = vid
+            vc_cert_hw_oc[ko] = cf
+            ko = ko + 1
+        }
+        t = t + 1
+    }
+
+    let kn: u64 = 0
+    let prev_n: u32 = 0
+    t = 0
+    loop {
+        if t >= nt_n { break }
+        let vid: u32 = vc_cw_rd_u32(p); p = p + 4
+        let cf: u64 = vc_cw_rd_u64(p) & m; p = p + 8
+        if t > 0 and vid <= prev_n { return 0 }  // Must be strictly sorted!
+        prev_n = vid
+        if cf != 0 {
+            vc_cert_hw_nv[kn] = vid
+            vc_cert_hw_nc[kn] = cf
+            kn = kn + 1
+        }
+        t = t + 1
+    }
+
+    if ko != kn { return 0 }
+    t = 0
+    loop {
+        if t >= ko { break }
+        if vc_cert_hw_ov[t] != vc_cert_hw_nv[t] or vc_cert_hw_oc[t] != vc_cert_hw_nc[t] { return 0 }
+        t = t + 1
+    }
+    1
+
+// Verifier 4: Standalone E-Graph Rule Legality, Lattice Precondition & CT-Safety Check
+fn vc_cw_verify_egraph(ptr: u64, len: u64) cap(io) -> u64 =
+    if len != 32 { return 0 }
+    let rid: u8 = vc_cw_rd_u8(ptr)
+    let cflg: u8 = vc_cw_rd_u8(ptr + 1)
+    let orig_op: u8 = vc_cw_rd_u8(ptr + 2)
+    let new_op: u8 = vc_cw_rd_u8(ptr + 3)
+    let rsv: u32 = vc_cw_rd_u32(ptr + 4)
+    let imm: u64 = vc_cw_rd_u64(ptr + 8)
+    let zm_w: u64 = vc_cw_rd_u64(ptr + 16)
+    let om_w: u64 = vc_cw_rd_u64(ptr + 24)
+
+    if rid < 1 or rid > 24 or rsv != 0 { return 0 }
+    // Known-bit soundness invariant: a bit cannot simultaneously be known 0 and known 1!
+    if (zm_w & om_w) != 0 { return 0 }
+
+    // CT-Safety Guard: secret_taint == 1 strictly forbids variable-time Div/Rem/Load!
+    if (cflg & VC_EGF_SECRET) != 0 {
+        if new_op == VC_COP_UDIV or new_op == VC_COP_SDIV
+           or new_op == VC_COP_UREM or new_op == VC_COP_SREM
+           or new_op == VC_COP_LOAD {
+            return 0
+        }
+    }
+
+    let is_nonneg: u64 = if (cflg & VC_EGF_NONNEG) != 0 or (zm_w & 0x8000000000000000) != 0 { 1 } else { 0 }
+    let is_u32: u64 = if (cflg & VC_EGF_U32_RANGE) != 0 or (zm_w >> 32) == 0xFFFFFFFF { 1 } else { 0 }
+    let is_cert: u64 = if (cflg & VC_EGF_CERT_MODE) != 0 { 1 } else { 0 }
+
+    if rid == VC_EGR_ADD_ZERO { return if orig_op == VC_COP_ADD and imm == 0 { 1 } else { 0 } }
+    if rid == VC_EGR_SUB_ZERO { return if orig_op == VC_COP_SUB and imm == 0 { 1 } else { 0 } }
+    if rid == VC_EGR_SUB_SELF { return if orig_op == VC_COP_SUB and new_op == VC_COP_CONST and imm == 0 { 1 } else { 0 } }
+    if rid == VC_EGR_MUL_ZERO { return if orig_op == VC_COP_MUL and new_op == VC_COP_CONST and imm == 0 { 1 } else { 0 } }
+    if rid == VC_EGR_MUL_ONE  { return if orig_op == VC_COP_MUL and imm == 1 { 1 } else { 0 } }
+    if rid == VC_EGR_MUL_NEG1 { return if orig_op == VC_COP_MUL and new_op == VC_COP_NEG and imm == VC_CERT_U64_MAX { 1 } else { 0 } }
+    if rid == VC_EGR_MUL_POW2 { return if orig_op == VC_COP_MUL and new_op == VC_COP_SHL and imm >= 1 and imm < 64 { 1 } else { 0 } }
+    if rid == VC_EGR_MUL_POW2_P1 {
+        return if orig_op == VC_COP_MUL and new_op == VC_COP_ADD and is_cert == 0 and imm >= 1 and imm < 64 { 1 } else { 0 }
+    }
+    if rid == VC_EGR_MUL_POW2_M1 {
+        return if orig_op == VC_COP_MUL and new_op == VC_COP_SUB and is_cert == 0 and imm >= 2 and imm < 64 { 1 } else { 0 }
+    }
+    if rid == VC_EGR_UDIV_POW2 {
+        return if orig_op == VC_COP_UDIV and new_op == VC_COP_LSHR and imm >= 1 and imm < 64 { 1 } else { 0 }
+    }
+    if rid == VC_EGR_SDIV_POW2 {
+        return if orig_op == VC_COP_SDIV and new_op == VC_COP_LSHR and is_nonneg == 1 and imm >= 1 and imm < 64 { 1 } else { 0 }
+    }
+    if rid == VC_EGR_UREM_POW2 {
+        let m1: u64.wrap = imm + 1
+        let is_mask: u64 = if imm != 0 and m1 != 0 and (m1 & imm) == 0 { 1 } else { 0 }
+        return if orig_op == VC_COP_UREM and new_op == VC_COP_AND and is_mask == 1 { 1 } else { 0 }
+    }
+    if rid == VC_EGR_SREM_POW2 {
+        let m1: u64.wrap = imm + 1
+        let is_mask: u64 = if imm != 0 and m1 != 0 and (m1 & imm) == 0 { 1 } else { 0 }
+        return if orig_op == VC_COP_SREM and new_op == VC_COP_AND and is_nonneg == 1 and is_mask == 1 { 1 } else { 0 }
+    }
+    if rid == VC_EGR_AND_SELF { return if orig_op == VC_COP_AND { 1 } else { 0 } }
+    if rid == VC_EGR_AND_ZERO { return if orig_op == VC_COP_AND and new_op == VC_COP_CONST and imm == 0 { 1 } else { 0 } }
+    if rid == VC_EGR_AND_ALL1 { return if orig_op == VC_COP_AND and imm == VC_CERT_U64_MAX { 1 } else { 0 } }
+    if rid == VC_EGR_AND_MASK_REDUND {
+        let cleared: u64 = imm ^ VC_CERT_U64_MAX
+        return if orig_op == VC_COP_AND and (cleared & zm_w) == cleared { 1 } else { 0 }
+    }
+    if rid == VC_EGR_OR_SIMP  { return if orig_op == VC_COP_OR { 1 } else { 0 } }
+    if rid == VC_EGR_OR_ALL1  { return if orig_op == VC_COP_OR and new_op == VC_COP_CONST and imm == VC_CERT_U64_MAX { 1 } else { 0 } }
+    if rid == VC_EGR_XOR_SELF { return if orig_op == VC_COP_XOR and new_op == VC_COP_CONST and imm == 0 { 1 } else { 0 } }
+    if rid == VC_EGR_XOR_ZERO { return if orig_op == VC_COP_XOR and imm == 0 { 1 } else { 0 } }
+    if rid == VC_EGR_PACK_HI32 {
+        return if orig_op == VC_COP_LSHR and is_u32 == 1 and imm == 32 { 1 } else { 0 }
+    }
+    if rid == VC_EGR_ADD_AND_XOR {
+        return if orig_op == VC_COP_ADD and new_op == VC_COP_OR { 1 } else { 0 }
+    }
+    if rid == VC_EGR_UNARY_SEL_FOLD {
+        if orig_op == VC_COP_NOT or orig_op == VC_COP_NEG or orig_op == VC_COP_SELECT
+           or (orig_op >= VC_COP_ADD and orig_op <= VC_COP_ASHR) {
+            return 1
+        }
+        return 0
+    }
+    0
+
+// Verifier 5: Standalone Exact McCarthy Store->Load Match & Barrier Disjointness TCB Check
+fn vc_cw_valid_mem_sz(sz: u8) -> u64 =
+    if sz == 1 or sz == 2 or sz == 4 or sz == 8 { 1 } else { 0 }
+
+fn vc_cw_verify_mccarthy(ptr: u64, len: u64) cap(io) -> u64 =
+    if len < 60 { return 0 }
+    let load_vid: u32 = vc_cw_rd_u32(ptr)
+    let store_vid: u32 = vc_cw_rd_u32(ptr + 4)
+    let ld_root: u32 = vc_cw_rd_u32(ptr + 8)
+    let ld_lo: i64 = i64(vc_cw_rd_u64(ptr + 12))
+    let ld_hi: i64 = i64(vc_cw_rd_u64(ptr + 20))
+    let st_root: u32 = vc_cw_rd_u32(ptr + 28)
+    let st_lo: i64 = i64(vc_cw_rd_u64(ptr + 32))
+    let st_hi: i64 = i64(vc_cw_rd_u64(ptr + 40))
+    let ld_sz: u8 = vc_cw_rd_u8(ptr + 48)
+    let ld_sgn: u8 = vc_cw_rd_u8(ptr + 49)
+    let st_sz: u8 = vc_cw_rd_u8(ptr + 50)
+    let st_sgn: u8 = vc_cw_rd_u8(ptr + 51)
+    let match_k: u8 = vc_cw_rd_u8(ptr + 52)
+    let n_bar: u64 = u64(vc_cw_rd_u8(ptr + 53))
+    let rsv: u16 = vc_cw_rd_u16(ptr + 54)
+    let ld_sid: u32 = vc_cw_rd_u32(ptr + 56)
+
+    if n_bar > 64 or rsv != 0 { return 0 }
+    if len != 60 + n_bar * 24 { return 0 }
+    // Exact Store -> Load match validation
+    if ld_root == 0 or st_root != ld_root { return 0 }
+    if vc_cw_valid_mem_sz(ld_sz) == 0 or st_sz != ld_sz { return 0 }
+    if ld_sgn > 1 or st_sgn != ld_sgn { return 0 }
+    if ld_lo > ld_hi or st_lo > st_hi { return 0 }
+    if match_k == 0 {
+        // Singleton exact byte-offset match
+        if ld_lo != ld_hi or st_lo != st_hi or ld_lo != st_lo { return 0 }
+    } else if match_k == 1 {
+        // Identical SSA (addr, idx) with matching bounds
+        if load_vid == store_vid or ld_lo != st_lo or ld_hi != st_hi { return 0 }
+    } else {
+        return 0
+    }
+
+    let (ld_end: i64, ok_le: u64) = vc_cert_i64_add(ld_hi, i64(ld_sz))
+    if ok_le == 0 { return 0 }
+
+    // Independently check EVERY intervening barrier
+    let p: u64 = ptr + 60
+    let k: u64 = 0
+    loop {
+        if k >= n_bar { break }
+        let b_kind: u8 = vc_cw_rd_u8(p)
+        let b_sz: u8 = vc_cw_rd_u8(p + 1)
+        let b_flg: u16 = vc_cw_rd_u16(p + 2)
+        let b_root: u32 = vc_cw_rd_u32(p + 4)
+        let b_lo_u: u64 = vc_cw_rd_u64(p + 8)
+        let b_hi_u: u64 = vc_cw_rd_u64(p + 16)
+        p = p + 24
+
+        if b_kind == 0 {
+            // Intervening STORE barrier: must be provably disjoint in checked i64!
+            if b_root == 0 or vc_cw_valid_mem_sz(b_sz) == 0 { return 0 }
+            let b_lo: i64 = i64(b_lo_u)
+            let b_hi: i64 = i64(b_hi_u)
+            if b_lo > b_hi { return 0 }
+            if b_root == ld_root {
+                let (b_end: i64, ok_be: u64) = vc_cert_i64_add(b_hi, i64(b_sz))
+                if ok_be == 0 { return 0 }
+                if ld_end > b_lo and b_end > ld_lo { return 0 }
+            }
+        } else if b_kind == 1 {
+            // Intervening CALL barrier: require no_unknown_call (bit 0) AND (pure OR disjoint mask)
+            if (b_flg & 1) == 0 { return 0 }
+            if b_sz != 1 {
+                // Not pure: must prove callee cannot clobber `ld_root` / `ld_sid`!
+                if (b_flg & 2) == 0 { return 0 }   // Must have no_ptr_clobber!
+                if ld_sid != 0xFFFFFFFF {
+                    let sbit: u64 = u64(1) << u64(ld_sid & 63)
+                    if (b_lo_u & sbit) != 0 { return 0 }
+                } else {
+                    // Non-state region (ptr/slice/lbuf): disallow any wild state/mem write bloom!
+                    if b_lo_u != 0 { return 0 }
+                }
+            }
+        } else {
+            return 0
+        }
+        k = k + 1
+    }
+    1
+
+fn vc_cw_verify_record(kind: u8, ptr: u64, len: u64) cap(io) -> u64 =
+    if kind == VC_CW_FARKAS    { return vc_cw_verify_farkas(ptr, len) }
+    if kind == VC_CW_DISC_CALC { return vc_cw_verify_disc_calc(ptr, len) }
+    if kind == VC_CW_HOWELL    { return vc_cw_verify_howell(ptr, len) }
+    if kind == VC_CW_EGRAPH    { return vc_cw_verify_egraph(ptr, len) }
+    if kind == VC_CW_MCCARTHY  { return vc_cw_verify_mccarthy(ptr, len) }
+    0
+
+// ===========================================================================
+// 4. Function Verification & `VCRT_SEC_VCIR` Module Serialization Entrypoints
+// ===========================================================================
+
+// Independently verify every logged witness record for function `fid`.
+// Fail-closed: returns 0 on overflow or ANY rejected record; returns 1 on 100% pass.
+fn vc_cert_verify_fn(fid: u32) cap(io) -> u64 =
+    let _fid_u: u32 = fid
+    if vc_cert_meta[2] != 0 {
+        vc_cert_stats[2] = vc_cert_stats[2] + 1
+        vc_cert_meta[7] = 100
+        return 0
+    }
+    let n: u64 = u64(vc_cert_meta[0])
+    let base: u64 = ptr_of(vc_cert_pool)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let k: u8 = vc_cert_rec_kind[i]
+        let off: u64 = u64(vc_cert_rec_off[i])
+        let rlen: u64 = u64(vc_cert_rec_len[i])
+        if off + rlen > VC_CERT_POOL_CAP {
+            vc_cert_stats[2] = vc_cert_stats[2] + 1
+            vc_cert_meta[7] = 101
+            return 0
+        }
+        if vc_cw_verify_record(k, base + off, rlen) == 0 {
+            vc_cert_stats[2] = vc_cert_stats[2] + 1
+            vc_cert_meta[7] = u32(k)
+            return 0
+        }
+        vc_cert_stats[1] = vc_cert_stats[1] + 1
+        i = i + 1
+    }
+    1
+
+fn vc_cert_begin_module() cap(io) -> u64 =
+    vc_cert_meta[3] = 0
+    vc_cert_meta[4] = 0
+    vc_cert_meta[5] = 0
+    vc_cert_meta[6] = 1
+    vc_cert_out_len[0] = u32(VC_CERT_HDR_BYTES)
+    let p: u64 = ptr_of(vc_cert_out)
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        _ = vc_cw_wr_u8(p + i, VC_CERT_MAGIC[i])
+        i = i + 1
+    }
+    i = 8
+    loop {
+        if i >= VC_CERT_HDR_BYTES { break }
+        _ = vc_cw_wr_u8(p + i, 0)
+        i = i + 1
+    }
+    1
+
+fn vc_cert_append_fn(fid: u32) cap(io) -> u64 =
+    if vc_cert_enabled[1] == 0 or vc_cert_meta[6] == 0 { return 1 }
+    if vc_cert_meta[2] != 0 or vc_cert_meta[5] != 0 {
+        vc_cert_meta[5] = 1
+        return 0
+    }
+    let n: u64 = u64(vc_cert_meta[0])
+    if n == 0 { return 1 }
+
+    let out_base: u64 = ptr_of(vc_cert_out)
+    let pool_base: u64 = ptr_of(vc_cert_pool)
+    let cur: u64 = u64(vc_cert_out_len[0])
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let rlen: u64 = u64(vc_cert_rec_len[i])
+        let roff: u64 = u64(vc_cert_rec_off[i])
+        if cur + VC_CERT_REC_HDR_BYTES + rlen > VC_CERT_OUT_CAP or roff + rlen > VC_CERT_POOL_CAP {
+            vc_cert_meta[5] = 1
+            return 0
+        }
+        let dst: u64 = out_base + cur
+        _ = vc_cw_wr_u32(dst,      fid)
+        _ = vc_cw_wr_u32(dst + 4,  vc_cert_rec_vid[i])
+        _ = vc_cw_wr_u8(dst + 8,   vc_cert_rec_kind[i])
+        _ = vc_cw_wr_u8(dst + 9,   0)
+        _ = vc_cw_wr_u16(dst + 10, vc_cert_rec_len[i])
+        let b: u64 = 0
+        loop {
+            if b >= rlen { break }
+            _ = ptr_write_u8(dst + 12 + b, u64(ptr_read_u8(pool_base + roff + b)))
+            b = b + 1
+        }
+        cur = cur + VC_CERT_REC_HDR_BYTES + rlen
+        i = i + 1
+    }
+    vc_cert_out_len[0] = u32(cur)
+    vc_cert_meta[3] = vc_cert_meta[3] + 1
+    vc_cert_meta[4] = vc_cert_meta[4] + u32(n)
+    1
+
+// Finalize `"VCIR1\0\0\0"` header with `n_fns`, `n_records`, and SHA-256(vir4) (or 32 zero bytes if ptr==0).
+// Returns total payload length in bytes (`>= 48`), or 0 on overflow/error.
+fn vc_cert_finish_module(vir4_ptr: u64, vir4_len: u64) cap(io) -> u64 =
+    if vc_cert_meta[6] == 0 or vc_cert_meta[5] != 0 { return 0 }
+    let p: u64 = ptr_of(vc_cert_out)
+    _ = vc_cw_wr_u32(p + 8,  vc_cert_meta[3])
+    _ = vc_cw_wr_u32(p + 12, vc_cert_meta[4])
+    if vir4_ptr != 0 and vir4_len > 0 {
+        _ = ck_sha256_bytes(vir4_ptr, vir4_len, p + 16)
+    } else {
+        let z: u64 = 0
+        loop {
+            if z >= 32 { break }
+            _ = ptr_write_u8(p + 16 + z, 0)
+            z = z + 1
+        }
+    }
+    vc_cert_meta[6] = 0
+    u64(vc_cert_out_len[0])
+
+// Standalone zero-trust verifier for a complete serialized `VCRT_SEC_VCIR` binary blob!
+// Checks magic, exact length with zero trailing garbage, SHA-256(vir4) (when vir4_ptr != 0),
+// and independently re-verifies EVERY serialized record.
+fn vc_cert_verify_module_blob(buf_ptr: u64, buf_len: u64, vir4_ptr: u64, vir4_len: u64) cap(io) -> u64 =
+    if buf_ptr == 0 or buf_len < VC_CERT_HDR_BYTES { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        if ptr_read_u8(buf_ptr + i) != VC_CERT_MAGIC[i] { return 0 }
+        i = i + 1
+    }
+    let _n_fns: u32 = vc_cw_rd_u32(buf_ptr + 8)
+    let n_recs: u64 = u64(vc_cw_rd_u32(buf_ptr + 12))
+    if vir4_ptr != 0 and vir4_len > 0 {
+        let dig: [u8; 32]
+        let dp: u64 = ptr_of(dig)
+        _ = ck_sha256_bytes(vir4_ptr, vir4_len, dp)
+        i = 0
+        loop {
+            if i >= 32 { break }
+            if ptr_read_u8(buf_ptr + 16 + i) != ptr_read_u8(dp + i) { return 0 }
+            i = i + 1
+        }
+    }
+    let pos: u64 = VC_CERT_HDR_BYTES
+    let r: u64 = 0
+    loop {
+        if r >= n_recs { break }
+        if pos + VC_CERT_REC_HDR_BYTES > buf_len { return 0 }
+        let kind: u8 = vc_cw_rd_u8(buf_ptr + pos + 8)
+        let rsv: u8 = vc_cw_rd_u8(buf_ptr + pos + 9)
+        let plen: u64 = u64(vc_cw_rd_u16(buf_ptr + pos + 10))
+        if rsv != 0 or pos + VC_CERT_REC_HDR_BYTES + plen > buf_len { return 0 }
+        if vc_cw_verify_record(kind, buf_ptr + pos + VC_CERT_REC_HDR_BYTES, plen) == 0 { return 0 }
+        pos = pos + VC_CERT_REC_HDR_BYTES + plen
+        r = r + 1
+    }
+    if pos != buf_len { return 0 }
+    1

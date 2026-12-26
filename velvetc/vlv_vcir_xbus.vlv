@@ -1,0 +1,1108 @@
+// ===========================================================================
+// Velvet Wave 42 (Track 42B-VCIR-New): Cross-Domain Reduced-Product Bus
+// (`velvetc/vlv_vcir_xbus.vlv`) — 100% Pure Velvet, ZERO Syscalls, Wasm-Safe!
+// ===========================================================================
+// Static `.bss` footprint: 16,384 bytes (16 KiB, `state vcx_slab: [u8; 16384]`).
+// Auto-zeroed in `browser_frontend.wasm`, 0 bytes on disk in ELF, 0 syscalls.
+// All identifiers strictly prefixed with `vcx_` / `VCX_`.
+//
+// 7-packet cross-domain reduced-product bus over V <= 32 variables:
+//   1. EQ union-find merging RANGE, CONG(arbitrary m), PTR_REG(rmask,min_sz,obj_id)
+//   2. NEQ & DISJ contradiction (UNSAT) detection
+//   3. Full-64-bit Wasm-safe ext-GCD CRT CONG x CONG meet & RANGE x CONG snapping
+//   4. Bidirectional DISC_POLY Newton polynomial propagation (forward DMVT +
+//      backward affine range & congruence inversion)
+//   5. PTR_REG <-> RANGE/CONG <-> DISJ bounds & alignment discharge
+//   6. UNSAT -> DEAD_EDGE(src_blk, dst_blk) for dead Phi-arm / callind pruning
+//   7. FNV-1a state-hash oscillation detector + 4-round cap snapshot restore +
+//      overflow widening to Top
+// ===========================================================================
+
+// ---- Slab Constants & Flags ----
+const VCX_SLAB_BYTES:      u64 = 16384
+const VCX_MAGIC:           u64 = 0x5643584255533031   // "VCXBUS01"
+const VCX_MAX_VARS:        u64 = 32
+const VCX_MAX_FACTS:       u64 = 64
+const VCX_MAX_NEQ:         u64 = 32
+const VCX_MAX_DISJ:        u64 = 32
+const VCX_MAX_EDGES:       u64 = 32
+const VCX_MAX_POLY:        u64 = 16
+const VCX_MAX_ROUNDS:      u64 = 4
+const VCX_U64_MAX:         u64 = 0xFFFFFFFFFFFFFFFF
+const VCX_MOD_CAP:         u64 = 0x3FFFFFFFFFFFFFFF
+
+// Bus status flags (`ctx + 0x40`)
+const VCX_FLG_UNSAT:       u64 = 0x01
+const VCX_FLG_CHANGED:     u64 = 0x02
+const VCX_FLG_WIDENED:     u64 = 0x04
+const VCX_FLG_OVERFLOW:    u64 = 0x08
+const VCX_FLG_OSC_CAP:     u64 = 0x10
+const VCX_FLG_FAIL_CLOSED: u64 = 0x20
+const VCX_FLG_GUARD_EDGE:  u64 = 0x40
+
+// Domain provenance bitmasks
+const VCX_DOM_EQ:          u64 = 0x01
+const VCX_DOM_RANGE:       u64 = 0x02
+const VCX_DOM_CONG:        u64 = 0x04
+const VCX_DOM_CDCL:        u64 = 0x08
+const VCX_DOM_POLY:        u64 = 0x10
+const VCX_DOM_DISJ:        u64 = 0x20
+const VCX_DOM_PTR:         u64 = 0x40
+
+// UNSAT reason codes (`ctx + 0xB8`)
+const VCX_RSN_RANGE:       u64 = 1
+const VCX_RSN_RANGE_CONG:  u64 = 2
+const VCX_RSN_CONG_CRT:    u64 = 3
+const VCX_RSN_EQ_NEQ:      u64 = 4
+const VCX_RSN_EQ_DISJ:     u64 = 5
+const VCX_RSN_DEAD_EDGE:   u64 = 6
+const VCX_RSN_PTR_REG:     u64 = 7
+
+// Fixpoint return codes
+const VCX_FP_SAT:          u64 = 0
+const VCX_FP_UNSAT:        u64 = 1
+const VCX_FP_OSC_WIDENED:  u64 = 2
+const VCX_FP_OVF_WIDENED:  u64 = 3
+
+// ---- 16 KiB Static `.bss` Slab (ZERO Syscalls, Wasm-Safe) ----
+// Layout inside `vcx_slab[16384]`:
+//   0x0000..0x0100 (256 B):  Header & counters
+//   0x0100..0x0D00 (3072 B): 32 variable slots * 96 B
+//   0x0D00..0x1D00 (4096 B): 64 fact log records * 64 B
+//   0x1D00..0x2100 (1024 B): 32 NEQ records * 32 B
+//   0x2100..0x2900 (2048 B): 32 DISJ records * 64 B
+//   0x2900..0x2D00 (1024 B): 32 DEAD_EDGE records * 32 B
+//   0x2D00..0x3100 (1024 B): 16 DISC_POLY records * 64 B
+//   0x3100..0x3140 (64 B):   FNV-1a state hash ring (8 rounds)
+//   0x3140..0x4000 (3776 B): Reserved headroom
+state vcx_slab: [u8; 16384]
+
+// ===========================================================================
+// 1. Low-Level Slab Accessors & Lifecycle
+// ===========================================================================
+
+fn vcx_default_ctx() cap(io) -> u64 = ptr_of(vcx_slab)
+
+fn vcx_wmask(wbits: u64) -> u64 =
+    if wbits >= 64 { VCX_U64_MAX }
+    else if wbits == 0 { 0 }
+    else { (u64(1) << wbits) - 1 }
+
+fn vcx_ptr_bad(ctx: u64) -> u64 =
+    if ctx == 0 or ctx >= 0xFFFFFFFFFFFFF000 { 1 } else { 0 }
+
+fn vcx_rd(ctx: u64, off: u64) cap(io) -> u64 = ptr_read_u64(ctx + off)
+
+fn vcx_wr(ctx: u64, off: u64, val: u64) cap(io) -> u64 =
+    _ = ptr_write_u64(ctx + off, val)
+    0
+
+fn vcx_w4(b: u64, a0: u64, a1: u64, a2: u64, a3: u64) cap(io) -> u64 =
+    _ = ptr_write_u64(b, a0)
+    _ = ptr_write_u64(b + 8, a1)
+    _ = ptr_write_u64(b + 16, a2)
+    _ = ptr_write_u64(b + 24, a3)
+    0
+
+fn vcx_w8(b: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+          a4: u64, a5: u64, a6: u64, a7: u64) cap(io) -> u64 =
+    _ = vcx_w4(b, a0, a1, a2, a3)
+    vcx_w4(b + 32, a4, a5, a6, a7)
+
+fn vcx_bump(ctx: u64, off: u64) cap(io) -> u64 =
+    vcx_wr(ctx, off, vcx_rd(ctx, off) + 1)
+
+fn vcx_or_hdr(ctx: u64, off: u64, bit: u64) cap(io) -> u64 =
+    vcx_wr(ctx, off, vcx_rd(ctx, off) | bit)
+
+fn vcx_vbase(ctx: u64, v: u64) cap(io) -> u64 = ctx + 0x0100 + v * 96
+fn vcx_fbase(ctx: u64, i: u64) cap(io) -> u64 = ctx + 0x0D00 + i * 64
+fn vcx_nbase(ctx: u64, i: u64) cap(io) -> u64 = ctx + 0x1D00 + i * 32
+fn vcx_dbase(ctx: u64, i: u64) cap(io) -> u64 = ctx + 0x2100 + i * 64
+fn vcx_ebase(ctx: u64, i: u64) cap(io) -> u64 = ctx + 0x2900 + i * 32
+fn vcx_cbase(ctx: u64, i: u64) cap(io) -> u64 = ctx + 0x2D00 + i * 64
+
+fn vcx_valid(ctx: u64) cap(io) -> u64 =
+    if vcx_ptr_bad(ctx) == 1 or vcx_rd(ctx, 0x00) != VCX_MAGIC { 0 } else { 1 }
+
+fn vcx_reset(ctx: u64, nv: u64, wbits: u64) cap(io) -> u64 =
+    if vcx_ptr_bad(ctx) == 1 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= VCX_SLAB_BYTES { break }
+        _ = ptr_write_u64(ctx + i, 0)
+        i = i + 8
+    }
+    let n: u64 = if nv == 0 { 1 } else if nv > VCX_MAX_VARS { VCX_MAX_VARS } else { nv }
+    let w: u64 = if wbits == 0 or wbits > 64 { 64 } else { wbits }
+    let m: u64 = vcx_wmask(w)
+    _ = vcx_w4(ctx, VCX_MAGIC, n, w, m)
+    _ = vcx_wr(ctx, 0xA8, VCX_MAX_FACTS)
+    let v: u64 = 0
+    loop {
+        if v >= n { break }
+        let vb: u64 = vcx_vbase(ctx, v)
+        _ = vcx_w4(vb, v, 0, m, 0)
+        _ = ptr_write_u64(vb + 0x20, 1)      // cong_m = 1
+        _ = ptr_write_u64(vb + 0x28, 0xFF)   // rmask = unknown/all
+        _ = ptr_write_u64(vb + 0x58, m)      // snap_hi = m
+        v = v + 1
+    }
+    1
+
+// Initialize and return the static 16 KiB `.bss` bus context (0 syscalls!).
+fn vcx_init(nv: u64, wbits: u64) cap(io) -> u64 =
+    let ctx: u64 = vcx_default_ctx()
+    _ = vcx_reset(ctx, nv, wbits)
+    ctx
+
+fn vcx_flags(ctx: u64) cap(io) -> u64 = vcx_rd(ctx, 0x40)
+fn vcx_set_flag(ctx: u64, bit: u64) cap(io) -> u64 = vcx_or_hdr(ctx, 0x40, bit)
+fn vcx_clr_flag(ctx: u64, bit: u64) cap(io) -> u64 =
+    vcx_wr(ctx, 0x40, vcx_rd(ctx, 0x40) & (VCX_U64_MAX ^ bit))
+fn vcx_has_flag(ctx: u64, bit: u64) cap(io) -> u64 =
+    if (vcx_rd(ctx, 0x40) & bit) != 0 { 1 } else { 0 }
+
+fn vcx_set_max_facts(ctx: u64, cap_n: u64) cap(io) -> u64 =
+    let c: u64 = if cap_n == 0 { 1 } else if cap_n > VCX_MAX_FACTS { VCX_MAX_FACTS } else { cap_n }
+    _ = vcx_wr(ctx, 0xA8, c)
+    c
+
+fn vcx_set_guard_edge(ctx: u64, src_blk: u64, dst_blk: u64) cap(io) -> u64 =
+    _ = vcx_wr(ctx, 0x58, src_blk)
+    _ = vcx_wr(ctx, 0x60, dst_blk)
+    _ = vcx_set_flag(ctx, VCX_FLG_GUARD_EDGE)
+    1
+
+// ===========================================================================
+// 2. Full-64-Bit Wasm-Safe Arithmetic: GCD, Ext-GCD CRT, Snapping, DMVT
+// ===========================================================================
+
+fn vcx_gcd(a0: u64, b0: u64) cap(io) -> u64 =
+    let a: u64 = a0
+    let b: u64 = b0
+    loop {
+        if b == 0 { break }
+        let t: u64 = a % b
+        a = b
+        b = t
+    }
+    a
+
+// Overflow-free modular multiplication `(a0 * b0) mod m` for arbitrary `u64` `m`.
+fn vcx_mod_mul(a0: u64, b0: u64, m: u64) cap(io) -> u64 =
+    if m <= 1 { return 0 }
+    let a: u64 = a0 % m
+    let b: u64 = b0 % m
+    let res: u64 = 0
+    loop {
+        if b == 0 { break }
+        if (b & 1) != 0 {
+            res = if res >= m - a { res - (m - a) } else { res + a }
+        }
+        b = b >> 1
+        a = if a >= m - a { a - (m - a) } else { a + a }
+    }
+    res
+
+// Pure 64-bit iterative extended Euclidean algorithm (`b0 <= VCX_MOD_CAP`).
+// Returns `(gcd(a0, b0), inv)` where `(a0 * inv) == gcd (mod b0)`.
+fn vcx_ext_gcd(a0: u64, b0: u64) cap(io) -> (u64, u64) =
+    if b0 == 0 or b0 > VCX_MOD_CAP { return (a0, 0) }
+    let old_r: i64 = i64(a0 % b0)
+    let r: i64 = i64(b0)
+    let old_s: i64 = 1
+    let s: i64 = 0
+    loop {
+        if r == 0 { break }
+        let q: i64 = old_r / r
+        let tr: i64 = old_r - q * r
+        old_r = r
+        r = tr
+        let ts: i64 = old_s - q * s
+        old_s = s
+        s = ts
+    }
+    let m: i64 = i64(b0)
+    let pos: i64 = old_s % m
+    (u64(old_r), u64(if pos < 0 { pos + m } else { pos }))
+
+// Full-64-bit CRT meet: `(x == r1 mod m1) /\ (x == r2 mod m2) -> (ok, r, lcm)`.
+fn vcx_cong_meet(r1: u64, m1: u64, r2: u64, m2: u64) cap(io) -> (u64, u64, u64) =
+    if m1 <= 1 {
+        return (1, if m2 <= 1 { 0 } else { r2 % m2 }, if m2 <= 1 { 1 } else { m2 })
+    }
+    if m2 <= 1 { return (1, r1 % m1, m1) }
+    let rr1: u64 = r1 % m1
+    let rr2: u64 = r2 % m2
+    let g: u64 = vcx_gcd(m1, m2)
+    if (rr1 % g) != (rr2 % g) { return (0, 0, 0) }
+    let m2g: u64 = m2 / g
+    if m1 > VCX_MOD_CAP / m2g or m2g > VCX_MOD_CAP {
+        // Sound over-approximation if lcm exceeds 62-bit safe modulus cap: keep tighter modulus
+        return if m2 > m1 { (1, rr2, m2) } else { (1, rr1, m1) }
+    }
+    let lcm: u64 = m1 * m2g
+    if m2g == 1 { return (1, rr1 % lcm, lcm) }
+    let diff: u64 = if rr2 >= rr1 {
+        (rr2 - rr1) / g
+    } else {
+        m2g - (((rr1 - rr2) / g) % m2g)
+    }
+    if diff == m2g { diff = 0 }
+    let (_g2: u64, inv: u64) = vcx_ext_gcd(m1 / g, m2g)
+    let off: u64 = vcx_mod_mul(m1, vcx_mod_mul(diff, inv, m2g), lcm)
+    let nr: u64 = if rr1 >= lcm - off { rr1 - (lcm - off) } else { rr1 + off }
+    (1, nr, lcm)
+
+// Exact `RANGE x CONG(arbitrary m)` endpoint snapping:
+//   nlo = lo + ((r - lo) mod m), nhi = hi - ((hi - r) mod m).
+fn vcx_range_cong_tighten(lo: u64, hi: u64, r: u64, m: u64) -> (u64, u64, u64) =
+    if lo > hi { return (0, 0, 0) }
+    if m <= 1 { return (1, lo, hi) }
+    let rm: u64 = r % m
+    let lo_rem: u64 = lo % m
+    let add_up: u64 = if rm >= lo_rem { rm - lo_rem } else { m - (lo_rem - rm) }
+    if add_up > hi - lo { return (0, 0, 0) }
+    let nlo: u64 = lo + add_up
+    let hi_rem: u64 = hi % m
+    let sub_dn: u64 = if hi_rem >= rm { hi_rem - rm } else { m - (rm - hi_rem) }
+    let nhi: u64 = hi - sub_dn
+    if nlo > nhi { (0, 0, 0) } else { (1, nlo, nhi) }
+
+// Exact binomial coefficient C(t, k) for k in 0..3 with overflow guard.
+fn vcx_binom_u64(t: u64, k: u64) -> (u64, u64) =
+    if k == 0 { return (1, 1) }
+    if t < k { return (1, 0) }
+    if k == 1 { return (1, t) }
+    if k == 2 {
+        let a: u64 = if (t & 1) == 0 { t >> 1 } else { t }
+        let b: u64 = if (t & 1) == 0 { t - 1 } else { (t - 1) >> 1 }
+        return if a > 0 and b > VCX_U64_MAX / a { (0, 0) } else { (1, a * b) }
+    }
+    if k == 3 {
+        let (ok2: u64, c2: u64) = vcx_binom_u64(t, 2)
+        if ok2 == 0 { return (0, 0) }
+        let tm2: u64 = t - 2
+        let f1: u64 = if (c2 % 3) == 0 { c2 / 3 } else { c2 }
+        let f2: u64 = if (c2 % 3) == 0 { tm2 } else { tm2 / 3 }
+        return if f1 > 0 and f2 > VCX_U64_MAX / f1 { (0, 0) } else { (1, f1 * f2) }
+    }
+    (0, 0)
+
+// Forward Discrete Mean-Value Theorem (DMVT) bounds on monotone Newton polynomial:
+//   P(t) = c0 + c1*C(t,1) + c2*C(t,2) + c3*C(t,3), c_i >= 0, t in [t_lo, t_hi].
+fn vcx_disc_dmvt_bounds(t_lo: u64, t_hi: u64, c0: u64, c1: u64, c2: u64, c3: u64,
+                        wmask: u64) -> (u64, u64, u64) =
+    if t_lo > t_hi { return (0, 0, 0) }
+    let (okl2: u64, bl2: u64) = vcx_binom_u64(t_lo, 2)
+    let (okl3: u64, bl3: u64) = vcx_binom_u64(t_lo, 3)
+    let (okh2: u64, bh2: u64) = vcx_binom_u64(t_hi, 2)
+    let (okh3: u64, bh3: u64) = vcx_binom_u64(t_hi, 3)
+    if (okl2 & okl3 & okh2 & okh3) == 0 { return (0, 0, wmask) }
+    if (c1 > 0 and t_hi > wmask / c1) or (c2 > 0 and bh2 > wmask / c2)
+       or (c3 > 0 and bh3 > wmask / c3) {
+        return (0, 0, wmask)
+    }
+    let ph1: u64 = c1 * t_hi
+    let ph2: u64 = c2 * bh2
+    let ph3: u64 = c3 * bh3
+    if c0 > wmask or ph1 > wmask - c0 or ph2 > wmask - (c0 + ph1)
+       or ph3 > wmask - (c0 + ph1 + ph2) {
+        return (0, 0, wmask)
+    }
+    (1, c0 + c1 * t_lo + c2 * bl2 + c3 * bl3, c0 + ph1 + ph2 + ph3)
+
+// ===========================================================================
+// 3. Union-Find, State Widening, Snapshot & Packet Emitters
+// ===========================================================================
+
+fn vcx_find(ctx: u64, v0: u64) cap(io) -> u64 =
+    let n: u64 = vcx_rd(ctx, 0x08)
+    if v0 >= n { return v0 }
+    let r: u64 = v0
+    let steps: u64 = 0
+    loop {
+        if steps >= VCX_MAX_VARS { break }
+        let p: u64 = ptr_read_u64(vcx_vbase(ctx, r))
+        if p == r or p >= n { break }
+        r = p
+        steps = steps + 1
+    }
+    let cur: u64 = v0
+    steps = 0
+    loop {
+        if steps >= VCX_MAX_VARS { break }
+        let cb: u64 = vcx_vbase(ctx, cur)
+        let p: u64 = ptr_read_u64(cb)
+        if p == r or p >= n { break }
+        _ = ptr_write_u64(cb, r)
+        cur = p
+        steps = steps + 1
+    }
+    r
+
+fn vcx_root_vb(ctx: u64, v: u64) cap(io) -> u64 =
+    vcx_vbase(ctx, vcx_find(ctx, v))
+
+fn vcx_ready_vb(ctx: u64, v0: u64) cap(io) -> u64 =
+    if v0 >= vcx_rd(ctx, 0x08) or vcx_has_flag(ctx, 0x29) == 1 { 0 }
+    else { vcx_root_vb(ctx, v0) }
+
+fn vcx_query_vb(ctx: u64, v: u64) cap(io) -> u64 =
+    if vcx_valid(ctx) == 0 or v >= vcx_rd(ctx, 0x08) or vcx_has_flag(ctx, 0x28) == 1 {
+        return 0
+    }
+    let vb: u64 = vcx_root_vb(ctx, v)
+    if (ptr_read_u64(vb + 0x48) & 1) != 0 { 0 } else { vb }
+
+fn vcx_touch_var(ctx: u64, vb: u64, dom: u64, vfl: u64) cap(io) -> u64 =
+    _ = ptr_write_u64(vb + 0x40, ptr_read_u64(vb + 0x40) | dom)
+    if vfl != 0 {
+        _ = ptr_write_u64(vb + 0x48, ptr_read_u64(vb + 0x48) | vfl)
+    }
+    _ = vcx_bump(ctx, 0xA0)
+    vcx_set_flag(ctx, VCX_FLG_CHANGED)
+
+fn vcx_has_dead_edge(ctx: u64, src_blk: u64, dst_blk: u64) cap(io) -> u64 =
+    let ec: u64 = vcx_rd(ctx, 0x28)
+    let i: u64 = 0
+    loop {
+        if i >= ec { break }
+        let eb: u64 = vcx_ebase(ctx, i)
+        if ptr_read_u64(eb) == src_blk and ptr_read_u64(eb + 8) == dst_blk { return 1 }
+        i = i + 1
+    }
+    0
+
+fn vcx_pair_disjoint(ab: u64, bb: u64, la: u64, lb: u64) cap(io) -> u64 =
+    let oa: u64 = ptr_read_u64(ab + 0x38)
+    let ob: u64 = ptr_read_u64(bb + 0x38)
+    if oa != 0 and ob != 0 and oa != ob { return 1 }
+    let rma: u64 = ptr_read_u64(ab + 0x28)
+    let rmb: u64 = ptr_read_u64(bb + 0x28)
+    if rma != 0 and rmb != 0 and (rma & rmb) == 0 { return 1 }
+    let alo: u64 = ptr_read_u64(ab + 0x08)
+    let ahi: u64 = ptr_read_u64(ab + 0x10)
+    let blo: u64 = ptr_read_u64(bb + 0x08)
+    let bhi: u64 = ptr_read_u64(bb + 0x10)
+    if (la <= VCX_U64_MAX - ahi and ahi + la <= blo)
+       or (lb <= VCX_U64_MAX - bhi and bhi + lb <= alo) { 1 } else { 0 }
+
+fn vcx_widen_var(ctx: u64, v: u64) cap(io) -> u64 =
+    if v >= vcx_rd(ctx, 0x08) { return 0 }
+    let vb: u64 = vcx_root_vb(ctx, v)
+    _ = vcx_w4(vb + 0x08, 0, vcx_rd(ctx, 0x18), 0, 1)
+    _ = vcx_w4(vb + 0x28, 0xFF, 0, 0, ptr_read_u64(vb + 0x40))
+    _ = ptr_write_u64(vb + 0x48, ptr_read_u64(vb + 0x48) | 1)
+    _ = vcx_bump(ctx, 0xC8)
+    1
+
+fn vcx_widen_all_on_overflow(ctx: u64) cap(io) -> u64 =
+    let n: u64 = vcx_rd(ctx, 0x08)
+    let v: u64 = 0
+    loop {
+        if v >= n { break }
+        _ = vcx_widen_var(ctx, v)
+        v = v + 1
+    }
+    _ = vcx_clr_flag(ctx, VCX_FLG_UNSAT)
+    _ = vcx_wr(ctx, 0xB8, 0)
+    _ = vcx_set_flag(ctx, VCX_FLG_WIDENED | VCX_FLG_OVERFLOW)
+    _ = vcx_bump(ctx, 0x50)
+    1
+
+fn vcx_record_dead_edge_raw(ctx: u64, src_blk: u64, dst_blk: u64,
+                            dom: u64, rsn: u64) cap(io) -> u64 =
+    if vcx_has_dead_edge(ctx, src_blk, dst_blk) == 1 { return 1 }
+    let ec: u64 = vcx_rd(ctx, 0x28)
+    if ec >= VCX_MAX_EDGES {
+        _ = vcx_set_flag(ctx, VCX_FLG_WIDENED | VCX_FLG_OVERFLOW)
+        _ = vcx_bump(ctx, 0x50)
+        return 0
+    }
+    _ = vcx_w4(vcx_ebase(ctx, ec), src_blk, dst_blk, dom, rsn)
+    _ = vcx_wr(ctx, 0x28, ec + 1)
+    _ = vcx_bump(ctx, 0x98)
+    _ = vcx_set_flag(ctx, VCX_FLG_CHANGED)
+    1
+
+fn vcx_mark_unsat(ctx: u64, dom: u64, rsn: u64) cap(io) -> u64 =
+    if vcx_has_flag(ctx, VCX_FLG_OVERFLOW | VCX_FLG_FAIL_CLOSED) == 1 { return 0 }
+    if vcx_has_flag(ctx, VCX_FLG_UNSAT) == 0 {
+        _ = vcx_set_flag(ctx, VCX_FLG_UNSAT | VCX_FLG_CHANGED)
+        _ = vcx_wr(ctx, 0xB8, rsn)
+        _ = vcx_or_hdr(ctx, 0x68, dom)
+        if vcx_has_flag(ctx, VCX_FLG_GUARD_EDGE) == 1 {
+            _ = vcx_record_dead_edge_raw(ctx, vcx_rd(ctx, 0x58), vcx_rd(ctx, 0x60), dom, rsn)
+        }
+    }
+    1
+
+fn vcx_log_fact(ctx: u64, kind: u64, dom: u64,
+                a0: u64, a1: u64, a2: u64, a3: u64) cap(io) -> u64 =
+    let fc: u64 = vcx_rd(ctx, 0x20)
+    if fc >= vcx_rd(ctx, 0xA8) or fc >= VCX_MAX_FACTS {
+        _ = vcx_widen_all_on_overflow(ctx)
+        return 0
+    }
+    _ = vcx_w8(vcx_fbase(ctx, fc), kind, dom, vcx_rd(ctx, 0x48), a0, a1, a2, a3, 0)
+    _ = vcx_wr(ctx, 0x20, fc + 1)
+    _ = vcx_or_hdr(ctx, 0x68, dom)
+    1
+
+fn vcx_apply_range_inner(ctx: u64, v0: u64, lo_in: u64, hi_in: u64, dom: u64) cap(io) -> u64 =
+    let vb: u64 = vcx_ready_vb(ctx, v0)
+    if vb == 0 { return 0 }
+    let m: u64 = vcx_rd(ctx, 0x18)
+    let lo: u64 = lo_in & m
+    let hi: u64 = hi_in & m
+    if lo > hi { return vcx_mark_unsat(ctx, dom, VCX_RSN_RANGE) }
+    let olo: u64 = ptr_read_u64(vb + 0x08)
+    let ohi: u64 = ptr_read_u64(vb + 0x10)
+    let nlo: u64 = if lo > olo { lo } else { olo }
+    let nhi: u64 = if hi < ohi { hi } else { ohi }
+    if nlo > nhi { return vcx_mark_unsat(ctx, dom, VCX_RSN_RANGE) }
+    if nlo != olo or nhi != ohi {
+        _ = ptr_write_u64(vb + 0x08, nlo)
+        _ = ptr_write_u64(vb + 0x10, nhi)
+        _ = vcx_touch_var(ctx, vb, dom, 0x04)
+    }
+    1
+
+fn vcx_apply_cong_inner(ctx: u64, v0: u64, r_in: u64, mod_in: u64, dom: u64) cap(io) -> u64 =
+    if mod_in <= 1 { return 0 }
+    let vb: u64 = vcx_ready_vb(ctx, v0)
+    if vb == 0 { return 0 }
+    let or0: u64 = ptr_read_u64(vb + 0x18)
+    let om0: u64 = ptr_read_u64(vb + 0x20)
+    let (ok: u64, nr: u64, nm: u64) = vcx_cong_meet(or0, om0, r_in, mod_in)
+    if ok == 0 { return vcx_mark_unsat(ctx, dom, VCX_RSN_CONG_CRT) }
+    if nr != or0 or nm != om0 {
+        _ = ptr_write_u64(vb + 0x18, nr)
+        _ = ptr_write_u64(vb + 0x20, nm)
+        _ = vcx_touch_var(ctx, vb, dom, 0x08)
+    }
+    1
+
+fn vcx_apply_ptr_inner(ctx: u64, v0: u64, rmask_in: u64, min_sz_in: u64,
+                       obj_id_in: u64, dom: u64) cap(io) -> u64 =
+    let vb: u64 = vcx_ready_vb(ctx, v0)
+    if vb == 0 { return 0 }
+    let orm: u64 = ptr_read_u64(vb + 0x28)
+    let osz: u64 = ptr_read_u64(vb + 0x30)
+    let oid: u64 = ptr_read_u64(vb + 0x38)
+    let nrm: u64 = orm & rmask_in
+    if nrm == 0 or (oid != 0 and obj_id_in != 0 and oid != obj_id_in) {
+        return vcx_mark_unsat(ctx, dom, VCX_RSN_PTR_REG)
+    }
+    let nsz: u64 = if min_sz_in > osz { min_sz_in } else { osz }
+    let noid: u64 = if oid == 0 { obj_id_in } else { oid }
+    if nrm != orm or nsz != osz or noid != oid {
+        _ = ptr_write_u64(vb + 0x28, nrm)
+        _ = ptr_write_u64(vb + 0x30, nsz)
+        _ = ptr_write_u64(vb + 0x38, noid)
+        _ = vcx_touch_var(ctx, vb, dom, 0x02)
+    }
+    1
+
+// ---- Public 7-Packet Emitters ----
+
+fn vcx_emit_range(ctx: u64, v: u64, lo: u64, hi: u64, dom: u64) cap(io) -> u64 =
+    if vcx_log_fact(ctx, 3, dom, v, lo, hi, 0) == 0 { 0 }
+    else { vcx_apply_range_inner(ctx, v, lo, hi, dom) }
+
+fn vcx_emit_cong(ctx: u64, v: u64, r: u64, mod_v: u64, dom: u64) cap(io) -> u64 =
+    if vcx_log_fact(ctx, 4, dom, v, r, mod_v, 0) == 0 { 0 }
+    else { vcx_apply_cong_inner(ctx, v, r, mod_v, dom) }
+
+fn vcx_emit_ptr_reg(ctx: u64, v: u64, rmask: u64, min_sz: u64,
+                    obj_id: u64, dom: u64) cap(io) -> u64 =
+    if vcx_log_fact(ctx, 6, dom, v, rmask, min_sz, obj_id) == 0 { 0 }
+    else { vcx_apply_ptr_inner(ctx, v, rmask, min_sz, obj_id, dom) }
+
+fn vcx_emit_eq(ctx: u64, u: u64, v: u64, dom: u64) cap(io) -> u64 =
+    let n: u64 = vcx_rd(ctx, 0x08)
+    if u >= n or v >= n or vcx_log_fact(ctx, 1, dom, u, v, 0, 0) == 0
+       or vcx_has_flag(ctx, 0x29) == 1 { return 0 }
+    let ru: u64 = vcx_find(ctx, u)
+    let rv: u64 = vcx_find(ctx, v)
+    if ru == rv { return 1 }
+    let r_dst: u64 = if ru < rv { ru } else { rv }
+    let r_src: u64 = if ru < rv { rv } else { ru }
+    let sb: u64 = vcx_vbase(ctx, r_src)
+    let db: u64 = vcx_vbase(ctx, r_dst)
+    _ = ptr_write_u64(sb, r_dst)
+    _ = vcx_set_flag(ctx, VCX_FLG_CHANGED)
+    _ = vcx_apply_range_inner(ctx, r_dst, ptr_read_u64(sb + 0x08), ptr_read_u64(sb + 0x10), dom)
+    _ = vcx_apply_cong_inner(ctx, r_dst, ptr_read_u64(sb + 0x18), ptr_read_u64(sb + 0x20), dom)
+    _ = vcx_apply_ptr_inner(ctx, r_dst, ptr_read_u64(sb + 0x28), ptr_read_u64(sb + 0x30),
+                            ptr_read_u64(sb + 0x38), dom)
+    _ = ptr_write_u64(db + 0x40, ptr_read_u64(db + 0x40) | ptr_read_u64(sb + 0x40) | dom)
+    1
+
+fn vcx_emit_neq(ctx: u64, u: u64, v: u64, dom: u64) cap(io) -> u64 =
+    let n: u64 = vcx_rd(ctx, 0x08)
+    if u >= n or v >= n or vcx_log_fact(ctx, 2, dom, u, v, 0, 0) == 0 { return 0 }
+    let nc: u64 = vcx_rd(ctx, 0x38)
+    if nc >= VCX_MAX_NEQ { _ = vcx_widen_all_on_overflow(ctx); return 0 }
+    _ = vcx_w4(vcx_nbase(ctx, nc), u, v, dom, 1)
+    _ = vcx_wr(ctx, 0x38, nc + 1)
+    _ = vcx_set_flag(ctx, VCX_FLG_CHANGED)
+    1
+
+fn vcx_emit_disj(ctx: u64, a: u64, b: u64, len_a: u64, len_b: u64,
+                 asserted: u64, dom: u64) cap(io) -> u64 =
+    let n: u64 = vcx_rd(ctx, 0x08)
+    if a >= n or b >= n or vcx_log_fact(ctx, 5, dom, a, b, len_a, len_b) == 0 { return 0 }
+    let dc: u64 = vcx_rd(ctx, 0x30)
+    if dc >= VCX_MAX_DISJ { _ = vcx_widen_all_on_overflow(ctx); return 0 }
+    _ = vcx_w8(vcx_dbase(ctx, dc), a, b, len_a, len_b, dom, 0, asserted, 0)
+    _ = vcx_wr(ctx, 0x30, dc + 1)
+    _ = vcx_set_flag(ctx, VCX_FLG_CHANGED)
+    1
+
+fn vcx_emit_dead_edge(ctx: u64, src_blk: u64, dst_blk: u64, dom: u64) cap(io) -> u64 =
+    if vcx_log_fact(ctx, 7, dom, src_blk, dst_blk, 0, 0) == 0
+       or vcx_has_flag(ctx, VCX_FLG_OVERFLOW | VCX_FLG_FAIL_CLOSED) == 1 { 0 }
+    else { vcx_record_dead_edge_raw(ctx, src_blk, dst_blk, dom, VCX_RSN_DEAD_EDGE) }
+
+fn vcx_emit_disc_poly(ctx: u64, dst: u64, t: u64, c0: u64, c1: u64,
+                      c2: u64, c3: u64, dom: u64) cap(io) -> u64 =
+    let n: u64 = vcx_rd(ctx, 0x08)
+    if dst >= n or t >= n { return 0 }
+    let cc: u64 = vcx_rd(ctx, 0xC0)
+    if cc >= VCX_MAX_POLY { _ = vcx_widen_all_on_overflow(ctx); return 0 }
+    _ = vcx_w8(vcx_cbase(ctx, cc), dst, t, c0, c1, c2, c3, dom, 1)
+    _ = vcx_wr(ctx, 0xC0, cc + 1)
+    _ = vcx_or_hdr(ctx, 0x68, dom)
+    _ = vcx_set_flag(ctx, VCX_FLG_CHANGED)
+    1
+
+// Convenience bridge for Wave 42C VCIR lattice wiring (seeds a VCIR SSA value slot).
+fn vcx_seed_vcir_val(ctx: u64, slot: u64, ulo: u64, uhi: u64, aln_sh: u64, aln_rem: u64,
+                     prov_root: u64, min_sz: u64, rmask: u64) cap(io) -> u64 =
+    if vcx_valid(ctx) == 0 or slot >= vcx_rd(ctx, 0x08) { return 0 }
+    _ = vcx_emit_range(ctx, slot, ulo, uhi, VCX_DOM_RANGE)
+    if aln_sh > 0 and aln_sh < 62 {
+        _ = vcx_emit_cong(ctx, slot, aln_rem, u64(1) << aln_sh, VCX_DOM_CONG)
+    }
+    if prov_root != 0 or min_sz > 0 or (rmask != 0 and rmask != 0xFF) {
+        let rm: u64 = if rmask == 0 { 0xFF } else { rmask }
+        _ = vcx_emit_ptr_reg(ctx, slot, rm, min_sz, prov_root, VCX_DOM_PTR)
+    }
+    1
+
+// ===========================================================================
+// 4. Snapshot, Propagation Round, FNV-1a Oscillation Guard & 4-Round Fixpoint
+// ===========================================================================
+
+fn vcx_save_snap(ctx: u64) cap(io) -> u64 =
+    let n: u64 = vcx_rd(ctx, 0x08)
+    let v: u64 = 0
+    loop {
+        if v >= n { break }
+        let vb: u64 = vcx_vbase(ctx, v)
+        _ = ptr_write_u64(vb + 0x50, ptr_read_u64(vb + 0x08))
+        _ = ptr_write_u64(vb + 0x58, ptr_read_u64(vb + 0x10))
+        v = v + 1
+    }
+    _ = vcx_wr(ctx, 0xB0, 1)
+    1
+
+fn vcx_restore_snap_fail_closed(ctx: u64) cap(io) -> u64 =
+    let n: u64 = vcx_rd(ctx, 0x08)
+    let m: u64 = vcx_rd(ctx, 0x18)
+    let sv: u64 = vcx_rd(ctx, 0xB0)
+    let v: u64 = 0
+    loop {
+        if v >= n { break }
+        let vb: u64 = vcx_vbase(ctx, v)
+        _ = ptr_write_u64(vb + 0x08, if sv == 1 { ptr_read_u64(vb + 0x50) } else { 0 })
+        _ = ptr_write_u64(vb + 0x10, if sv == 1 { ptr_read_u64(vb + 0x58) } else { m })
+        v = v + 1
+    }
+    _ = vcx_clr_flag(ctx, VCX_FLG_UNSAT)
+    _ = vcx_set_flag(ctx, VCX_FLG_OSC_CAP | VCX_FLG_FAIL_CLOSED)
+    1
+
+fn vcx_cong_bump(ctx: u64, v: u64, r: u64, m: u64) cap(io) -> u64 =
+    let ev0: u64 = vcx_rd(ctx, 0xA0)
+    _ = vcx_apply_cong_inner(ctx, v, r, m, VCX_DOM_POLY)
+    if vcx_rd(ctx, 0xA0) != ev0 { _ = vcx_bump(ctx, 0x90) }
+    0
+
+fn vcx_propagate_once(ctx: u64) cap(io) -> u64 =
+    if vcx_has_flag(ctx, 0x29) == 1 { return 0 }
+    let n: u64 = vcx_rd(ctx, 0x08)
+    let m: u64 = vcx_rd(ctx, 0x18)
+
+    // Pass A: RANGE x CONG snapping & singleton -> exact congruence promotion
+    let v: u64 = 0
+    loop {
+        if v >= n or vcx_has_flag(ctx, VCX_FLG_UNSAT) == 1 { break }
+        if vcx_find(ctx, v) == v {
+            let vb: u64 = vcx_vbase(ctx, v)
+            let lo: u64 = ptr_read_u64(vb + 0x08)
+            let hi: u64 = ptr_read_u64(vb + 0x10)
+            let cr: u64 = ptr_read_u64(vb + 0x18)
+            let cm: u64 = ptr_read_u64(vb + 0x20)
+            if cm > 1 {
+                let (ok: u64, nlo: u64, nhi: u64) = vcx_range_cong_tighten(lo, hi, cr, cm)
+                if ok == 0 {
+                    _ = vcx_mark_unsat(ctx, VCX_DOM_RANGE | VCX_DOM_CONG, VCX_RSN_RANGE_CONG)
+                    break
+                }
+                if nlo != lo or nhi != hi {
+                    _ = ptr_write_u64(vb + 0x08, nlo)
+                    _ = ptr_write_u64(vb + 0x10, nhi)
+                    _ = vcx_touch_var(ctx, vb, VCX_DOM_RANGE | VCX_DOM_CONG, 0)
+                    lo = nlo
+                    hi = nhi
+                }
+            }
+            if lo == hi and cm < VCX_MOD_CAP {
+                let exact_m: u64 = if m < VCX_MOD_CAP { m + 1 } else { 0 }
+                if exact_m > 1 and exact_m != cm {
+                    _ = vcx_apply_cong_inner(ctx, v, lo, exact_m, VCX_DOM_CONG)
+                }
+            }
+        }
+        v = v + 1
+    }
+    if vcx_has_flag(ctx, VCX_FLG_UNSAT) == 1 { return 1 }
+
+    // Pass B: Bidirectional DISC_POLY (forward DMVT + backward affine range & congruence)
+    let cc: u64 = vcx_rd(ctx, 0xC0)
+    let ci: u64 = 0
+    loop {
+        if ci >= cc or vcx_has_flag(ctx, VCX_FLG_UNSAT) == 1 { break }
+        let cb: u64 = vcx_cbase(ctx, ci)
+        if ptr_read_u64(cb + 0x38) == 1 {
+            let dst: u64 = ptr_read_u64(cb)
+            let tv: u64 = ptr_read_u64(cb + 0x08)
+            let c0: u64 = ptr_read_u64(cb + 0x10)
+            let c1: u64 = ptr_read_u64(cb + 0x18)
+            let c2: u64 = ptr_read_u64(cb + 0x20)
+            let c3: u64 = ptr_read_u64(cb + 0x28)
+            let tb: u64 = vcx_root_vb(ctx, tv)
+            let (dok: u64, dlo: u64, dhi: u64) = vcx_disc_dmvt_bounds(
+                ptr_read_u64(tb + 0x08), ptr_read_u64(tb + 0x10), c0, c1, c2, c3, m
+            )
+            if dok == 1 {
+                let db: u64 = vcx_root_vb(ctx, dst)
+                if dlo > ptr_read_u64(db + 0x08) or dhi < ptr_read_u64(db + 0x10) {
+                    _ = vcx_bump(ctx, 0x90)
+                    _ = vcx_apply_range_inner(ctx, dst, dlo, dhi, VCX_DOM_POLY)
+                }
+                if vcx_has_flag(ctx, VCX_FLG_UNSAT) == 0 and (c2 | c3) == 0 and c1 > 0 {
+                    // Forward affine congruence: t == tr (mod tm) => dst == c0 + c1*tr (mod c1*tm)
+                    let tr: u64 = ptr_read_u64(tb + 0x18)
+                    let tm: u64 = ptr_read_u64(tb + 0x20)
+                    if tm > 1 and tm <= VCX_MOD_CAP / c1 {
+                        let nmod: u64 = c1 * tm
+                        let np: u64 = vcx_mod_mul(c1, tr, nmod)
+                        let c0m: u64 = c0 % nmod
+                        let nr: u64 = if c0m >= nmod - np { c0m - (nmod - np) } else { c0m + np }
+                        _ = vcx_cong_bump(ctx, dst, nr, nmod)
+                    } else if c1 > 1 and c1 <= VCX_MOD_CAP {
+                        _ = vcx_cong_bump(ctx, dst, c0, c1)
+                    }
+                    // Backward affine range inversion: dst in [cdlo, cdhi] => t in [ceil((cdlo-c0)/c1), floor((cdhi-c0)/c1)]
+                    if vcx_has_flag(ctx, VCX_FLG_UNSAT) == 0 {
+                        let db2: u64 = vcx_root_vb(ctx, dst)
+                        let cdlo: u64 = ptr_read_u64(db2 + 0x08)
+                        let cdhi: u64 = ptr_read_u64(db2 + 0x10)
+                        if cdhi < c0 {
+                            _ = vcx_bump(ctx, 0x90)
+                            _ = vcx_mark_unsat(ctx, VCX_DOM_POLY | VCX_DOM_RANGE, VCX_RSN_RANGE)
+                        } else {
+                            let ntlo: u64 = if cdlo <= c0 { 0 } else {
+                                ((cdlo - c0) / c1) + (if ((cdlo - c0) % c1) != 0 { 1 } else { 0 })
+                            }
+                            let nthi: u64 = (cdhi - c0) / c1
+                            let tb2: u64 = vcx_root_vb(ctx, tv)
+                            if ntlo > ptr_read_u64(tb2 + 0x08) or nthi < ptr_read_u64(tb2 + 0x10) {
+                                _ = vcx_bump(ctx, 0x90)
+                                _ = vcx_apply_range_inner(ctx, tv, ntlo, nthi, VCX_DOM_POLY)
+                            }
+                        }
+                    }
+                    // Backward affine congruence inversion: c0 + c1*t == dr (mod dm)
+                    if vcx_has_flag(ctx, VCX_FLG_UNSAT) == 0 {
+                        let db3: u64 = vcx_root_vb(ctx, dst)
+                        let dr: u64 = ptr_read_u64(db3 + 0x18)
+                        let dm: u64 = ptr_read_u64(db3 + 0x20)
+                        if dm > 1 and dm <= VCX_MOD_CAP {
+                            let c0m: u64 = c0 % dm
+                            let drm: u64 = dr % dm
+                            let diff_m: u64 = if drm >= c0m { drm - c0m } else { dm - (c0m - drm) }
+                            let g: u64 = vcx_gcd(c1, dm)
+                            if (diff_m % g) != 0 {
+                                _ = vcx_bump(ctx, 0x90)
+                                _ = vcx_mark_unsat(ctx, VCX_DOM_POLY | VCX_DOM_CONG, VCX_RSN_CONG_CRT)
+                            } else if dm / g > 1 {
+                                let m2: u64 = dm / g
+                                let (_g2: u64, inv: u64) = vcx_ext_gcd(c1 / g, m2)
+                                _ = vcx_cong_bump(ctx, tv, vcx_mod_mul(diff_m / g, inv, m2), m2)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ci = ci + 1
+    }
+    if vcx_has_flag(ctx, VCX_FLG_UNSAT) == 1 { return 1 }
+
+    // Pass C: NEQ contradiction detection
+    let nc: u64 = vcx_rd(ctx, 0x38)
+    let ni: u64 = 0
+    loop {
+        if ni >= nc { break }
+        let nb: u64 = vcx_nbase(ctx, ni)
+        if ptr_read_u64(nb + 0x18) == 1
+           and vcx_find(ctx, ptr_read_u64(nb)) == vcx_find(ctx, ptr_read_u64(nb + 0x08)) {
+            return vcx_mark_unsat(ctx, VCX_DOM_EQ, VCX_RSN_EQ_NEQ)
+        }
+        ni = ni + 1
+    }
+
+    // Pass D: DISJ contradiction detection & discharge
+    let dc: u64 = vcx_rd(ctx, 0x30)
+    let di: u64 = 0
+    loop {
+        if di >= dc { break }
+        let db: u64 = vcx_dbase(ctx, di)
+        let ra: u64 = vcx_find(ctx, ptr_read_u64(db))
+        let rb: u64 = vcx_find(ctx, ptr_read_u64(db + 0x08))
+        let la: u64 = ptr_read_u64(db + 0x10)
+        let lb: u64 = ptr_read_u64(db + 0x18)
+        if ra == rb and la > 0 and lb > 0 and ptr_read_u64(db + 0x30) == 1 {
+            return vcx_mark_unsat(ctx, VCX_DOM_DISJ | VCX_DOM_PTR, VCX_RSN_EQ_DISJ)
+        }
+        if ptr_read_u64(db + 0x28) == 0
+           and vcx_pair_disjoint(vcx_vbase(ctx, ra), vcx_vbase(ctx, rb), la, lb) == 1 {
+            _ = ptr_write_u64(db + 0x28, 1)
+            _ = vcx_bump(ctx, 0x88)
+            _ = vcx_set_flag(ctx, VCX_FLG_CHANGED)
+        }
+        di = di + 1
+    }
+    0
+
+// FNV-1a 64-bit state hash across all variable roots, dead edges, and disj count.
+fn vcx_state_hash(ctx: u64) cap(io) -> u64 =
+    let h: u64.wrap = 0xCBF29CE484222325
+    let n: u64 = vcx_rd(ctx, 0x08)
+    let v: u64 = 0
+    loop {
+        if v >= n { break }
+        let vb: u64 = vcx_vbase(ctx, v)
+        let o: u64 = 0
+        loop {
+            if o >= 0x40 { break }
+            h = (h ^ ptr_read_u64(vb + o)) * 0x100000001B3
+            o = o + 8
+        }
+        v = v + 1
+    }
+    h = (h ^ vcx_rd(ctx, 0x28)) * 0x100000001B3
+    (h ^ vcx_rd(ctx, 0x88)) * 0x100000001B3
+
+// Bounded 4-round fixpoint with FNV-1a oscillation detection + snapshot fail-closed restore.
+fn vcx_fixpoint(ctx: u64) cap(io) -> u64 =
+    if vcx_valid(ctx) == 0 { return VCX_FP_OSC_WIDENED }
+    if vcx_has_flag(ctx, VCX_FLG_OVERFLOW) == 1 { return VCX_FP_OVF_WIDENED }
+    if vcx_has_flag(ctx, VCX_FLG_UNSAT) == 1 { return VCX_FP_UNSAT }
+    _ = vcx_save_snap(ctx)
+    _ = vcx_wr(ctx, 0x48, 0)
+    let r: u64 = 0
+    loop {
+        if r >= VCX_MAX_ROUNDS { break }
+        _ = vcx_wr(ctx, 0x3100 + r * 8, vcx_state_hash(ctx))
+        _ = vcx_clr_flag(ctx, VCX_FLG_CHANGED)
+        _ = vcx_wr(ctx, 0x48, r + 1)
+        _ = vcx_propagate_once(ctx)
+        if vcx_has_flag(ctx, VCX_FLG_UNSAT) == 1 { return VCX_FP_UNSAT }
+        if vcx_has_flag(ctx, VCX_FLG_CHANGED) == 0 { return VCX_FP_SAT }
+        let nh: u64 = vcx_state_hash(ctx)
+        let k: u64 = 0
+        loop {
+            if k >= r { break }
+            if vcx_rd(ctx, 0x3100 + k * 8) == nh {
+                _ = vcx_restore_snap_fail_closed(ctx)
+                return VCX_FP_OSC_WIDENED
+            }
+            k = k + 1
+        }
+        r = r + 1
+    }
+    _ = vcx_restore_snap_fail_closed(ctx)
+    VCX_FP_OSC_WIDENED
+
+fn vcx_fixpoint_osc_step(ctx: u64, ext_v: u64, prop_lo: u64, prop_hi: u64) cap(io) -> u64 =
+    if vcx_valid(ctx) == 0 { return VCX_FP_OSC_WIDENED }
+    let r: u64 = vcx_rd(ctx, 0x48)
+    if r == 0 and vcx_rd(ctx, 0xB0) == 0 { _ = vcx_save_snap(ctx) }
+    if r >= VCX_MAX_ROUNDS {
+        _ = vcx_restore_snap_fail_closed(ctx)
+        return VCX_FP_OSC_WIDENED
+    }
+    _ = vcx_clr_flag(ctx, VCX_FLG_CHANGED)
+    _ = vcx_wr(ctx, 0x48, r + 1)
+    if ext_v < vcx_rd(ctx, 0x08) {
+        let vb: u64 = vcx_root_vb(ctx, ext_v)
+        if prop_lo != ptr_read_u64(vb + 0x08) or prop_hi != ptr_read_u64(vb + 0x10) {
+            _ = vcx_set_flag(ctx, VCX_FLG_CHANGED)
+        }
+    }
+    _ = vcx_propagate_once(ctx)
+    if r + 1 >= VCX_MAX_ROUNDS and vcx_has_flag(ctx, VCX_FLG_CHANGED) == 1 {
+        _ = vcx_restore_snap_fail_closed(ctx)
+        return VCX_FP_OSC_WIDENED
+    }
+    VCX_FP_SAT
+
+// ===========================================================================
+// 5. Query & Consumer APIs (Bounds, Alignment, Disjointness, Dead Phi-Arms)
+// ===========================================================================
+
+fn vcx_query_range(ctx: u64, v: u64) cap(io) -> (u64, u64) =
+    let vb: u64 = vcx_query_vb(ctx, v)
+    if vb == 0 {
+        (0, if vcx_valid(ctx) == 0 { VCX_U64_MAX } else { vcx_rd(ctx, 0x18) })
+    } else {
+        (ptr_read_u64(vb + 0x08), ptr_read_u64(vb + 0x10))
+    }
+
+fn vcx_query_cong(ctx: u64, v: u64) cap(io) -> (u64, u64) =
+    let vb: u64 = vcx_query_vb(ctx, v)
+    if vb == 0 { (0, 1) } else { (ptr_read_u64(vb + 0x18), ptr_read_u64(vb + 0x20)) }
+
+fn vcx_query_ptr_reg(ctx: u64, p: u64) cap(io) -> (u64, u64, u64) =
+    let pb: u64 = vcx_query_vb(ctx, p)
+    if pb == 0 { (0xFF, 0, 0) }
+    else { (ptr_read_u64(pb + 0x28), ptr_read_u64(pb + 0x30), ptr_read_u64(pb + 0x38)) }
+
+fn vcx_query_disj(ctx: u64, a: u64, b: u64, len_a: u64, len_b: u64) cap(io) -> u64 =
+    let n: u64 = if vcx_valid(ctx) == 0 { 0 } else { vcx_rd(ctx, 0x08) }
+    if a >= n or b >= n or vcx_has_flag(ctx, VCX_FLG_OVERFLOW | VCX_FLG_FAIL_CLOSED) == 1 {
+        0
+    } else {
+        vcx_pair_disjoint(vcx_root_vb(ctx, a), vcx_root_vb(ctx, b), len_a, len_b)
+    }
+
+// Discharge bounds (`idx_hi <= min_sz - access_w`) & alignment (`req_align | idx`).
+fn vcx_check_access(ctx: u64, ptr_v: u64, idx_v: u64,
+                    access_w: u64, req_align: u64) cap(io) -> u64 =
+    if vcx_valid(ctx) == 0 or access_w == 0 or vcx_has_flag(ctx, 0x29) == 1 { return 0 }
+    let (rm: u64, min_sz: u64, _oid: u64) = vcx_query_ptr_reg(ctx, ptr_v)
+    if (rm != 128 and rm != 1) or min_sz < access_w { return 0 }
+    let (ilo: u64, ihi: u64) = vcx_query_range(ctx, idx_v)
+    if ilo > ihi or ihi > min_sz - access_w { return 0 }
+    if req_align > 1 {
+        let (cr: u64, cm: u64) = vcx_query_cong(ctx, idx_v)
+        if cm < req_align or (cm % req_align) != 0 or (cr % req_align) != 0 { return 0 }
+    }
+    _ = vcx_bump(ctx, 0x80)
+    1
+
+fn vcx_is_edge_dead(ctx: u64, src_blk: u64, dst_blk: u64) cap(io) -> u64 =
+    if vcx_valid(ctx) == 0 or vcx_has_flag(ctx, VCX_FLG_OVERFLOW | VCX_FLG_FAIL_CLOSED) == 1 {
+        0
+    } else {
+        vcx_has_dead_edge(ctx, src_blk, dst_blk)
+    }
+
+fn vcx_consume_edge_live(ctx: u64, src: u64, dst: u64, cnt_off: u64) cap(io) -> u64 =
+    if vcx_is_edge_dead(ctx, src, dst) == 1 { _ = vcx_bump(ctx, cnt_off); 0 } else { 1 }
+
+fn vcx_phi_arm_live(ctx: u64, arm_src: u64, phi_blk: u64) cap(io) -> u64 =
+    vcx_consume_edge_live(ctx, arm_src, phi_blk, 0x70)
+
+fn vcx_callind_live(ctx: u64, call_blk: u64, tgt_entry: u64) cap(io) -> u64 =
+    vcx_consume_edge_live(ctx, call_blk, tgt_entry, 0x78)
+
+fn vcx_emit_unsat_guard(ctx: u64, src_blk: u64, dst_blk: u64) cap(io) -> u64 =
+    vcx_emit_dead_edge(ctx, src_blk, dst_blk, VCX_DOM_CDCL)
+
+// Join 2-arm Phi pointer provenance while pruning any provably dead incoming arm.
+fn vcx_join_phi_ptr2(ctx: u64, dst: u64, phi_blk: u64,
+                     src0: u64, v0: u64, src1: u64, v1: u64) cap(io) -> u64 =
+    let live0: u64 = vcx_phi_arm_live(ctx, src0, phi_blk)
+    let live1: u64 = vcx_phi_arm_live(ctx, src1, phi_blk)
+    if (live0 | live1) == 0 { return 0 }
+    let (rm0: u64, sz0: u64, o0: u64) = vcx_query_ptr_reg(ctx, if live0 == 1 { v0 } else { v1 })
+    if live0 == 1 and live1 == 1 {
+        let (rm1: u64, sz1: u64, o1: u64) = vcx_query_ptr_reg(ctx, v1)
+        return vcx_emit_ptr_reg(ctx, dst, rm0 | rm1,
+                                if sz0 < sz1 { sz0 } else { sz1 },
+                                if o0 == o1 { o0 } else { 0 }, VCX_DOM_PTR)
+    }
+    vcx_emit_ptr_reg(ctx, dst, rm0, sz0, o0, VCX_DOM_PTR)
+
+// ===========================================================================
+// 6. Comprehensive Self-Test (`vcx_self_test() -> u64`, 0 = PASS)
+// ===========================================================================
+
+fn vcx_st_qr(c: u64, v: u64, elo: u64, ehi: u64) cap(io) -> u64 =
+    let (lo: u64, hi: u64) = vcx_query_range(c, v)
+    if lo == elo and hi == ehi { 1 } else { 0 }
+
+fn vcx_st_qc(c: u64, v: u64, er: u64, em: u64) cap(io) -> u64 =
+    let (r: u64, m: u64) = vcx_query_cong(c, v)
+    if r == er and m == em { 1 } else { 0 }
+
+fn vcx_st_qp(c: u64, v: u64, erm: u64, esz: u64, eoid: u64) cap(io) -> u64 =
+    let (rm: u64, sz: u64, oid: u64) = vcx_query_ptr_reg(c, v)
+    if rm == erm and sz == esz and oid == eoid { 1 } else { 0 }
+
+fn vcx_self_test() cap(io) -> u64 =
+    // Test 1: RANGE x CONG snapping + PTR_REG bounds & alignment discharge + DISJ
+    let c: u64 = vcx_init(4, 64)
+    if vcx_valid(c) == 0 { return 1 }
+    if vcx_emit_cong(c, 1, 0, 8, VCX_DOM_CONG) == 0
+       or vcx_emit_range(c, 1, 0, 66, VCX_DOM_RANGE) == 0
+       or vcx_emit_ptr_reg(c, 0, 128, 72, 10, VCX_DOM_PTR) == 0
+       or vcx_emit_ptr_reg(c, 2, 128, 32, 11, VCX_DOM_PTR) == 0 { return 2 }
+    if vcx_fixpoint(c) != VCX_FP_SAT
+       or vcx_st_qr(c, 1, 0, 64) == 0
+       or vcx_check_access(c, 0, 1, 8, 8) != 1 { return 3 }
+    if vcx_query_disj(c, 0, 2, 72, 32) != 1
+       or vcx_query_disj(c, 0, 0, 8, 8) != 0 { return 4 }
+    _ = vcx_emit_cong(c, 3, 0, 8, VCX_DOM_CONG)
+    _ = vcx_emit_range(c, 3, 0, 72, VCX_DOM_RANGE)
+    _ = vcx_fixpoint(c)
+    if vcx_check_access(c, 0, 3, 8, 8) != 0 { return 5 }
+
+    // Test 2: DEAD_EDGE pruning of Phi arms & indirect call targets + EQ/NEQ UNSAT
+    _ = vcx_reset(c, 4, 64)
+    _ = vcx_emit_ptr_reg(c, 0, 128, 128, 42, VCX_DOM_PTR)
+    _ = vcx_emit_ptr_reg(c, 1, 0xFF, 0, 0, VCX_DOM_PTR)
+    if vcx_emit_unsat_guard(c, 2, 3) != 1
+       or vcx_emit_unsat_guard(c, 5, 99) != 1
+       or vcx_join_phi_ptr2(c, 2, 3, 1, 0, 2, 1) != 1 { return 6 }
+    if vcx_st_qp(c, 2, 128, 128, 42) == 0
+       or vcx_callind_live(c, 5, 99) != 0
+       or vcx_callind_live(c, 5, 100) != 1
+       or vcx_rd(c, 0x70) != 1
+       or vcx_rd(c, 0x78) != 1 { return 7 }
+
+    _ = vcx_reset(c, 2, 64)
+    _ = vcx_set_guard_edge(c, 7, 8)
+    _ = vcx_emit_eq(c, 0, 1, VCX_DOM_EQ)
+    _ = vcx_emit_neq(c, 0, 1, VCX_DOM_EQ)
+    if vcx_fixpoint(c) != VCX_FP_UNSAT
+       or vcx_rd(c, 0xB8) != VCX_RSN_EQ_NEQ
+       or vcx_is_edge_dead(c, 7, 8) != 1 { return 8 }
+
+    // Test 3: Forward quadratic Newton DISC_POLY (`C(t,2)` with t odd in [0,10] -> [1,9] -> [0,36])
+    _ = vcx_reset(c, 4, 64)
+    _ = vcx_emit_range(c, 1, 0, 10, VCX_DOM_RANGE)
+    _ = vcx_emit_cong(c, 1, 1, 2, VCX_DOM_CONG)
+    _ = vcx_emit_disc_poly(c, 2, 1, 0, 0, 1, 0, VCX_DOM_POLY)
+    _ = vcx_emit_ptr_reg(c, 0, 128, 40, 77, VCX_DOM_PTR)
+    if vcx_fixpoint(c) != VCX_FP_SAT
+       or vcx_st_qr(c, 1, 1, 9) == 0
+       or vcx_st_qr(c, 2, 0, 36) == 0
+       or vcx_check_access(c, 0, 2, 4, 0) != 1
+       or vcx_check_access(c, 0, 2, 8, 0) != 0 { return 9 }
+
+    // Test 4: CRT64 arbitrary non-pow2 moduli, CRT conflict, & RANGE x CONG empty UNSAT
+    _ = vcx_reset(c, 2, 64)
+    _ = vcx_set_guard_edge(c, 10, 11)
+    _ = vcx_emit_ptr_reg(c, 0, 128, 64, 5, VCX_DOM_PTR)
+    _ = vcx_emit_range(c, 1, 2, 3, VCX_DOM_RANGE)
+    _ = vcx_emit_cong(c, 1, 1, 8, VCX_DOM_CONG)
+    if vcx_fixpoint(c) != VCX_FP_UNSAT
+       or vcx_rd(c, 0xB8) != VCX_RSN_RANGE_CONG
+       or vcx_is_edge_dead(c, 10, 11) != 1
+       or vcx_check_access(c, 0, 1, 4, 0) != 0 { return 10 }
+
+    _ = vcx_reset(c, 1, 64)
+    _ = vcx_emit_cong(c, 0, 1, 4, VCX_DOM_CONG)
+    _ = vcx_emit_cong(c, 0, 2, 6, VCX_DOM_CONG)
+    if vcx_fixpoint(c) != VCX_FP_UNSAT or vcx_rd(c, 0xB8) != VCX_RSN_CONG_CRT { return 11 }
+
+    _ = vcx_reset(c, 1, 64)
+    _ = vcx_emit_cong(c, 0, 2, 3, VCX_DOM_CONG)
+    _ = vcx_emit_cong(c, 0, 3, 5, VCX_DOM_CONG)
+    _ = vcx_emit_range(c, 0, 0, 20, VCX_DOM_RANGE)
+    if vcx_fixpoint(c) != VCX_FP_SAT
+       or vcx_st_qc(c, 0, 8, 15) == 0
+       or vcx_st_qr(c, 0, 8, 8) == 0 { return 12 }
+
+    // Large 64-bit CRT meet check: x == 7 (mod 1000003) and x == 19 (mod 1000033)
+    let (cok: u64, cr: u64, cm: u64) = vcx_cong_meet(7, 1000003, 19, 1000033)
+    if cok != 1 or cm != 1000003 * 1000033
+       or (cr % 1000003) != 7 or (cr % 1000033) != 19 { return 13 }
+
+    // Test 5: Fact overflow -> sound widening to Top (fail-closed)
+    _ = vcx_reset(c, 4, 32)
+    _ = vcx_emit_ptr_reg(c, 0, 128, 128, 1, VCX_DOM_PTR)
+    _ = vcx_emit_ptr_reg(c, 2, 128, 128, 2, VCX_DOM_PTR)
+    _ = vcx_emit_range(c, 1, 0, 8, VCX_DOM_RANGE)
+    _ = vcx_emit_dead_edge(c, 1, 2, VCX_DOM_CDCL)
+    let k5: u64 = 0
+    loop {
+        if k5 >= 70 { break }
+        _ = vcx_emit_range(c, 3, 0, 1000 + k5, VCX_DOM_RANGE)
+        k5 = k5 + 1
+    }
+    if vcx_has_flag(c, VCX_FLG_WIDENED | VCX_FLG_OVERFLOW) == 0
+       or vcx_rd(c, 0x50) == 0
+       or vcx_fixpoint(c) != VCX_FP_OVF_WIDENED
+       or vcx_st_qr(c, 1, 0, vcx_wmask(32)) == 0
+       or vcx_st_qp(c, 0, 0xFF, 0, 0) == 0
+       or vcx_check_access(c, 0, 1, 4, 0) != 0
+       or vcx_query_disj(c, 0, 2, 8, 8) != 0
+       or vcx_is_edge_dead(c, 1, 2) != 0 { return 14 }
+
+    // Test 6: Oscillation cap (4 rounds) -> snapshot restore & fail-closed
+    _ = vcx_reset(c, 2, 32)
+    _ = vcx_emit_ptr_reg(c, 0, 128, 128, 9, VCX_DOM_PTR)
+    _ = vcx_emit_range(c, 1, 0, 10, VCX_DOM_RANGE)
+    let rc6: u64 = 0
+    let st6: u64 = 0
+    loop {
+        if st6 >= 8 { break }
+        rc6 = vcx_fixpoint_osc_step(c, 1, 1 - (st6 & 1), 11 - (st6 & 1))
+        if rc6 == VCX_FP_OSC_WIDENED { break }
+        st6 = st6 + 1
+    }
+    if rc6 != VCX_FP_OSC_WIDENED
+       or vcx_rd(c, 0x48) != VCX_MAX_ROUNDS
+       or vcx_has_flag(c, VCX_FLG_OSC_CAP) == 0
+       or vcx_has_flag(c, VCX_FLG_FAIL_CLOSED) == 0
+       or vcx_st_qr(c, 1, 0, vcx_wmask(32)) == 0
+       or vcx_check_access(c, 0, 1, 4, 0) != 0 { return 15 }
+
+    // Test 7: Bidirectional affine polynomial inversion (range & congruence)
+    _ = vcx_reset(c, 3, 64)
+    _ = vcx_emit_ptr_reg(c, 0, 128, 9, 88, VCX_DOM_PTR)
+    _ = vcx_emit_range(c, 1, 0, 10, VCX_DOM_RANGE)
+    _ = vcx_emit_range(c, 2, 0, 30, VCX_DOM_RANGE)
+    _ = vcx_emit_disc_poly(c, 2, 1, 8, 4, 0, 0, VCX_DOM_POLY)
+    if vcx_fixpoint(c) != VCX_FP_SAT
+       or vcx_st_qr(c, 2, 8, 28) == 0
+       or vcx_st_qr(c, 1, 0, 5) == 0
+       or vcx_check_access(c, 0, 1, 4, 0) != 1
+       or vcx_check_access(c, 0, 1, 5, 0) != 0 { return 16 }
+
+    _ = vcx_reset(c, 2, 64)
+    _ = vcx_emit_range(c, 0, 0, 10, VCX_DOM_RANGE)
+    _ = vcx_emit_cong(c, 1, 2, 6, VCX_DOM_CONG)
+    _ = vcx_emit_disc_poly(c, 1, 0, 4, 2, 0, 0, VCX_DOM_POLY)
+    if vcx_fixpoint(c) != VCX_FP_SAT or vcx_st_qc(c, 0, 2, 3) == 0 { return 17 }
+
+    // Test 8: Asserted DISJ + EQ contradiction -> DEAD_EDGE
+    _ = vcx_reset(c, 2, 64)
+    _ = vcx_set_guard_edge(c, 20, 21)
+    _ = vcx_emit_eq(c, 0, 1, VCX_DOM_EQ)
+    _ = vcx_emit_disj(c, 0, 1, 8, 8, 1, VCX_DOM_DISJ)
+    if vcx_fixpoint(c) != VCX_FP_UNSAT
+       or vcx_rd(c, 0xB8) != VCX_RSN_EQ_DISJ
+       or vcx_is_edge_dead(c, 20, 21) != 1 { return 18 }
+
+    0

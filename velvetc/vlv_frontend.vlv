@@ -7,13 +7,19 @@
 include "std/linux.vlv"
 include "velvetc/vlv_frontend_core.vlv"
 
+state fe_vcir_out_path: [u8; 4096]
+state fe_vcir_out_set:  [u32; 1]
+state fe_facts_fd_val:  [i64; 1]
+state fe_arg_tmp:       [u8; 4096]
+
 fn fe_init_arenas() cap(io) -> u32 =
     let p0: i64 = sys_mmap_anon_rw(16777216)
     let p1: i64 = sys_mmap_anon_rw(20971520)
     let p2: i64 = sys_mmap_anon_rw(16777216)
     let p3: i64 = sys_mmap_anon_rw(16777216)
     let p4: i64 = sys_mmap_anon_rw(16777216)
-    if p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0 or p4 < 0 {
+    let p5: i64 = sys_mmap_anon_rw(2097152)
+    if p0 < 0 or p1 < 0 or p2 < 0 or p3 < 0 or p4 < 0 or p5 < 0 {
         let _e: i64 = sys_exit(4)
     }
     fe_arena[0] = u64(p0)
@@ -21,6 +27,7 @@ fn fe_init_arenas() cap(io) -> u32 =
     fe_arena[2] = u64(p2)
     fe_arena[3] = u64(p3)
     fe_arena[4] = u64(p4)
+    fe_arena[5] = u64(p5)
     0
 
 // Dynamic growable symbol interning arena hooks (native Linux: mmap + O(1) mremap doubling).
@@ -145,40 +152,153 @@ fn cli_write_all(fd: i64, base: u64, off0: u32, tot: u32) cap(io) -> u32 =
     }
     woff
 
-fn fe_parse_flag(arg_i: i64) cap(io) -> u32 =
-    let al: i64 = sys_argv_copy(arg_i, arg2_buf, 31)
-    if al == 14 and arg2_buf[0] == 45 and arg2_buf[1] == 45 and arg2_buf[2] == 98 and arg2_buf[3] == 111
-        and arg2_buf[4] == 117 and arg2_buf[5] == 110 and arg2_buf[6] == 100 and arg2_buf[7] == 115
-        and arg2_buf[8] == 45 and arg2_buf[9] == 99 and arg2_buf[10] == 104 and arg2_buf[11] == 101
-        and arg2_buf[12] == 99 and arg2_buf[13] == 107
-    {
-        return 1
+fn fe_eq_cstr(buf_p: u64, ln: i64, s: u64, sln: i64) cap(io) -> u64 =
+    if ln != sln { return 0 }
+    let i: i64 = 0
+    loop {
+        if i >= ln { break }
+        if ptr_read_u8(buf_p + u64(i)) != ptr_read_u8(s + u64(i)) { return 0 }
+        i = i + 1
     }
-    if al == 13 and arg2_buf[0] == 45 and arg2_buf[1] == 45 and arg2_buf[2] == 119 and arg2_buf[3] == 97
-        and arg2_buf[4] == 114 and arg2_buf[5] == 110 and arg2_buf[6] == 45 and arg2_buf[7] == 117
-        and arg2_buf[8] == 110 and arg2_buf[9] == 117 and arg2_buf[10] == 115 and arg2_buf[11] == 101
-        and arg2_buf[12] == 100
-    {
-        return 2
+    1
+
+fn fe_parse_i64(buf_p: u64, ln: i64) cap(io) -> i64 =
+    if ln <= 0 { return -1 }
+    let acc: i64 = 0
+    let i: i64 = 0
+    loop {
+        if i >= ln { break }
+        let ch: u8 = ptr_read_u8(buf_p + u64(i))
+        if ch < 48 or ch > 57 { return -1 }
+        acc = acc * 10 + i64(ch - 48)
+        i = i + 1
     }
-    if al == 11 and arg2_buf[0] == 45 and arg2_buf[1] == 45 and arg2_buf[2] == 98 and arg2_buf[3] == 99
-        and arg2_buf[4] == 45 and arg2_buf[5] == 115 and arg2_buf[6] == 116 and arg2_buf[7] == 114
-        and arg2_buf[8] == 105 and arg2_buf[9] == 99 and arg2_buf[10] == 116
-    {
-        return 4
+    acc
+
+fn fe_parse_all_flags() cap(io) -> u32 =
+    let bc: u32 = 0
+    fe_vcir_out_set[0] = 0
+    fe_facts_fd_val[0] = -1
+    let ai: i64 = 2
+    loop {
+        if ai >= 20 { break }
+        let al: i64 = sys_argv_copy(ai, fe_arg_tmp, 4095)
+        if al <= 0 { break }
+        let bp: u64 = ptr_of(fe_arg_tmp)
+        if fe_eq_cstr(bp, al, "--bounds-check", 14) == 1 {
+            bc = bc | 1; ai = ai + 1
+        } else if fe_eq_cstr(bp, al, "--warn-unused", 13) == 1 {
+            bc = bc | 2; ai = ai + 1
+        } else if fe_eq_cstr(bp, al, "--bc-strict", 11) == 1 {
+            bc = bc | 4; ai = ai + 1
+        } else if fe_eq_cstr(bp, al, "--strict-io", 11) == 1 {
+            bc = bc | 64; ai = ai + 1
+        } else if al == 8 and fe_eq_cstr(bp, 7, "--vcir=", 7) == 1 {
+            if fe_arg_tmp[7] == 48 { bc = bc | 16 }
+            else if fe_arg_tmp[7] == 49 { bc = bc | 32 }
+            else if fe_arg_tmp[7] == 50 { bc = bc | 48 }
+            ai = ai + 1
+        } else if al == 15 and fe_eq_cstr(bp, 14, "--vcir-target=", 14) == 1 {
+            let td: u8 = fe_arg_tmp[14]
+            if td >= 48 and td <= 52 { _ = vcir_set_target(u64(td - 48)) }
+            ai = ai + 1
+        } else if fe_eq_cstr(bp, al, "--cert-mode", 11) == 1 {
+            vcir_mode[6] = 1
+            ai = ai + 1
+        } else if fe_eq_cstr(bp, al, "--vcir-cert", 11) == 1 {
+            _ = vc_cert_set_mode(1, vc_cert_enabled[1])
+            ai = ai + 1
+        } else if fe_eq_cstr(bp, al, "--vcir-cert-out", 15) == 1 {
+            let pl: i64 = sys_argv_copy(ai + 1, fe_vcir_out_path, 4095)
+            if pl > 0 {
+                fe_vcir_out_path[u64(pl)] = 0
+                fe_vcir_out_set[0] = 1
+                _ = vc_cert_set_mode(1, 1)
+            }
+            ai = ai + 2
+        } else if fe_eq_cstr(bp, al, "--facts-fd", 10) == 1 {
+            let fl: i64 = sys_argv_copy(ai + 1, fe_arg_tmp, 31)
+            let fd_n: i64 = fe_parse_i64(ptr_of(fe_arg_tmp), fl)
+            if fd_n >= 0 { fe_facts_fd_val[0] = fd_n }
+            ai = ai + 2
+        } else {
+            ai = ai + 1
+        }
     }
-    if al == 8 and arg2_buf[0] == 45 and arg2_buf[1] == 45 and arg2_buf[2] == 118 and arg2_buf[3] == 99
-        and arg2_buf[4] == 105 and arg2_buf[5] == 114 and arg2_buf[6] == 61
-    {
-        if arg2_buf[7] == 48 { return 16 }
-        if arg2_buf[7] == 49 { return 32 }
-        if arg2_buf[7] == 50 { return 48 }
+    bc
+
+fn fe_buf_str(bp: u64, pos: u32, s: u64, sln: u32) cap(io) -> u32 =
+    let i: u32 = 0
+    let p: u32 = pos
+    loop {
+        if i >= sln or p >= 510 { break }
+        _ = ptr_write_u8(bp + u64(p), ptr_read_u8(s + u64(i)))
+        p = p + 1; i = i + 1
     }
-    0
+    p
+
+fn fe_buf_u64(bp: u64, pos: u32, v0: u64) cap(io) -> u32 =
+    let p: u32 = pos
+    if v0 == 0 {
+        if p < 510 { _ = ptr_write_u8(bp + u64(p), 48); p = p + 1 }
+        return p
+    }
+    let dg: [u8; 24]
+    let nd: u32 = 0
+    let v: u64 = v0
+    loop {
+        if v == 0 or nd >= 20 { break }
+        dg[nd] = u8(48 + (v % 10))
+        v = v / 10; nd = nd + 1
+    }
+    loop {
+        if nd == 0 or p >= 510 { break }
+        nd = nd - 1
+        _ = ptr_write_u8(bp + u64(p), dg[nd])
+        p = p + 1
+    }
+    p
+
+fn fe_emit_vcir_stats() cap(io) -> u32 =
+    let sb: [u8; 512]
+    let bp: u64 = ptr_of(sb)
+    let p: u32 = 0
+    p = fe_buf_str(bp, p, "VCIR_STATS compiled=", 20); p = fe_buf_u64(bp, p, vcir_stats[0])
+    p = fe_buf_str(bp, p, " bailed=", 8); p = fe_buf_u64(bp, p, vcir_stats[1])
+    p = fe_buf_str(bp, p, " bc_elid=", 9); p = fe_buf_u64(bp, p, vcir_stats[2])
+    p = fe_buf_str(bp, p, " howell=", 8); p = fe_buf_u64(bp, p, vcir_stats[6])
+    p = fe_buf_str(bp, p, " lsr=", 5); p = fe_buf_u64(bp, p, vcir_stats[7])
+    p = fe_buf_str(bp, p, " egraph=", 8); p = fe_buf_u64(bp, p, vcir_stats[8])
+    p = fe_buf_str(bp, p, " gvn=", 5); p = fe_buf_u64(bp, p, vcir_stats[9])
+    p = fe_buf_str(bp, p, " mcc=", 5); p = fe_buf_u64(bp, p, vcir_stats[10])
+    p = fe_buf_str(bp, p, " sel=", 5); p = fe_buf_u64(bp, p, vcir_stats[11])
+    p = fe_buf_str(bp, p, " licm=", 6); p = fe_buf_u64(bp, p, vcir_stats[15])
+    p = fe_buf_str(bp, p, " fuse=", 6); p = fe_buf_u64(bp, p, vcir_stats[16])
+    p = fe_buf_str(bp, p, " vec=", 5); p = fe_buf_u64(bp, p, vcir_stats[17])
+    p = fe_buf_str(bp, p, " vpf2=", 6); p = fe_buf_u64(bp, p, vcir_stats[18])
+    p = fe_buf_str(bp, p, " ipa=", 5); p = fe_buf_u64(bp, p, vcir_stats[19])
+    p = fe_buf_str(bp, p, "\n", 1)
+    cli_write_all(2, bp, 0, p)
 
 fn main(mode: u32) cap(io) -> i64 =
     let _ia: u32 = fe_init_arenas()
-    let bc: u32 = fe_parse_flag(2) | fe_parse_flag(3) | fe_parse_flag(4) | fe_parse_flag(5)
+    let bc: u32 = fe_parse_all_flags()
+    // Read VPF2 proved-fact blob from `--facts-fd <N>` (if provided) into `fe_arena[5]`
+    vpf_meta[3] = 0
+    if fe_facts_fd_val[0] >= 0 {
+        let ffd: i64 = fe_facts_fd_val[0]
+        let _sk: i64 = sys_syscall(8, ffd, 0, 0)
+        let flen: u32 = 0
+        loop {
+            if flen >= 2097152 { break }
+            let rem: u32 = 2097152 - flen
+            let nr: i64 = sys_read_buf(ffd, fe_arena[5], flen, rem)
+            if nr <= 0 { break }
+            let nu: u32 = if nr > i64(rem) { rem } else { u32(nr) }
+            flen = flen + nu
+        }
+        vpf_meta[3] = u64(flen)
+    }
     let rlen: u32 = 0
     loop {
         if rlen >= 16777216 { break }
@@ -195,6 +315,9 @@ fn main(mode: u32) cap(io) -> i64 =
     }
 
     let rc: i64 = run_frontend_core(rlen, mode, bc, ovf)
+    if vcir_mode[0] == 2 {
+        let _vs: u32 = fe_emit_vcir_stats()
+    }
     if warn_meta[0] > 0 {
         let _ww: u32 = cli_write_all(2, ptr_of(warn_buf), 0, warn_meta[0])
     }
@@ -202,6 +325,14 @@ fn main(mode: u32) cap(io) -> i64 =
     if rc != 0 or kind == 0 {
         if fe_res[2] > 0 { let _e: u32 = cli_write_all(2, fe_arena[1], 0, fe_res[2]) }
         return rc
+    }
+    // Emit serialized `VCRT_SEC_VCIR` witness log when `--vcir-cert-out <path>` was requested
+    if fe_vcir_out_set[0] == 1 and vc_cert_out_len[0] >= 48 {
+        let cfd: i64 = sys_open_file(ptr_of(fe_vcir_out_path), 0x20241, 420)
+        if cfd >= 0 {
+            let _wc: u32 = cli_write_all(cfd, ptr_of(vc_cert_out), 0, vc_cert_out_len[0])
+            let _cc: i64 = sys_close(cfd)
+        }
     }
     if kind == 1 {
         let _w: u32 = cli_write_all(1, fe_arena[1], 0, fe_res[2])

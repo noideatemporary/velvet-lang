@@ -1,0 +1,205 @@
+// ===========================================================================
+// Velvet Standard Library: Exhaustive Safe Linux I/O (`std/io_safe.vlv`)
+// ---------------------------------------------------------------------------
+// Wave 41 — Zig-Inspired Exhaustive I/O & Error-State Discipline:
+//   * Sealed handles: `opaque Fd = i64`, `opaque MmapPtr = u64`, `opaque ThreadId = u64`
+//   * Exhaustive `error enum IoErr` (non-discardable, payload-free error set)
+//   * Multi-state `must_use enum ReadState / WriteState / CloseState` (cannot be
+//     silently discarded or collapsed by `try` — callers must `match` explicitly!)
+//   * Audited `with RawIo cap(io)` syscall wrappers with defensive kernel clamps
+//     whose `Ok(v)` invariants propagate interprocedurally through VCIR IPA!
+// ===========================================================================
+
+include "std/linux.vlv"
+
+opaque Fd       = i64
+opaque MmapPtr  = u64
+opaque ThreadId = u64
+
+error enum IoErr {
+    Access,
+    BadFd,
+    Busy,
+    Exist,
+    Fault,
+    InvalidArg,
+    IoHardware,
+    IsDir,
+    Loop,
+    NameTooLong,
+    NoEnt,
+    NoMem,
+    NoSpace,
+    NotDir,
+    NotEmpty,
+    Perm,
+    PipeBroken,
+    TooManyOpenFiles,
+    WouldBlock,
+    Interrupted,
+    Unsupported,
+    Other
+}
+
+must_use enum ReadState {
+    Ok(u64),
+    Eof,
+    WouldBlock,
+    Interrupted,
+    Err(IoErr)
+}
+
+must_use enum WriteState {
+    Ok(u64),
+    WouldBlock,
+    Interrupted,
+    BrokenPipe,
+    Err(IoErr)
+}
+
+must_use enum CloseState {
+    Closed,
+    Interrupted,
+    Failed(IoErr)
+}
+
+// Pure Wall-1-verified Linux x86-64 `-errno` -> `IoErr` classifier.
+fn io_err_from_neg(r: i64) with Pure -> IoErr =
+    match r {
+        -1  => IoErr.Perm,
+        -2  => IoErr.NoEnt,
+        -4  => IoErr.Interrupted,
+        -5  => IoErr.IoHardware,
+        -9  => IoErr.BadFd,
+        -11 => IoErr.WouldBlock,
+        -12 => IoErr.NoMem,
+        -13 => IoErr.Access,
+        -14 => IoErr.Fault,
+        -16 => IoErr.Busy,
+        -17 => IoErr.Exist,
+        -20 => IoErr.NotDir,
+        -21 => IoErr.IsDir,
+        -22 => IoErr.InvalidArg,
+        -24 => IoErr.TooManyOpenFiles,
+        -28 => IoErr.NoSpace,
+        -32 => IoErr.PipeBroken,
+        -36 => IoErr.NameTooLong,
+        -39 => IoErr.NotEmpty,
+        -40 => IoErr.Loop,
+        -95 => IoErr.Unsupported,
+        _   => IoErr.Other
+    }
+
+// Seal a validated non-negative file descriptor (e.g. from `io_pipe`).
+fn io_fd_from_i64(raw: i64) with RawIo trust(Fd) -> Fd ! IoErr =
+    if raw < 0 { return Err(IoErr.BadFd) }
+    Ok(Fd.seal(raw))
+
+// Audited `openat(AT_FDCWD, path, flags, mode)` -> `Fd ! IoErr` (`ok >= 0`).
+fn io_open(path: u64, flags: u64, mode: u64) with RawIo cap(io) trust(Fd) -> Fd ! IoErr =
+    if path == 0 { return Err(IoErr.Fault) }
+    let r: i64 = sys_open_file(path, flags, mode)
+    if r < 0 { return Err(io_err_from_neg(r)) }
+    Ok(Fd.seal(r))
+
+// Audited `pipe2(fds, 0)` writing `[rfd, wfd]` into caller's `fds_out` (len >= 2).
+fn io_pipe(fds_out: MutPtr[i64]) with RawIo cap(io) -> () ! IoErr =
+    if fds_out.len < 2 { return Err(IoErr.InvalidArg) }
+    let tmp: [i64; 2]
+    let r: i64 = sys_pipe(ptr_of(tmp))
+    if r < 0 { return Err(io_err_from_neg(r)) }
+    if tmp[0] < 0 or tmp[1] < 0 { return Err(IoErr.BadFd) }
+    _ = ptr_write(fds_out, 0, tmp[0])
+    _ = ptr_write(fds_out, 1, tmp[1])
+    Ok
+
+// Audited single `read(2)` with defensive kernel clamp: `Ok(n)` guarantees `1 <= n <= buf.len`.
+fn io_read_once(fd: Fd, buf: MutPtr[u8]) with RawIo cap(io) trust(Fd) -> ReadState =
+    if buf.len == 0 { return ReadState.Err(IoErr.InvalidArg) }
+    let raw_fd: i64 = Fd.raw(fd)
+    if raw_fd < 0 { return ReadState.Err(IoErr.BadFd) }
+    let r: i64 = sys_read_buf(raw_fd, ptr_of(buf), 0, buf.len)
+    if r == 0 { return ReadState.Eof }
+    if r == -11 { return ReadState.WouldBlock }
+    if r == -4 { return ReadState.Interrupted }
+    if r < 0 { return ReadState.Err(io_err_from_neg(r)) }
+    let n: u64 = u64(r)
+    if n > buf.len { n = buf.len }
+    ReadState.Ok(n)
+
+// Retry `io_read_once` automatically across `EINTR`.
+fn io_read_retry(fd: Fd, buf: MutPtr[u8]) with RawIo cap(io) -> ReadState =
+    loop {
+        match io_read_once(fd, buf) {
+            ReadState.Interrupted => { continue },
+            ReadState.Ok(n) => { return ReadState.Ok(n) },
+            ReadState.Eof => { return ReadState.Eof },
+            ReadState.WouldBlock => { return ReadState.WouldBlock },
+            ReadState.Err(e) => { return ReadState.Err(e) }
+        }
+    }
+    ReadState.Err(IoErr.Other)
+
+// Audited single `write(2)` with defensive kernel clamp: `Ok(n)` guarantees `1 <= n <= buf.len`.
+fn io_write_once(fd: Fd, buf: Ptr[u8]) with RawIo cap(io) trust(Fd) -> WriteState =
+    if buf.len == 0 { return WriteState.Err(IoErr.InvalidArg) }
+    let raw_fd: i64 = Fd.raw(fd)
+    if raw_fd < 0 { return WriteState.Err(IoErr.BadFd) }
+    let r: i64 = sys_write_buf(raw_fd, ptr_of(buf), 0, buf.len)
+    if r == -11 { return WriteState.WouldBlock }
+    if r == -4 { return WriteState.Interrupted }
+    if r == -32 { return WriteState.BrokenPipe }
+    if r <= 0 { return WriteState.Err(io_err_from_neg(r)) }
+    let n: u64 = u64(r)
+    if n > buf.len { n = buf.len }
+    WriteState.Ok(n)
+
+// Loop until every byte of `buf` is written (retrying `EINTR`), returning `() ! IoErr`.
+fn io_write_all(fd: Fd, buf: Ptr[u8]) with RawIo cap(io) -> () ! IoErr =
+    let off: u64 = 0
+    loop {
+        if off >= buf.len { break }
+        let rem: u64 = buf.len - off
+        let chunk: Ptr[u8] = ptr_sub(buf, off, rem)
+        match io_write_once(fd, chunk) {
+            WriteState.Ok(n) => { off = off + n },
+            WriteState.Interrupted => { continue },
+            WriteState.WouldBlock => { return Err(IoErr.WouldBlock) },
+            WriteState.BrokenPipe => { return Err(IoErr.PipeBroken) },
+            WriteState.Err(e) => { return Err(e) }
+        }
+    }
+    Ok
+
+// Audited anonymous `mmap(2)` with defensive alignment & non-zero guard:
+// `Ok(mem)` guarantees `MmapPtr.raw(mem) >= 4096` and `(MmapPtr.raw(mem) & 4095) == 0`.
+fn io_mmap_anon(len: u64) with RawIo cap(io) trust(MmapPtr) -> MmapPtr ! IoErr =
+    if len == 0 { return Err(IoErr.InvalidArg) }
+    let p_raw: i64 = sys_mmap_anon_rw(len)
+    if p_raw < 0 { return Err(io_err_from_neg(p_raw)) }
+    let p: u64 = u64(p_raw)
+    if p < 4096 { return Err(IoErr.NoMem) }
+    if (p & 4095) != 0 { return Err(IoErr.Fault) }
+    Ok(MmapPtr.seal(p))
+
+// Audited `munmap(2)` -> `() ! IoErr`.
+fn io_munmap(mem: MmapPtr, len: u64) with RawIo cap(io) trust(MmapPtr) -> () ! IoErr =
+    if len == 0 { return Err(IoErr.InvalidArg) }
+    let r: i64 = sys_munmap(MmapPtr.raw(mem), len)
+    if r < 0 { return Err(io_err_from_neg(r)) }
+    Ok
+
+// Audited `close(2)` -> explicit `CloseState` (distinguishes `Closed`, `EINTR`, and `Failed`).
+fn io_close(fd: Fd) with RawIo cap(io) trust(Fd) -> CloseState =
+    let r: i64 = sys_close(Fd.raw(fd))
+    if r == 0 { return CloseState.Closed }
+    if r == -4 { return CloseState.Interrupted }
+    CloseState.Failed(io_err_from_neg(r))
+
+// Audited Linux `clone(2)` wrapper -> `ThreadId ! IoErr` (`ok >= 1`).
+fn io_clone_thread(flags: u64, stack_top: u64, ptid_ptr: u64, ctid_ptr: u64, tls: u64) with RawIo cap(io) trust(ThreadId) -> ThreadId ! IoErr =
+    if stack_top == 0 { return Err(IoErr.InvalidArg) }
+    let r: i64 = sys_syscall(56, flags, stack_top, ptid_ptr, ctid_ptr, tls, 0)
+    if r <= 0 { return Err(io_err_from_neg(r)) }
+    let tid: u64 = u64(r)
+    Ok(ThreadId.seal(tid))

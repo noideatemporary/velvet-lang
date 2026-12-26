@@ -124,129 +124,20 @@ state dc_py_h:      [u64; 4]
 state dc_py_l:      [u64; 4]
 
 // ---------------------------------------------------------------------------
-// 1. Exact Signed 128-bit Arithmetic (reusing `pfk_u128_*` & `pfk_s128_add`)
-//    Sign-magnitude: (neg: u64, hi: u64, lo: u64), canonical zero = (0,0,0).
+// 1. Exact Signed 128-bit & Modular Odd Division (delegated to `std/calc_kern*.vlv`)
 // ---------------------------------------------------------------------------
 
-fn dc_s128_from_i64(x: i64) cap(io) -> (u64, u64, u64) =
-    if x == 0 { return (0, 0, 0) }
-    if x > 0 { return (0, 0, u64(x)) }
-    return (1, 0, pfk_abs_i64(x))
-
-fn dc_s128_from_u64(x: u64) cap(io) -> (u64, u64, u64) =
-    (0, 0, x)
-
-fn dc_s128_neg(n: u64, h: u64, l: u64) cap(io) -> (u64, u64, u64) =
-    if h == 0 and l == 0 { (0, 0, 0) } else { (1 - n, h, l) }
-
-fn dc_s128_sub(an: u64, ah: u64, al: u64, bn: u64, bh: u64, bl: u64) cap(io) -> (u64, u64, u64, u64) =
-    let (nb: u64, nh: u64, nl: u64) = dc_s128_neg(bn, bh, bl)
-    pfk_s128_add(an, ah, al, nb, nh, nl)
-
-fn dc_s128_cmp(an: u64, ah: u64, al: u64, bn: u64, bh: u64, bl: u64) cap(io) -> i64 =
-    let az: u64 = if ah == 0 and al == 0 { 1 } else { 0 }
-    let bz: u64 = if bh == 0 and bl == 0 { 1 } else { 0 }
-    if az == 1 and bz == 1 { return 0 }
-    let eff_an: u64 = if az == 1 { 0 } else { an }
-    let eff_bn: u64 = if bz == 1 { 0 } else { bn }
-    if eff_an != eff_bn {
-        return if eff_an == 1 { -1 } else { 1 }
-    }
-    let c: i64 = pfk_u128_cmp(ah, al, bh, bl)
-    if eff_an == 1 { 0 - c } else { c }
-
-fn dc_s128_mul(an: u64, ah: u64, al: u64, bn: u64, bh: u64, bl: u64) cap(io) -> (u64, u64, u64, u64) =
-    if (ah == 0 and al == 0) or (bh == 0 and bl == 0) { return (1, 0, 0, 0) }
-    if ah != 0 and bh != 0 { return (0, 0, 0, 0) }
-    let rneg: u64 = an ^ bn
-    let (h0: u64, l0: u64) = pfk_u128_mul64(al, bl)
-    let rhi: u64 = h0
-    if ah != 0 {
-        let (ch: u64, cl: u64) = pfk_u128_mul64(ah, bl)
-        if ch != 0 { return (0, 0, 0, 0) }
-        let s: u64.wrap = rhi + cl
-        if s < rhi { return (0, 0, 0, 0) }
-        rhi = s
-    } else if bh != 0 {
-        let (ch: u64, cl: u64) = pfk_u128_mul64(al, bh)
-        if ch != 0 { return (0, 0, 0, 0) }
-        let s: u64.wrap = rhi + cl
-        if s < rhi { return (0, 0, 0, 0) }
-        rhi = s
-    }
-    (1, rneg, rhi, l0)
-
-fn dc_s128_mul_u64(an: u64, ah: u64, al: u64, k: u64) cap(io) -> (u64, u64, u64, u64) =
-    dc_s128_mul(an, ah, al, 0, 0, k)
-
-// Exact 128-bit magnitude division by u64 `d > 0` (binary long division: zero overflow!).
-// Returns `(ok, qneg, qhi, qlo)` and writes exact remainder to `dc_div_rem[0]`.
-fn dc_s128_div_mod_u64(an: u64, ah: u64, al: u64, d: u64) cap(io) -> (u64, u64, u64, u64) =
-    if d == 0 { dc_div_rem[0] = 0; return (0, 0, 0, 0) }
-    if ah == 0 and al == 0 { dc_div_rem[0] = 0; return (1, 0, 0, 0) }
-    if ah == 0 {
-        let q: u64 = al / d
-        let r: u64 = al % d
-        let qn: u64 = if q == 0 { 0 } else { an }
-        dc_div_rem[0] = r
-        return (1, qn, 0, q)
-    }
-    if d == 1 { dc_div_rem[0] = 0; return (1, an, ah, al) }
-    let qh: u64 = 0
-    let ql: u64 = 0
-    let rem_h: u64 = 0
-    let rem_l: u64 = 0
-    let bit: u64 = 128
-    loop {
-        if bit == 0 { break }
-        bit = bit - 1
-        let cur: u64 = if bit >= 64 { (ah >> (bit - 64)) & 1 } else { (al >> bit) & 1 }
-        rem_h = (rem_h << 1) | (rem_l >> 63)
-        rem_l = (rem_l << 1) | cur
-        if pfk_u128_cmp(rem_h, rem_l, 0, d) >= 0 {
-            let (nrh: u64, nrl: u64) = pfk_u128_sub(rem_h, rem_l, 0, d)
-            rem_h = nrh; rem_l = nrl
-            if bit >= 64 { qh = qh | (u64(1) << (bit - 64)) }
-            else { ql = ql | (u64(1) << bit) }
-        }
-    }
-    let qn: u64 = if qh == 0 and ql == 0 { 0 } else { an }
-    dc_div_rem[0] = rem_l
-    (1, qn, qh, ql)
-
-fn dc_s128_to_i64(n: u64, h: u64, l: u64) cap(io) -> (u64, i64) =
-    if h != 0 { return (0, 0) }
-    if n == 0 {
-        if l > 9223372036854775807 { return (0, 0) }
-        return (1, i64(l))
-    }
-    if l > 9223372036854775808 { return (0, 0) }
-    if l == 9223372036854775808 { return (1, -9223372036854775808) }
-    (1, 0 - i64(l))
-
-fn dc_s128_to_u64(n: u64, h: u64, l: u64) cap(io) -> (u64, u64) =
-    if h != 0 { return (0, 0) }
-    if n != 0 and l != 0 { return (0, 0) }
-    (1, l)
-
-// ---------------------------------------------------------------------------
-// 2. Exact Modular Odd/2^tz Inverse via `hr_odd_inv64`
-// ---------------------------------------------------------------------------
-// Solves `k * x == b (mod 2^w)` uniquely mod `2^(w - ctz(k))`.
-// Returns `(1, x)` iff `k != 0`, `tz < w`, `1 <= w <= 64`, and `2^tz | b`.
-// Callers needing validity mod `2^w` when `tz > 0` MUST enforce `2^tz | coeff`!
-fn dc_odd_div_mod2w(b: u64, k: u64, w: u64) cap(io) -> (u64, u64) =
-    if k == 0 or w == 0 or w > 64 { return (0, 0) }
-    let tz: u64 = ctz_u64(k)
-    if tz >= w { return (0, 0) }
-    let pmask: u64 = if tz == 0 { 0 } else { (u64(1) << tz) - 1 }
-    if (b & pmask) != 0 { return (0, 0) }
-    let k_odd: u64 = k >> tz
-    let inv: u64 = hr_odd_inv64(k_odd)
-    if inv == 0 { return (0, 0) }
-    let wmask: u64 = if w >= 64 { 18446744073709551615 } else { (u64(1) << w) - 1 }
-    let prod: u64.wrap = (b >> tz) * inv
-    (1, prod & wmask)
+fn dc_s128_from_i64(x: i64) cap(io) -> (u64, u64, u64) = ck_s128_from_i64(x)
+fn dc_s128_from_u64(x: u64) cap(io) -> (u64, u64, u64) = (0, 0, x)
+fn dc_s128_neg(n: u64, h: u64, l: u64) cap(io) -> (u64, u64, u64) = ck_s128_neg(n, h, l)
+fn dc_s128_sub(an: u64, ah: u64, al: u64, bn: u64, bh: u64, bl: u64) cap(io) -> (u64, u64, u64, u64) = ck_s128_sub(an, ah, al, bn, bh, bl)
+fn dc_s128_cmp(an: u64, ah: u64, al: u64, bn: u64, bh: u64, bl: u64) cap(io) -> i64 = ck_s128_cmp(an, ah, al, bn, bh, bl)
+fn dc_s128_mul(an: u64, ah: u64, al: u64, bn: u64, bh: u64, bl: u64) cap(io) -> (u64, u64, u64, u64) = ck_s128_mul(an, ah, al, bn, bh, bl)
+fn dc_s128_mul_u64(an: u64, ah: u64, al: u64, k: u64) cap(io) -> (u64, u64, u64, u64) = ck_s128_mul(an, ah, al, 0, 0, k)
+fn dc_s128_div_mod_u64(an: u64, ah: u64, al: u64, d: u64) cap(io) -> (u64, u64, u64, u64) = ck_s128_div_mod_u64(an, ah, al, d, ptr_of(dc_div_rem))
+fn dc_s128_to_i64(n: u64, h: u64, l: u64) cap(io) -> (u64, i64) = ck_s128_to_i64(n, h, l)
+fn dc_s128_to_u64(n: u64, h: u64, l: u64) cap(io) -> (u64, u64) = ck_s128_to_u64(n, h, l)
+fn dc_odd_div_mod2w(b: u64, k: u64, w: u64) cap(io) -> (u64, u64) = ck_odd_div_mod2w(b, k, w)
 
 // ---------------------------------------------------------------------------
 // 3. Multivariate AST-Degree Collection (<= 3 vars, deg <= 3, grid <= 64)
@@ -691,107 +582,8 @@ fn dc_eval_z_at(src: u64, cnt: u64, x0: i64, x1: i64, x2: i64) cap(io) -> (u64, 
     (1, u64(dc_z_neg[last]), dc_z_hi[last], dc_z_lo[last])
 
 // Verify `div_m | Δ_0^{k0} Δ_1^{k1} Δ_2^{k2} dc_fd(0,0,0)` for all k_j <= d_j!
-// Computes exact multivariate forward differences in-place on `dc_fd_*[0..s0*s1*s2)`.
 fn dc_check_fd_divisible(s0: u64, s1: u64, s2: u64, div_m: u64) cap(io) -> u64 =
-    if div_m <= 1 { return 1 }
-    // Forward differences along axis 2
-    let i0: u64 = 0
-    loop {
-        if i0 >= s0 { break }
-        let i1: u64 = 0
-        loop {
-            if i1 >= s1 { break }
-            let k: u64 = 1
-            loop {
-                if k >= s2 { break }
-                let j: u64 = s2
-                loop {
-                    if j <= k { break }
-                    j = j - 1
-                    let idx1: u64 = (i0 * s1 + i1) * s2 + j
-                    let idx0: u64 = idx1 - 1
-                    let (ok: u64, rn: u64, rh: u64, rl: u64) = dc_s128_sub(
-                        u64(dc_fd_n[idx1]), dc_fd_h[idx1], dc_fd_l[idx1],
-                        u64(dc_fd_n[idx0]), dc_fd_h[idx0], dc_fd_l[idx0]
-                    )
-                    if ok == 0 { return 0 }
-                    dc_fd_n[idx1] = u8(rn); dc_fd_h[idx1] = rh; dc_fd_l[idx1] = rl
-                }
-                k = k + 1
-            }
-            i1 = i1 + 1
-        }
-        i0 = i0 + 1
-    }
-    // Forward differences along axis 1
-    i0 = 0
-    loop {
-        if i0 >= s0 { break }
-        let i2: u64 = 0
-        loop {
-            if i2 >= s2 { break }
-            let k: u64 = 1
-            loop {
-                if k >= s1 { break }
-                let j: u64 = s1
-                loop {
-                    if j <= k { break }
-                    j = j - 1
-                    let idx1: u64 = (i0 * s1 + j) * s2 + i2
-                    let idx0: u64 = idx1 - s2
-                    let (ok: u64, rn: u64, rh: u64, rl: u64) = dc_s128_sub(
-                        u64(dc_fd_n[idx1]), dc_fd_h[idx1], dc_fd_l[idx1],
-                        u64(dc_fd_n[idx0]), dc_fd_h[idx0], dc_fd_l[idx0]
-                    )
-                    if ok == 0 { return 0 }
-                    dc_fd_n[idx1] = u8(rn); dc_fd_h[idx1] = rh; dc_fd_l[idx1] = rl
-                }
-                k = k + 1
-            }
-            i2 = i2 + 1
-        }
-        i0 = i0 + 1
-    }
-    // Forward differences along axis 0
-    let i1: u64 = 0
-    loop {
-        if i1 >= s1 { break }
-        let i2: u64 = 0
-        loop {
-            if i2 >= s2 { break }
-            let k: u64 = 1
-            loop {
-                if k >= s0 { break }
-                let j: u64 = s0
-                loop {
-                    if j <= k { break }
-                    j = j - 1
-                    let idx1: u64 = (j * s1 + i1) * s2 + i2
-                    let idx0: u64 = idx1 - (s1 * s2)
-                    let (ok: u64, rn: u64, rh: u64, rl: u64) = dc_s128_sub(
-                        u64(dc_fd_n[idx1]), dc_fd_h[idx1], dc_fd_l[idx1],
-                        u64(dc_fd_n[idx0]), dc_fd_h[idx0], dc_fd_l[idx0]
-                    )
-                    if ok == 0 { return 0 }
-                    dc_fd_n[idx1] = u8(rn); dc_fd_h[idx1] = rh; dc_fd_l[idx1] = rl
-                }
-                k = k + 1
-            }
-            i2 = i2 + 1
-        }
-        i1 = i1 + 1
-    }
-    let tot: u64 = s0 * s1 * s2
-    let p: u64 = 0
-    loop {
-        if p >= tot { break }
-        let (okd: u64, _qn: u64, _qh: u64, _ql: u64) = dc_s128_div_mod_u64(
-            u64(dc_fd_n[p]), dc_fd_h[p], dc_fd_l[p], div_m
-        )
-        if okd == 0 or dc_div_rem[0] != 0 { return 0 }
-        p = p + 1
-    }
-    1
+    ck_dc_check_fd_divisible(ptr_of(dc_fd_n), ptr_of(dc_fd_h), ptr_of(dc_fd_l), s0, s1, s2, div_m)
 
 // Verify all `Div` nodes in `src` (`0=po`, `1=rhs`) are EXACT integer divisions
 // across ALL `x in Z^nv`, i.e., `(D_old * d) | Δ^k N(0)` for all k <= d!
@@ -1734,3 +1526,305 @@ fn dc_eval_poly_nonneg_sub(f: u64, ae: u64, be: u64, ty: u64) cap(io) -> u64 =
     sp_out[9] = saved_s9
     sp_out[1] = saved_l1
     if r == 1 { 1 } else { 0 }
+
+// ===========================================================================
+// 8. Wave 42A: Exact Z Coupled Multi-Variable Discrete Calculus & Calculus Lift
+//    (ZERO new `state`, ZERO syscalls, 100% Wasm-safe!)
+// ===========================================================================
+
+fn dc_u128_mul_u64_exact(ah: u64, al: u64, k: u64) cap(io) -> (u64, u64, u64) =
+    if k == 0 or (ah == 0 and al == 0) { return (1, 0, 0) }
+    let (p_hi: u64, p_lo: u64) = ck_u128_mul64(al, k)
+    let (h_hi: u64, h_lo: u64) = ck_u128_mul64(ah, k)
+    if h_hi != 0 or h_lo > CK_U64_MAX - p_hi { return (0, 0, 0) }
+    (1, h_lo + p_hi, p_lo)
+
+// Exact no-wrap check for sign-magnitude 128-bit integer `(neg, hi, lo)` at `(bits, is_signed)`.
+fn dc_s128_no_wrap(neg: u64, hi: u64, lo: u64, bits: u64, is_signed: u64) cap(io) -> u64 =
+    if bits == 0 or bits > 64 or hi != 0 { return 0 }
+    if is_signed == 0 {
+        return if (neg == 0 or lo == 0) and lo <= ck_bw_mask(bits) { 1 } else { 0 }
+    }
+    let half: u64 = u64(1) << (bits - 1)
+    let lim: u64 = if neg == 0 or lo == 0 { half - 1 } else { half }
+    if lo <= lim { 1 } else { 0 }
+
+// 1. Exact C(n, k) for `k in 0..4` with prime-factor cancellation BEFORE multiply!
+//    Returns `(ok, hi, lo)` in unsigned 128-bit arithmetic.
+fn dc_binom_u128(n: u64, k: u64) cap(io) -> (u64, u64, u64) =
+    if k > 4 { return (0, 0, 0) }
+    if k == 0 { return (1, 0, 1) }
+    if n < k { return (1, 0, 0) }
+    if k == 1 { return (1, 0, n) }
+    if k == 2 {
+        let f0: u64 = if (n & 1) == 0 { n >> 1 } else { n }
+        let f1: u64 = if (n & 1) == 0 { n - 1 } else { (n - 1) >> 1 }
+        let (hi: u64, lo: u64) = ck_u128_mul64(f0, f1)
+        return (1, hi, lo)
+    }
+    if k == 3 {
+        let f0: u64 = if (n & 1) == 0 { n >> 1 } else { n }
+        let f1: u64 = if (n & 1) == 0 { n - 1 } else { (n - 1) >> 1 }
+        let f2: u64 = n - 2
+        if (f0 % 3) == 0 { f0 = f0 / 3 }
+        else if (f1 % 3) == 0 { f1 = f1 / 3 }
+        else { f2 = f2 / 3 }
+        let (p_hi: u64, p_lo: u64) = ck_u128_mul64(f0, f1)
+        return dc_u128_mul_u64_exact(p_hi, p_lo, f2)
+    }
+    // k == 4: cancel 2^3 * 3 = 24 across (n, n-1, n-2, n-3) before multiplying
+    let g0: u64 = n; let g1: u64 = n - 1; let g2: u64 = n - 2; let g3: u64 = n - 3
+    let t2: u64 = 0
+    loop {
+        if t2 >= 3 { break }
+        if (g0 & 1) == 0 { g0 = g0 >> 1 }
+        else if (g1 & 1) == 0 { g1 = g1 >> 1 }
+        else if (g2 & 1) == 0 { g2 = g2 >> 1 }
+        else { g3 = g3 >> 1 }
+        t2 = t2 + 1
+    }
+    if (g0 % 3) == 0 { g0 = g0 / 3 }
+    else if (g1 % 3) == 0 { g1 = g1 / 3 }
+    else if (g2 % 3) == 0 { g2 = g2 / 3 }
+    else { g3 = g3 / 3 }
+    let (a_hi: u64, a_lo: u64) = ck_u128_mul64(g0, g1)
+    let (b_hi: u64, b_lo: u64) = ck_u128_mul64(g2, g3)
+    if a_hi != 0 and b_hi != 0 { return (0, 0, 0) }
+    if b_hi == 0 { return dc_u128_mul_u64_exact(a_hi, a_lo, b_lo) }
+    dc_u128_mul_u64_exact(b_hi, b_lo, a_lo)
+
+// Exact C(n, k) with strict bitwidth no-wrap certification: returns `(ok_no_wrap, val_u64)`.
+fn dc_binom_no_wrap(n: u64, k: u64, bits: u64, is_signed: u64) cap(io) -> (u64, u64) =
+    let (ok: u64, hi: u64, lo: u64) = dc_binom_u128(n, k)
+    if ok == 0 { return (0, 0) }
+    if dc_s128_no_wrap(0, hi, lo, bits, is_signed) == 0 { return (0, 0) }
+    (1, lo)
+
+// 2. Coupled affine recurrence & conservation law:
+//      `p(t) = p0 + s*t`, `i(t) = i0 + d*t` => `d*(p - p0) == s*(i - i0)` in exact Z!
+fn dc_affine_axis_s128(v0: i64, step: i64, t: u64) cap(io) -> (u64, u64, u64, u64) =
+    let (v0n: u64, v0h: u64, v0l: u64) = ck_s128_from_i64(v0)
+    let (sn: u64, sh: u64, sl: u64) = ck_s128_from_i64(step)
+    let (o1: u64, stn: u64, sth: u64, stl: u64) = ck_s128_mul(sn, sh, sl, 0, 0, t)
+    if o1 == 0 { return (0, 0, 0, 0) }
+    ck_s128_add(v0n, v0h, v0l, stn, sth, stl)
+
+fn dc_affine_conservation_ok(
+    p0: i64, i0: i64, s: i64, d: i64, pt: i64, it: i64, require_nonneg_t: u64
+) cap(io) -> u64 =
+    if d == 0 { return 0 }
+    let (p0n: u64, p0h: u64, p0l: u64) = ck_s128_from_i64(p0)
+    let (i0n: u64, i0h: u64, i0l: u64) = ck_s128_from_i64(i0)
+    let (ptn: u64, pth: u64, ptl: u64) = ck_s128_from_i64(pt)
+    let (itn: u64, ith: u64, itl: u64) = ck_s128_from_i64(it)
+    let (sn: u64, sh: u64, sl: u64) = ck_s128_from_i64(s)
+    let (dn: u64, dh: u64, dl: u64) = ck_s128_from_i64(d)
+    let (o1: u64, dpn: u64, dph: u64, dpl: u64) = ck_s128_sub(ptn, pth, ptl, p0n, p0h, p0l)
+    let (o2: u64, din: u64, dih: u64, dil: u64) = ck_s128_sub(itn, ith, itl, i0n, i0h, i0l)
+    if o1 == 0 or o2 == 0 { return 0 }
+    let rem_b: [u64; 1]
+    let d_mag: u64 = ck_i64_abs_u64(d)
+    let (od: u64, qn0: u64, qh: u64, ql: u64) = ck_s128_div_mod_u64(din, dih, dil, d_mag, ptr_of(rem_b))
+    if od == 0 or rem_b[0] != 0 { return 0 }
+    let qn: u64 = if qh == 0 and ql == 0 { 0 } else { (qn0 ^ dn) & 1 }
+    if require_nonneg_t == 1 and qn == 1 { return 0 }
+    let (o3: u64, ln: u64, lh: u64, ll: u64) = ck_s128_mul(dn, dh, dl, dpn, dph, dpl)
+    let (o4: u64, rn: u64, rh: u64, rl: u64) = ck_s128_mul(sn, sh, sl, din, dih, dil)
+    if o3 == 0 or o4 == 0 { return 0 }
+    if ck_s128_cmp(ln, lh, ll, rn, rh, rl) == 0 { 1 } else { 0 }
+
+fn dc_affine_step_ok(s: i64, d: i64, step_p: i64, step_i: i64) cap(io) -> u64 =
+    if d == 0 { return 0 }
+    let (sn: u64, sh: u64, sl: u64) = ck_s128_from_i64(s)
+    let (dn: u64, dh: u64, dl: u64) = ck_s128_from_i64(d)
+    let (pn: u64, ph: u64, pl: u64) = ck_s128_from_i64(step_p)
+    let (in_: u64, ih: u64, il: u64) = ck_s128_from_i64(step_i)
+    let (o1: u64, ln: u64, lh: u64, ll: u64) = ck_s128_mul(dn, dh, dl, pn, ph, pl)
+    let (o2: u64, rn: u64, rh: u64, rl: u64) = ck_s128_mul(sn, sh, sl, in_, ih, il)
+    if o1 == 0 or o2 == 0 { return 0 }
+    if ck_s128_cmp(ln, lh, ll, rn, rh, rl) == 0 { 1 } else { 0 }
+
+fn dc_affine_no_wrap(p0: i64, i0: i64, s: i64, d: i64, n_steps: u64, bits: u64, is_signed: u64) cap(io) -> u64 =
+    if d == 0 { return 0 }
+    let (p0n: u64, p0h: u64, p0l: u64) = ck_s128_from_i64(p0)
+    let (i0n: u64, i0h: u64, i0l: u64) = ck_s128_from_i64(i0)
+    if dc_s128_no_wrap(p0n, p0h, p0l, bits, is_signed) == 0 { return 0 }
+    if dc_s128_no_wrap(i0n, i0h, i0l, bits, is_signed) == 0 { return 0 }
+    let (op: u64, pn: u64, ph: u64, pl: u64) = dc_affine_axis_s128(p0, s, n_steps)
+    let (oi: u64, in_: u64, ih: u64, il: u64) = dc_affine_axis_s128(i0, d, n_steps)
+    if op == 0 or oi == 0 { return 0 }
+    if dc_s128_no_wrap(pn, ph, pl, bits, is_signed) == 0 { return 0 }
+    dc_s128_no_wrap(in_, ih, il, bits, is_signed)
+
+// 3. Non-monotone quadratic extrema over `[0, n_steps]` + exact 2D tile bound!
+//    `f(t) = s0 + a*t + b*C(t, 2)` in exact s128.
+fn dc_tri_eval_s128(s0: i64, a: i64, b: i64, t: u64) cap(io) -> (u64, u64, u64, u64) =
+    let (s0n: u64, s0h: u64, s0l: u64) = ck_s128_from_i64(s0)
+    let (an: u64, ah: u64, al: u64) = ck_s128_from_i64(a)
+    let (bn: u64, bh: u64, bl: u64) = ck_s128_from_i64(b)
+    let (o1: u64, atn: u64, ath: u64, atl: u64) = ck_s128_mul(an, ah, al, 0, 0, t)
+    let (ob: u64, c2h: u64, c2l: u64) = dc_binom_u128(t, 2)
+    if o1 == 0 or ob == 0 { return (0, 0, 0, 0) }
+    let (o2: u64, b2n: u64, b2h: u64, b2l: u64) = ck_s128_mul(bn, bh, bl, 0, c2h, c2l)
+    if o2 == 0 { return (0, 0, 0, 0) }
+    let (o3: u64, r1n: u64, r1h: u64, r1l: u64) = ck_s128_add(s0n, s0h, s0l, atn, ath, atl)
+    if o3 == 0 { return (0, 0, 0, 0) }
+    ck_s128_add(r1n, r1h, r1l, b2n, b2h, b2l)
+
+// Computes exact `(ok, min_v, max_v)` of `s0 + a*t + b*C(t, 2)` over `t in [0, n_steps]`,
+// including interior discrete extrema when `a` and `b` have opposite signs!
+fn dc_tri_bounds_i64(s0: i64, a: i64, b: i64, n_steps: u64) cap(io) -> (u64, i64, i64) =
+    let (mn_n: u64, mn_h: u64, mn_l: u64) = ck_s128_from_i64(s0)
+    let mx_n: u64 = mn_n; let mx_h: u64 = mn_h; let mx_l: u64 = mn_l
+    let (oe: u64, en: u64, eh: u64, el: u64) = dc_tri_eval_s128(s0, a, b, n_steps)
+    if oe == 0 { return (0, 0, 0) }
+    if ck_s128_cmp(en, eh, el, mn_n, mn_h, mn_l) < 0 { mn_n = en; mn_h = eh; mn_l = el }
+    if ck_s128_cmp(en, eh, el, mx_n, mx_h, mx_l) > 0 { mx_n = en; mx_h = eh; mx_l = el }
+    if a != 0 and b != 0 and ((a < 0 and b > 0) or (a > 0 and b < 0)) {
+        let a_mag: u64 = ck_i64_abs_u64(a)
+        let b_mag: u64 = ck_i64_abs_u64(b)
+        let t_fl: u64 = a_mag / b_mag
+        let t_ce: u64 = if (a_mag % b_mag) != 0 { t_fl + 1 } else { t_fl }
+        if t_fl > 0 and t_fl < n_steps {
+            let (oc1: u64, c1n: u64, c1h: u64, c1l: u64) = dc_tri_eval_s128(s0, a, b, t_fl)
+            if oc1 == 0 { return (0, 0, 0) }
+            if ck_s128_cmp(c1n, c1h, c1l, mn_n, mn_h, mn_l) < 0 { mn_n = c1n; mn_h = c1h; mn_l = c1l }
+            if ck_s128_cmp(c1n, c1h, c1l, mx_n, mx_h, mx_l) > 0 { mx_n = c1n; mx_h = c1h; mx_l = c1l }
+        }
+        if t_ce != t_fl and t_ce > 0 and t_ce < n_steps {
+            let (oc2: u64, c2n: u64, c2h: u64, c2l: u64) = dc_tri_eval_s128(s0, a, b, t_ce)
+            if oc2 == 0 { return (0, 0, 0) }
+            if ck_s128_cmp(c2n, c2h, c2l, mn_n, mn_h, mn_l) < 0 { mn_n = c2n; mn_h = c2h; mn_l = c2l }
+            if ck_s128_cmp(c2n, c2h, c2l, mx_n, mx_h, mx_l) > 0 { mx_n = c2n; mx_h = c2h; mx_l = c2l }
+        }
+    }
+    let (o_mn: u64, mn_i: i64) = ck_s128_to_i64(mn_n, mn_h, mn_l)
+    let (o_mx: u64, mx_i: i64) = ck_s128_to_i64(mx_n, mx_h, mx_l)
+    if o_mn == 0 or o_mx == 0 or mn_i > mx_i { return (0, 0, 0) }
+    (1, mn_i, mx_i)
+
+// Exact 2D tile bound: verifies `0 <= i*W + j < H*W` for all `0 <= i < H, 0 <= j < W`
+// with zero wrap at `(bits, is_signed)`. Returns `(ok, H*W)`.
+fn dc_nested_2d_bound_ok(h: u64, w_dim: u64, bits: u64, is_signed: u64) cap(io) -> (u64, u64) =
+    let (tot_hi: u64, tot_lo: u64) = ck_u128_mul64(h, w_dim)
+    if dc_s128_no_wrap(0, tot_hi, tot_lo, bits, is_signed) == 0 { return (0, 0) }
+    if h == 0 or w_dim == 0 { return (1, 0) }
+    let (m_hi: u64, m_lo: u64) = ck_u128_mul64(h - 1, w_dim)
+    let (ok_a: u64, idx_hi: u64, idx_lo: u64) = ck_u128_add_exact(m_hi, m_lo, 0, w_dim - 1)
+    if ok_a == 0 { return (0, 0) }
+    if ck_u128_cmp(idx_hi, idx_lo, tot_hi, tot_lo) < 0 { (1, tot_lo) } else { (0, 0) }
+
+// 4. Coupled buffer-draining law:
+//    `ptr + rem == end` & `0 <= step <= rem` => `ptr' <= end && rem' >= 0` (exact u128)!
+fn dc_buf_law_ok(
+    ptr0: u64, rem0: u64, end_val: u64, ptr_cur: u64, rem_cur: u64, step: u64
+) cap(io) -> (u64, u64, u64) =
+    let (ok0: u64, h0: u64, l0: u64) = ck_u128_add_exact(0, ptr0, 0, rem0)
+    if ok0 == 0 or h0 != 0 or l0 != end_val { return (0, 0, 0) }
+    let (ok1: u64, h1: u64, l1: u64) = ck_u128_add_exact(0, ptr_cur, 0, rem_cur)
+    if ok1 == 0 or h1 != 0 or l1 != end_val { return (0, 0, 0) }
+    if step > rem_cur { return (0, 0, 0) }
+    let ptr_next: u64 = ptr_cur + step
+    let rem_next: u64 = rem_cur - step
+    if ptr_next > end_val { return (0, 0, 0) }
+    (1, ptr_next, rem_next)
+
+fn dc_buf_loop_no_wrap(
+    ptr0: u64, rem0: u64, end_val: u64, step: u64, n_iters: u64, bits: u64, is_signed: u64
+) cap(io) -> u64 =
+    if dc_s128_no_wrap(0, 0, ptr0, bits, is_signed) == 0 { return 0 }
+    if dc_s128_no_wrap(0, 0, rem0, bits, is_signed) == 0 { return 0 }
+    if dc_s128_no_wrap(0, 0, end_val, bits, is_signed) == 0 { return 0 }
+    let (ok0: u64, h0: u64, l0: u64) = ck_u128_add_exact(0, ptr0, 0, rem0)
+    if ok0 == 0 or h0 != 0 or l0 != end_val { return 0 }
+    let (mh: u64, ml: u64) = ck_u128_mul64(step, n_iters)
+    if ck_u128_cmp(mh, ml, 0, rem0) <= 0 { 1 } else { 0 }
+
+// 5. Interval-step integration (`Delta f in [g_lo, g_hi]`) & pointer/footprint helpers!
+fn dc_integrate_iv_step(
+    s0_lo: u64, s0_hi: u64, g_lo: u64, g_hi: u64, t_lo: u64, t_hi: u64, bits: u64
+) cap(io) -> (u64, u64, u64) =
+    if s0_lo > s0_hi or g_lo > g_hi or t_lo > t_hi or bits == 0 or bits > 64 { return (0, 0, 0) }
+    let m: u64 = ck_bw_mask(bits)
+    if g_hi > 0 and t_hi > m / g_hi { return (0, 0, m) }
+    let d_hi: u64 = g_hi * t_hi
+    if s0_hi > m or d_hi > m - s0_hi { return (0, 0, m) }
+    let d_lo: u64 = g_lo * t_lo
+    if s0_lo > m or d_lo > m - s0_lo { return (0, 0, m) }
+    (1, s0_lo + d_lo, s0_hi + d_hi)
+
+fn dc_ptr_coord_step(rbase: u64, rsz: u64, p0: u64, g_lo: u64, g_hi: u64, t_hi: u64, acc_w: u64) cap(io) -> (u64, u64, u64) =
+    if rsz < acc_w or p0 < rbase or p0 - rbase > rsz - acc_w { return (0, 0, 0) }
+    let off0: u64 = p0 - rbase
+    let (ok: u64, lo_o: u64, hi_o: u64) = dc_integrate_iv_step(off0, off0, g_lo, g_hi, 0, t_hi, 64)
+    if ok == 0 { return (0, 0, 0) }
+    if hi_o <= rsz - acc_w { (1, rbase + lo_o, rbase + hi_o) } else { (0, rbase + lo_o, rbase + hi_o) }
+
+fn dc_align_deriv(base_va: u64, step_abs: u64) cap(io) -> u64 =
+    let both: u64 = base_va | step_abs
+    if (both & 15) == 0 { 16 }
+    else if (both & 7) == 0 { 8 }
+    else if (both & 3) == 0 { 4 }
+    else if (both & 1) == 0 { 2 }
+    else { 1 }
+
+fn dc_fp_integrate(base_off: u64, g_lo: u64, g_hi: u64, t_hi: u64, acc_w: u64, bits: u64) cap(io) -> (u64, u64, u64) =
+    let (ok: u64, lo_o: u64, hi_o: u64) = dc_integrate_iv_step(base_off, base_off, g_lo, g_hi, 0, t_hi, bits)
+    let m: u64 = ck_bw_mask(bits)
+    if ok == 0 or acc_w > m or hi_o > m - acc_w { return (0, 0, 0) }
+    (1, lo_o, hi_o + acc_w)
+
+fn dc_fp_disjoint(r1: u64, l1: u64, h1: u64, r2: u64, l2: u64, h2: u64) cap(io) -> u64 =
+    if r1 != r2 or h1 <= l2 or h2 <= l1 { 1 } else { 0 }
+
+// Self-test for Wave 42A Exact Z Coupled Multi-Variable Discrete Calculus!
+// Returns 0 on pass, nonzero error code on failure.
+fn dc_coupled_self_test() cap(io) -> u64 =
+    // 1. Exact C(n, k) with prime-factor cancellation + strict no-wrap
+    let (ob0: u64, bv0: u64) = dc_binom_no_wrap(10, 0, 64, 0)
+    if ob0 != 1 or bv0 != 1 { return 1 }
+    let (ob2: u64, bv2: u64) = dc_binom_no_wrap(100, 2, 64, 0)
+    if ob2 != 1 or bv2 != 4950 { return 2 }
+    let (ob3: u64, bv3: u64) = dc_binom_no_wrap(20, 3, 64, 0)
+    if ob3 != 1 or bv3 != 1140 { return 3 }
+    let (ob4: u64, bv4: u64) = dc_binom_no_wrap(20, 4, 64, 0)
+    if ob4 != 1 or bv4 != 4845 { return 4 }
+    let (ob_ovf: u64, _bv_ovf: u64) = dc_binom_no_wrap(20, 4, 8, 0)
+    if ob_ovf != 0 { return 5 }
+
+    // 2. Coupled affine conservation: p' = p + 8, i' = i + 2 => 2*(p - 1000) == 8*(i - 0)
+    if dc_affine_conservation_ok(1000, 0, 8, 2, 1040, 10, 1) != 1 { return 6 }
+    if dc_affine_conservation_ok(1000, 0, 8, 2, 1041, 10, 1) != 0 { return 7 }
+    if dc_affine_conservation_ok(1000, 0, 8, 2, 992, -2, 1) != 0 { return 8 }
+    if dc_affine_step_ok(8, 2, 16, 4) != 1 { return 9 }
+    if dc_affine_no_wrap(1000, 0, 8, 2, 100, 32, 0) != 1 { return 10 }
+    if dc_affine_no_wrap(1000, 0, 8, 2, 100, 8, 0) != 0 { return 11 }
+
+    // 3. Non-monotone quadratic extrema over [0, 5]: f(t) = 10 - 5*t + 2*C(t,2) -> min at t=3 is 1, max at t=0 is 10
+    let (oq: u64, qmin: i64, qmax: i64) = dc_tri_bounds_i64(10, -5, 2, 5)
+    if oq != 1 or qmin != 1 or qmax != 10 { return 12 }
+    // Exact 2D tile bound: 1024 x 1024 fits in u32, 100000 x 100000 overflows u32!
+    let (ot1: u64, tot1: u64) = dc_nested_2d_bound_ok(1024, 1024, 32, 0)
+    if ot1 != 1 or tot1 != 1048576 { return 13 }
+    let (ot2: u64, _tot2: u64) = dc_nested_2d_bound_ok(100000, 100000, 32, 0)
+    if ot2 != 0 { return 14 }
+
+    // 4. Coupled buffer-draining law: ptr + rem == end, step <= rem
+    let (olaw: u64, pn: u64, rn: u64) = dc_buf_law_ok(4096, 64, 4160, 4128, 32, 16)
+    if olaw != 1 or pn != 4144 or rn != 16 { return 15 }
+    let (olaw_bad: u64, _pn2: u64, _rn2: u64) = dc_buf_law_ok(4096, 64, 4160, 4128, 32, 40)
+    if olaw_bad != 0 { return 16 }
+    if dc_buf_loop_no_wrap(4096, 64, 4160, 8, 8, 64, 0) != 1 { return 17 }
+    if dc_buf_loop_no_wrap(4096, 64, 4160, 8, 9, 64, 0) != 0 { return 18 }
+
+    // 5. Interval-step integration (Delta f in [g_lo, g_hi]) & pointer/footprint calculus
+    let (oiv: u64, iv_lo: u64, iv_hi: u64) = dc_integrate_iv_step(5, 5, 1, 3, 0, 10, 64)
+    if oiv != 1 or iv_lo != 5 or iv_hi != 35 { return 19 }
+    let (op1: u64, pl1: u64, ph1: u64) = dc_ptr_coord_step(4096, 64, 4096, 8, 8, 6, 8)
+    if op1 != 1 or pl1 != 4096 or ph1 != 4144 { return 20 }
+    if dc_align_deriv(4096, 8) != 8 { return 21 }
+    let (ofp: u64, fl: u64, fh: u64) = dc_fp_integrate(0, 4, 4, 7, 4, 64)
+    if ofp != 1 or fl != 0 or fh != 32 { return 22 }
+    if dc_fp_disjoint(1, fl, fh, 1, 40, 48) != 1 { return 23 }
+    if dc_fp_disjoint(1, fl, fh, 1, 28, 48) != 0 { return 24 }
+    0

@@ -1,0 +1,2133 @@
+// ===========================================================================
+// Velvet Wave 37 (Track 37B — Leap #2): Whole-Program Interprocedural Calculus
+// (`velvetc/vlv_vcir_ipa.vlv`) — 100% Pure Velvet, ZERO Syscalls!
+// ===========================================================================
+// Included in `velvetc/vlv_vcir.vlv` (after `vlv_vcir_types.vlv`) and invoked
+// once via `vc_ipa_run_module()` at the start of `compile_vir3_module()`.
+//
+// Four O(V + E) linear passes (zero recursion, static `.bss` ~2.06 MiB):
+//   Pass A: Single-walk CSR call graph + direct effects (iterative AST stack)
+//   Pass B: Iterative Tarjan SCC + native reverse-topological order
+//   Pass C: Bottom-up summaries (callee -> caller: effects, purity, return lattice)
+//   Pass D: Top-down call-site propagation (caller -> callee: arg lattice + disjointness)
+//
+// Soundness invariants:
+//   - RT5B-01: NEVER trust unmasked narrow declared return/param types in cap(io)!
+//   - Fail-closed on overflow (`ipa_ovf[0] = 1`): disables Pass D & marks affected
+//     functions conservative (`HAS_UNKNOWN_CALL | WRITES_STATE | bloom=~0`).
+//   - `--cert` isolation: Pass D strictly checks `vcir_mode[2] == 0` so standalone
+//     translation validation (`vlv_x86_tv`) is never altered by whole-program facts.
+//   - Zero syscalls: builds cleanly for both native ELF and `browser_frontend.wasm`.
+// ===========================================================================
+
+// ---- Capacity & Flag Constants ----
+const IPA_MAX_FNS:           u64 = 16384
+const IPA_MAX_EDGES:         u64 = 65536
+const IPA_AST_STK_CAP:       u64 = 2048
+const IPA_RET_POOL_CAP:      u64 = 8192
+const IPA_TD_POOL_CAP:       u64 = 2048
+const IPA_TD_MAX_PARAMS:     u64 = 8
+const IPA_NONE_U16:          u16 = 0xFFFF
+const IPA_NONE_U32:          u32 = 0xFFFFFFFF
+const IPA_U64_MAX:           u64 = 0xFFFFFFFFFFFFFFFF
+const IPA_I64_MIN:           i64 = -9223372036854775808
+const IPA_I64_MAX:           i64 = 9223372036854775807
+const IPA_DISJ_ALL28:        u32 = 0x0FFFFFFF
+
+// Per-function effect flags (`ipa_fn_flags`)
+const IPA_FLG_HAS_UNKNOWN_CALL: u8 = 1   // bit 0: indirect call / syscall / ffi / atomic / overflow
+const IPA_FLG_READS_STATE:      u8 = 2   // bit 1: reads any global state or raw memory
+const IPA_FLG_WRITES_STATE:     u8 = 4   // bit 2: writes any global state or raw memory
+const IPA_FLG_ADDR_TAKEN:       u8 = 8   // bit 3: function address taken (`fn_cb_ptr` or value ref)
+const IPA_FLG_CYCLIC_OR_LOOP:   u8 = 16  // bit 4: contains `for`/`loop` or belongs to cyclic SCC
+const IPA_FLG_PURE:             u8 = 32  // bit 5: provably pure (no writes, no unknown calls, no cap)
+
+// ---- IPA Metadata & Fail-Closed Overflow State ----
+// ipa_meta[0]=ready, [1]=n_fns, [2]=n_edges, [3]=n_sccs,
+// [4]=n_ret_slots, [5]=n_td_slots, [6]=n_pure_fns, [7]=n_td_valid_fns
+state ipa_meta:              [u64; 8]
+state ipa_ovf:               [u64; 1]
+
+// ---- Pass A: Single-Walk CSR Call Graph & Iterative AST Stack (~458 KiB) ----
+state ipa_cg_head:           [u32; 16385]
+state ipa_cg_dst:            [u16; 65536]
+state ipa_cg_call_ast:       [u32; 65536]
+state ipa_ast_stk:           [u32; 2048]
+state ipa_ast_tag:           [u8; 2048]    // 0=expr, 1=stmt_list
+
+// ---- Per-Function Direct & Bottom-Up Effect Summaries (~384 KiB) ----
+state ipa_fn_flags:          [u8; 16384]
+state ipa_fn_pure:           [u8; 16384]
+state ipa_fn_callers:        [u16; 16384]
+state ipa_fn_w_st_bloom:     [u64; 16384]
+state ipa_fn_r_st_bloom:     [u64; 16384]
+state ipa_fn_w_ptr_mask:     [u32; 16384]
+
+// ---- Pass B: Iterative Tarjan SCC & Reverse-Topological Order (~352 KiB) ----
+state ipa_scc_id:            [u16; 16384]
+state ipa_rtopo:             [u16; 16384]  // callees strictly before callers
+state ipa_scc_cyclic:        [u8; 16384]   // per-SCC cyclic flag (size > 1 or self-loop)
+state ipa_scc_head:          [u32; 16385]  // SCC member range in `ipa_rtopo`
+state ipa_tj_dfn:            [u16; 16384]
+state ipa_tj_low:            [u16; 16384]
+state ipa_tj_onstk:          [u8; 16384]
+state ipa_tj_stk:            [u16; 16384]
+state ipa_tj_dfs_v:          [u16; 16384]
+state ipa_tj_dfs_e:          [u32; 16384]
+
+// ---- Pass C: Return-Value Lattice Pool (indirected 16384 -> 8192, ~440 KiB) ----
+state ipa_ret_idx:           [u16; 16384]
+state ipa_ret_ulo:           [u64; 8192]
+state ipa_ret_uhi:           [u64; 8192]
+state ipa_ret_slo:           [i64; 8192]
+state ipa_ret_shi:           [i64; 8192]
+state ipa_ret_zm:            [u64; 8192]
+state ipa_ret_om:            [u64; 8192]
+state ipa_ret_aln_sh:        [u8; 8192]
+state ipa_ret_aln_rem16:     [u16; 8192]
+// Wave 41: Per-`Ok` (tag == 0) variant return summary pool (indirected 16384 -> 1024)
+const IPA_OK_POOL_CAP:       u64 = 1024
+state ipa_ok_idx:            [u16; 16384]
+state ipa_ok_ulo:            [u64; 1024]
+state ipa_ok_uhi:            [u64; 1024]
+state ipa_ok_slo:            [i64; 1024]
+state ipa_ok_shi:            [i64; 1024]
+state ipa_ok_aln_sh:         [u8; 1024]
+state ipa_ok_aln_rem:        [u16; 1024]
+state ipa_ok_le_pidx:        [u8; 1024]
+state ipa_ok_cnt:            [u64; 1]
+state ipa_ok_acc:            [u64; 8]   // [0]=ulo,[1]=uhi,[2]=slo,[3]=shi,[4]=aln_sh,[5]=aln_rem,[6]=le_pidx,[7]=has
+state ipa_ok_vt:             [u32; 16]
+state ipa_ok_vulo:           [u64; 16]
+state ipa_ok_vuhi:           [u64; 16]
+state ipa_ok_vslo:           [i64; 16]
+state ipa_ok_vshi:           [i64; 16]
+state ipa_ok_vash:           [u8; 16]
+state ipa_ok_varem:          [u16; 16]
+state ipa_ok_vlep:           [u8; 16]
+
+// ---- Pass D: Top-Down Call-Site Fact Pool (indirected 16384 -> 2048 x 8, ~476 KiB) ----
+state ipa_td_idx:            [u16; 16384]
+state ipa_td_valid_cnt:      [u16; 2048]
+state ipa_td_ulo:            [u64; 16384]
+state ipa_td_uhi:            [u64; 16384]
+state ipa_td_zm:             [u64; 16384]
+state ipa_td_om:             [u64; 16384]
+state ipa_td_aln_sh:         [u8; 16384]
+state ipa_td_aln_rem16:      [u16; 16384]
+state ipa_arg_disj:          [u32; 2048]   // 28-bit upper-triangle pairwise disjointness
+
+// ---- Tiny Evaluator Scratch (zero heap, < 512 B) ----
+// Scratch tuple for return/arg abstract evaluation:
+//   [0]=ulo, [1]=uhi, [2]=zm, [3]=om, [4]=aln_sh, [5]=aln_rem16, [6]=slo(u64), [7]=shi(u64)
+state ipa_ev_out:            [u64; 8]
+state ipa_ev_acc:            [u64; 8]
+state ipa_ev_has:            [u64; 1]
+state ipa_arg_root_kind:     [u8; 8]       // 0=unknown, 1=state, 2=const, 3=param, 4=lbuf
+state ipa_arg_root_id:       [u32; 8]
+
+// ===========================================================================
+// 1. Self-Contained Pure Lattice & Utility Helpers
+// ===========================================================================
+
+fn ipa_bw_mask(bw: u64) -> u64 =
+    if bw == 0 { 0 }
+    else if bw >= 64 { IPA_U64_MAX }
+    else { (u64(1) << bw) - 1 }
+
+fn ipa_is_scalar_ty(tc: u8) -> u64 =
+    if tc == 4 or tc == 0 or tc == 1 or tc == 2 or tc == 3 or tc == 5 or tc == 6
+       or (tc >= 17 and tc <= 80) or (tc >= 129 and tc <= 192) {
+        return 1
+    }
+    0
+
+fn ipa_pair_bit(i: u64, j: u64) -> u64 =
+    // Maps 0 <= i < j < 8 uniquely into 0..27:
+    //   i=0: 0..6 (7), i=1: 7..12 (6), i=2: 13..17 (5), i=3: 18..21 (4),
+    //   i=4: 22..24 (3), i=5: 25..26 (2), i=6: 27 (1)
+    let a: u64 = if i < j { i } else { j }
+    let b: u64 = if i < j { j } else { i }
+    if a >= b or b >= 8 { return 28 }
+    let base: u64 = (a * (15 - a)) >> 1
+    base + (b - a - 1)
+
+fn ipa_ctz64(x: u64) -> u64 = ck_ctz64(x)
+
+fn ipa_tnum_add(zm1: u64, om1: u64, zm2: u64, om2: u64) -> (u64, u64) =
+    ck_tnum_add(zm1, om1, zm2, om2, CK_U64_MAX)
+
+fn ipa_aln_join(sh1: u8, rem1: u16, sh2: u8, rem2: u16) -> (u8, u16) =
+    let s: u64 = if u64(sh1) < u64(sh2) { u64(sh1) } else { u64(sh2) }
+    if s > 16 { s = 16 }
+    if s == 0 { return (0, 0) }
+    let mask: u64 = (u64(1) << s) - 1
+    let diff: u64 = (u64(rem1) ^ u64(rem2)) & mask
+    let ns: u64 = if diff == 0 { s } else { ipa_ctz64(diff) }
+    if ns > s { ns = s }
+    let nmask: u64 = if ns == 0 { 0 } else { (u64(1) << ns) - 1 }
+    (u8(ns), u16(u64(rem1) & nmask))
+
+fn ipa_aln_from_const(c: u64) -> (u8, u16) =
+    // Exact residue mod 2^16
+    (16, u16(c & 0xFFFF))
+
+fn ipa_find_param_idx(fid: u32, tok: u32) cap(io) -> u32 =
+    if fid >= 16384 or tok >= 2097152 { return IPA_NONE_U32 }
+    let ps: u32 = fn_p_start[fid]
+    let np: u32 = if fn_nparams[fid] <= 32 { fn_nparams[fid] } else { 32 }
+    let k: u32 = 0
+    loop {
+        if k >= np { break }
+        if ps + k < 65536 {
+            let pt: u32 = par_name_tok[ps + k]
+            if pt < 2097152 and tok_eq_tok(tok, pt) == 1 { return k }
+        }
+        k = k + 1
+    }
+    IPA_NONE_U32
+
+fn ipa_get_arg_k(arg_head: u32, idx: u32) cap(io) -> u32 =
+    let cur: u32 = arg_head
+    let k: u32 = 0
+    loop {
+        if cur == 0 or cur >= 4194304 or k >= 32 { break }
+        if k == idx { return ast_a[cur] }
+        cur = ast_d[cur]
+        k = k + 1
+    }
+    0
+
+// Unwrap parens and pure view/pointer-derivation wrappers (`slice(a,...)`, `ptr_from(a)`, `ptr_add(a,...)`)
+// to find the underlying root identifier token (`tok`, or `IPA_NONE_U32`).
+fn ipa_unwrap_base_tok(nd0: u32) cap(io) -> u32 =
+    let nd: u32 = nd0
+    let steps: u64 = 0
+    loop {
+        if nd == 0 or nd >= 4194304 or steps >= 8 { return IPA_NONE_U32 }
+        steps = steps + 1
+        let nk: u8 = ast_kind[nd]
+        if nk == 32 {
+            nd = ast_a[nd]
+        } else if nk == 2 {
+            let vt: u32 = ast_a[nd]
+            return if vt < 2097152 { vt } else { IPA_NONE_U32 }
+        } else if nk == 7 and ast_op[nd] == 0 {
+            let ft: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+            let wb: u32 = match_w34_ptr_bi(ft)
+            let bi: u32 = match_any_builtin(ft)
+            if wb == 1 or wb == 2 or wb == 3 or wb == 4 or wb == 8 or bi == u32(BI_PTR_OF) {
+                nd = ipa_get_arg_k(ast_b[nd], 0)
+            } else if tok_len[ft] == 5 and tok_eq_cstr(ft, "slice") == 1 {
+                nd = ipa_get_arg_k(ast_b[nd], 0)
+            } else {
+                return IPA_NONE_U32
+            }
+        } else {
+            return IPA_NONE_U32
+        }
+    }
+    IPA_NONE_U32
+
+fn ipa_mark_conservative(fid: u32) cap(io) -> u64 =
+    if fid >= 16384 { return 0 }
+    ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_HAS_UNKNOWN_CALL | IPA_FLG_READS_STATE | IPA_FLG_WRITES_STATE
+    ipa_fn_w_st_bloom[fid] = IPA_U64_MAX
+    ipa_fn_r_st_bloom[fid] = IPA_U64_MAX
+    1
+
+// ===========================================================================
+// 2. Pass A — Single-Walk CSR Call Graph & Direct Effects (Iterative!)
+// ===========================================================================
+
+fn ipa_ast_push(sp: u64, nd: u32, tag: u8, fid: u32) cap(io) -> u64 =
+    if nd == 0 or nd >= 4194304 { return sp }
+    if sp >= IPA_AST_STK_CAP {
+        ipa_ovf[0] = 1
+        _ = ipa_mark_conservative(fid)
+        return sp
+    }
+    ipa_ast_stk[sp] = nd
+    ipa_ast_tag[sp] = tag
+    sp + 1
+
+fn ipa_record_write_tok(fid: u32, tok: u32) cap(io) -> u64 =
+    if tok >= 2097152 { return 0 }
+    let pk: u32 = ipa_find_param_idx(fid, tok)
+    if pk < 32 {
+        ipa_fn_w_ptr_mask[fid] = ipa_fn_w_ptr_mask[fid] | (u32(1) << pk)
+        return 1
+    }
+    let sid: u32 = lookup_state(tok)
+    if sid < 16384 {
+        ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_WRITES_STATE
+        ipa_fn_w_st_bloom[fid] = ipa_fn_w_st_bloom[fid] | (u64(1) << u64(sid & 63))
+        return 1
+    }
+    0
+
+fn ipa_record_read_tok(fid: u32, tok: u32) cap(io) -> u64 =
+    if tok >= 2097152 { return 0 }
+    if ipa_find_param_idx(fid, tok) < 32 { return 0 }
+    let sid: u32 = lookup_state(tok)
+    if sid < 16384 {
+        ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_READS_STATE
+        ipa_fn_r_st_bloom[fid] = ipa_fn_r_st_bloom[fid] | (u64(1) << u64(sid & 63))
+        return 1
+    }
+    0
+
+fn ipa_pass_a_build_cg(nf_ok: u64) cap(io) -> u64 =
+    let edge_cnt: u64 = 0
+    let fid: u64 = 0
+    loop {
+        if fid >= nf_ok { break }
+        let fid32: u32 = u32(fid)
+        ipa_cg_head[fid] = u32(edge_cnt)
+
+        if fn_is_forbid[fid] == 0 {
+            let sp: u64 = 0
+            if fn_body_head[fid] != 0 {
+                sp = ipa_ast_push(sp, fn_body_head[fid], 1, fid32)
+            } else if fn_pure_expr[fid] != 0 {
+                sp = ipa_ast_push(sp, fn_pure_expr[fid], 0, fid32)
+            }
+
+            let steps: u64 = 0
+            loop {
+                if sp == 0 { break }
+                steps = steps + 1
+                if steps >= 65536 {
+                    ipa_ovf[0] = 1
+                    _ = ipa_mark_conservative(fid32)
+                    break
+                }
+                sp = sp - 1
+                let nd: u32 = ipa_ast_stk[sp]
+                let tag: u8 = ipa_ast_tag[sp]
+                if nd == 0 or nd >= 4194304 { continue }
+                let nk: u8 = ast_kind[nd]
+
+                if tag == 1 {
+                    // Statement list: push next sibling first
+                    let nxt_s: u32 = ast_d[nd]
+                    if nxt_s != 0 and nxt_s < 4194304 {
+                        sp = ipa_ast_push(sp, nxt_s, 1, fid32)
+                    }
+                    if nk == 10 {
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                    } else if nk == 11 {
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                        let vt11: u32 = ast_a[nd]
+                        if vt11 < 2097152 and ipa_find_param_idx(fid32, vt11) >= 32 {
+                            let sid11: u32 = lookup_state(vt11)
+                            if sid11 < 16384 {
+                                ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_WRITES_STATE
+                                ipa_fn_w_st_bloom[fid] = ipa_fn_w_st_bloom[fid] | (u64(1) << u64(sid11 & 63))
+                            }
+                        }
+                    } else if nk == 12 {
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_c[nd], 0, fid32)
+                        _ = ipa_record_write_tok(fid32, ast_a[nd])
+                    } else if nk == 13 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_b[nd], 1, fid32)
+                        sp = ipa_ast_push(sp, ast_c[nd], 1, fid32)
+                    } else if nk == 14 {
+                        ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_CYCLIC_OR_LOOP
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_c[nd], 1, fid32)
+                    } else if nk == 15 {
+                        ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_CYCLIC_OR_LOOP
+                        sp = ipa_ast_push(sp, ast_a[nd], 1, fid32)
+                    } else if nk == 17 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                    } else if nk == 19 or nk == 20 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_c[nd], 0, fid32)
+                        let dt: u32 = u32(ast_val[nd] & 2097151)
+                        _ = ipa_record_write_tok(fid32, dt)
+                        if nk == 19 {
+                            let st: u32 = u32((ast_val[nd] >> 24) & 2097151)
+                            _ = ipa_record_read_tok(fid32, st)
+                        }
+                    } else if nk == 24 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                        let ma: u32 = ast_b[nd]
+                        let mn: u64 = 0
+                        loop {
+                            if ma == 0 or ma >= 4194304 or mn >= 128 { break }
+                            sp = ipa_ast_push(sp, ast_b[ma], 1, fid32)
+                            ma = ast_d[ma]
+                            mn = mn + 1
+                        }
+                    } else if nk == 30 {
+                        let th: u32 = ast_a[nd]
+                        let tc: u64 = 0
+                        loop {
+                            if th == 0 or th >= 4194304 or tc >= 8 { break }
+                            sp = ipa_ast_push(sp, ast_a[th], 0, fid32)
+                            th = ast_d[th]
+                            tc = tc + 1
+                        }
+                    } else if nk == 31 or nk == 42 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                    } else if nk == 45 {
+                        sp = ipa_ast_push(sp, ast_c[nd], 0, fid32)
+                        if ipa_record_write_tok(fid32, ast_a[nd]) == 0 {
+                            ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_WRITES_STATE
+                            ipa_fn_w_st_bloom[fid] = IPA_U64_MAX
+                        }
+                    } else if nk != 16 and nk != 25 and nk != 38 {
+                        _ = ipa_mark_conservative(fid32)
+                    }
+                } else {
+                    // Expression node
+                    if nk == 2 {
+                        let vt: u32 = ast_a[nd]
+                        if vt < 2097152 and ipa_find_param_idx(fid32, vt) >= 32 {
+                            let sid2: u32 = lookup_state(vt)
+                            if sid2 < 16384 {
+                                ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_READS_STATE
+                                ipa_fn_r_st_bloom[fid] = ipa_fn_r_st_bloom[fid] | (u64(1) << u64(sid2 & 63))
+                            } else {
+                                let tf: u32 = lookup_func(vt)
+                                if tf < u32(nf_ok) {
+                                    ipa_fn_flags[tf] = ipa_fn_flags[tf] | IPA_FLG_ADDR_TAKEN
+                                }
+                            }
+                        }
+                    } else if nk == 3 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                    } else if nk == 4 or nk == 5 or nk == 18 or nk == 32 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                    } else if nk == 6 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_c[nd], 0, fid32)
+                    } else if nk == 8 {
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                        _ = ipa_record_read_tok(fid32, ast_a[nd])
+                    } else if nk == 26 {
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_c[nd], 0, fid32)
+                    } else if nk == 50 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 1, fid32)
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                    } else if nk == 21 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                        let ma2: u32 = ast_b[nd]
+                        let mn2: u64 = 0
+                        loop {
+                            if ma2 == 0 or ma2 >= 4194304 or mn2 >= 128 { break }
+                            sp = ipa_ast_push(sp, ast_b[ma2], 0, fid32)
+                            ma2 = ast_d[ma2]
+                            mn2 = mn2 + 1
+                        }
+                    } else if nk == 37 or nk == 43 {
+                        let ah: u32 = ast_a[nd]
+                        let k37: u64 = 0
+                        loop {
+                            if ah == 0 or ah >= 4194304 or k37 >= 16 { break }
+                            sp = ipa_ast_push(sp, ast_a[ah], 0, fid32)
+                            ah = ast_d[ah]
+                            k37 = k37 + 1
+                        }
+                    } else if nk == 46 {
+                        if ast_b[nd] != 0 { sp = ipa_ast_push(sp, ast_b[nd], 0, fid32) }
+                    } else if nk == 27 or nk == 36 or nk == 44 {
+                        _ = ipa_record_read_tok(fid32, ast_a[nd])
+                    } else if nk == 28 {
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                        _ = ipa_record_read_tok(fid32, ast_a[nd])
+                    } else if nk == 29 {
+                        sp = ipa_ast_push(sp, ast_b[nd], 0, fid32)
+                        sp = ipa_ast_push(sp, ast_c[nd], 0, fid32)
+                        if ipa_record_write_tok(fid32, ast_a[nd]) == 0 {
+                            ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_WRITES_STATE
+                            ipa_fn_w_st_bloom[fid] = IPA_U64_MAX
+                        }
+                    } else if nk == 39 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                        ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_READS_STATE
+                        ipa_fn_r_st_bloom[fid] = IPA_U64_MAX
+                    } else if nk == 40 or nk == 41 {
+                        sp = ipa_ast_push(sp, ast_a[nd], 0, fid32)
+                        if nk == 40 { sp = ipa_ast_push(sp, ast_b[nd], 0, fid32) }
+                        ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_WRITES_STATE
+                        ipa_fn_w_st_bloom[fid] = IPA_U64_MAX
+                    } else if nk == 7 {
+                        // Push all call arguments
+                        let acur: u32 = ast_b[nd]
+                        let ac: u32 = if ast_c[nd] <= 32 { ast_c[nd] } else { 32 }
+                        let ak: u32 = 0
+                        loop {
+                            if acur == 0 or acur >= 4194304 or ak >= ac { break }
+                            sp = ipa_ast_push(sp, ast_a[acur], 0, fid32)
+                            acur = ast_d[acur]
+                            ak = ak + 1
+                        }
+                        // Classify callee
+                        let direct_cfi: u32 = IPA_NONE_U32
+                        if ast_op[nd] == 1 {
+                            direct_cfi = ast_a[nd]
+                        } else {
+                            let ft: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+                            let wb: u32 = match_w34_ptr_bi(ft)
+                            if wb != 0 {
+                                if wb == 15 or wb == 20 {
+                                    // ptr_write / simd_store_ptr
+                                    let btok: u32 = ipa_unwrap_base_tok(ipa_get_arg_k(ast_b[nd], 0))
+                                    if btok == IPA_NONE_U32 or ipa_record_write_tok(fid32, btok) == 0 {
+                                        ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_WRITES_STATE
+                                        ipa_fn_w_st_bloom[fid] = IPA_U64_MAX
+                                    }
+                                } else if wb == 13 or wb == 14 or wb == 16 or wb == 17 or wb == 18 or wb == 19 {
+                                    ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_READS_STATE
+                                    ipa_fn_r_st_bloom[fid] = IPA_U64_MAX
+                                }
+                            } else {
+                                let bi: u32 = match_any_builtin(ft)
+                                if bi != 0 {
+                                    if bi == u32(BI_FN_CB_PTR) {
+                                        let a0: u32 = ipa_get_arg_k(ast_b[nd], 0)
+                                        if a0 != 0 and a0 < 4194304 and ast_kind[a0] == 2 {
+                                            let tf_cb: u32 = lookup_func(ast_a[a0])
+                                            if tf_cb < u32(nf_ok) {
+                                                ipa_fn_flags[tf_cb] = ipa_fn_flags[tf_cb] | IPA_FLG_ADDR_TAKEN
+                                            }
+                                        }
+                                    } else if (bi >= u32(BI_PTR_WRITE_U8) and bi <= u32(BI_PTR_WRITE_U64))
+                                              or bi == u32(BI_PTR_WRITE_I64)
+                                              or bi == u32(BI_SIMD_STORE)
+                                              or bi == u32(BI_SIMD_STORE_NT)
+                                              or bi == u32(BI_SIMD_STORE_128) {
+                                        ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_WRITES_STATE
+                                        ipa_fn_w_st_bloom[fid] = IPA_U64_MAX
+                                    } else if (bi >= u32(BI_PTR_READ_U8) and bi <= u32(BI_PTR_READ_U64))
+                                              or bi == u32(BI_PTR_READ_I64)
+                                              or bi == u32(BI_SIMD_LOAD)
+                                              or bi == u32(BI_SIMD_ZEXT_U8X4)
+                                              or bi == u32(BI_SIMD_ZEXT_U8X16)
+                                              or bi == u32(BI_SIMD_LOAD_F16X8)
+                                              or bi == u32(BI_SIMD_BCAST_F32)
+                                              or bi == u32(BI_SIMD_LOAD_128) {
+                                        ipa_fn_flags[fid] = ipa_fn_flags[fid] | IPA_FLG_READS_STATE
+                                        ipa_fn_r_st_bloom[fid] = IPA_U64_MAX
+                                    } else if (bi >= u32(BI_SYS_SYSCALL) and bi <= u32(BI_FFI_INVOKE)) {
+                                        _ = ipa_mark_conservative(fid32)
+                                    }
+                                } else {
+                                    let cfi: u32 = lookup_func(ft)
+                                    if cfi < u32(nf_ok) and fn_is_forbid[cfi] == 0 {
+                                        direct_cfi = cfi
+                                    } else if (tok_len[ft] == 5 and tok_eq_cstr(ft, "slice") == 1)
+                                              or (tok_len[ft] == 9 and tok_eq_cstr(ft, "slice_raw") == 1) {
+                                        // Builtin slice constructor (no call edge)
+                                        let _noop: u64 = 0
+                                    } else {
+                                        // Indirect function-value call or unknown target!
+                                        _ = ipa_mark_conservative(fid32)
+                                    }
+                                }
+                            }
+                        }
+                        if direct_cfi < u32(nf_ok) {
+                            if edge_cnt < IPA_MAX_EDGES {
+                                ipa_cg_dst[edge_cnt] = u16(direct_cfi)
+                                ipa_cg_call_ast[edge_cnt] = nd
+                                edge_cnt = edge_cnt + 1
+                                let ccnt: u64 = u64(ipa_fn_callers[direct_cfi])
+                                if ccnt < 65535 { ipa_fn_callers[direct_cfi] = u16(ccnt + 1) }
+                            } else {
+                                ipa_ovf[0] = 1
+                                _ = ipa_mark_conservative(fid32)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fid = fid + 1
+    }
+    ipa_cg_head[nf_ok] = u32(edge_cnt)
+    ipa_meta[2] = edge_cnt
+    edge_cnt
+
+// ===========================================================================
+// 3. Pass B — Iterative Tarjan SCC + Native Reverse-Topological Order
+// ===========================================================================
+
+fn ipa_pass_b_tarjan(nf_ok: u64) cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= nf_ok { break }
+        ipa_tj_dfn[i] = 0
+        ipa_tj_low[i] = 0
+        ipa_tj_onstk[i] = 0
+        ipa_scc_id[i] = IPA_NONE_U16
+        ipa_scc_cyclic[i] = 0
+        i = i + 1
+    }
+
+    let dfn_cnt: u64 = 1
+    let scc_cnt: u64 = 0
+    let rtopo_cnt: u64 = 0
+    let tstk_sp: u64 = 0
+
+    let root: u64 = 0
+    loop {
+        if root >= nf_ok { break }
+        if ipa_tj_dfn[root] == 0 {
+            let dfs_sp: u64 = 0
+            ipa_tj_dfn[root] = u16(dfn_cnt)
+            ipa_tj_low[root] = u16(dfn_cnt)
+            dfn_cnt = dfn_cnt + 1
+            ipa_tj_stk[tstk_sp] = u16(root)
+            tstk_sp = tstk_sp + 1
+            ipa_tj_onstk[root] = 1
+            ipa_tj_dfs_v[dfs_sp] = u16(root)
+            ipa_tj_dfs_e[dfs_sp] = ipa_cg_head[root]
+            dfs_sp = dfs_sp + 1
+
+            loop {
+                if dfs_sp == 0 { break }
+                let top: u64 = dfs_sp - 1
+                let u: u64 = u64(ipa_tj_dfs_v[top])
+                let e: u32 = ipa_tj_dfs_e[top]
+                let e_end: u32 = ipa_cg_head[u + 1]
+
+                if e < e_end {
+                    ipa_tj_dfs_e[top] = e + 1
+                    let w: u64 = u64(ipa_cg_dst[u64(e)])
+                    if w < nf_ok {
+                        if ipa_tj_dfn[w] == 0 {
+                            ipa_tj_dfn[w] = u16(dfn_cnt)
+                            ipa_tj_low[w] = u16(dfn_cnt)
+                            dfn_cnt = dfn_cnt + 1
+                            if tstk_sp < IPA_MAX_FNS and dfs_sp < IPA_MAX_FNS {
+                                ipa_tj_stk[tstk_sp] = u16(w)
+                                tstk_sp = tstk_sp + 1
+                                ipa_tj_onstk[w] = 1
+                                ipa_tj_dfs_v[dfs_sp] = u16(w)
+                                ipa_tj_dfs_e[dfs_sp] = ipa_cg_head[w]
+                                dfs_sp = dfs_sp + 1
+                            } else {
+                                ipa_ovf[0] = 1
+                            }
+                        } else if ipa_tj_onstk[w] != 0 {
+                            if ipa_tj_dfn[w] < ipa_tj_low[u] {
+                                ipa_tj_low[u] = ipa_tj_dfn[w]
+                            }
+                        }
+                    }
+                } else {
+                    dfs_sp = dfs_sp - 1
+                    if dfs_sp > 0 {
+                        let par: u64 = u64(ipa_tj_dfs_v[dfs_sp - 1])
+                        if ipa_tj_low[u] < ipa_tj_low[par] {
+                            ipa_tj_low[par] = ipa_tj_low[u]
+                        }
+                    }
+                    if ipa_tj_low[u] == ipa_tj_dfn[u] {
+                        let s_start: u64 = rtopo_cnt
+                        ipa_scc_head[scc_cnt] = u32(s_start)
+                        loop {
+                            if tstk_sp == 0 { break }
+                            tstk_sp = tstk_sp - 1
+                            let x: u64 = u64(ipa_tj_stk[tstk_sp])
+                            ipa_tj_onstk[x] = 0
+                            ipa_scc_id[x] = u16(scc_cnt)
+                            ipa_rtopo[rtopo_cnt] = u16(x)
+                            rtopo_cnt = rtopo_cnt + 1
+                            if x == u { break }
+                        }
+                        ipa_scc_head[scc_cnt + 1] = u32(rtopo_cnt)
+
+                        // Cyclic iff SCC size > 1 OR single node has self-loop
+                        let cyc: u8 = if rtopo_cnt - s_start > 1 { 1 } else { 0 }
+                        if cyc == 0 {
+                            let se: u32 = ipa_cg_head[u]
+                            let se_end: u32 = ipa_cg_head[u + 1]
+                            loop {
+                                if se >= se_end { break }
+                                if u64(ipa_cg_dst[u64(se)]) == u { cyc = 1; break }
+                                se = se + 1
+                            }
+                        }
+                        ipa_scc_cyclic[scc_cnt] = cyc
+                        if cyc == 1 {
+                            let mi: u64 = s_start
+                            loop {
+                                if mi >= rtopo_cnt { break }
+                                let mf: u64 = u64(ipa_rtopo[mi])
+                                ipa_fn_flags[mf] = ipa_fn_flags[mf] | IPA_FLG_CYCLIC_OR_LOOP
+                                mi = mi + 1
+                            }
+                        }
+                        scc_cnt = scc_cnt + 1
+                    }
+                }
+            }
+        }
+        root = root + 1
+    }
+    ipa_meta[3] = scc_cnt
+    scc_cnt
+
+// ===========================================================================
+// 4. Bounded AST Abstract Expression Evaluator (Used by Pass C & Pass D)
+//    RT5B-01 Sound: NEVER clamps via unmasked narrow declared types!
+// ===========================================================================
+
+fn ipa_ev_set_top() cap(io) -> u64 =
+    ipa_ev_out[0] = 0
+    ipa_ev_out[1] = IPA_U64_MAX
+    ipa_ev_out[2] = 0
+    ipa_ev_out[3] = 0
+    ipa_ev_out[4] = 0
+    ipa_ev_out[5] = 0
+    ipa_ev_out[6] = u64(IPA_I64_MIN)
+    ipa_ev_out[7] = u64(IPA_I64_MAX)
+    0
+
+fn ipa_ev_set_const(c: u64) cap(io) -> u64 =
+    let (sh: u8, rem: u16) = ipa_aln_from_const(c)
+    ipa_ev_out[0] = c
+    ipa_ev_out[1] = c
+    ipa_ev_out[2] = c ^ IPA_U64_MAX
+    ipa_ev_out[3] = c
+    ipa_ev_out[4] = u64(sh)
+    ipa_ev_out[5] = u64(rem)
+    ipa_ev_out[6] = c
+    ipa_ev_out[7] = c
+    1
+
+fn ipa_expr_is_unsigned(nd: u32, ctx_fid: u32) cap(io) -> u64 =
+    if nd == 0 or nd >= 4194304 { return 0 }
+    let nk: u8 = ast_kind[nd]
+    if nk == 32 { return ipa_expr_is_unsigned(ast_a[nd], ctx_fid) }
+    if nk == 1 { return 1 }
+    if nk == 18 { return if type_is_signed(ast_op[nd]) == 0 { 1 } else { 0 } }
+    if nk == 2 {
+        let vt: u32 = ast_a[nd]
+        if vt >= 2097152 { return 0 }
+        let pk: u32 = ipa_find_param_idx(ctx_fid, vt)
+        if pk < 32 {
+            let psl: u32 = fn_p_start[ctx_fid] + pk
+            if psl < 65536 { return if type_is_signed(par_ty[psl]) == 0 { 1 } else { 0 } }
+            return 0
+        }
+        let cid: u32 = lookup_const(vt)
+        if cid < 16384 and cn_scalar[cid] == 1 { return if cn_sneg[cid] == 0 { 1 } else { 0 } }
+        let sid: u32 = lookup_state(vt)
+        if sid < 16384 and st_is_scalar[sid] == 1 { return if st_is_signed[sid] == 0 { 1 } else { 0 } }
+        return 0
+    }
+    if nk == 27 { return 1 }
+    if nk == 7 {
+        let cfi: u32 = resolve_call_fn(nd)
+        if cfi < 16384 { return if type_is_signed(fn_ret_ty[cfi]) == 0 { 1 } else { 0 } }
+    }
+    0
+
+fn ipa_ev_sync_signed() cap(io) -> u64 =
+    let ulo: u64 = ipa_ev_out[0]
+    let uhi: u64 = ipa_ev_out[1]
+    if uhi <= u64(IPA_I64_MAX) {
+        if i64(ulo) > i64(ipa_ev_out[6]) { ipa_ev_out[6] = ulo }
+        if i64(uhi) < i64(ipa_ev_out[7]) { ipa_ev_out[7] = uhi }
+    }
+    // Refine zm from uhi
+    if uhi == 0 {
+        ipa_ev_out[2] = IPA_U64_MAX
+        ipa_ev_out[3] = 0
+    } else if uhi < IPA_U64_MAX {
+        let lz: u64 = clz_u64(uhi)
+        if lz > 0 {
+            let hi_z: u64 = IPA_U64_MAX << (64 - lz)
+            ipa_ev_out[2] = ipa_ev_out[2] | hi_z
+        }
+    }
+    // Refine uhi from zm
+    let max_from_zm: u64 = ipa_ev_out[2] ^ IPA_U64_MAX
+    if max_from_zm < ipa_ev_out[1] { ipa_ev_out[1] = max_from_zm }
+    if ipa_ev_out[3] > ipa_ev_out[0] { ipa_ev_out[0] = ipa_ev_out[3] }
+    if ipa_ev_out[0] > ipa_ev_out[1] {
+        _ = ipa_ev_set_top()
+        return 0
+    }
+    1
+
+// Evaluate an AST expression `nd` inside function `ctx_fid` (depth <= 8) into `ipa_ev_out[0..8]`.
+// If `use_td == 1`, may consult `ipa_td_*` for `ctx_fid`'s own parameters.
+fn ipa_eval_expr(nd: u32, ctx_fid: u32, use_td: u64, depth: u64) cap(io) -> u64 =
+    if nd == 0 or nd >= 4194304 or depth >= 8 { return ipa_ev_set_top() }
+    let nk: u8 = ast_kind[nd]
+
+    if nk == 32 { return ipa_eval_expr(ast_a[nd], ctx_fid, use_td, depth + 1) }
+
+    // Integer / bool literal
+    if nk == 1 { return ipa_ev_set_const(ast_val[nd]) }
+
+    // Unary NEG of constant
+    if nk == 4 {
+        let sub: u32 = ast_a[nd]
+        if sub != 0 and sub < 4194304 and ast_kind[sub] == 1 {
+            let nv: u64.wrap = 0 - ast_val[sub]
+            return ipa_ev_set_const(nv)
+        }
+        return ipa_ev_set_top()
+    }
+
+    // Boolean NOT -> [0, 1]
+    if nk == 5 {
+        ipa_ev_out[0] = 0; ipa_ev_out[1] = 1
+        ipa_ev_out[2] = IPA_U64_MAX ^ 1; ipa_ev_out[3] = 0
+        ipa_ev_out[4] = 0; ipa_ev_out[5] = 0
+        ipa_ev_out[6] = 0; ipa_ev_out[7] = 1
+        return 1
+    }
+
+    // Variable reference: scalar const, or param with explicit range/TD fact
+    if nk == 2 {
+        let vt: u32 = ast_a[nd]
+        if vt >= 2097152 { return ipa_ev_set_top() }
+        let pk: u32 = ipa_find_param_idx(ctx_fid, vt)
+        if pk < 32 {
+            // Consult caller TD summary if enabled and valid
+            if use_td == 1 and pk < 8 and ctx_fid < 16384 and ipa_td_idx[ctx_fid] != IPA_NONE_U16 {
+                let td: u64 = u64(ipa_td_idx[ctx_fid])
+                let slot: u64 = td * IPA_TD_MAX_PARAMS + u64(pk)
+                ipa_ev_out[0] = ipa_td_ulo[slot]
+                ipa_ev_out[1] = ipa_td_uhi[slot]
+                ipa_ev_out[2] = ipa_td_zm[slot]
+                ipa_ev_out[3] = ipa_td_om[slot]
+                ipa_ev_out[4] = u64(ipa_td_aln_sh[slot])
+                ipa_ev_out[5] = u64(ipa_td_aln_rem16[slot])
+                ipa_ev_out[6] = u64(IPA_I64_MIN)
+                ipa_ev_out[7] = u64(IPA_I64_MAX)
+                _ = ipa_ev_sync_signed()
+                return 1
+            }
+            // Explicit parameter range annotation (`x: u64 in lo..=hi`)
+            let pslot: u32 = fn_p_start[ctx_fid] + pk
+            if pslot < 65536 and par_has_rng[pslot] != 0 and par_lo[pslot] <= par_hi[pslot] {
+                _ = ipa_ev_set_top()
+                ipa_ev_out[0] = par_lo[pslot]
+                ipa_ev_out[1] = par_hi[pslot]
+                _ = ipa_ev_sync_signed()
+                return 1
+            }
+            return ipa_ev_set_top()
+        }
+        let cid: u32 = lookup_const(vt)
+        if cid < 16384 and cn_scalar[cid] == 1 and cn_elem_ty[cid] != 7 and cn_elem_ty[cid] != 10 {
+            let cv: u64 = if cn_sneg[cid] != 0 {
+                let z: u64.wrap = 0
+                z - cn_sval[cid]
+            } else { cn_sval[cid] }
+            return ipa_ev_set_const(cv)
+        }
+        return ipa_ev_set_top()
+    }
+
+    // Array/const `.len`
+    if nk == 27 {
+        let lt: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+        if ipa_find_param_idx(ctx_fid, lt) >= 32 {
+            let sid27: u32 = lookup_state(lt)
+            if sid27 < 16384 { return ipa_ev_set_const(u64(st_arr_len[sid27])) }
+            let cid27: u32 = lookup_const(lt)
+            if cid27 < 16384 { return ipa_ev_set_const(u64(cn_ro_len[cid27])) }
+        }
+        return ipa_ev_set_top()
+    }
+
+    // Explicit runtime Cast `T(expr)` -> narrows safely via explicit mask/sext!
+    if nk == 18 {
+        let tc: u8 = ast_op[nd]
+        if ipa_is_scalar_ty(tc) == 0 { return ipa_ev_set_top() }
+        let bw: u64 = u64(ty_bitwidth(tc))
+        if bw == 0 or bw >= 64 {
+            return ipa_eval_expr(ast_a[nd], ctx_fid, use_td, depth + 1)
+        }
+        _ = ipa_eval_expr(ast_a[nd], ctx_fid, use_td, depth + 1)
+        let m: u64 = ipa_bw_mask(bw)
+        if type_is_signed(tc) == 0 {
+            ipa_ev_out[0] = ipa_ev_out[0] & m
+            let nh: u64 = if ipa_ev_out[1] < m { ipa_ev_out[1] } else { m }
+            ipa_ev_out[1] = nh
+            if ipa_ev_out[0] > ipa_ev_out[1] { ipa_ev_out[0] = 0; ipa_ev_out[1] = m }
+            ipa_ev_out[2] = ipa_ev_out[2] | (m ^ IPA_U64_MAX)
+            ipa_ev_out[3] = ipa_ev_out[3] & m
+            ipa_ev_out[6] = ipa_ev_out[0]
+            ipa_ev_out[7] = ipa_ev_out[1]
+            return 1
+        }
+        let half: i64 = i64(u64(1) << (bw - 1))
+        _ = ipa_ev_set_top()
+        ipa_ev_out[6] = u64(0 - half)
+        ipa_ev_out[7] = u64(half - 1)
+        return 1
+    }
+
+    // Narrow array load `arr[i]` -> hardware width bounds (u8/u16/u32 zero-extend)
+    if nk == 8 {
+        let at: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+        let ety: u8 = 255
+        let pk8: u32 = ipa_find_param_idx(ctx_fid, at)
+        if pk8 < 32 {
+            let psl: u32 = fn_p_start[ctx_fid] + pk8
+            if psl < 65536 and is_view_ty(par_ty[psl]) == 1 { ety = par_elem_ty[psl] }
+        } else {
+            let sid8: u32 = lookup_state(at)
+            if sid8 < 16384 and st_is_scalar[sid8] == 0 { ety = st_elem_ty[sid8] }
+            else {
+                let cid8: u32 = lookup_const(at)
+                if cid8 < 16384 and cn_scalar[cid8] == 0 { ety = cn_elem_ty[cid8] }
+            }
+        }
+        if ety != 255 and ipa_is_scalar_ty(ety) == 1 {
+            let bw8: u64 = u64(ty_bitwidth(ety))
+            if bw8 > 0 and bw8 < 64 and type_is_signed(ety) == 0 {
+                let m8: u64 = ipa_bw_mask(bw8)
+                _ = ipa_ev_set_top()
+                ipa_ev_out[0] = 0; ipa_ev_out[1] = m8
+                ipa_ev_out[2] = m8 ^ IPA_U64_MAX; ipa_ev_out[3] = 0
+                ipa_ev_out[6] = 0; ipa_ev_out[7] = m8
+                return 1
+            }
+        }
+        return ipa_ev_set_top()
+    }
+
+    // Binary expression
+    if nk == 3 {
+        let bop: u8 = ast_op[nd]
+        // Comparisons & boolean ops -> [0, 1]
+        if bop >= 11 and bop <= 18 {
+            ipa_ev_out[0] = 0; ipa_ev_out[1] = 1
+            ipa_ev_out[2] = IPA_U64_MAX ^ 1; ipa_ev_out[3] = 0
+            ipa_ev_out[4] = 0; ipa_ev_out[5] = 0
+            ipa_ev_out[6] = 0; ipa_ev_out[7] = 1
+            return 1
+        }
+        _ = ipa_eval_expr(ast_a[nd], ctx_fid, use_td, depth + 1)
+        let a_ulo: u64 = ipa_ev_out[0]; let a_uhi: u64 = ipa_ev_out[1]
+        let a_zm: u64 = ipa_ev_out[2];  let a_om: u64 = ipa_ev_out[3]
+        let a_sh: u8 = u8(ipa_ev_out[4]); let a_rem: u16 = u16(ipa_ev_out[5])
+
+        _ = ipa_eval_expr(ast_b[nd], ctx_fid, use_td, depth + 1)
+        let b_ulo: u64 = ipa_ev_out[0]; let b_uhi: u64 = ipa_ev_out[1]
+        let b_zm: u64 = ipa_ev_out[2];  let b_om: u64 = ipa_ev_out[3]
+        let b_sh: u8 = u8(ipa_ev_out[4]); let b_rem: u16 = u16(ipa_ev_out[5])
+
+        _ = ipa_ev_set_top()
+        if bop == 6 {
+            // Bitwise AND
+            ipa_ev_out[2] = a_zm | b_zm
+            ipa_ev_out[3] = a_om & b_om
+            let cap_hi: u64 = if a_uhi < b_uhi { a_uhi } else { b_uhi }
+            ipa_ev_out[0] = ipa_ev_out[3]
+            ipa_ev_out[1] = cap_hi
+            _ = ipa_ev_sync_signed()
+            return 1
+        } else if bop == 7 {
+            // Bitwise OR
+            ipa_ev_out[2] = a_zm & b_zm
+            ipa_ev_out[3] = a_om | b_om
+            let lo_or: u64 = if a_ulo > b_ulo { a_ulo } else { b_ulo }
+            ipa_ev_out[0] = lo_or
+            ipa_ev_out[1] = ipa_ev_out[2] ^ IPA_U64_MAX
+            _ = ipa_ev_sync_signed()
+            return 1
+        } else if bop == 8 {
+            // Bitwise XOR
+            ipa_ev_out[2] = (a_zm & b_zm) | (a_om & b_om)
+            ipa_ev_out[3] = (a_zm & b_om) | (a_om & b_zm)
+            ipa_ev_out[0] = ipa_ev_out[3]
+            ipa_ev_out[1] = ipa_ev_out[2] ^ IPA_U64_MAX
+            _ = ipa_ev_sync_signed()
+            return 1
+        } else if bop == 1 {
+            // ADD
+            let (tz: u64, to: u64) = ipa_tnum_add(a_zm, a_om, b_zm, b_om)
+            ipa_ev_out[2] = tz; ipa_ev_out[3] = to
+            let s_hi: u64.wrap = a_uhi + b_uhi
+            if s_hi >= a_uhi {
+                let s_lo: u64.wrap = a_ulo + b_ulo
+                ipa_ev_out[0] = s_lo; ipa_ev_out[1] = s_hi
+            }
+            let min_sh: u64 = if u64(a_sh) < u64(b_sh) { u64(a_sh) } else { u64(b_sh) }
+            if min_sh > 0 {
+                let am: u64 = (u64(1) << min_sh) - 1
+                ipa_ev_out[4] = min_sh
+                ipa_ev_out[5] = (u64(a_rem) + u64(b_rem)) & am
+            }
+            _ = ipa_ev_sync_signed()
+            return 1
+        } else if bop == 2 {
+            // SUB
+            if a_ulo >= b_uhi {
+                ipa_ev_out[0] = a_ulo - b_uhi
+                ipa_ev_out[1] = a_uhi - b_ulo
+            }
+            _ = ipa_ev_sync_signed()
+            return 1
+        } else if bop == 3 {
+            // MUL
+            if b_ulo == b_uhi and b_ulo > 0 and (b_ulo & (b_ulo - 1)) == 0 {
+                let k: u64 = ipa_ctz64(b_ulo)
+                if k < 64 {
+                    let low_z: u64 = if k == 0 { 0 } else { (u64(1) << k) - 1 }
+                    ipa_ev_out[2] = (a_zm << k) | low_z
+                    ipa_ev_out[3] = a_om << k
+                    let ash: u64 = if k > 16 { 16 } else { k }
+                    ipa_ev_out[4] = ash; ipa_ev_out[5] = 0
+                }
+            }
+            if a_uhi == 0 or b_uhi == 0 {
+                return ipa_ev_set_const(0)
+            }
+            if mul_hi_u64(a_uhi, b_uhi) == 0 {
+                ipa_ev_out[0] = a_ulo * b_ulo
+                ipa_ev_out[1] = a_uhi * b_uhi
+            }
+            _ = ipa_ev_sync_signed()
+            return 1
+        } else if bop == 9 and b_ulo == b_uhi and b_ulo < 64 {
+            // SHL by constant
+            let k: u64 = b_ulo
+            let low_z: u64 = if k == 0 { 0 } else { (u64(1) << k) - 1 }
+            ipa_ev_out[2] = (a_zm << k) | low_z
+            ipa_ev_out[3] = a_om << k
+            let ash: u64 = if k > 16 { 16 } else { k }
+            ipa_ev_out[4] = ash; ipa_ev_out[5] = 0
+            if k == 0 or (a_uhi >> (64 - k)) == 0 {
+                ipa_ev_out[0] = a_ulo << k
+                ipa_ev_out[1] = a_uhi << k
+            }
+            _ = ipa_ev_sync_signed()
+            return 1
+        } else if bop == 10 and b_ulo == b_uhi and b_ulo < 64 {
+            // SHR by constant (unsigned conservative check: only narrow if provably unsigned)
+            if ipa_expr_is_unsigned(ast_a[nd], ctx_fid) == 1 {
+                let k: u64 = b_ulo
+                let hi_z: u64 = if k == 0 { 0 } else { IPA_U64_MAX << (64 - k) }
+                ipa_ev_out[2] = (a_zm >> k) | hi_z
+                ipa_ev_out[3] = a_om >> k
+                ipa_ev_out[0] = a_ulo >> k
+                ipa_ev_out[1] = a_uhi >> k
+                _ = ipa_ev_sync_signed()
+                return 1
+            }
+        } else if bop == 5 and b_ulo == b_uhi and b_ulo > 0 and ipa_expr_is_unsigned(ast_a[nd], ctx_fid) == 1 {
+            // Unsigned REM by constant d -> [0, d-1]
+            ipa_ev_out[0] = 0
+            ipa_ev_out[1] = b_ulo - 1
+            _ = ipa_ev_sync_signed()
+            return 1
+        } else if bop == 4 and b_ulo == b_uhi and b_ulo > 0 and ipa_expr_is_unsigned(ast_a[nd], ctx_fid) == 1 {
+            // Unsigned DIV by constant d
+            ipa_ev_out[0] = a_ulo / b_ulo
+            ipa_ev_out[1] = a_uhi / b_ulo
+            _ = ipa_ev_sync_signed()
+            return 1
+        }
+        return 0
+    }
+
+    // Conditional expression `if c { t } else { e }` -> join both arms
+    if nk == 6 {
+        _ = ipa_eval_expr(ast_b[nd], ctx_fid, use_td, depth + 1)
+        let t0: u64 = ipa_ev_out[0]; let t1: u64 = ipa_ev_out[1]
+        let t2: u64 = ipa_ev_out[2]; let t3: u64 = ipa_ev_out[3]
+        let t4: u8 = u8(ipa_ev_out[4]); let t5: u16 = u16(ipa_ev_out[5])
+        let t6: i64 = i64(ipa_ev_out[6]); let t7: i64 = i64(ipa_ev_out[7])
+
+        _ = ipa_eval_expr(ast_c[nd], ctx_fid, use_td, depth + 1)
+        ipa_ev_out[0] = if t0 < ipa_ev_out[0] { t0 } else { ipa_ev_out[0] }
+        ipa_ev_out[1] = if t1 > ipa_ev_out[1] { t1 } else { ipa_ev_out[1] }
+        ipa_ev_out[2] = t2 & ipa_ev_out[2]
+        ipa_ev_out[3] = t3 & ipa_ev_out[3]
+        let (jsh: u8, jrem: u16) = ipa_aln_join(t4, t5, u8(ipa_ev_out[4]), u16(ipa_ev_out[5]))
+        ipa_ev_out[4] = u64(jsh); ipa_ev_out[5] = u64(jrem)
+        let f6: i64 = i64(ipa_ev_out[6]); let f7: i64 = i64(ipa_ev_out[7])
+        ipa_ev_out[6] = u64(if t6 < f6 { t6 } else { f6 })
+        ipa_ev_out[7] = u64(if t7 > f7 { t7 } else { f7 })
+        _ = ipa_ev_sync_signed()
+        return 1
+    }
+
+    // Direct call to already-summarized callee OR pure scalar builtin
+    if nk == 7 {
+        if ast_op[nd] == 0 {
+            let ft7: u32 = if ast_a[nd] < 2097152 { ast_a[nd] } else { 0 }
+            let bi7: u32 = match_any_builtin(ft7)
+            if bi7 == u32(BI_POPCNT_U64) or bi7 == u32(BI_CTZ_U64) or bi7 == u32(BI_CLZ_U64) {
+                _ = ipa_ev_set_top()
+                ipa_ev_out[0] = 0; ipa_ev_out[1] = 64
+                ipa_ev_out[6] = 0; ipa_ev_out[7] = 64
+                _ = ipa_ev_sync_signed()
+                return 1
+            }
+            if bi7 == u32(BI_BSWAP_U32) {
+                _ = ipa_ev_set_top()
+                ipa_ev_out[0] = 0; ipa_ev_out[1] = 0xFFFFFFFF
+                ipa_ev_out[6] = 0; ipa_ev_out[7] = 0xFFFFFFFF
+                _ = ipa_ev_sync_signed()
+                return 1
+            }
+        }
+        let cfi: u32 = resolve_call_fn(nd)
+        if cfi < 16384 and ipa_ret_idx[cfi] != IPA_NONE_U16 {
+            let ridx: u64 = u64(ipa_ret_idx[cfi])
+            ipa_ev_out[0] = ipa_ret_ulo[ridx]
+            ipa_ev_out[1] = ipa_ret_uhi[ridx]
+            ipa_ev_out[2] = ipa_ret_zm[ridx]
+            ipa_ev_out[3] = ipa_ret_om[ridx]
+            ipa_ev_out[4] = u64(ipa_ret_aln_sh[ridx])
+            ipa_ev_out[5] = u64(ipa_ret_aln_rem16[ridx])
+            ipa_ev_out[6] = u64(ipa_ret_slo[ridx])
+            ipa_ev_out[7] = u64(ipa_ret_shi[ridx])
+            return 1
+        }
+    }
+    ipa_ev_set_top()
+
+fn ipa_join_ev_into_acc() cap(io) -> u64 =
+    if ipa_ev_has[0] == 0 {
+        let i: u64 = 0
+        loop {
+            if i >= 8 { break }
+            ipa_ev_acc[i] = ipa_ev_out[i]
+            i = i + 1
+        }
+        ipa_ev_has[0] = 1
+        return 1
+    }
+    if ipa_ev_out[0] < ipa_ev_acc[0] { ipa_ev_acc[0] = ipa_ev_out[0] }
+    if ipa_ev_out[1] > ipa_ev_acc[1] { ipa_ev_acc[1] = ipa_ev_out[1] }
+    ipa_ev_acc[2] = ipa_ev_acc[2] & ipa_ev_out[2]
+    ipa_ev_acc[3] = ipa_ev_acc[3] & ipa_ev_out[3]
+    let (jsh: u8, jrem: u16) = ipa_aln_join(u8(ipa_ev_acc[4]), u16(ipa_ev_acc[5]), u8(ipa_ev_out[4]), u16(ipa_ev_out[5]))
+    ipa_ev_acc[4] = u64(jsh); ipa_ev_acc[5] = u64(jrem)
+    if i64(ipa_ev_out[6]) < i64(ipa_ev_acc[6]) { ipa_ev_acc[6] = ipa_ev_out[6] }
+    if i64(ipa_ev_out[7]) > i64(ipa_ev_acc[7]) { ipa_ev_acc[7] = ipa_ev_out[7] }
+    1
+
+// Collect & join all return expressions in statement list `head` (bounded depth <= 8).
+// Returns 1 if all return paths were accounted for, 0 if an unhandled construct forced top.
+fn ipa_collect_ret_stmts(head: u32, fid: u32, is_tail: u64, depth: u64) cap(io) -> u64 =
+    if head == 0 or head >= 4194304 or depth >= 8 { return 0 }
+    let cur: u32 = head
+    let guard: u64 = 0
+    loop {
+        if cur == 0 or cur >= 4194304 or guard >= 256 { break }
+        guard = guard + 1
+        let nxt: u32 = ast_d[cur]
+        let is_last: u64 = if nxt == 0 and is_tail == 1 { 1 } else { 0 }
+        let nk: u8 = ast_kind[cur]
+        if nk == 17 {
+            if ast_op[cur] == 1 or is_last == 1 {
+                if ast_a[cur] == 0 { return 0 }
+                _ = ipa_eval_expr(ast_a[cur], fid, 0, 0)
+                _ = ipa_join_ev_into_acc()
+            }
+        } else if nk == 13 {
+            let bt: u64 = if is_last == 1 and ast_c[cur] != 0 { 1 } else { 0 }
+            if ipa_collect_ret_stmts(ast_b[cur], fid, bt, depth + 1) == 0 { return 0 }
+            if ast_c[cur] != 0 {
+                if ipa_collect_ret_stmts(ast_c[cur], fid, bt, depth + 1) == 0 { return 0 }
+            }
+        } else if nk == 14 or nk == 15 or nk == 24 or nk == 30 {
+            // Loops / match / tuple ret -> abort return summary conservatively
+            return 0
+        }
+        cur = nxt
+    }
+    1
+
+fn ipa_is_acc_nontrivial() cap(io) -> u64 =
+    if ipa_ev_acc[0] > 0 or ipa_ev_acc[1] < IPA_U64_MAX { return 1 }
+    if i64(ipa_ev_acc[6]) > IPA_I64_MIN or i64(ipa_ev_acc[7]) < IPA_I64_MAX { return 1 }
+    if ipa_ev_acc[2] != 0 or ipa_ev_acc[3] != 0 or ipa_ev_acc[4] > 0 { return 1 }
+    0
+
+// ===========================================================================
+// 5. Pass C — Bottom-Up Summaries (`0..n_scc`, Callee -> Caller)
+// ===========================================================================
+
+fn ipa_propagate_callee_effects(u: u32, v: u32, call_nd: u32) cap(io) -> u64 =
+    let prop_mask: u8 = IPA_FLG_HAS_UNKNOWN_CALL | IPA_FLG_READS_STATE | IPA_FLG_WRITES_STATE
+    ipa_fn_flags[u] = ipa_fn_flags[u] | (ipa_fn_flags[v] & prop_mask)
+    ipa_fn_w_st_bloom[u] = ipa_fn_w_st_bloom[u] | ipa_fn_w_st_bloom[v]
+    ipa_fn_r_st_bloom[u] = ipa_fn_r_st_bloom[u] | ipa_fn_r_st_bloom[v]
+
+    let cwm: u32 = ipa_fn_w_ptr_mask[v]
+    if cwm != 0 and call_nd != 0 and call_nd < 4194304 {
+        let ah: u32 = ast_b[call_nd]
+        let k: u32 = 0
+        loop {
+            if k >= 32 { break }
+            if (cwm & (u32(1) << k)) != 0 {
+                let ae: u32 = ipa_get_arg_k(ah, k)
+                let btok: u32 = ipa_unwrap_base_tok(ae)
+                if btok == IPA_NONE_U32 {
+                    ipa_fn_flags[u] = ipa_fn_flags[u] | IPA_FLG_WRITES_STATE
+                    ipa_fn_w_st_bloom[u] = IPA_U64_MAX
+                } else {
+                    let pk: u32 = ipa_find_param_idx(u, btok)
+                    if pk < 32 {
+                        ipa_fn_w_ptr_mask[u] = ipa_fn_w_ptr_mask[u] | (u32(1) << pk)
+                    } else {
+                        let sid: u32 = lookup_state(btok)
+                        if sid < 16384 {
+                            ipa_fn_flags[u] = ipa_fn_flags[u] | IPA_FLG_WRITES_STATE
+                            ipa_fn_w_st_bloom[u] = ipa_fn_w_st_bloom[u] | (u64(1) << u64(sid & 63))
+                        } else {
+                            // Local buf or unknown ptr -> conservative state bloom unless clearly const
+                            ipa_fn_flags[u] = ipa_fn_flags[u] | IPA_FLG_WRITES_STATE
+                            ipa_fn_w_st_bloom[u] = IPA_U64_MAX
+                        }
+                    }
+                }
+            }
+            k = k + 1
+        }
+    }
+    1
+
+fn ipa_pass_c_bottom_up(n_sccs: u64) cap(io) -> u64 =
+    let sid: u64 = 0
+    loop {
+        if sid >= n_sccs { break }
+        let s0: u64 = u64(ipa_scc_head[sid])
+        let s1: u64 = u64(ipa_scc_head[sid + 1])
+        let sz: u64 = s1 - s0
+
+        // Propagate callee effects into every member of SCC `sid`
+        let rounds: u64 = if sz > 1 { 2 } else { 1 }
+        let rd: u64 = 0
+        loop {
+            if rd >= rounds { break }
+            let mi: u64 = s0
+            loop {
+                if mi >= s1 { break }
+                let u: u32 = u32(ipa_rtopo[mi])
+                let e: u32 = ipa_cg_head[u]
+                let e_end: u32 = ipa_cg_head[u + 1]
+                loop {
+                    if e >= e_end { break }
+                    let v: u32 = u32(ipa_cg_dst[u64(e)])
+                    _ = ipa_propagate_callee_effects(u, v, ipa_cg_call_ast[u64(e)])
+                    e = e + 1
+                }
+                mi = mi + 1
+            }
+            if sz > 1 {
+                // Mutual recursion: union effects across all SCC members
+                let u_flg: u8 = 0
+                let u_wb: u64 = 0
+                let u_rb: u64 = 0
+                mi = s0
+                loop {
+                    if mi >= s1 { break }
+                    let f: u64 = u64(ipa_rtopo[mi])
+                    u_flg = u_flg | (ipa_fn_flags[f] & (IPA_FLG_HAS_UNKNOWN_CALL | IPA_FLG_READS_STATE | IPA_FLG_WRITES_STATE))
+                    u_wb = u_wb | ipa_fn_w_st_bloom[f]
+                    u_rb = u_rb | ipa_fn_r_st_bloom[f]
+                    mi = mi + 1
+                }
+                mi = s0
+                loop {
+                    if mi >= s1 { break }
+                    let f: u64 = u64(ipa_rtopo[mi])
+                    ipa_fn_flags[f] = ipa_fn_flags[f] | u_flg
+                    ipa_fn_w_st_bloom[f] = u_wb
+                    ipa_fn_r_st_bloom[f] = u_rb
+                    mi = mi + 1
+                }
+            }
+            rd = rd + 1
+        }
+
+        // Compute purity & return-value lattice summaries for each member of SCC `sid`
+        let cyc: u8 = ipa_scc_cyclic[sid]
+        let mi2: u64 = s0
+        loop {
+            if mi2 >= s1 { break }
+            let u: u32 = u32(ipa_rtopo[mi2])
+            let ui: u64 = u64(u)
+            if fn_is_forbid[ui] == 0 {
+                let flg: u8 = ipa_fn_flags[ui]
+                if (flg & (IPA_FLG_WRITES_STATE | IPA_FLG_HAS_UNKNOWN_CALL)) == 0
+                   and ipa_fn_w_ptr_mask[ui] == 0 and fn_has_cap[ui] == 0 {
+                    ipa_fn_pure[ui] = 1
+                    ipa_fn_flags[ui] = flg | IPA_FLG_PURE
+                    ipa_meta[6] = ipa_meta[6] + 1
+                }
+
+                // Non-cyclic scalar return-value summary (RT5B-01 safe!)
+                if cyc == 0 and (flg & IPA_FLG_CYCLIC_OR_LOOP) == 0
+                   and fn_ret_arity[ui] < 2 and ipa_is_scalar_ty(fn_ret_ty[ui]) == 1
+                   and ipa_meta[4] < IPA_RET_POOL_CAP {
+                    ipa_ev_has[0] = 0
+                    let ok_r: u64 = 0
+                    if fn_body_head[ui] != 0 {
+                        ok_r = ipa_collect_ret_stmts(fn_body_head[ui], u, 1, 0)
+                    } else if fn_pure_expr[ui] != 0 {
+                        _ = ipa_eval_expr(fn_pure_expr[ui], u, 0, 0)
+                        _ = ipa_join_ev_into_acc()
+                        ok_r = 1
+                    }
+                    if ok_r == 1 and ipa_ev_has[0] == 1 and ipa_is_acc_nontrivial() == 1 {
+                        let rslot: u64 = ipa_meta[4]
+                        ipa_ret_idx[ui] = u16(rslot)
+                        ipa_ret_ulo[rslot] = ipa_ev_acc[0]
+                        ipa_ret_uhi[rslot] = ipa_ev_acc[1]
+                        ipa_ret_zm[rslot] = ipa_ev_acc[2]
+                        ipa_ret_om[rslot] = ipa_ev_acc[3]
+                        ipa_ret_aln_sh[rslot] = u8(ipa_ev_acc[4])
+                        ipa_ret_aln_rem16[rslot] = u16(ipa_ev_acc[5])
+                        ipa_ret_slo[rslot] = i64(ipa_ev_acc[6])
+                        ipa_ret_shi[rslot] = i64(ipa_ev_acc[7])
+                        ipa_meta[4] = rslot + 1
+                    }
+                }
+                // Wave 41: Per-`Ok` (tag == 0) variant return summary for tagged-enum returns
+                if cyc == 0 and fn_ret_arity[ui] < 2 and fn_ret_ty[ui] == 13 {
+                    _ = ipa_analyze_ok_summary(u)
+                }
+            }
+            mi2 = mi2 + 1
+        }
+        sid = sid + 1
+    }
+    1
+
+// Wave 41: Sound path-sensitive `Ok` (tag == 0) variant return summary extractor.
+fn ipa_ok_find_var(tok: u32, nv: u64) cap(io) -> u64 =
+    let i: u64 = nv
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if ipa_ok_vt[i] < 2097152 and tok < 2097152 and tok_eq_tok(ipa_ok_vt[i], tok) == 1 { return i }
+    }
+    999
+
+fn ipa_ok_push_top(nv: u64, tok: u32) cap(io) -> u64 =
+    if nv >= 16 { return nv }
+    ipa_ok_vt[nv] = tok
+    ipa_ok_vulo[nv] = 0; ipa_ok_vuhi[nv] = IPA_U64_MAX
+    ipa_ok_vslo[nv] = IPA_I64_MIN; ipa_ok_vshi[nv] = IPA_I64_MAX
+    ipa_ok_vash[nv] = 0; ipa_ok_varem[nv] = 0
+    ipa_ok_vlep[nv] = 255
+    nv + 1
+
+fn ipa_ok_unwrap_var(nd0: u32) cap(io) -> u32 =
+    let nd: u32 = nd0
+    let st: u64 = 0
+    loop {
+        if nd == 0 or nd >= 4194304 or st >= 8 { return 0 }
+        st = st + 1
+        let nk: u8 = ast_kind[nd]
+        if nk == 32 or nk == 18 { nd = ast_a[nd] }
+        else if nk == 2 { return ast_a[nd] }
+        else { return 0 }
+    }
+    0
+
+fn ipa_ok_eval_const(nd: u32) cap(io) -> (u64, i64) =
+    if nd == 0 or nd >= 4194304 { return (0, 0) }
+    let nk: u8 = ast_kind[nd]
+    if nk == 32 { return ipa_ok_eval_const(ast_a[nd]) }
+    if nk == 1 { return (1, i64(ast_val[nd])) }
+    if nk == 4 and ast_a[nd] >= 1 and ast_a[nd] < 4194304 and ast_kind[ast_a[nd]] == 1 {
+        let z: i64.wrap = 0
+        return (1, z - i64(ast_val[ast_a[nd]]))
+    }
+    (0, 0)
+
+fn ipa_ok_is_param_len(nd: u32, fid: u32) cap(io) -> u8 =
+    if nd == 0 or nd >= 4194304 { return 255 }
+    if ast_kind[nd] == 32 { return ipa_ok_is_param_len(ast_a[nd], fid) }
+    if ast_kind[nd] == 27 and ast_op[nd] == 0 {
+        let pk: u32 = ipa_find_param_idx(fid, ast_a[nd])
+        if pk < 8 { return u8(pk) }
+    }
+    255
+
+fn ipa_ok_apply_cmp(cond: u32, truth: u64, fid: u32, nv: u64, depth: u64) cap(io) -> u64 =
+    if cond == 0 or cond >= 4194304 or depth >= 8 { return 0 }
+    let nk: u8 = ast_kind[cond]
+    if nk == 32 { return ipa_ok_apply_cmp(ast_a[cond], truth, fid, nv, depth + 1) }
+    if nk == 5 { return ipa_ok_apply_cmp(ast_a[cond], 1 - truth, fid, nv, depth + 1) }
+    if nk != 3 { return 0 }
+    let bop: u8 = ast_op[cond]
+    if (bop == 17 and truth == 1) or (bop == 18 and truth == 0) {
+        _ = ipa_ok_apply_cmp(ast_a[cond], truth, fid, nv, depth + 1)
+        _ = ipa_ok_apply_cmp(ast_b[cond], truth, fid, nv, depth + 1)
+        return 1
+    }
+    if bop < 11 or bop > 16 { return 0 }
+    // Flip operator when truth == 0: 11(==)<->12(!=), 13(<)<->16(>=), 14(<=)<->15(>)
+    let eff: u8 =
+        if truth == 1 { bop }
+        else if bop == 11 { 12 } else if bop == 12 { 11 }
+        else if bop == 13 { 16 } else if bop == 16 { 13 }
+        else if bop == 14 { 15 } else { 14 }
+    let la: u32 = ast_a[cond]
+    let rb: u32 = ast_b[cond]
+    if la != 0 and la < 4194304 and ast_kind[la] == 32 { la = ast_a[la] }
+    // Pattern 1: `(v & mask) == 0` -> alignment fact!
+    if eff == 11 and la != 0 and la < 4194304 and ast_kind[la] == 3 and ast_op[la] == 6 {
+        let (ok0: u64, c0: i64) = ipa_ok_eval_const(rb)
+        let (okm: u64, cm: i64) = ipa_ok_eval_const(ast_b[la])
+        if ok0 == 1 and c0 == 0 and okm == 1 and cm > 0 {
+            let mv: u64 = u64(cm)
+            if (mv & (mv + 1)) == 0 {
+                let sh: u64 = ipa_ctz64(mv + 1)
+                let vt: u32 = ipa_ok_unwrap_var(ast_a[la])
+                let vi: u64 = ipa_ok_find_var(vt, nv)
+                if vi < nv and sh > u64(ipa_ok_vash[vi]) {
+                    ipa_ok_vash[vi] = u8(sh)
+                    ipa_ok_varem[vi] = 0
+                }
+            }
+        }
+        return 1
+    }
+    let vt: u32 = ipa_ok_unwrap_var(la)
+    let vi: u64 = ipa_ok_find_var(vt, nv)
+    if vi >= nv { return 0 }
+    // Pattern 2: `v <= param.len` or `v < param.len`
+    let plen: u8 = ipa_ok_is_param_len(rb, fid)
+    if plen < 8 and (eff == 14 or eff == 13) {
+        ipa_ok_vlep[vi] = plen
+        return 1
+    }
+    // Pattern 3: `v cmp const`
+    let (okc: u64, cv: i64) = ipa_ok_eval_const(rb)
+    if okc == 1 {
+        if eff == 16 {
+            if cv > ipa_ok_vslo[vi] { ipa_ok_vslo[vi] = cv }
+            if cv >= 0 and u64(cv) > ipa_ok_vulo[vi] { ipa_ok_vulo[vi] = u64(cv) }
+            if cv == 0 and ipa_ok_vulo[vi] >= 1 and ipa_ok_vslo[vi] < 1 { ipa_ok_vslo[vi] = 1 }
+        } else if eff == 15 {
+            if cv < IPA_I64_MAX and (cv + 1) > ipa_ok_vslo[vi] { ipa_ok_vslo[vi] = cv + 1 }
+            if cv >= 0 and (u64(cv) + 1) > ipa_ok_vulo[vi] { ipa_ok_vulo[vi] = u64(cv) + 1 }
+        } else if eff == 14 {
+            if cv < ipa_ok_vshi[vi] { ipa_ok_vshi[vi] = cv }
+            if cv >= 0 and u64(cv) < ipa_ok_vuhi[vi] { ipa_ok_vuhi[vi] = u64(cv) }
+        } else if eff == 13 {
+            if cv > IPA_I64_MIN and (cv - 1) < ipa_ok_vshi[vi] { ipa_ok_vshi[vi] = cv - 1 }
+            if cv > 0 and (u64(cv) - 1) < ipa_ok_vuhi[vi] { ipa_ok_vuhi[vi] = u64(cv) - 1 }
+        } else if eff == 12 and cv == 0 {
+            if ipa_ok_vulo[vi] == 0 { ipa_ok_vulo[vi] = 1 }
+            if ipa_ok_vslo[vi] == 0 { ipa_ok_vslo[vi] = 1 }
+        }
+    }
+    1
+
+fn ipa_ok_stmt_always_ret(head: u32) cap(io) -> u64 =
+    let cur: u32 = head
+    let g0: u64 = 0
+    loop {
+        if cur == 0 or cur >= 4194304 or g0 >= 64 { break }
+        g0 = g0 + 1
+        if ast_kind[cur] == 17 and ast_op[cur] == 1 { return 1 }
+        cur = ast_d[cur]
+    }
+    0
+
+fn ipa_ok_record_ret_expr(nd0: u32, nv: u64) cap(io) -> u64 =
+    let nd: u32 = nd0
+    if nd == 0 or nd >= 4194304 { return 0 }
+    if ast_kind[nd] == 32 { return ipa_ok_record_ret_expr(ast_a[nd], nv) }
+    if ast_kind[nd] == 6 {
+        let a1: u64 = ipa_ok_record_ret_expr(ast_b[nd], nv)
+        let a2: u64 = ipa_ok_record_ret_expr(ast_c[nd], nv)
+        return if a1 == 1 and a2 == 1 { 1 } else { 0 }
+    }
+    if ast_kind[nd] != 46 { return 0 }
+    if ast_val[nd] != 0 { return 1 } // Non-Ok variant (Err / Eof / etc.) -> does not weaken Ok summary!
+    let pay: u32 = ast_b[nd]
+    if pay == 0 { return 0 }
+    let vt: u32 = ipa_ok_unwrap_var(pay)
+    let vi: u64 = ipa_ok_find_var(vt, nv)
+    if vi >= nv { return 0 }
+    let ulo: u64 = ipa_ok_vulo[vi]; let uhi: u64 = ipa_ok_vuhi[vi]
+    let slo: i64 = ipa_ok_vslo[vi]; let shi: i64 = ipa_ok_vshi[vi]
+    let ash: u8 = ipa_ok_vash[vi]; let arem: u16 = ipa_ok_varem[vi]
+    let lep: u8 = ipa_ok_vlep[vi]
+    if ipa_ok_acc[7] == 0 {
+        ipa_ok_acc[0] = ulo; ipa_ok_acc[1] = uhi
+        ipa_ok_acc[2] = u64(slo); ipa_ok_acc[3] = u64(shi)
+        ipa_ok_acc[4] = u64(ash); ipa_ok_acc[5] = u64(arem)
+        ipa_ok_acc[6] = u64(lep); ipa_ok_acc[7] = 1
+    } else {
+        if ulo < ipa_ok_acc[0] { ipa_ok_acc[0] = ulo }
+        if uhi > ipa_ok_acc[1] { ipa_ok_acc[1] = uhi }
+        if slo < i64(ipa_ok_acc[2]) { ipa_ok_acc[2] = u64(slo) }
+        if shi > i64(ipa_ok_acc[3]) { ipa_ok_acc[3] = u64(shi) }
+        let (jsh: u8, jrem: u16) = ipa_aln_join(u8(ipa_ok_acc[4]), u16(ipa_ok_acc[5]), ash, arem)
+        ipa_ok_acc[4] = u64(jsh); ipa_ok_acc[5] = u64(jrem)
+        if u64(lep) != ipa_ok_acc[6] { ipa_ok_acc[6] = 255 }
+    }
+    1
+
+fn ipa_ok_walk_stmts(head: u32, fid: u32, nv_in: u64, is_tail: u64, depth: u64) cap(io) -> u64 =
+    if head == 0 or head >= 4194304 or depth >= 8 { return 0 }
+    let nv: u64 = nv_in
+    let cur: u32 = head
+    let g0: u64 = 0
+    loop {
+        if cur == 0 or cur >= 4194304 or g0 >= 128 { break }
+        g0 = g0 + 1
+        let nxt: u32 = ast_d[cur]
+        let is_last: u64 = if nxt == 0 and is_tail == 1 { 1 } else { 0 }
+        let nk: u8 = ast_kind[cur]
+        if nk == 10 {
+            let vt: u32 = if ast_a[cur] < 2097152 { ast_a[cur] } else { 0 }
+            let ex: u32 = ast_b[cur]
+            let idx: u64 = nv
+            nv = ipa_ok_push_top(nv, vt)
+            if idx < nv {
+                let sv: u32 = ipa_ok_unwrap_var(ex)
+                let si: u64 = ipa_ok_find_var(sv, idx)
+                if si < idx {
+                    ipa_ok_vulo[idx] = ipa_ok_vulo[si]; ipa_ok_vuhi[idx] = ipa_ok_vuhi[si]
+                    ipa_ok_vslo[idx] = ipa_ok_vslo[si]; ipa_ok_vshi[idx] = ipa_ok_vshi[si]
+                    ipa_ok_vash[idx] = ipa_ok_vash[si]; ipa_ok_varem[idx] = ipa_ok_varem[si]
+                    ipa_ok_vlep[idx] = ipa_ok_vlep[si]
+                    if ipa_ok_vslo[si] >= 0 and u64(ipa_ok_vslo[si]) > ipa_ok_vulo[idx] {
+                        ipa_ok_vulo[idx] = u64(ipa_ok_vslo[si])
+                    }
+                    if ipa_ok_vslo[si] >= 0 and ipa_ok_vshi[si] >= 0 and u64(ipa_ok_vshi[si]) < ipa_ok_vuhi[idx] {
+                        ipa_ok_vuhi[idx] = u64(ipa_ok_vshi[si])
+                    }
+                }
+            }
+        } else if nk == 11 {
+            let vt: u32 = if ast_a[cur] < 2097152 { ast_a[cur] } else { 0 }
+            let vi: u64 = ipa_ok_find_var(vt, nv)
+            if vi < nv {
+                let plen: u8 = ipa_ok_is_param_len(ast_b[cur], fid)
+                if plen < 8 {
+                    ipa_ok_vlep[vi] = plen
+                } else {
+                    ipa_ok_vulo[vi] = 0; ipa_ok_vuhi[vi] = IPA_U64_MAX
+                    ipa_ok_vslo[vi] = IPA_I64_MIN; ipa_ok_vshi[vi] = IPA_I64_MAX
+                    ipa_ok_vash[vi] = 0; ipa_ok_varem[vi] = 0; ipa_ok_vlep[vi] = 255
+                }
+            }
+        } else if nk == 17 {
+            if ast_op[cur] == 1 or is_last == 1 {
+                if ipa_ok_record_ret_expr(ast_a[cur], nv) == 0 { return 0 }
+            }
+        } else if nk == 13 {
+            let cond: u32 = ast_a[cur]
+            let th: u32 = ast_b[cur]
+            let el: u32 = ast_c[cur]
+            // Snapshot local facts before branching
+            let s_ulo: [u64; 16]; let s_uhi: [u64; 16]
+            let s_slo: [i64; 16]; let s_shi: [i64; 16]
+            let s_ash: [u8; 16];  let s_arm: [u16; 16]; let s_lep: [u8; 16]
+            let k: u64 = 0
+            loop {
+                if k >= nv { break }
+                s_ulo[k] = ipa_ok_vulo[k]; s_uhi[k] = ipa_ok_vuhi[k]
+                s_slo[k] = ipa_ok_vslo[k]; s_shi[k] = ipa_ok_vshi[k]
+                s_ash[k] = ipa_ok_vash[k]; s_arm[k] = ipa_ok_varem[k]; s_lep[k] = ipa_ok_vlep[k]
+                k = k + 1
+            }
+            // Special clamp idiom: `if x > buf.len { x = buf.len }`
+            let did_clamp: u64 = 0
+            if el == 0 and th != 0 and ast_d[th] == 0 and ast_kind[th] == 11
+               and cond != 0 and ast_kind[cond] == 3 and ast_op[cond] == 15 {
+                let cvt: u32 = ipa_ok_unwrap_var(ast_a[cond])
+                let plen_c: u8 = ipa_ok_is_param_len(ast_b[cond], fid)
+                let plen_a: u8 = ipa_ok_is_param_len(ast_b[th], fid)
+                if cvt != 0 and plen_c < 8 and plen_c == plen_a and tok_eq_tok(ast_a[th], cvt) == 1 {
+                    let cvi: u64 = ipa_ok_find_var(cvt, nv)
+                    if cvi < nv { ipa_ok_vlep[cvi] = plen_c; did_clamp = 1 }
+                }
+            }
+            if did_clamp == 0 {
+                _ = ipa_ok_apply_cmp(cond, 1, fid, nv, 0)
+                let ok_t: u64 = if th != 0 { ipa_ok_walk_stmts(th, fid, nv, is_last, depth + 1) } else { 1 }
+                if ok_t == 0 { return 0 }
+                k = 0
+                loop {
+                    if k >= nv { break }
+                    ipa_ok_vulo[k] = s_ulo[k]; ipa_ok_vuhi[k] = s_uhi[k]
+                    ipa_ok_vslo[k] = s_slo[k]; ipa_ok_vshi[k] = s_shi[k]
+                    ipa_ok_vash[k] = s_ash[k]; ipa_ok_varem[k] = s_arm[k]; ipa_ok_vlep[k] = s_lep[k]
+                    k = k + 1
+                }
+                _ = ipa_ok_apply_cmp(cond, 0, fid, nv, 0)
+                if el != 0 {
+                    if ipa_ok_walk_stmts(el, fid, nv, is_last, depth + 1) == 0 { return 0 }
+                    // Restore pre-if if control continues after if/else
+                    if nxt != 0 {
+                        k = 0
+                        loop {
+                            if k >= nv { break }
+                            ipa_ok_vulo[k] = s_ulo[k]; ipa_ok_vuhi[k] = s_uhi[k]
+                            ipa_ok_vslo[k] = s_slo[k]; ipa_ok_vshi[k] = s_shi[k]
+                            ipa_ok_vash[k] = s_ash[k]; ipa_ok_varem[k] = s_arm[k]; ipa_ok_vlep[k] = s_lep[k]
+                            k = k + 1
+                        }
+                    }
+                } else if ipa_ok_stmt_always_ret(th) == 0 {
+                    // `then` didn't always return -> cannot keep negated cond in continuation
+                    k = 0
+                    loop {
+                        if k >= nv { break }
+                        ipa_ok_vulo[k] = s_ulo[k]; ipa_ok_vuhi[k] = s_uhi[k]
+                        ipa_ok_vslo[k] = s_slo[k]; ipa_ok_vshi[k] = s_shi[k]
+                        ipa_ok_vash[k] = s_ash[k]; ipa_ok_varem[k] = s_arm[k]; ipa_ok_vlep[k] = s_lep[k]
+                        k = k + 1
+                    }
+                }
+            }
+        } else if nk == 14 or nk == 15 or nk == 24 {
+            return 0
+        }
+        cur = nxt
+    }
+    1
+
+fn ipa_analyze_ok_summary(fid: u32) cap(io) -> u64 =
+    if fid >= 16384 or ipa_ok_cnt[0] >= IPA_OK_POOL_CAP { return 0 }
+    if fn_ret_ty[fid] != 13 { return 0 }
+    let eid: u32 = u32(fn_ret_elem_ty[fid])
+    if eid >= 256 or enum_has_pay[eid] != 1 or fn_body_head[fid] == 0 { return 0 }
+    ipa_ok_acc[7] = 0
+    let ok: u64 = ipa_ok_walk_stmts(fn_body_head[fid], fid, 0, 1, 0)
+    if ok == 1 and ipa_ok_acc[7] == 1 {
+        let nontrivial: u64 =
+            if ipa_ok_acc[0] > 0 or ipa_ok_acc[1] < IPA_U64_MAX
+               or i64(ipa_ok_acc[2]) > IPA_I64_MIN or i64(ipa_ok_acc[3]) < IPA_I64_MAX
+               or ipa_ok_acc[4] > 0 or ipa_ok_acc[6] < 8 { 1 } else { 0 }
+        if nontrivial == 1 {
+            let sl: u64 = ipa_ok_cnt[0]
+            ipa_ok_idx[fid] = u16(sl)
+            ipa_ok_ulo[sl] = ipa_ok_acc[0]
+            ipa_ok_uhi[sl] = ipa_ok_acc[1]
+            ipa_ok_slo[sl] = i64(ipa_ok_acc[2])
+            ipa_ok_shi[sl] = i64(ipa_ok_acc[3])
+            ipa_ok_aln_sh[sl] = u8(ipa_ok_acc[4])
+            ipa_ok_aln_rem[sl] = u16(ipa_ok_acc[5])
+            ipa_ok_le_pidx[sl] = u8(ipa_ok_acc[6])
+            ipa_ok_cnt[0] = sl + 1
+            return 1
+        }
+    }
+    0
+
+// ===========================================================================
+// 6. Pass D — Top-Down Call-Site Fact Propagation (`n_scc - 1 .. 0`)
+// ===========================================================================
+
+fn ipa_all_callsites_known(fid: u32) cap(io) -> u64 =
+    if vcir_mode[2] != 0 { return 0 }               // NEVER affect `--cert` standalone TV!
+    if ipa_ovf[0] != 0 { return 0 }                 // Fail-closed on any graph/stack overflow!
+    if g[16] != 1 { return 0 }                      // Must be whole-program with explicit `main`!
+    if u64(fid) >= ipa_meta[1] or fid >= 16384 { return 0 }
+    if fn_is_forbid[fid] != 0 or fn_vir_id[fid] == IPA_NONE_U32 { return 0 }
+    if fn_vir_id[fid] == g[17] { return 0 }         // Not `main`!
+    if (ipa_fn_flags[fid] & IPA_FLG_ADDR_TAKEN) != 0 { return 0 }
+    if ipa_fn_callers[fid] == 0 { return 0 }
+    let sc: u16 = ipa_scc_id[fid]
+    if sc == IPA_NONE_U16 or ipa_scc_cyclic[u64(sc)] != 0 { return 0 }
+    if fn_nparams[fid] == 0 or fn_nparams[fid] > 8 { return 0 }
+    1
+
+// Classify pointer/slice argument provenance root in caller `caller_fid`:
+//   returns (kind, id): 1=state(sid), 2=const(cid), 3=param(pidx), 0=unknown
+fn ipa_classify_arg_root(caller_fid: u32, arg_nd: u32) cap(io) -> (u8, u32) =
+    let tok: u32 = ipa_unwrap_base_tok(arg_nd)
+    if tok == IPA_NONE_U32 { return (0, 0) }
+    let pk: u32 = ipa_find_param_idx(caller_fid, tok)
+    if pk < 32 { return (3, pk) }
+    let sid: u32 = lookup_state(tok)
+    if sid < 16384 { return (1, sid) }
+    let cid: u32 = lookup_const(tok)
+    if cid < 16384 { return (2, cid) }
+    (0, 0)
+
+fn ipa_roots_disjoint(caller_fid: u32, k1: u8, id1: u32, k2: u8, id2: u32) cap(io) -> u64 =
+    if k1 == 0 or k2 == 0 { return 0 }
+    // Distinct global state arrays are provably disjoint
+    if k1 == 1 and k2 == 1 { return if id1 != id2 { 1 } else { 0 } }
+    // Global state vs global const are provably disjoint
+    if (k1 == 1 and k2 == 2) or (k1 == 2 and k2 == 1) { return 1 }
+    // Distinct const arrays
+    if k1 == 2 and k2 == 2 { return if id1 != id2 { 1 } else { 0 } }
+    // Two distinct caller params that are themselves provably disjoint in caller's TD summary!
+    if k1 == 3 and k2 == 3 and id1 != id2 and id1 < 8 and id2 < 8 {
+        if caller_fid < 16384 and ipa_td_idx[caller_fid] != IPA_NONE_U16 {
+            let ctd: u64 = u64(ipa_td_idx[caller_fid])
+            let bit: u64 = ipa_pair_bit(u64(id1), u64(id2))
+            if bit < 28 and ((ipa_arg_disj[ctd] >> u32(bit)) & 1) != 0 { return 1 }
+        }
+    }
+    0
+
+fn ipa_pass_d_top_down(n_sccs: u64) cap(io) -> u64 =
+    if vcir_mode[2] != 0 or ipa_ovf[0] != 0 or g[16] != 1 { return 0 }
+    let sid: u64 = n_sccs
+    loop {
+        if sid == 0 { break }
+        sid = sid - 1
+        let s0: u64 = u64(ipa_scc_head[sid])
+        let s1: u64 = u64(ipa_scc_head[sid + 1])
+        let mi: u64 = s0
+        loop {
+            if mi >= s1 { break }
+            let u: u32 = u32(ipa_rtopo[mi])
+            let e: u32 = ipa_cg_head[u]
+            let e_end: u32 = ipa_cg_head[u + 1]
+            loop {
+                if e >= e_end { break }
+                let v: u32 = u32(ipa_cg_dst[u64(e)])
+                let call_nd: u32 = ipa_cg_call_ast[u64(e)]
+                if ipa_all_callsites_known(v) == 1 and call_nd != 0 and call_nd < 4194304 {
+                    let td_u16: u16 = ipa_td_idx[v]
+                    if td_u16 == IPA_NONE_U16 {
+                        if ipa_meta[5] < IPA_TD_POOL_CAP {
+                            let ntd: u64 = ipa_meta[5]
+                            ipa_td_idx[v] = u16(ntd)
+                            ipa_td_valid_cnt[ntd] = 0
+                            ipa_arg_disj[ntd] = IPA_DISJ_ALL28
+                            ipa_meta[5] = ntd + 1
+                            td_u16 = u16(ntd)
+                        }
+                    }
+                    if td_u16 != IPA_NONE_U16 {
+                        let td: u64 = u64(td_u16)
+                        let first: u64 = if ipa_td_valid_cnt[td] == 0 { 1 } else { 0 }
+                        let np: u64 = u64(fn_nparams[v])
+                        if np > IPA_TD_MAX_PARAMS { np = IPA_TD_MAX_PARAMS }
+                        let ah: u32 = ast_b[call_nd]
+
+                        // Join per-argument scalar lattice facts & classify pointer roots
+                        let k: u64 = 0
+                        loop {
+                            if k >= np { break }
+                            let ae: u32 = ipa_get_arg_k(ah, u32(k))
+                            _ = ipa_eval_expr(ae, u, 1, 0)
+                            let slot: u64 = td * IPA_TD_MAX_PARAMS + k
+                            if first == 1 {
+                                ipa_td_ulo[slot] = ipa_ev_out[0]
+                                ipa_td_uhi[slot] = ipa_ev_out[1]
+                                ipa_td_zm[slot] = ipa_ev_out[2]
+                                ipa_td_om[slot] = ipa_ev_out[3]
+                                ipa_td_aln_sh[slot] = u8(ipa_ev_out[4])
+                                ipa_td_aln_rem16[slot] = u16(ipa_ev_out[5])
+                            } else {
+                                if ipa_ev_out[0] < ipa_td_ulo[slot] { ipa_td_ulo[slot] = ipa_ev_out[0] }
+                                if ipa_ev_out[1] > ipa_td_uhi[slot] { ipa_td_uhi[slot] = ipa_ev_out[1] }
+                                ipa_td_zm[slot] = ipa_td_zm[slot] & ipa_ev_out[2]
+                                ipa_td_om[slot] = ipa_td_om[slot] & ipa_ev_out[3]
+                                let (jsh: u8, jrem: u16) = ipa_aln_join(ipa_td_aln_sh[slot], ipa_td_aln_rem16[slot], u8(ipa_ev_out[4]), u16(ipa_ev_out[5]))
+                                ipa_td_aln_sh[slot] = jsh
+                                ipa_td_aln_rem16[slot] = jrem
+                            }
+                            let (rk: u8, rid: u32) = ipa_classify_arg_root(u, ae)
+                            ipa_arg_root_kind[k] = rk
+                            ipa_arg_root_id[k] = rid
+                            k = k + 1
+                        }
+
+                        // Intersect 28-bit pairwise pointer/slice argument disjointness
+                        let site_disj: u32 = 0
+                        let i1: u64 = 0
+                        loop {
+                            if i1 >= np { break }
+                            let j1: u64 = i1 + 1
+                            loop {
+                                if j1 >= np { break }
+                                if ipa_roots_disjoint(u, ipa_arg_root_kind[i1], ipa_arg_root_id[i1], ipa_arg_root_kind[j1], ipa_arg_root_id[j1]) == 1 {
+                                    let bit: u64 = ipa_pair_bit(i1, j1)
+                                    if bit < 28 { site_disj = site_disj | (u32(1) << u32(bit)) }
+                                }
+                                j1 = j1 + 1
+                            }
+                            i1 = i1 + 1
+                        }
+                        ipa_arg_disj[td] = ipa_arg_disj[td] & site_disj
+                        let vc: u64 = u64(ipa_td_valid_cnt[td])
+                        if vc < 65535 { ipa_td_valid_cnt[td] = u16(vc + 1) }
+                    }
+                }
+                e = e + 1
+            }
+            mi = mi + 1
+        }
+    }
+
+    // Fail-closed validation: invalidate any TD entry whose observed call-site count != total callers
+    let nf_ok: u64 = ipa_meta[1]
+    let f: u64 = 0
+    loop {
+        if f >= nf_ok { break }
+        if ipa_td_idx[f] != IPA_NONE_U16 {
+            let td: u64 = u64(ipa_td_idx[f])
+            if ipa_td_valid_cnt[td] == 0 or ipa_td_valid_cnt[td] != ipa_fn_callers[f] {
+                ipa_td_idx[f] = IPA_NONE_U16
+            } else {
+                ipa_meta[7] = ipa_meta[7] + 1
+            }
+        }
+        f = f + 1
+    }
+    ipa_meta[7]
+
+// ===========================================================================
+// 7. Top-Level Module Driver & VCIR Consumer Query API (Wave 38)
+// ===========================================================================
+
+fn vc_ipa_run_module() cap(io) -> u64 =
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        ipa_meta[i] = 0
+        i = i + 1
+    }
+    ipa_ovf[0] = 0
+
+    let nf_ok: u64 = if u64(g[8]) <= IPA_MAX_FNS { u64(g[8]) } else { IPA_MAX_FNS }
+    ipa_meta[1] = nf_ok
+    if nf_ok == 0 {
+        ipa_meta[0] = 1
+        return 1
+    }
+
+    // Reset per-fn tables and seed `ipa_fn_w_ptr_mask` from frontend `fn_par_mut_sl`
+    i = 0
+    loop {
+        if i >= nf_ok { break }
+        ipa_fn_flags[i] = 0
+        ipa_fn_pure[i] = 0
+        ipa_fn_callers[i] = 0
+        ipa_fn_w_st_bloom[i] = 0
+        ipa_fn_r_st_bloom[i] = 0
+        ipa_fn_w_ptr_mask[i] = u32(fn_par_mut_sl[i] & 0xFFFFFFFF)
+        ipa_ret_idx[i] = IPA_NONE_U16
+        ipa_ok_idx[i] = IPA_NONE_U16
+        ipa_td_idx[i] = IPA_NONE_U16
+        i = i + 1
+    }
+    ipa_ok_cnt[0] = 0
+
+    // Pass A: Single-walk CSR call graph & direct effects
+    _ = ipa_pass_a_build_cg(nf_ok)
+    // Pass B: Iterative Tarjan SCC & reverse-topological order
+    let n_sccs: u64 = ipa_pass_b_tarjan(nf_ok)
+    // Pass C: Bottom-up effect + purity + return-value lattice summaries
+    _ = ipa_pass_c_bottom_up(n_sccs)
+    // Pass D: Top-down call-site fact & pairwise disjointness propagation
+    _ = ipa_pass_d_top_down(n_sccs)
+
+    ipa_meta[0] = 1
+    1
+
+// ---- Query Helpers ----
+
+fn vc_ipa_is_pure(fid: u32) cap(io) -> u64 =
+    if ipa_meta[0] == 0 or u64(fid) >= ipa_meta[1] or fid >= 16384 { return 0 }
+    u64(ipa_fn_pure[fid])
+
+// Returns 1 if calling `fid` MAY clobber global state `sid`, 0 if provably untouched!
+fn vc_ipa_clobbers_state(fid: u32, sid: u32) cap(io) -> u64 =
+    if ipa_meta[0] == 0 or u64(fid) >= ipa_meta[1] or fid >= 16384 { return 1 }
+    if ipa_fn_pure[fid] == 1 { return 0 }
+    if (ipa_fn_flags[fid] & IPA_FLG_HAS_UNKNOWN_CALL) != 0 { return 1 }
+    if (ipa_fn_flags[fid] & IPA_FLG_WRITES_STATE) == 0 { return 0 }
+    let bit: u64 = u64(1) << u64(sid & 63)
+    if (ipa_fn_w_st_bloom[fid] & bit) != 0 { 1 } else { 0 }
+
+// Returns 1 if calling `fid` MAY read global state `sid`, 0 if provably unread!
+fn vc_ipa_reads_state(fid: u32, sid: u32) cap(io) -> u64 =
+    if ipa_meta[0] == 0 or u64(fid) >= ipa_meta[1] or fid >= 16384 { return 1 }
+    if (ipa_fn_flags[fid] & IPA_FLG_HAS_UNKNOWN_CALL) != 0 { return 1 }
+    if (ipa_fn_flags[fid] & IPA_FLG_READS_STATE) == 0 { return 0 }
+    let bit: u64 = u64(1) << u64(sid & 63)
+    if (ipa_fn_r_st_bloom[fid] & bit) != 0 { 1 } else { 0 }
+
+// Returns 1 if calling `fid` MAY write through pointer/slice parameter `pidx`, 0 if provably read-only!
+fn vc_ipa_clobbers_param(fid: u32, pidx: u32) cap(io) -> u64 =
+    if ipa_meta[0] == 0 or u64(fid) >= ipa_meta[1] or fid >= 16384 { return 1 }
+    if ipa_fn_pure[fid] == 1 { return 0 }
+    if (ipa_fn_flags[fid] & IPA_FLG_HAS_UNKNOWN_CALL) != 0 { return 1 }
+    if pidx >= 32 { return 1 }
+    if (ipa_fn_w_ptr_mask[fid] & (u32(1) << pidx)) != 0 { 1 } else { 0 }
+
+fn vc_ipa_has_ret_summary(fid: u32) cap(io) -> u64 =
+    if ipa_meta[0] == 0 or u64(fid) >= ipa_meta[1] or fid >= 16384 { return 0 }
+    if ipa_ret_idx[fid] != IPA_NONE_U16 { 1 } else { 0 }
+
+fn vc_ipa_ret_ulo(fid: u32) cap(io) -> u64 =
+    if vc_ipa_has_ret_summary(fid) == 0 { return 0 }
+    ipa_ret_ulo[u64(ipa_ret_idx[fid])]
+
+fn vc_ipa_ret_uhi(fid: u32) cap(io) -> u64 =
+    if vc_ipa_has_ret_summary(fid) == 0 { return IPA_U64_MAX }
+    ipa_ret_uhi[u64(ipa_ret_idx[fid])]
+
+fn vc_ipa_ret_slo(fid: u32) cap(io) -> i64 =
+    if vc_ipa_has_ret_summary(fid) == 0 { return IPA_I64_MIN }
+    ipa_ret_slo[u64(ipa_ret_idx[fid])]
+
+fn vc_ipa_ret_shi(fid: u32) cap(io) -> i64 =
+    if vc_ipa_has_ret_summary(fid) == 0 { return IPA_I64_MAX }
+    ipa_ret_shi[u64(ipa_ret_idx[fid])]
+
+fn vc_ipa_ret_zm(fid: u32) cap(io) -> u64 =
+    if vc_ipa_has_ret_summary(fid) == 0 { return 0 }
+    ipa_ret_zm[u64(ipa_ret_idx[fid])]
+
+fn vc_ipa_ret_om(fid: u32) cap(io) -> u64 =
+    if vc_ipa_has_ret_summary(fid) == 0 { return 0 }
+    ipa_ret_om[u64(ipa_ret_idx[fid])]
+
+fn vc_ipa_ret_aln_sh(fid: u32) cap(io) -> u8 =
+    if vc_ipa_has_ret_summary(fid) == 0 { return 0 }
+    ipa_ret_aln_sh[u64(ipa_ret_idx[fid])]
+
+fn vc_ipa_ret_aln_rem16(fid: u32) cap(io) -> u16 =
+    if vc_ipa_has_ret_summary(fid) == 0 { return 0 }
+    ipa_ret_aln_rem16[u64(ipa_ret_idx[fid])]
+
+fn vc_ipa_has_ok_summary(fid: u32) cap(io) -> u64 =
+    if ipa_meta[0] == 0 or u64(fid) >= ipa_meta[1] or fid >= 16384 { return 0 }
+    if ipa_ok_idx[fid] != IPA_NONE_U16 { 1 } else { 0 }
+
+fn vc_ipa_ok_ulo(fid: u32) cap(io) -> u64 =
+    if vc_ipa_has_ok_summary(fid) == 0 { return 0 }
+    ipa_ok_ulo[u64(ipa_ok_idx[fid])]
+
+fn vc_ipa_ok_uhi(fid: u32) cap(io) -> u64 =
+    if vc_ipa_has_ok_summary(fid) == 0 { return IPA_U64_MAX }
+    ipa_ok_uhi[u64(ipa_ok_idx[fid])]
+
+fn vc_ipa_ok_slo(fid: u32) cap(io) -> i64 =
+    if vc_ipa_has_ok_summary(fid) == 0 { return IPA_I64_MIN }
+    ipa_ok_slo[u64(ipa_ok_idx[fid])]
+
+fn vc_ipa_ok_shi(fid: u32) cap(io) -> i64 =
+    if vc_ipa_has_ok_summary(fid) == 0 { return IPA_I64_MAX }
+    ipa_ok_shi[u64(ipa_ok_idx[fid])]
+
+fn vc_ipa_ok_aln_sh(fid: u32) cap(io) -> u8 =
+    if vc_ipa_has_ok_summary(fid) == 0 { return 0 }
+    ipa_ok_aln_sh[u64(ipa_ok_idx[fid])]
+
+fn vc_ipa_ok_aln_rem(fid: u32) cap(io) -> u16 =
+    if vc_ipa_has_ok_summary(fid) == 0 { return 0 }
+    ipa_ok_aln_rem[u64(ipa_ok_idx[fid])]
+
+fn vc_ipa_ok_le_pidx(fid: u32) cap(io) -> u8 =
+    if vc_ipa_has_ok_summary(fid) == 0 { return 255 }
+    ipa_ok_le_pidx[u64(ipa_ok_idx[fid])]
+
+fn vc_ipa_td_valid(fid: u32) cap(io) -> u64 =
+    if vcir_mode[2] != 0 or ipa_ovf[0] != 0 or ipa_meta[0] == 0 { return 0 }
+    if u64(fid) >= ipa_meta[1] or fid >= 16384 { return 0 }
+    if ipa_td_idx[fid] != IPA_NONE_U16 { 1 } else { 0 }
+
+fn vc_ipa_td_ulo(fid: u32, pidx: u32) cap(io) -> u64 =
+    if vc_ipa_td_valid(fid) == 0 or u64(pidx) >= IPA_TD_MAX_PARAMS { return 0 }
+    ipa_td_ulo[u64(ipa_td_idx[fid]) * IPA_TD_MAX_PARAMS + u64(pidx)]
+
+fn vc_ipa_td_uhi(fid: u32, pidx: u32) cap(io) -> u64 =
+    if vc_ipa_td_valid(fid) == 0 or u64(pidx) >= IPA_TD_MAX_PARAMS { return IPA_U64_MAX }
+    ipa_td_uhi[u64(ipa_td_idx[fid]) * IPA_TD_MAX_PARAMS + u64(pidx)]
+
+fn vc_ipa_td_zm(fid: u32, pidx: u32) cap(io) -> u64 =
+    if vc_ipa_td_valid(fid) == 0 or u64(pidx) >= IPA_TD_MAX_PARAMS { return 0 }
+    ipa_td_zm[u64(ipa_td_idx[fid]) * IPA_TD_MAX_PARAMS + u64(pidx)]
+
+fn vc_ipa_td_om(fid: u32, pidx: u32) cap(io) -> u64 =
+    if vc_ipa_td_valid(fid) == 0 or u64(pidx) >= IPA_TD_MAX_PARAMS { return 0 }
+    ipa_td_om[u64(ipa_td_idx[fid]) * IPA_TD_MAX_PARAMS + u64(pidx)]
+
+fn vc_ipa_td_aln_sh(fid: u32, pidx: u32) cap(io) -> u8 =
+    if vc_ipa_td_valid(fid) == 0 or u64(pidx) >= IPA_TD_MAX_PARAMS { return 0 }
+    ipa_td_aln_sh[u64(ipa_td_idx[fid]) * IPA_TD_MAX_PARAMS + u64(pidx)]
+
+fn vc_ipa_td_aln_rem16(fid: u32, pidx: u32) cap(io) -> u16 =
+    if vc_ipa_td_valid(fid) == 0 or u64(pidx) >= IPA_TD_MAX_PARAMS { return 0 }
+    ipa_td_aln_rem16[u64(ipa_td_idx[fid]) * IPA_TD_MAX_PARAMS + u64(pidx)]
+
+fn vc_ipa_params_disjoint(fid: u32, pi: u32, pj: u32) cap(io) -> u64 =
+    if vc_ipa_td_valid(fid) == 0 or pi == pj { return 0 }
+    let bit: u64 = ipa_pair_bit(u64(pi), u64(pj))
+    if bit >= 28 { return 0 }
+    let td: u64 = u64(ipa_td_idx[fid])
+    u64((ipa_arg_disj[td] >> u32(bit)) & 1)
+
+// Wave 42C: Interprocedural backward-slicing bounds discharge (`vlv_vcir_abduct.vlv`).
+// For internal helpers (`vc_ipa_td_valid(fid) == 1` and `vcir_mode[2] == 0`), slices
+// `idx_vid < bound` backward through affine/bitwise/Phi SSA defs and attempts to close
+// all param obligations across every call site via `vca_try_close_via_callers`.
+fn vc_ipa_try_abduct_bounds(fid: u32, idx_vid: u32, len_vid: u32, static_len: u64, blk: u16) cap(io) -> u64 =
+    if vcir_mode[2] != 0 or vc_ipa_td_valid(fid) == 0 { return 0 }
+    let nv: u64 = vc_meta[0]
+    let rv: u32 = vc_resolve(idx_vid)
+    if rv == VC_NONE or u64(rv) >= nv { return 0 }
+    let bound_u: u64 = static_len
+    if len_vid != VC_NONE and u64(len_vid) < nv {
+        bound_u = vc_ulo[u64(len_vid)]
+    }
+    if bound_u == 0 { return 0 }
+
+    let np: u64 = if fid < 16384 and u64(fn_nparams[fid]) <= IPA_TD_MAX_PARAMS { u64(fn_nparams[fid]) } else { IPA_TD_MAX_PARAMS }
+    if np == 0 { return 0 }
+
+    let _s: u64 = vca_reset()
+    let fn_k: u64 = u64(fid)
+    let caller_k: u64 = fn_k + 65536
+    if vca_add_fn(fn_k, 0, np) >= 32 { return 0 }
+    if vca_add_fn(caller_k, VCA_FN_EXPORT, np) >= 32 { return 0 }
+
+    // Register dominator chain of `blk`
+    let cur_b: u16 = blk
+    let hops: u64 = 0
+    loop {
+        if cur_b == VC_BLK_NONE or hops >= 64 { break }
+        let idm: u16 = vc_blk_idom[u64(cur_b)]
+        let has_id: u64 = if idm != VC_BLK_NONE and idm != cur_b { 1 } else { 0 }
+        _ = vca_add_block(fn_k, u64(cur_b), if has_id == 1 { u64(idm) } else { 0 }, has_id)
+        if has_id == 0 { break }
+        cur_b = idm
+        hops = hops + 1
+    }
+
+    // Register dominating scalar branch facts along `blk`'s dominator chain
+    let nf: u64 = vc_meta[5]
+    let fi: u64 = 0
+    loop {
+        if fi >= nf { break }
+        let fb: u16 = vc_fact_blk[fi]
+        if vc_dominates(fb, blk) == 1 {
+            let fop: u8 = vc_fact_op[fi]
+            let fl: u32 = vc_resolve(vc_fact_lhs[fi])
+            let fr: u32 = vc_resolve(vc_fact_rhs[fi])
+            if fl != VC_NONE and u64(fl) < nv {
+                let has_c: u64 = 0
+                let cv: u64 = 0
+                if fr == VC_NONE { has_c = 1; cv = vc_fact_imm[fi] }
+                else if u64(fr) < nv and vc_op[u64(fr)] == VC_OP_CONST { has_c = 1; cv = vc_imm[u64(fr)] }
+                if has_c == 1 {
+                    if fop == VC_OP_ULT { _ = vca_add_guard(fn_k, u64(fb), VCA_G_ULT, u64(fl), cv, 0, 0) }
+                    else if fop == VC_OP_ULE { _ = vca_add_guard(fn_k, u64(fb), VCA_G_ULE, u64(fl), cv, 0, 0) }
+                    else if fop == VC_OP_UGT { _ = vca_add_guard(fn_k, u64(fb), VCA_G_UGT, u64(fl), cv, 0, 0) }
+                    else if fop == VC_OP_UGE and cv > 0 { _ = vca_add_guard(fn_k, u64(fb), VCA_G_UGT, u64(fl), cv - 1, 0, 0) }
+                    else if fop == VC_OP_EQ { _ = vca_add_guard(fn_k, u64(fb), VCA_G_IN_RANGE, u64(fl), cv, cv, 0) }
+                }
+            }
+        }
+        fi = fi + 1
+    }
+
+    // Backward-collect up to 32 SSA defs reachable from `rv`
+    let wl: [u32; 32]
+    let wl_n: u64 = 1
+    wl[0] = rv
+    let wi: u64 = 0
+    let saw_param: u64 = 0
+    loop {
+        if wi >= wl_n { break }
+        let v: u32 = wl[wi]
+        wi = wi + 1
+        let vi: u64 = u64(v)
+        let op: u8 = vc_op[vi]
+        let is64: u64 = if vc_ty_bw(vc_ty[vi]) == 64 { 1 } else { 0 }
+        if op == VC_OP_PARAM {
+            let pidx: u64 = u64(vc_a[vi])
+            if pidx < np {
+                _ = vca_add_def(fn_k, vi, VCA_OP_PARAM, 0, 0, pidx, 0, 0)
+                saw_param = 1
+            }
+        } else if op == VC_OP_CONST {
+            _ = vca_add_def(fn_k, vi, VCA_OP_CONST, 0, 0, vc_imm[vi], 0, 0)
+        } else if op == VC_OP_COPY {
+            let sa: u32 = vc_resolve(vc_a[vi])
+            if sa != VC_NONE and u64(sa) < nv {
+                _ = vca_add_def(fn_k, vi, VCA_OP_COPY, u64(sa), 0, 0, 0, 0)
+                let dup: u64 = 0
+                let dk: u64 = 0
+                loop { if dk >= wl_n { break }; if wl[dk] == sa { dup = 1; break }; dk = dk + 1 }
+                if dup == 0 and wl_n < 32 { wl[wl_n] = sa; wl_n = wl_n + 1 }
+            }
+        } else if is64 == 1 and (op == VC_OP_ADD or op == VC_OP_SUB or op == VC_OP_MUL or op == VC_OP_AND or op == VC_OP_SHL) {
+            let a: u32 = vc_resolve(vc_a[vi])
+            let b: u32 = vc_resolve(vc_b[vi])
+            if a != VC_NONE and b != VC_NONE and u64(a) < nv and u64(b) < nv {
+                let sv: u32 = VC_NONE
+                let cv: u64 = 0
+                if vc_op[u64(b)] == VC_OP_CONST { sv = a; cv = vc_imm[u64(b)] }
+                else if (op == VC_OP_ADD or op == VC_OP_MUL or op == VC_OP_AND) and vc_op[u64(a)] == VC_OP_CONST {
+                    sv = b; cv = vc_imm[u64(a)]
+                }
+                if sv != VC_NONE {
+                    let vop: u64 =
+                        if op == VC_OP_ADD { VCA_OP_ADD_C }
+                        else if op == VC_OP_SUB { VCA_OP_SUB_C }
+                        else if op == VC_OP_MUL { VCA_OP_MUL_C }
+                        else if op == VC_OP_AND { VCA_OP_AND_C }
+                        else { VCA_OP_SHL_C }
+                    _ = vca_add_def(fn_k, vi, vop, u64(sv), 0, cv, 0, 0)
+                    let dup2: u64 = 0
+                    let dk2: u64 = 0
+                    loop { if dk2 >= wl_n { break }; if wl[dk2] == sv { dup2 = 1; break }; dk2 = dk2 + 1 }
+                    if dup2 == 0 and wl_n < 32 { wl[wl_n] = sv; wl_n = wl_n + 1 }
+                }
+            }
+        }
+    }
+    if saw_param == 0 { return 0 }
+
+    // Synthesize representative caller block carrying the module-wide sound top-down IPA join!
+    _ = vca_add_block(caller_k, 0, 0, 0)
+    let cs: u64 = vca_add_call_site(fn_k, caller_k, 0, np, 0)
+    if cs >= 64 { return 0 }
+    let pk: u64 = 0
+    loop {
+        if pk >= np { break }
+        _ = vca_add_def(caller_k, pk, VCA_OP_PARAM, 0, 0, pk, 0, 0)
+        _ = vca_set_call_arg(cs, pk, pk)
+        let tlo: u64 = vc_ipa_td_ulo(fid, u32(pk))
+        let thi: u64 = vc_ipa_td_uhi(fid, u32(pk))
+        if tlo <= thi {
+            _ = vca_add_guard(caller_k, 0, VCA_G_IN_RANGE, pk, tlo, thi, 0)
+        }
+        let ash: u8 = vc_ipa_td_aln_sh(fid, u32(pk))
+        let arm: u16 = vc_ipa_td_aln_rem16(fid, u32(pk))
+        if ash >= 1 and ash <= 16 and arm == 0 {
+            _ = vca_add_guard(caller_k, 0, VCA_G_ALIGN, pk, u64(1) << u64(ash), 0, 0)
+        }
+        pk = pk + 1
+    }
+
+    let s_rc: u64 = vca_slice_goal(fn_k, u64(blk), VCA_G_ULT, u64(rv), bound_u, 0, 0)
+    if s_rc == VCA_PROVED {
+        vcir_stats[19] = vcir_stats[19] + 1
+        return 1
+    }
+    if s_rc == VCA_MISSING_REQUIRES {
+        if vca_try_close_via_callers(fn_k) == VCA_CLOSED_INTERPROC {
+            vcir_stats[19] = vcir_stats[19] + 1
+            return 1
+        }
+    }
+    0

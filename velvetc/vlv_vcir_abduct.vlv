@@ -1,0 +1,1428 @@
+// ===========================================================================
+// Velvet Wave 42 (Track 42B-VCIR-New): Demand-Driven Backward Precondition
+// Slicer & CDY Bi-Abductive `requires(...)` Synthesizer
+// (`velvetc/vlv_vcir_abduct.vlv`) — 100% Pure Velvet, ZERO Syscalls, Wasm-Safe!
+// ===========================================================================
+// Static `.bss` footprint: 65,536 bytes (64 KiB, `state vca_slab: [u8; 65536]`).
+// Auto-zeroed in `browser_frontend.wasm`, 0 bytes on disk in ELF, 0 syscalls.
+// All identifiers strictly prefixed with `vca_` / `VCA_`.
+//
+// Three tightly integrated engines over one 64 KiB `.bss` slab:
+//   1. 7-goal demand-driven backward weakest-precondition slicer:
+//        NON_NULL(1), ULT(2), ULE(3), UGT(4), IN_RANGE(5), ALIGN(6), DISJOINT(7)
+//      with dominator branch-guard meet, disjunctive Phi splitting, exact
+//      overflow-guarded affine/bitwise inversion (Add, Sub, Mul, And, Shl),
+//      active-path DFS cycle guard, and 256-step budget.
+//   2. CDY Bi-Abduction synthesis (`vca_synthesize_requires`):
+//      merges adjacent [lo, hi) capability intervals, checks CRT alignment
+//      compatibility, emits Disjoint(p_i, p_j) for R/W param pairs, flags
+//      contradictions as VCA_UNSAT_BUG (RANGE_CONTRADICTION, ALIGN_CONFLICT,
+//      NULL_DEREF_CONFLICT, CAP_OVERFLOW, SELF_DISJOINT_BUG), and formats
+//      crisp human-readable Velvet `requires(...)` suggestions.
+//   3. Interprocedural caller-discharge (`vca_try_close_via_callers`):
+//      closes internal helper param obligations (`VCA_CLOSED_INTERPROC`)
+//      when every caller site proves them.
+// ===========================================================================
+
+// ---- Capacity & Slab Layout Constants (Exact 64 KiB = 65536 B) ----
+const VCA_SLAB_BYTES:      u64 = 65536
+const VCA_MAGIC:           u64 = 0x5643414244554331   // "VCABDUC1"
+const VCA_U64_MAX:         u64 = 0xFFFFFFFFFFFFFFFF
+const VCA_I64_MAX:         i64 = 9223372036854775807
+const VCA_NO_IDX:          u64 = 0xFFFFFFFF
+
+const VCA_OFF_FNS:         u64 = 0x0100   // 32 * 32 B = 1024 B
+const VCA_OFF_BLKS:        u64 = 0x0500   // 128 * 32 B = 4096 B
+const VCA_OFF_GRDS:        u64 = 0x1500   // 256 * 32 B = 8192 B
+const VCA_OFF_DEFS:        u64 = 0x3500   // 256 * 64 B = 16384 B
+const VCA_OFF_PHIS:        u64 = 0x7500   // 256 * 32 B = 8192 B
+const VCA_OFF_CALLS:       u64 = 0x9500   // 64 * 64 B = 4096 B
+const VCA_OFF_VIS:         u64 = 0xA500   // 64 * 32 B = 2048 B
+const VCA_OFF_MISS:        u64 = 0xAD00   // 64 * 64 B = 4096 B
+const VCA_OFF_PREDS:       u64 = 0xBD00   // 128 * 64 B = 8192 B
+const VCA_OFF_BNDS:        u64 = 0xDD00   // 64 * 64 B = 4096 B
+const VCA_OFF_EMIT:        u64 = 0xED00   // 4096 B emit text buffer
+const VCA_EMIT_CAP:        u64 = 4096
+
+// Slicer goal kinds
+const VCA_G_NON_NULL:      u64 = 1
+const VCA_G_ULT:           u64 = 2
+const VCA_G_ULE:           u64 = 3
+const VCA_G_UGT:           u64 = 4
+const VCA_G_IN_RANGE:      u64 = 5
+const VCA_G_ALIGN:         u64 = 6
+const VCA_G_DISJOINT:      u64 = 7
+
+// SSA def ops for backward slicer
+const VCA_OP_COPY:         u64 = 1
+const VCA_OP_CONST:        u64 = 2
+const VCA_OP_PARAM:        u64 = 3
+const VCA_OP_ADD_C:        u64 = 4   // imm1=c, flags&1=nowrap
+const VCA_OP_SUB_C:        u64 = 5   // imm1=c
+const VCA_OP_MUL_C:        u64 = 6   // imm1=c, flags&1=nowrap
+const VCA_OP_AND_C:        u64 = 7   // imm1=mask
+const VCA_OP_SHL_C:        u64 = 8   // imm1=sh
+const VCA_OP_PHI:          u64 = 9   // imm1=edge_start, imm2=edge_cnt
+
+// Slicer / interproc return codes
+const VCA_PROVED:          u64 = 1
+const VCA_MISSING_REQUIRES: u64 = 2
+const VCA_CLOSED_INTERPROC: u64 = 3
+const VCA_RC_OVERFLOW:     u64 = 10
+const VCA_RC_CYCLE:        u64 = 11
+const VCA_RC_EXTERNAL:     u64 = 12
+const VCA_RC_CONTRA:       u64 = 13
+const VCA_RC_ALIGN_FAIL:   u64 = 14
+const VCA_RC_EMPTY_PHI:    u64 = 15
+const VCA_RC_BUDGET:       u64 = 16
+const VCA_RC_BAD_ARG:      u64 = 17
+const VCA_RC_CALLER_MISS:  u64 = 18
+const VCA_RC_CAP_FULL:     u64 = 19
+
+// Function flags
+const VCA_FN_EXPORT:       u64 = 1
+const VCA_FN_HAS_UNSAT:    u64 = 2
+
+// CDY synthesized predicate kinds
+const VCA_PK_NONNULL:      u64 = 1
+const VCA_PK_ALIGN:        u64 = 2
+const VCA_PK_CAP:          u64 = 3
+const VCA_PK_DISJOINT:     u64 = 4
+const VCA_PK_RANGE:        u64 = 5
+const VCA_PK_ARRAYLEN:     u64 = 6
+const VCA_PK_UNSAT_BUG:    u64 = 9
+
+// CDY UNSAT_BUG reason codes
+const VCA_UNSAT_RANGE_CONTRADICTION: u64 = 1
+const VCA_UNSAT_ALIGN_CONFLICT:      u64 = 2
+const VCA_UNSAT_NULL_DEREF_CONFLICT: u64 = 3
+const VCA_UNSAT_CAP_OVERFLOW:        u64 = 4
+const VCA_UNSAT_SELF_DISJOINT_BUG:   u64 = 5
+
+// Read/Write flags for CDY capabilities
+const VCA_RW_READ:         u64 = 1
+const VCA_RW_WRITE:        u64 = 2
+const VCA_RW_BOTH:         u64 = 3
+
+// ---- 64 KiB Static `.bss` Slab (ZERO Syscalls, Wasm-Safe) ----
+state vca_slab: [u8; 65536]
+
+// ===========================================================================
+// 1. Slab Accessors, Pure Math Helpers & Lifecycle
+// ===========================================================================
+
+fn vca_ctx() cap(io) -> u64 = ptr_of(vca_slab)
+
+fn vca_hg(s: u64, idx: u64) cap(io) -> u64 = ptr_read_u64(s + idx * 8)
+
+fn vca_hs(s: u64, idx: u64, v: u64) cap(io) -> u64 =
+    _ = ptr_write_u64(s + idx * 8, v)
+    0
+
+fn vca_hinc(s: u64, idx: u64) cap(io) -> u64 =
+    let v: u64 = ptr_read_u64(s + idx * 8) + 1
+    _ = ptr_write_u64(s + idx * 8, v)
+    v
+
+fn vca_w4(p: u64, a0: u64, a1: u64, a2: u64, a3: u64) cap(io) -> u64 =
+    _ = ptr_write_u64(p, a0)
+    _ = ptr_write_u64(p + 8, a1)
+    _ = ptr_write_u64(p + 16, a2)
+    _ = ptr_write_u64(p + 24, a3)
+    0
+
+fn vca_w8(p: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+          a4: u64, a5: u64, a6: u64, a7: u64) cap(io) -> u64 =
+    _ = vca_w4(p, a0, a1, a2, a3)
+    vca_w4(p + 32, a4, a5, a6, a7)
+
+fn vca_w4u32(p: u64, a: u64, b: u64, c: u64, d: u64) cap(io) -> u64 =
+    _ = ptr_write_u32(p, u32(a))
+    _ = ptr_write_u32(p + 4, u32(b))
+    _ = ptr_write_u32(p + 8, u32(c))
+    _ = ptr_write_u32(p + 12, u32(d))
+    0
+
+fn vca_is_pow2(x: u64) -> u64 = if x != 0 and (x & (x - 1)) == 0 { 1 } else { 0 }
+fn vca_min(a: u64, b: u64) -> u64 = if a < b { a } else { b }
+fn vca_max(a: u64, b: u64) -> u64 = if a > b { a } else { b }
+
+fn vca_gcd(a0: u64, b0: u64) cap(io) -> u64 =
+    let a: u64 = a0
+    let b: u64 = b0
+    loop {
+        if b == 0 { break }
+        let t: u64 = a % b
+        a = b
+        b = t
+    }
+    a
+
+fn vca_mod_mul(a0: u64, b0: u64, m: u64) cap(io) -> u64 =
+    if m <= 1 { return 0 }
+    let a: u64 = a0 % m
+    let b: u64 = b0 % m
+    let res: u64 = 0
+    loop {
+        if b == 0 { break }
+        if (b & 1) != 0 {
+            res = if res >= m - a { res - (m - a) } else { res + a }
+        }
+        b = b >> 1
+        a = if a >= m - a { a - (m - a) } else { a + a }
+    }
+    res
+
+fn vca_ext_gcd(a0: u64, b0: u64) cap(io) -> (u64, u64) =
+    if b0 == 0 or b0 > 0x3FFFFFFFFFFFFFFF { return (a0, 0) }
+    let old_r: i64 = i64(a0 % b0)
+    let r: i64 = i64(b0)
+    let old_s: i64 = 1
+    let s: i64 = 0
+    loop {
+        if r == 0 { break }
+        let q: i64 = old_r / r
+        let tr: i64 = old_r - q * r
+        old_r = r
+        r = tr
+        let ts: i64 = old_s - q * s
+        old_s = s
+        s = ts
+    }
+    let m: i64 = i64(b0)
+    let pos: i64 = old_s % m
+    (u64(old_r), u64(if pos < 0 { pos + m } else { pos }))
+
+// Self-contained CRT meet for alignment compatibility `(x % m1 == r1) /\ (x % m2 == r2)`.
+fn vca_crt_meet(m1: u64, r1: u64, m2: u64, r2: u64) cap(io) -> (u64, u64, u64) =
+    if m1 <= 1 { return (if m2 <= 1 { 1 } else { m2 }, if m2 <= 1 { 0 } else { r2 % m2 }, 1) }
+    if m2 <= 1 { return (m1, r1 % m1, 1) }
+    let rr1: u64 = r1 % m1
+    let rr2: u64 = r2 % m2
+    let g: u64 = vca_gcd(m1, m2)
+    if (rr1 % g) != (rr2 % g) { return (0, 0, 0) }
+    let m2g: u64 = m2 / g
+    if m1 > 0x3FFFFFFFFFFFFFFF / m2g or m2g > 0x3FFFFFFFFFFFFFFF {
+        return if m2 > m1 { (m2, rr2, 1) } else { (m1, rr1, 1) }
+    }
+    let lcm: u64 = m1 * m2g
+    if m2g == 1 { return (lcm, rr1 % lcm, 1) }
+    let diff: u64 = if rr2 >= rr1 { (rr2 - rr1) / g } else { m2g - (((rr1 - rr2) / g) % m2g) }
+    if diff == m2g { diff = 0 }
+    let (_g2: u64, inv: u64) = vca_ext_gcd(m1 / g, m2g)
+    let off: u64 = vca_mod_mul(m1, vca_mod_mul(diff, inv, m2g), lcm)
+    let nr: u64 = if rr1 >= lcm - off { rr1 - (lcm - off) } else { rr1 + off }
+    (lcm, nr, 1)
+
+fn vca_reset() cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let i: u64 = 0
+    loop {
+        if i >= VCA_SLAB_BYTES { break }
+        _ = ptr_write_u64(s + i, 0)
+        i = i + 8
+    }
+    _ = vca_hs(s, 0, VCA_MAGIC)
+    _ = vca_hs(s, 10, 256)   // default 256-step budget
+    s
+
+fn vca_reset_query(s: u64) cap(io) -> u64 =
+    _ = vca_hs(s, 7, 0)      // vis_sp = 0
+    _ = vca_hs(s, 8, 0)      // n_missing = 0
+    _ = vca_hs(s, 9, 0)      // steps_used = 0
+    _ = vca_hs(s, 16, 0)     // last_err_code = 0
+    _ = vca_hs(s, 17, 0)     // last_err_fn = 0
+    0
+
+// ===========================================================================
+// 2. CFG, Guard, SSA Def, Phi & Call-Site Registration API
+// ===========================================================================
+
+fn vca_add_fn(fn_id: u64, flags: u64, nparams: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let n: u64 = vca_hg(s, 1)
+    if n >= 32 { return VCA_RC_CAP_FULL }
+    _ = vca_w4(s + VCA_OFF_FNS + n * 32, fn_id, flags, nparams, 0)
+    _ = vca_hs(s, 1, n + 1)
+    n
+
+fn vca_find_fn_idx(s: u64, fn_id: u64) cap(io) -> u64 =
+    let n: u64 = vca_hg(s, 1)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if ptr_read_u64(s + VCA_OFF_FNS + i * 32) == fn_id { return i }
+        i = i + 1
+    }
+    VCA_NO_IDX
+
+fn vca_get_fn_flags(s: u64, fn_id: u64) cap(io) -> u64 =
+    let idx: u64 = vca_find_fn_idx(s, fn_id)
+    if idx == VCA_NO_IDX { VCA_FN_EXPORT }
+    else { ptr_read_u64(s + VCA_OFF_FNS + idx * 32 + 8) }
+
+fn vca_mark_fn_rw(s: u64, fn_id: u64, pidx: u64, rw: u64, is_unsat: u64) cap(io) -> u64 =
+    let idx: u64 = vca_find_fn_idx(s, fn_id)
+    if idx == VCA_NO_IDX {
+        let ni: u64 = vca_add_fn(fn_id, 0, 8)
+        if ni >= 32 { return 0 }
+        idx = ni
+    }
+    let fp: u64 = s + VCA_OFF_FNS + idx * 32
+    if is_unsat != 0 {
+        _ = ptr_write_u64(fp + 8, ptr_read_u64(fp + 8) | VCA_FN_HAS_UNSAT)
+    }
+    if pidx < 8 {
+        let rw_m: u64 = ptr_read_u64(fp + 24)
+        if (rw & VCA_RW_READ) != 0 { rw_m = rw_m | (u64(1) << pidx) }
+        if (rw & VCA_RW_WRITE) != 0 { rw_m = rw_m | (u64(1) << (8 + pidx)) }
+        _ = ptr_write_u64(fp + 24, rw_m)
+    }
+    1
+
+fn vca_add_block(fn_id: u64, blk_id: u64, idom: u64, has_idom: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let n: u64 = vca_hg(s, 2)
+    if n >= 128 { return VCA_RC_CAP_FULL }
+    _ = vca_w4(s + VCA_OFF_BLKS + n * 32, fn_id, blk_id, idom, has_idom)
+    _ = vca_hs(s, 2, n + 1)
+    n
+
+fn vca_find_blk_idx(s: u64, fn_id: u64, blk_id: u64) cap(io) -> u64 =
+    let n: u64 = vca_hg(s, 2)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let p: u64 = s + VCA_OFF_BLKS + i * 32
+        if ptr_read_u64(p) == fn_id and ptr_read_u64(p + 8) == blk_id { return i }
+        i = i + 1
+    }
+    VCA_NO_IDX
+
+fn vca_add_guard(fn_id: u64, blk_id: u64, gkind: u64, var_id: u64,
+                 arg1: u64, arg2: u64, arg3: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let n: u64 = vca_hg(s, 3)
+    if n >= 256 { return VCA_RC_CAP_FULL }
+    if (gkind == VCA_G_ALIGN and vca_is_pow2(arg1) == 0)
+       or (gkind == VCA_G_DISJOINT and (arg2 > 0xFFFFFFFF or arg3 > 0xFFFFFFFF)) {
+        return VCA_RC_BAD_ARG
+    }
+    let p: u64 = s + VCA_OFF_GRDS + n * 32
+    _ = vca_w4u32(p, fn_id, blk_id, gkind, var_id)
+    _ = ptr_write_u64(p + 16, arg1)
+    let a2p: u64 = if gkind == VCA_G_DISJOINT {
+        (arg2 & 0xFFFFFFFF) | ((arg3 & 0xFFFFFFFF) << 32)
+    } else { arg2 }
+    _ = ptr_write_u64(p + 24, a2p)
+    _ = vca_hs(s, 3, n + 1)
+    n
+
+fn vca_add_def(fn_id: u64, var_id: u64, op: u64, src1: u64, src2: u64,
+               imm1: u64, imm2: u64, flags: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let n: u64 = vca_hg(s, 4)
+    if n >= 256 { return VCA_RC_CAP_FULL }
+    _ = vca_w8(s + VCA_OFF_DEFS + n * 64, fn_id, var_id, op, src1, src2, imm1, imm2, flags)
+    _ = vca_hs(s, 4, n + 1)
+    n
+
+fn vca_find_def_idx(s: u64, fn_id: u64, var_id: u64) cap(io) -> u64 =
+    let n: u64 = vca_hg(s, 4)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let p: u64 = s + VCA_OFF_DEFS + i * 64
+        if ptr_read_u64(p) == fn_id and ptr_read_u64(p + 8) == var_id { return i }
+        i = i + 1
+    }
+    VCA_NO_IDX
+
+fn vca_add_phi_edge(def_idx: u64, pred_blk: u64, val_var: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let n: u64 = vca_hg(s, 5)
+    if n >= 256 { return VCA_RC_CAP_FULL }
+    _ = vca_w4(s + VCA_OFF_PHIS + n * 32, def_idx, pred_blk, val_var, 0)
+    _ = vca_hs(s, 5, n + 1)
+    n
+
+fn vca_add_call_site(callee_fn: u64, caller_fn: u64, call_blk: u64,
+                     nargs: u64, flags: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let n: u64 = vca_hg(s, 6)
+    if n >= 64 { return VCA_RC_CAP_FULL }
+    let p: u64 = s + VCA_OFF_CALLS + n * 64
+    _ = vca_w4u32(p, callee_fn, caller_fn, call_blk, nargs)
+    _ = ptr_write_u32(p + 16, u32(flags))
+    _ = ptr_write_u32(p + 20, 0)
+    _ = vca_w4(p + 24, VCA_U64_MAX, VCA_U64_MAX, VCA_U64_MAX, VCA_U64_MAX)
+    _ = vca_hs(s, 6, n + 1)
+    n
+
+fn vca_set_call_arg(call_idx: u64, pidx: u64, actual_var: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    if call_idx >= 64 or pidx >= 8 { return VCA_RC_BAD_ARG }
+    _ = ptr_write_u32(s + VCA_OFF_CALLS + call_idx * 64 + 24 + pidx * 4, u32(actual_var))
+    0
+
+fn vca_get_call_arg(s: u64, call_idx: u64, pidx: u64) cap(io) -> u64 =
+    if call_idx >= 64 or pidx >= 8 { return VCA_NO_IDX }
+    u64(ptr_read_u32(s + VCA_OFF_CALLS + call_idx * 64 + 24 + pidx * 4))
+
+// ===========================================================================
+// 3. 7-Goal Demand-Driven Backward Weakest-Precondition Slicer
+// ===========================================================================
+
+fn vca_record_missing(s: u64, fn_id: u64, blk_id: u64, gkind: u64, var_id: u64,
+                      arg1: u64, arg2: u64, arg3: u64, reason: u64) cap(io) -> u64 =
+    let n: u64 = vca_hg(s, 8)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let mp: u64 = s + VCA_OFF_MISS + i * 64
+        if ptr_read_u64(mp) == fn_id and ptr_read_u64(mp + 16) == gkind
+           and ptr_read_u64(mp + 24) == var_id and ptr_read_u64(mp + 32) == arg1
+           and ptr_read_u64(mp + 40) == arg2 and ptr_read_u64(mp + 48) == arg3 {
+            return i
+        }
+        i = i + 1
+    }
+    if n >= 64 { return VCA_RC_CAP_FULL }
+    _ = vca_w8(s + VCA_OFF_MISS + n * 64, fn_id, blk_id, gkind, var_id, arg1, arg2, arg3, reason)
+    _ = vca_hs(s, 8, n + 1)
+    n
+
+fn vca_miss_count() cap(io) -> u64 = vca_hg(vca_ctx(), 8)
+
+fn vca_vis_has(s: u64, fn_id: u64, blk_id: u64, gkind: u64,
+               var_id: u64, arg1: u64, a2_pack: u64) cap(io) -> u64 =
+    let sp: u64 = vca_hg(s, 7)
+    let i: u64 = 0
+    loop {
+        if i >= sp { break }
+        let p: u64 = s + VCA_OFF_VIS + i * 32
+        if u64(ptr_read_u32(p)) == fn_id and u64(ptr_read_u32(p + 4)) == blk_id
+           and u64(ptr_read_u32(p + 8)) == gkind and u64(ptr_read_u32(p + 12)) == var_id
+           and ptr_read_u64(p + 16) == arg1 and ptr_read_u64(p + 24) == a2_pack {
+            return 1
+        }
+        i = i + 1
+    }
+    0
+
+fn vca_vis_push(s: u64, fn_id: u64, blk_id: u64, gkind: u64,
+                var_id: u64, arg1: u64, a2_pack: u64) cap(io) -> u64 =
+    let sp: u64 = vca_hg(s, 7)
+    if sp >= 64 { return VCA_RC_BUDGET }
+    let p: u64 = s + VCA_OFF_VIS + sp * 32
+    _ = vca_w4u32(p, fn_id, blk_id, gkind, var_id)
+    _ = ptr_write_u64(p + 16, arg1)
+    _ = ptr_write_u64(p + 24, a2_pack)
+    _ = vca_hs(s, 7, sp + 1)
+    0
+
+fn vca_vis_pop(s: u64) cap(io) -> u64 =
+    let sp: u64 = vca_hg(s, 7)
+    if sp > 0 { _ = vca_hs(s, 7, sp - 1) }
+    0
+
+// Meet all branch guards along the dominator chain of `(fn_id, start_blk)`.
+fn vca_dom_implies(s: u64, fn_id: u64, start_blk: u64, gkind: u64, var_id: u64,
+                   arg1: u64, arg2: u64, arg3: u64) cap(io) -> u64 =
+    let lo: u64 = 0
+    let hi: u64 = VCA_U64_MAX
+    let nonnull: u64 = 0
+    let align_p2: u64 = 1
+    let gcnt: u64 = vca_hg(s, 3)
+    let cur_blk: u64 = start_blk
+    let hops: u64 = 0
+    loop {
+        if hops >= 64 { break }
+        let gi: u64 = 0
+        loop {
+            if gi >= gcnt { break }
+            let gp: u64 = s + VCA_OFF_GRDS + gi * 32
+            if u64(ptr_read_u32(gp)) == fn_id and u64(ptr_read_u32(gp + 4)) == cur_blk {
+                let gk: u64 = u64(ptr_read_u32(gp + 8))
+                let gv: u64 = u64(ptr_read_u32(gp + 12))
+                let ga1: u64 = ptr_read_u64(gp + 16)
+                let ga2: u64 = ptr_read_u64(gp + 24)
+                if gkind == VCA_G_DISJOINT and gk == VCA_G_DISJOINT {
+                    let gq: u64 = ga2 & 0xFFFFFFFF
+                    let gm: u64 = (ga2 >> 32) & 0xFFFFFFFF
+                    if (gv == var_id and gq == arg2 and arg1 <= ga1 and arg3 <= gm)
+                       or (gv == arg2 and gq == var_id and arg3 <= ga1 and arg1 <= gm) {
+                        return 1
+                    }
+                } else if gv == var_id {
+                    if gk == VCA_G_NON_NULL { nonnull = 1; lo = vca_max(lo, 1) }
+                    else if gk == VCA_G_ULT {
+                        if ga1 == 0 { lo = 1; hi = 0 } else { hi = vca_min(hi, ga1 - 1) }
+                    } else if gk == VCA_G_ULE { hi = vca_min(hi, ga1) }
+                    else if gk == VCA_G_UGT {
+                        if ga1 == VCA_U64_MAX { lo = 1; hi = 0 }
+                        else { lo = vca_max(lo, ga1 + 1); nonnull = 1 }
+                    } else if gk == VCA_G_IN_RANGE {
+                        lo = vca_max(lo, ga1)
+                        hi = vca_min(hi, ga2)
+                        if ga1 >= 1 { nonnull = 1 }
+                    } else if gk == VCA_G_ALIGN and vca_is_pow2(ga1) == 1 and ga1 > align_p2 {
+                        align_p2 = ga1
+                    }
+                }
+            }
+            gi = gi + 1
+        }
+        let bidx: u64 = vca_find_blk_idx(s, fn_id, cur_blk)
+        if bidx == VCA_NO_IDX { break }
+        let bp: u64 = s + VCA_OFF_BLKS + bidx * 32
+        if ptr_read_u64(bp + 24) == 0 { break }
+        let next_blk: u64 = ptr_read_u64(bp + 16)
+        if next_blk == cur_blk { break }
+        cur_blk = next_blk
+        hops = hops + 1
+    }
+    if lo > hi { return 0 }
+    if gkind == VCA_G_NON_NULL { return if nonnull == 1 or lo >= 1 { 1 } else { 0 } }
+    if gkind == VCA_G_ULT { return if arg1 > 0 and hi < arg1 { 1 } else { 0 } }
+    if gkind == VCA_G_ULE { return if hi <= arg1 { 1 } else { 0 } }
+    if gkind == VCA_G_UGT { return if lo > arg1 { 1 } else { 0 } }
+    if gkind == VCA_G_IN_RANGE { return if lo >= arg1 and hi <= arg2 { 1 } else { 0 } }
+    if gkind == VCA_G_ALIGN and vca_is_pow2(arg1) == 1
+       and align_p2 >= arg1 and (align_p2 & (arg1 - 1)) == 0 {
+        return 1
+    }
+    0
+
+fn vca_eval_const_goal(gkind: u64, val: u64, arg1: u64, arg2: u64) -> u64 =
+    if gkind == VCA_G_NON_NULL { return if val != 0 { VCA_PROVED } else { VCA_RC_CONTRA } }
+    if gkind == VCA_G_ULT { return if val < arg1 { VCA_PROVED } else { VCA_RC_CONTRA } }
+    if gkind == VCA_G_ULE { return if val <= arg1 { VCA_PROVED } else { VCA_RC_CONTRA } }
+    if gkind == VCA_G_UGT { return if val > arg1 { VCA_PROVED } else { VCA_RC_CONTRA } }
+    if gkind == VCA_G_IN_RANGE {
+        return if val >= arg1 and val <= arg2 { VCA_PROVED } else { VCA_RC_CONTRA }
+    }
+    if gkind == VCA_G_ALIGN {
+        return if vca_is_pow2(arg1) == 0 { VCA_RC_BAD_ARG }
+               else if (val & (arg1 - 1)) == 0 { VCA_PROVED } else { VCA_RC_CONTRA }
+    }
+    VCA_RC_BAD_ARG
+
+fn vca_fail(s: u64, fn_id: u64, code: u64) cap(io) -> u64 =
+    _ = vca_hs(s, 16, code)
+    _ = vca_hs(s, 17, fn_id)
+    _ = vca_hinc(s, 15)
+    code
+
+fn vca_miss_ret(s: u64, fn_id: u64, blk_id: u64, gkind: u64, var_id: u64,
+                a1: u64, a2: u64, a3: u64, rsn: u64) cap(io) -> u64 =
+    _ = vca_record_missing(s, fn_id, blk_id, gkind, var_id, a1, a2, a3, rsn)
+    VCA_MISSING_REQUIRES
+
+fn vca_aff_ok(s: u64, rc: u64) cap(io) -> u64 =
+    if rc == VCA_PROVED { _ = vca_hinc(s, 13) }
+    rc
+
+fn vca_slice_body(s: u64, fn_id: u64, blk_id: u64, gkind: u64, var_id: u64,
+                  arg1: u64, arg2: u64, arg3: u64) cap(io) -> u64 =
+    let didx: u64 = vca_find_def_idx(s, fn_id, var_id)
+    if didx == VCA_NO_IDX {
+        return vca_miss_ret(s, fn_id, blk_id, gkind, var_id, arg1, arg2, arg3, 2)
+    }
+    let dp: u64 = s + VCA_OFF_DEFS + didx * 64
+    let op: u64 = ptr_read_u64(dp + 16)
+    let src1: u64 = ptr_read_u64(dp + 24)
+    let imm1: u64 = ptr_read_u64(dp + 40)
+    let imm2: u64 = ptr_read_u64(dp + 48)
+    let dflags: u64 = ptr_read_u64(dp + 56)
+    let mx: u64 = VCA_U64_MAX
+
+    if op == VCA_OP_COPY {
+        return vca_slice_rec(s, fn_id, blk_id, gkind, src1, arg1, arg2, arg3)
+    }
+    if op == VCA_OP_CONST {
+        if gkind == VCA_G_DISJOINT {
+            return vca_miss_ret(s, fn_id, blk_id, gkind, var_id, arg1, arg2, arg3, 2)
+        }
+        let rc: u64 = vca_eval_const_goal(gkind, imm1, arg1, arg2)
+        return if rc != VCA_PROVED { vca_fail(s, fn_id, rc) } else { VCA_PROVED }
+    }
+    if op == VCA_OP_PARAM {
+        return vca_miss_ret(s, fn_id, blk_id, gkind, var_id, arg1, arg2, arg3, 3)
+    }
+    // Exact overflow-guarded Add inversion: dst = src1 + c
+    if op == VCA_OP_ADD_C {
+        let c: u64 = imm1
+        let nw: u64 = dflags & 1
+        if gkind == VCA_G_NON_NULL {
+            if c == 0 { return vca_slice_rec(s, fn_id, blk_id, VCA_G_NON_NULL, src1, 0, 0, 0) }
+            if nw == 1 { return vca_aff_ok(s, VCA_PROVED) }
+            return vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ULE, src1, mx - c, 0, 0))
+        }
+        if gkind == VCA_G_ULT {
+            return if c >= arg1 { vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+                   else { vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ULT, src1, arg1 - c, 0, 0)) }
+        }
+        if gkind == VCA_G_ULE {
+            return if c > arg1 { vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+                   else { vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ULE, src1, arg1 - c, 0, 0)) }
+        }
+        if gkind == VCA_G_UGT {
+            if c > arg1 { return vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+            let r_lo: u64 = vca_slice_rec(s, fn_id, blk_id, VCA_G_UGT, src1, arg1 - c, 0, 0)
+            if r_lo != VCA_PROVED { return r_lo }
+            if nw == 1 or c == 0 { return vca_aff_ok(s, VCA_PROVED) }
+            let r_nw: u64 = vca_slice_rec(s, fn_id, blk_id, VCA_G_ULE, src1, mx - c, 0, 0)
+            return if r_nw == VCA_PROVED { vca_aff_ok(s, VCA_PROVED) }
+                   else if r_nw == VCA_MISSING_REQUIRES { VCA_MISSING_REQUIRES }
+                   else { r_nw }
+        }
+        if gkind == VCA_G_IN_RANGE {
+            return if c > arg1 or c > arg2 { vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+                   else { vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_IN_RANGE, src1, arg1 - c, arg2 - c, 0)) }
+        }
+        if gkind == VCA_G_ALIGN {
+            return if (c & (arg1 - 1)) != 0 { vca_fail(s, fn_id, VCA_RC_ALIGN_FAIL) }
+                   else { vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ALIGN, src1, arg1, 0, 0)) }
+        }
+        // VCA_G_DISJOINT: disjoint(src1 + c, arg1, arg2, arg3) <= disjoint(src1, c + arg1, arg2, arg3) & nowrap
+        if c > mx - arg1 { return vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+        let r_dj: u64 = vca_slice_rec(s, fn_id, blk_id, VCA_G_DISJOINT, src1, c + arg1, arg2, arg3)
+        if r_dj != VCA_PROVED { return r_dj }
+        if nw == 1 or c == 0 { return vca_aff_ok(s, VCA_PROVED) }
+        let r_nw2: u64 = vca_slice_rec(s, fn_id, blk_id, VCA_G_ULE, src1, mx - (c + arg1), 0, 0)
+        return if r_nw2 == VCA_PROVED { vca_aff_ok(s, VCA_PROVED) }
+               else if r_nw2 == VCA_MISSING_REQUIRES { VCA_MISSING_REQUIRES }
+               else { r_nw2 }
+    }
+    // Exact underflow-guarded Sub inversion: dst = src1 - c
+    if op == VCA_OP_SUB_C {
+        let c: u64 = imm1
+        let rc: u64 = VCA_MISSING_REQUIRES
+        if gkind == VCA_G_NON_NULL {
+            rc = if c == mx { vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+                 else { vca_slice_rec(s, fn_id, blk_id, VCA_G_UGT, src1, c, 0, 0) }
+        } else if gkind == VCA_G_ULT {
+            rc = if arg1 == 0 { vca_fail(s, fn_id, VCA_RC_CONTRA) }
+                 else if arg1 > mx - c { vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+                 else { vca_slice_rec(s, fn_id, blk_id, VCA_G_IN_RANGE, src1, c, arg1 + c - 1, 0) }
+        } else if gkind == VCA_G_ULE {
+            rc = if arg1 > mx - c { vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+                 else { vca_slice_rec(s, fn_id, blk_id, VCA_G_IN_RANGE, src1, c, arg1 + c, 0) }
+        } else if gkind == VCA_G_UGT {
+            rc = if arg1 > mx - c { vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+                 else { vca_slice_rec(s, fn_id, blk_id, VCA_G_UGT, src1, arg1 + c, 0, 0) }
+        } else if gkind == VCA_G_IN_RANGE {
+            rc = if arg1 > mx - c or arg2 > mx - c { vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+                 else { vca_slice_rec(s, fn_id, blk_id, VCA_G_IN_RANGE, src1, arg1 + c, arg2 + c, 0) }
+        } else if gkind == VCA_G_ALIGN {
+            rc = if (c & (arg1 - 1)) != 0 { vca_fail(s, fn_id, VCA_RC_ALIGN_FAIL) }
+                 else { vca_slice_rec(s, fn_id, blk_id, VCA_G_ALIGN, src1, arg1, 0, 0) }
+        } else {
+            rc = vca_miss_ret(s, fn_id, blk_id, gkind, var_id, arg1, arg2, arg3, 2)
+        }
+        return vca_aff_ok(s, rc)
+    }
+    // Exact overflow-guarded Mul inversion: dst = src1 * c
+    if op == VCA_OP_MUL_C {
+        let c: u64 = imm1
+        if gkind == VCA_G_ALIGN {
+            if c == 0 or (c & (arg1 - 1)) == 0 { return vca_aff_ok(s, VCA_PROVED) }
+            let g_al: u64 = vca_gcd(c, arg1)
+            return vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ALIGN, src1, arg1 / g_al, 0, 0))
+        }
+        if c == 0 {
+            let r0: u64 = vca_eval_const_goal(gkind, 0, arg1, arg2)
+            return if r0 != VCA_PROVED { vca_fail(s, fn_id, r0) } else { VCA_PROVED }
+        }
+        if gkind == VCA_G_ULT {
+            if arg1 == 0 { return vca_fail(s, fn_id, VCA_RC_CONTRA) }
+            return vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ULE, src1, (arg1 - 1) / c, 0, 0))
+        }
+        if gkind == VCA_G_ULE {
+            return vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ULE, src1, arg1 / c, 0, 0))
+        }
+        if gkind == VCA_G_IN_RANGE {
+            let nlo: u64 = (arg1 / c) + (if (arg1 % c) != 0 { 1 } else { 0 })
+            let nhi: u64 = arg2 / c
+            if nlo > nhi { return vca_fail(s, fn_id, VCA_RC_CONTRA) }
+            return vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_IN_RANGE, src1, nlo, nhi, 0))
+        }
+    }
+    // Bitwise And inversion: dst = src1 & mask
+    if op == VCA_OP_AND_C {
+        if (gkind == VCA_G_ULT and imm1 < arg1)
+           or (gkind == VCA_G_ULE and imm1 <= arg1)
+           or (gkind == VCA_G_IN_RANGE and arg1 == 0 and imm1 <= arg2)
+           or (gkind == VCA_G_ALIGN and (imm1 & (arg1 - 1)) == 0) {
+            return vca_aff_ok(s, VCA_PROVED)
+        }
+        if gkind == VCA_G_ALIGN {
+            return vca_slice_rec(s, fn_id, blk_id, VCA_G_ALIGN, src1, arg1, 0, 0)
+        }
+    }
+    // Bitwise Shl inversion: dst = src1 << sh
+    if op == VCA_OP_SHL_C {
+        if imm1 >= 64 { return vca_fail(s, fn_id, VCA_RC_OVERFLOW) }
+        if gkind == VCA_G_ULT {
+            return if arg1 == 0 { vca_fail(s, fn_id, VCA_RC_CONTRA) }
+                   else { vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ULE, src1, (arg1 - 1) >> imm1, 0, 0)) }
+        }
+        if gkind == VCA_G_ULE {
+            return vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ULE, src1, arg1 >> imm1, 0, 0))
+        }
+        if gkind == VCA_G_ALIGN {
+            return if ((u64(1) << imm1) & (arg1 - 1)) == 0 { vca_aff_ok(s, VCA_PROVED) }
+                   else { vca_aff_ok(s, vca_slice_rec(s, fn_id, blk_id, VCA_G_ALIGN, src1, arg1 >> imm1, 0, 0)) }
+        }
+    }
+    // Disjunctive Phi splitting across every incoming predecessor arm
+    if op == VCA_OP_PHI {
+        if imm2 == 0 { return vca_fail(s, fn_id, VCA_RC_EMPTY_PHI) }
+        let all_proved: u64 = 1
+        let any_missing: u64 = 0
+        let ei: u64 = 0
+        loop {
+            if ei >= imm2 { break }
+            let eidx: u64 = imm1 + ei
+            if eidx >= 256 { return vca_fail(s, fn_id, VCA_RC_CAP_FULL) }
+            let ep: u64 = s + VCA_OFF_PHIS + eidx * 32
+            let er: u64 = vca_slice_rec(s, fn_id, ptr_read_u64(ep + 8), gkind,
+                                        ptr_read_u64(ep + 16), arg1, arg2, arg3)
+            if er >= 10 { return er }
+            if er == VCA_MISSING_REQUIRES { all_proved = 0; any_missing = 1 }
+            else if er != VCA_PROVED { all_proved = 0 }
+            ei = ei + 1
+        }
+        if all_proved == 1 { _ = vca_hinc(s, 12); return VCA_PROVED }
+        return if any_missing == 1 { VCA_MISSING_REQUIRES } else { vca_fail(s, fn_id, VCA_RC_CALLER_MISS) }
+    }
+    vca_miss_ret(s, fn_id, blk_id, gkind, var_id, arg1, arg2, arg3, 2)
+
+fn vca_slice_rec(s: u64, fn_id: u64, blk_id: u64, gkind: u64, var_id: u64,
+                 arg1: u64, arg2: u64, arg3: u64) cap(io) -> u64 =
+    if gkind < 1 or gkind > 7 { return vca_fail(s, fn_id, VCA_RC_BAD_ARG) }
+    if gkind == VCA_G_ALIGN {
+        if vca_is_pow2(arg1) == 0 { return vca_fail(s, fn_id, VCA_RC_BAD_ARG) }
+        if arg1 == 1 { return VCA_PROVED }
+    }
+    if gkind == VCA_G_IN_RANGE and arg1 > arg2 { return vca_fail(s, fn_id, VCA_RC_CONTRA) }
+    if gkind == VCA_G_DISJOINT {
+        if arg1 == 0 or arg3 == 0 { return VCA_PROVED }
+        if var_id == arg2 { return vca_fail(s, fn_id, VCA_RC_CONTRA) }
+    }
+    if vca_hinc(s, 9) > vca_hg(s, 10) { return vca_fail(s, fn_id, VCA_RC_BUDGET) }
+    if vca_dom_implies(s, fn_id, blk_id, gkind, var_id, arg1, arg2, arg3) == 1 {
+        _ = vca_hinc(s, 11)
+        return VCA_PROVED
+    }
+    let a2_pack: u64 = if gkind == VCA_G_DISJOINT {
+        (arg2 & 0xFFFFFFFF) | ((arg3 & 0xFFFFFFFF) << 32)
+    } else { arg2 }
+    if vca_vis_has(s, fn_id, blk_id, gkind, var_id, arg1, a2_pack) == 1 {
+        return vca_fail(s, fn_id, VCA_RC_CYCLE)
+    }
+    let prc: u64 = vca_vis_push(s, fn_id, blk_id, gkind, var_id, arg1, a2_pack)
+    if prc != 0 { return vca_fail(s, fn_id, prc) }
+    let rc: u64 = vca_slice_body(s, fn_id, blk_id, gkind, var_id, arg1, arg2, arg3)
+    _ = vca_vis_pop(s)
+    rc
+
+fn vca_slice_goal(fn_id: u64, blk_id: u64, gkind: u64, var_id: u64,
+                  arg1: u64, arg2: u64, arg3: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    _ = vca_reset_query(s)
+    vca_slice_rec(s, fn_id, blk_id, gkind, var_id, arg1, arg2, arg3)
+
+// ===========================================================================
+// 4. Interprocedural Caller-Discharge (`vca_try_close_via_callers`)
+// ===========================================================================
+
+fn vca_param_idx_of_var(s: u64, fn_id: u64, v: u64) cap(io) -> u64 =
+    let didx: u64 = vca_find_def_idx(s, fn_id, v)
+    if didx == VCA_NO_IDX { return VCA_NO_IDX }
+    let dp: u64 = s + VCA_OFF_DEFS + didx * 64
+    if ptr_read_u64(dp + 16) != VCA_OP_PARAM { VCA_NO_IDX } else { ptr_read_u64(dp + 40) }
+
+// Given sliced missing param goals for internal helper `callee_fn`, verifies
+// whether EVERY caller site satisfies every goal -> `VCA_CLOSED_INTERPROC` (3).
+fn vca_try_close_via_callers(callee_fn: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    if (vca_get_fn_flags(s, callee_fn) & VCA_FN_EXPORT) != 0 {
+        return vca_fail(s, callee_fn, VCA_RC_EXTERNAL)
+    }
+    let m_total: u64 = vca_hg(s, 8)
+    let c_total: u64 = vca_hg(s, 6)
+    let callers_found: u64 = 0
+    let ci: u64 = 0
+    loop {
+        if ci >= c_total { break }
+        if u64(ptr_read_u32(s + VCA_OFF_CALLS + ci * 64)) == callee_fn {
+            callers_found = callers_found + 1
+        }
+        ci = ci + 1
+    }
+    if callers_found == 0 { return vca_fail(s, callee_fn, VCA_RC_EXTERNAL) }
+    let mi: u64 = 0
+    let checked_any: u64 = 0
+    loop {
+        if mi >= m_total { break }
+        let mp: u64 = s + VCA_OFF_MISS + mi * 64
+        if ptr_read_u64(mp) == callee_fn {
+            checked_any = 1
+            let gk: u64 = ptr_read_u64(mp + 16)
+            let ma1: u64 = ptr_read_u64(mp + 32)
+            let ma2: u64 = ptr_read_u64(mp + 40)
+            let ma3: u64 = ptr_read_u64(mp + 48)
+            let pidx: u64 = vca_param_idx_of_var(s, callee_fn, ptr_read_u64(mp + 24))
+            if pidx == VCA_NO_IDX { return vca_fail(s, callee_fn, VCA_RC_CALLER_MISS) }
+            let q_pidx: u64 = if gk == VCA_G_DISJOINT { vca_param_idx_of_var(s, callee_fn, ma2) } else { 0 }
+            if gk == VCA_G_DISJOINT and q_pidx == VCA_NO_IDX {
+                return vca_fail(s, callee_fn, VCA_RC_CALLER_MISS)
+            }
+            let c2: u64 = 0
+            loop {
+                if c2 >= c_total { break }
+                let cp2: u64 = s + VCA_OFF_CALLS + c2 * 64
+                if u64(ptr_read_u32(cp2)) == callee_fn {
+                    let caller_fn: u64 = u64(ptr_read_u32(cp2 + 4))
+                    let call_blk: u64 = u64(ptr_read_u32(cp2 + 8))
+                    let actual_v: u64 = vca_get_call_arg(s, c2, pidx)
+                    let actual_q: u64 = if gk == VCA_G_DISJOINT { vca_get_call_arg(s, c2, q_pidx) } else { ma2 }
+                    if actual_v == VCA_NO_IDX or (gk == VCA_G_DISJOINT and actual_q == VCA_NO_IDX) {
+                        return vca_fail(s, caller_fn, VCA_RC_CALLER_MISS)
+                    }
+                    let rc: u64 = vca_slice_rec(s, caller_fn, call_blk, gk, actual_v, ma1, actual_q, ma3)
+                    if rc >= 10 { return rc }
+                    if rc != VCA_PROVED { return vca_fail(s, caller_fn, VCA_RC_CALLER_MISS) }
+                }
+                c2 = c2 + 1
+            }
+        }
+        mi = mi + 1
+    }
+    if checked_any == 0 { return VCA_PROVED }
+    _ = vca_hinc(s, 14)
+    VCA_CLOSED_INTERPROC
+
+// ===========================================================================
+// 5. CDY Bi-Abduction Engine (`VCA_UNSAT_BUG` + `vca_synthesize_requires`)
+// ===========================================================================
+
+fn vca_pred_ptr(s: u64, i: u64) cap(io) -> u64 = s + VCA_OFF_PREDS + i * 64
+fn vca_bnd_ptr(s: u64, i: u64) cap(io) -> u64 = s + VCA_OFF_BNDS + i * 64
+
+fn vca_find_or_alloc_bnd(s: u64, fn_id: u64, pidx: u64) cap(io) -> u64 =
+    let n: u64 = vca_hg(s, 19)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let p: u64 = vca_bnd_ptr(s, i)
+        if u64(ptr_read_u32(p)) == fn_id and u64(ptr_read_u8(p + 4)) == pidx { return i }
+        i = i + 1
+    }
+    if n >= 64 { return VCA_NO_IDX }
+    let q: u64 = vca_bnd_ptr(s, n)
+    _ = vca_w8(q, 0, 0, 0, 0, 0, 0, 0, 0)
+    _ = ptr_write_u32(q, u32(fn_id))
+    _ = ptr_write_u8(q + 4, u8(pidx))
+    _ = vca_hs(s, 19, n + 1)
+    n
+
+fn vca_merge_interval(q: u64, lo: u64, hi: u64) cap(io) -> u64 =
+    let l1: i64 = i64(ptr_read_u64(q + 8))
+    let h1: i64 = i64(ptr_read_u64(q + 16))
+    let l2: i64 = i64(lo)
+    let h2: i64 = i64(hi)
+    if l1 <= h2 and l2 <= h1 {
+        _ = ptr_write_u64(q + 8, u64(if l1 < l2 { l1 } else { l2 }))
+        _ = ptr_write_u64(q + 16, u64(if h1 > h2 { h1 } else { h2 }))
+        1
+    } else { 0 }
+
+fn vca_add_pred(fn_id: u64, kind: u64, pidx: u64, pidx2: u64, rw_fl: u64,
+                lo: u64, hi: u64, aux_a: u64, aux_b: u64, site: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let n: u64 = vca_hg(s, 18)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let q: u64 = vca_pred_ptr(s, i)
+        if u64(ptr_read_u32(q)) == fn_id and u64(ptr_read_u8(q + 4)) == kind
+           and u64(ptr_read_u8(q + 5)) == pidx {
+            let q2: u64 = u64(ptr_read_u8(q + 6))
+            let qfl: u64 = u64(ptr_read_u8(q + 7))
+            let merged: u64 = 0
+            if kind == VCA_PK_NONNULL { merged = 1 }
+            else if kind == VCA_PK_ALIGN {
+                let qa: u64 = ptr_read_u64(q + 24)
+                _ = ptr_write_u64(q + 24, if aux_a > qa { aux_a } else { qa })
+                merged = 1
+            } else if kind == VCA_PK_CAP {
+                merged = vca_merge_interval(q, lo, hi)
+            } else if kind == VCA_PK_DISJOINT and q2 == pidx2 {
+                merged = 1
+            } else if kind == VCA_PK_RANGE {
+                let olo: u64 = ptr_read_u64(q + 8)
+                let ohi: u64 = ptr_read_u64(q + 16)
+                _ = ptr_write_u64(q + 8, vca_max(olo, lo))
+                _ = ptr_write_u64(q + 16, vca_min(ohi, hi))
+                merged = 1
+            } else if kind == VCA_PK_UNSAT_BUG and q2 == pidx2 {
+                merged = 2
+            }
+            if merged != 0 {
+                if merged == 1 { _ = ptr_write_u8(q + 7, u8(qfl | rw_fl)) }
+                _ = vca_hinc(s, 21)
+                return 1
+            }
+        }
+        i = i + 1
+    }
+    if n >= 128 { return 0 }
+    let p: u64 = vca_pred_ptr(s, n)
+    _ = ptr_write_u32(p, u32(fn_id))
+    _ = ptr_write_u8(p + 4, u8(kind))
+    _ = ptr_write_u8(p + 5, u8(pidx))
+    _ = ptr_write_u8(p + 6, u8(pidx2))
+    _ = ptr_write_u8(p + 7, u8(rw_fl))
+    _ = vca_w4(p + 8, lo, hi, aux_a, aux_b)
+    _ = ptr_write_u64(p + 40, site)
+    _ = ptr_write_u64(p + 48, 0)
+    _ = ptr_write_u64(p + 56, 0)
+    _ = vca_hs(s, 18, n + 1)
+    if kind == VCA_PK_UNSAT_BUG { _ = vca_hinc(s, 20) }
+    _ = vca_mark_fn_rw(s, fn_id, pidx, rw_fl & 3, if kind == VCA_PK_UNSAT_BUG { 1 } else { 0 })
+    1
+
+fn vca_flag_unsat(fn_id: u64, pidx: u64, reason: u64,
+                  lo: u64, hi: u64, site: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let stat_idx: u64 = if reason == VCA_UNSAT_RANGE_CONTRADICTION { 23 }
+                        else if reason == VCA_UNSAT_ALIGN_CONFLICT { 24 }
+                        else if reason == VCA_UNSAT_NULL_DEREF_CONFLICT { 25 }
+                        else if reason == VCA_UNSAT_CAP_OVERFLOW { 26 }
+                        else if reason == VCA_UNSAT_SELF_DISJOINT_BUG { 27 }
+                        else { 0 }
+    if stat_idx != 0 { _ = vca_hinc(s, stat_idx) }
+    vca_add_pred(fn_id, VCA_PK_UNSAT_BUG, pidx, reason, 16, lo, hi, reason, 0, site)
+
+fn vca_req_range(fn_id: u64, pidx: u64, has_lo: u64, lo_v: i64,
+                 has_hi: u64, hi_v: i64, site: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    if pidx >= 8 { return 0 }
+    let bi: u64 = vca_find_or_alloc_bnd(s, fn_id, pidx)
+    if bi == VCA_NO_IDX { return 0 }
+    let p: u64 = vca_bnd_ptr(s, bi)
+    let fl: u64 = u64(ptr_read_u8(p + 5))
+    let clo: i64 = i64(ptr_read_u64(p + 8))
+    let chi: i64 = i64(ptr_read_u64(p + 16))
+    if has_lo != 0 and ((fl & 1) == 0 or lo_v > clo) {
+        clo = lo_v
+        _ = ptr_write_u64(p + 8, u64(clo))
+        _ = ptr_write_u64(p + 40, site)
+        fl = fl | 1
+    }
+    if has_hi != 0 and ((fl & 2) == 0 or hi_v < chi) {
+        chi = hi_v
+        _ = ptr_write_u64(p + 16, u64(chi))
+        _ = ptr_write_u64(p + 48, site)
+        fl = fl | 2
+    }
+    if (fl & 3) == 3 and clo > chi {
+        _ = ptr_write_u8(p + 5, u8(fl | 32))
+        _ = ptr_write_u8(p + 6, u8(VCA_UNSAT_RANGE_CONTRADICTION))
+        _ = vca_flag_unsat(fn_id, pidx, VCA_UNSAT_RANGE_CONTRADICTION, u64(clo), u64(chi), site)
+        return 0
+    }
+    _ = ptr_write_u8(p + 5, u8(fl))
+    let p_lo: u64 = if (fl & 1) != 0 and clo >= 0 { u64(clo) } else { 0 }
+    let p_hi: u64 = if (fl & 2) != 0 and chi >= 0 { u64(chi) } else { VCA_U64_MAX }
+    vca_add_pred(fn_id, VCA_PK_RANGE, pidx, 0, VCA_RW_READ, p_lo, p_hi, 0, 0, site)
+
+fn vca_req_nonnull(fn_id: u64, pidx: u64, rw_fl: u64, site: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    if pidx >= 8 { return 0 }
+    let bi: u64 = vca_find_or_alloc_bnd(s, fn_id, pidx)
+    if bi != VCA_NO_IDX {
+        let p: u64 = vca_bnd_ptr(s, bi)
+        let fl: u64 = u64(ptr_read_u8(p + 5)) | 4
+        if (fl & 8) != 0 {
+            _ = ptr_write_u8(p + 5, u8(fl | 32))
+            _ = ptr_write_u8(p + 6, u8(VCA_UNSAT_NULL_DEREF_CONFLICT))
+            _ = vca_flag_unsat(fn_id, pidx, VCA_UNSAT_NULL_DEREF_CONFLICT, 0, 0, site)
+            return 0
+        }
+        _ = ptr_write_u8(p + 5, u8(fl))
+    }
+    vca_add_pred(fn_id, VCA_PK_NONNULL, pidx, 0, rw_fl, 0, 0, 0, 0, site)
+
+fn vca_req_null(fn_id: u64, pidx: u64, site: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    if pidx >= 8 { return 0 }
+    let bi: u64 = vca_find_or_alloc_bnd(s, fn_id, pidx)
+    if bi != VCA_NO_IDX {
+        let p: u64 = vca_bnd_ptr(s, bi)
+        let fl: u64 = u64(ptr_read_u8(p + 5)) | 8
+        if (fl & 4) != 0 {
+            _ = ptr_write_u8(p + 5, u8(fl | 32))
+            _ = ptr_write_u8(p + 6, u8(VCA_UNSAT_NULL_DEREF_CONFLICT))
+            _ = vca_flag_unsat(fn_id, pidx, VCA_UNSAT_NULL_DEREF_CONFLICT, 0, 0, site)
+            return 0
+        }
+        _ = ptr_write_u8(p + 5, u8(fl))
+    }
+    1
+
+fn vca_req_align(fn_id: u64, pidx: u64, am: u64, ar: u64, rw_fl: u64, site: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    if pidx >= 8 or am == 0 { return 0 }
+    let r_norm: u64 = ar % am
+    let bi: u64 = vca_find_or_alloc_bnd(s, fn_id, pidx)
+    if bi != VCA_NO_IDX {
+        let p: u64 = vca_bnd_ptr(s, bi)
+        let fl: u64 = u64(ptr_read_u8(p + 5))
+        if (fl & 64) != 0 {
+            let cm: u64 = ptr_read_u64(p + 24)
+            let cr: u64 = ptr_read_u64(p + 32)
+            let (nm: u64, nr: u64, ok: u64) = vca_crt_meet(cm, cr, am, r_norm)
+            if ok == 0 {
+                _ = ptr_write_u8(p + 5, u8(fl | 32))
+                _ = ptr_write_u8(p + 6, u8(VCA_UNSAT_ALIGN_CONFLICT))
+                _ = vca_flag_unsat(fn_id, pidx, VCA_UNSAT_ALIGN_CONFLICT, cm, cr, site)
+                return 0
+            }
+            _ = ptr_write_u64(p + 24, nm)
+            _ = ptr_write_u64(p + 32, nr)
+        } else {
+            _ = ptr_write_u64(p + 24, am)
+            _ = ptr_write_u64(p + 32, r_norm)
+            _ = ptr_write_u8(p + 5, u8(fl | 64))
+        }
+    }
+    if vca_is_pow2(am) == 1 and r_norm == 0 {
+        return vca_add_pred(fn_id, VCA_PK_ALIGN, pidx, 0, rw_fl, 0, 0, am, 0, site)
+    }
+    1
+
+fn vca_req_cap(fn_id: u64, pidx: u64, off_lo: i64, sw: u64, rw_fl: u64, site: u64) cap(io) -> u64 =
+    if sw == 0 { return 1 }
+    if sw > u64(VCA_I64_MAX) or off_lo > VCA_I64_MAX - i64(sw) {
+        _ = vca_flag_unsat(fn_id, pidx, VCA_UNSAT_CAP_OVERFLOW, u64(off_lo), sw, site)
+        return 0
+    }
+    let off_hi: i64 = off_lo + i64(sw)
+    if vca_req_nonnull(fn_id, pidx, rw_fl, site) == 0 { return 0 }
+    if vca_is_pow2(sw) == 1 and sw > 1 and (u64(off_lo) % sw) == 0 {
+        if vca_req_align(fn_id, pidx, sw, 0, rw_fl, site) == 0 { return 0 }
+    }
+    vca_add_pred(fn_id, VCA_PK_CAP, pidx, 0, rw_fl, u64(off_lo), u64(off_hi), sw, 0, site)
+
+fn vca_req_disjoint(fn_id: u64, pi: u64, pj: u64, rw_fl: u64, site: u64) cap(io) -> u64 =
+    if pi >= 8 or pj >= 8 { return 0 }
+    if pi == pj {
+        _ = vca_flag_unsat(fn_id, pi, VCA_UNSAT_SELF_DISJOINT_BUG, pi, pj, site)
+        return 0
+    }
+    let lo_p: u64 = if pi < pj { pi } else { pj }
+    let hi_p: u64 = if pi < pj { pj } else { pi }
+    vca_add_pred(fn_id, VCA_PK_DISJOINT, lo_p, hi_p, rw_fl, 0, 0, 0, 0, site)
+
+fn vca_synth_disjoint(fn_id: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let idx: u64 = vca_find_fn_idx(s, fn_id)
+    if idx == VCA_NO_IDX { return 0 }
+    let rw_m: u64 = ptr_read_u64(s + VCA_OFF_FNS + idx * 32 + 24)
+    let rmask: u64 = rw_m & 0xFF
+    let wmask: u64 = (rw_m >> 8) & 0xFF
+    let amask: u64 = rmask | wmask
+    let added: u64 = 0
+    let pi: u64 = 0
+    loop {
+        if pi >= 8 { break }
+        if ((wmask >> pi) & 1) != 0 {
+            let pj: u64 = 0
+            loop {
+                if pj >= 8 { break }
+                if pj != pi and ((amask >> pj) & 1) != 0 {
+                    if vca_req_disjoint(fn_id, pi, pj, VCA_RW_BOTH, 0) == 1 {
+                        added = added + 1
+                    }
+                }
+                pj = pj + 1
+            }
+        }
+        pi = pi + 1
+    }
+    added
+
+// ---- Human-Readable `requires(...)` Formatter (Zero Syscalls) ----
+
+fn vca_em_u8(s: u64, pos: u64, b: u64) cap(io) -> u64 =
+    if pos >= VCA_EMIT_CAP { return pos }
+    _ = ptr_write_u8(s + VCA_OFF_EMIT + pos, u8(b & 0xFF))
+    pos + 1
+
+fn vca_em_str(s: u64, pos: u64, txt: slice[u8]) cap(io) -> u64 =
+    let q: u64 = pos
+    let i: u64 = 0
+    loop {
+        if i >= txt.len or q >= VCA_EMIT_CAP { break }
+        _ = ptr_write_u8(s + VCA_OFF_EMIT + q, txt[i])
+        q = q + 1
+        i = i + 1
+    }
+    q
+
+fn vca_em_dec(s: u64, pos: u64, v: u64) cap(io) -> u64 =
+    if v == 0 { return vca_em_u8(s, pos, 48) }
+    let div: u64 = 1
+    loop { if v / div < 10 { break }; div = div * 10 }
+    let q: u64 = pos
+    let rem: u64 = v
+    loop {
+        if div == 0 { break }
+        q = vca_em_u8(s, q, 48 + (rem / div))
+        rem = rem % div
+        div = div / 10
+    }
+    q
+
+fn vca_em_i64(s: u64, pos: u64, v: i64) cap(io) -> u64 =
+    if v < 0 { vca_em_dec(s, vca_em_u8(s, pos, 45), u64(0 - v)) }
+    else { vca_em_dec(s, pos, u64(v)) }
+
+fn vca_em_param(s: u64, pos: u64, pidx: u64) cap(io) -> u64 =
+    vca_em_dec(s, vca_em_u8(s, pos, 112), pidx)   // "p<idx>"
+
+fn vca_em_unsat_rsn(s: u64, pos: u64, r: u64) cap(io) -> u64 =
+    if r == VCA_UNSAT_RANGE_CONTRADICTION { vca_em_str(s, pos, "RANGE_CONTRADICTION") }
+    else if r == VCA_UNSAT_ALIGN_CONFLICT { vca_em_str(s, pos, "ALIGN_CONFLICT") }
+    else if r == VCA_UNSAT_NULL_DEREF_CONFLICT { vca_em_str(s, pos, "NULL_DEREF_CONFLICT") }
+    else if r == VCA_UNSAT_CAP_OVERFLOW { vca_em_str(s, pos, "CAP_OVERFLOW") }
+    else if r == VCA_UNSAT_SELF_DISJOINT_BUG { vca_em_str(s, pos, "SELF_DISJOINT_BUG") }
+    else { vca_em_str(s, pos, "UNKNOWN_UNSAT") }
+
+// Synthesize minimal CDY `requires(...)` from all sliced missing goals & CDY
+// constraints for `fn_id`. Returns emitted byte length in `vca_emit_ptr()`.
+fn vca_synthesize_requires(fn_id: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    // Step 1: Promote sliced missing param goals for `fn_id` into CDY predicates
+    let m_total: u64 = vca_hg(s, 8)
+    let mi: u64 = 0
+    loop {
+        if mi >= m_total { break }
+        let mp: u64 = s + VCA_OFF_MISS + mi * 64
+        if ptr_read_u64(mp) == fn_id {
+            let gk: u64 = ptr_read_u64(mp + 16)
+            let mv: u64 = ptr_read_u64(mp + 24)
+            let ma1: u64 = ptr_read_u64(mp + 32)
+            let ma2: u64 = ptr_read_u64(mp + 40)
+            let pi: u64 = vca_param_idx_of_var(s, fn_id, mv)
+            if pi < 8 {
+                if gk == VCA_G_NON_NULL { _ = vca_req_nonnull(fn_id, pi, VCA_RW_READ, mi) }
+                else if gk == VCA_G_ULT and ma1 > 0 and ma1 <= u64(VCA_I64_MAX) {
+                    _ = vca_req_range(fn_id, pi, 0, 0, 1, i64(ma1 - 1), mi)
+                } else if gk == VCA_G_ULE and ma1 <= u64(VCA_I64_MAX) {
+                    _ = vca_req_range(fn_id, pi, 0, 0, 1, i64(ma1), mi)
+                } else if gk == VCA_G_UGT and ma1 < u64(VCA_I64_MAX) {
+                    _ = vca_req_range(fn_id, pi, 1, i64(ma1 + 1), 0, 0, mi)
+                } else if gk == VCA_G_IN_RANGE and ma2 <= u64(VCA_I64_MAX) {
+                    _ = vca_req_range(fn_id, pi, 1, i64(ma1), 1, i64(ma2), mi)
+                } else if gk == VCA_G_ALIGN {
+                    _ = vca_req_align(fn_id, pi, ma1, 0, VCA_RW_READ, mi)
+                } else if gk == VCA_G_DISJOINT {
+                    let pj: u64 = vca_param_idx_of_var(s, fn_id, ma2)
+                    if pj < 8 { _ = vca_req_disjoint(fn_id, pi, pj, VCA_RW_BOTH, mi) }
+                }
+            }
+        }
+        mi = mi + 1
+    }
+    // Step 2: Emit pairwise Disjoint(p_i, p_j) for all R/W param pairs
+    _ = vca_synth_disjoint(fn_id)
+
+    // Step 3: Format crisp Velvet `requires(...)` or `VCA_UNSAT_BUG(...)` text
+    let n: u64 = vca_hg(s, 18)
+    let has_unsat: u64 = 0
+    let u0: u64 = 0
+    loop {
+        if u0 >= n { break }
+        let qp: u64 = vca_pred_ptr(s, u0)
+        if u64(ptr_read_u32(qp)) == fn_id and u64(ptr_read_u8(qp + 4)) == VCA_PK_UNSAT_BUG {
+            has_unsat = 1
+            break
+        }
+        u0 = u0 + 1
+    }
+    let pos: u64 = 0
+    if has_unsat == 1 {
+        let first_u: u64 = 1
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let q: u64 = vca_pred_ptr(s, i)
+            if u64(ptr_read_u32(q)) == fn_id and u64(ptr_read_u8(q + 4)) == VCA_PK_UNSAT_BUG {
+                if first_u == 0 { pos = vca_em_str(s, pos, "; ") }
+                first_u = 0
+                pos = vca_em_str(s, pos, "VCA_UNSAT_BUG(")
+                pos = vca_em_unsat_rsn(s, pos, u64(ptr_read_u8(q + 6)))
+                pos = vca_em_str(s, pos, ", ")
+                pos = vca_em_param(s, pos, u64(ptr_read_u8(q + 5)))
+                pos = vca_em_u8(s, pos, 41)
+            }
+            i = i + 1
+        }
+        _ = vca_hs(s, 22, pos)
+        return pos
+    }
+    pos = vca_em_str(s, pos, "requires(")
+    let first: u64 = 1
+    let j: u64 = 0
+    loop {
+        if j >= n { break }
+        let q: u64 = vca_pred_ptr(s, j)
+        if u64(ptr_read_u32(q)) == fn_id {
+            let k: u64 = u64(ptr_read_u8(q + 4))
+            let p1: u64 = u64(ptr_read_u8(q + 5))
+            let p2: u64 = u64(ptr_read_u8(q + 6))
+            if first == 0 { pos = vca_em_str(s, pos, " and ") }
+            first = 0
+            if k == VCA_PK_NONNULL {
+                pos = vca_em_param(s, pos, p1)
+                pos = vca_em_str(s, pos, " != 0")
+            } else if k == VCA_PK_ALIGN {
+                pos = vca_em_u8(s, pos, 40)
+                pos = vca_em_param(s, pos, p1)
+                pos = vca_em_str(s, pos, " & ")
+                pos = vca_em_dec(s, pos, ptr_read_u64(q + 24) - 1)
+                pos = vca_em_str(s, pos, ") == 0")
+            } else if k == VCA_PK_CAP {
+                pos = vca_em_str(s, pos, "cap(")
+                pos = vca_em_param(s, pos, p1)
+                pos = vca_em_str(s, pos, ", ")
+                pos = vca_em_i64(s, pos, i64(ptr_read_u64(q + 8)))
+                pos = vca_em_str(s, pos, "..")
+                pos = vca_em_i64(s, pos, i64(ptr_read_u64(q + 16)))
+                pos = vca_em_u8(s, pos, 41)
+            } else if k == VCA_PK_DISJOINT {
+                pos = vca_em_str(s, pos, "disjoint(")
+                pos = vca_em_param(s, pos, p1)
+                pos = vca_em_str(s, pos, ", ")
+                pos = vca_em_param(s, pos, p2)
+                pos = vca_em_u8(s, pos, 41)
+            } else if k == VCA_PK_RANGE {
+                let rlo: u64 = ptr_read_u64(q + 8)
+                let rhi: u64 = ptr_read_u64(q + 16)
+                if rlo > 0 and rhi < VCA_U64_MAX {
+                    pos = vca_em_param(s, pos, p1)
+                    pos = vca_em_str(s, pos, " >= ")
+                    pos = vca_em_dec(s, pos, rlo)
+                    pos = vca_em_str(s, pos, " and ")
+                    pos = vca_em_param(s, pos, p1)
+                    pos = vca_em_str(s, pos, " <= ")
+                    pos = vca_em_dec(s, pos, rhi)
+                } else if rhi < VCA_U64_MAX {
+                    pos = vca_em_param(s, pos, p1)
+                    pos = vca_em_str(s, pos, " <= ")
+                    pos = vca_em_dec(s, pos, rhi)
+                } else {
+                    pos = vca_em_param(s, pos, p1)
+                    pos = vca_em_str(s, pos, " >= ")
+                    pos = vca_em_dec(s, pos, rlo)
+                }
+            }
+        }
+        j = j + 1
+    }
+    if first == 1 { pos = vca_em_str(s, pos, "true") }
+    pos = vca_em_u8(s, pos, 41)
+    _ = vca_hs(s, 22, pos)
+    pos
+
+fn vca_emit_ptr() cap(io) -> u64 = vca_ctx() + VCA_OFF_EMIT
+fn vca_emit_len() cap(io) -> u64 = vca_hg(vca_ctx(), 22)
+
+fn vca_has_pred(fn_id: u64, kind: u64, pidx: u64, pidx2: u64) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let n: u64 = vca_hg(s, 18)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let q: u64 = vca_pred_ptr(s, i)
+        if u64(ptr_read_u32(q)) == fn_id and u64(ptr_read_u8(q + 4)) == kind
+           and u64(ptr_read_u8(q + 5)) == pidx and u64(ptr_read_u8(q + 6)) == pidx2 {
+            return 1
+        }
+        i = i + 1
+    }
+    0
+
+fn vca_emit_contains(needle: slice[u8]) cap(io) -> u64 =
+    let s: u64 = vca_ctx()
+    let elen: u64 = vca_hg(s, 22)
+    if needle.len == 0 or needle.len > elen { return 0 }
+    let base: u64 = s + VCA_OFF_EMIT
+    let lim: u64 = elen - needle.len
+    let i: u64 = 0
+    loop {
+        if i > lim { break }
+        let ok: u64 = 1
+        let j: u64 = 0
+        loop {
+            if j >= needle.len { break }
+            if ptr_read_u8(base + i + j) != needle[j] { ok = 0; break }
+            j = j + 1
+        }
+        if ok == 1 { return 1 }
+        i = i + 1
+    }
+    0
+
+// ===========================================================================
+// 6. Comprehensive Self-Test (`vca_self_test() -> u64`, 0 = PASS)
+// ===========================================================================
+
+fn vca_self_test() cap(io) -> u64 =
+    let _s: u64 = vca_reset()
+
+    // ---- Part A: All 7 goal kinds + dominator guard meet + affine/bitwise inversion ----
+    _ = vca_add_fn(1, VCA_FN_EXPORT, 4)
+    _ = vca_add_block(1, 0, 0, 0)
+    _ = vca_add_block(1, 1, 0, 1)
+    _ = vca_add_block(1, 2, 1, 1)
+    // Params v0..v3
+    _ = vca_add_def(1, 0, VCA_OP_PARAM, 0, 0, 0, 0, 0)
+    _ = vca_add_def(1, 1, VCA_OP_PARAM, 0, 0, 1, 0, 0)
+    _ = vca_add_def(1, 2, VCA_OP_PARAM, 0, 0, 2, 0, 0)
+    _ = vca_add_def(1, 3, VCA_OP_PARAM, 0, 0, 3, 0, 0)
+    // Guards in dom blk 0 & blk 1
+    _ = vca_add_guard(1, 0, VCA_G_NON_NULL, 0, 0, 0, 0)
+    _ = vca_add_guard(1, 0, VCA_G_ALIGN, 0, 16, 0, 0)
+    _ = vca_add_guard(1, 0, VCA_G_IN_RANGE, 1, 10, 50, 0)
+    _ = vca_add_guard(1, 1, VCA_G_DISJOINT, 0, 64, 2, 64)
+    // Affine & bitwise defs:
+    // v4 = v1 + 8 (nowrap=0 -> requires overflow guard for UGT/NON_NULL)
+    _ = vca_add_def(1, 4, VCA_OP_ADD_C, 1, 0, 8, 0, 0)
+    // v5 = v1 - 4 (underflow-guarded -> needs v1 >= 4 and v1 <= 46+4)
+    _ = vca_add_def(1, 5, VCA_OP_SUB_C, 1, 0, 4, 0, 0)
+    // v6 = v1 & 15 (masked -> ULE 15, ULT 16)
+    _ = vca_add_def(1, 6, VCA_OP_AND_C, 1, 0, 15, 0, 0)
+    // v7 = v1 << 3 (shl -> ALIGN 8, ULE 400 since v1 <= 50)
+    _ = vca_add_def(1, 7, VCA_OP_SHL_C, 1, 0, 3, 0, 0)
+    // v8 = v1 * 4 (mul -> ALIGN 4, ULE 200)
+    _ = vca_add_def(1, 8, VCA_OP_MUL_C, 1, 0, 4, 0, 0)
+    // v9 = v0 + 16 (nowrap=1 -> DISJOINT(v9, 32, v2, 64) <= DISJOINT(v0, 48, v2, 64))
+    _ = vca_add_def(1, 9, VCA_OP_ADD_C, 0, 0, 16, 0, 1)
+    // v10 = v3 + 8 (nowrap=0, v3 has ONLY UGT 10 guard -> NO upper bound -> overflow guard MUST fail to MISSING!)
+    _ = vca_add_guard(1, 0, VCA_G_UGT, 3, 10, 0, 0)
+    _ = vca_add_def(1, 10, VCA_OP_ADD_C, 3, 0, 8, 0, 0)
+
+    if vca_slice_goal(1, 2, VCA_G_NON_NULL, 4, 0, 0, 0) != VCA_PROVED { return 1 }
+    if vca_slice_goal(1, 2, VCA_G_ULT, 4, 59, 0, 0) != VCA_PROVED { return 2 }
+    if vca_slice_goal(1, 2, VCA_G_ULE, 5, 46, 0, 0) != VCA_PROVED { return 3 }
+    if vca_slice_goal(1, 2, VCA_G_UGT, 4, 17, 0, 0) != VCA_PROVED { return 4 }
+    if vca_slice_goal(1, 2, VCA_G_IN_RANGE, 5, 6, 46, 0) != VCA_PROVED { return 5 }
+    if vca_slice_goal(1, 2, VCA_G_ALIGN, 7, 8, 0, 0) != VCA_PROVED { return 6 }
+    if vca_slice_goal(1, 2, VCA_G_ULE, 6, 15, 0, 0) != VCA_PROVED { return 7 }
+    if vca_slice_goal(1, 2, VCA_G_ULE, 7, 400, 0, 0) != VCA_PROVED { return 8 }
+    if vca_slice_goal(1, 2, VCA_G_ALIGN, 8, 4, 0, 0) != VCA_PROVED { return 9 }
+    if vca_slice_goal(1, 2, VCA_G_ULE, 8, 200, 0, 0) != VCA_PROVED { return 10 }
+    if vca_slice_goal(1, 2, VCA_G_DISJOINT, 9, 32, 2, 64) != VCA_PROVED { return 11 }
+    // Overflow guard insertion test: v10 = v3 + 8 (wrapping) needs v3 <= U64_MAX - 8!
+    if vca_slice_goal(1, 2, VCA_G_UGT, 10, 17, 0, 0) != VCA_MISSING_REQUIRES { return 12 }
+
+    // ---- Part B: Disjunctive Phi splitting & active-path DFS cycle guard ----
+    _ = vca_add_block(1, 3, 0, 1)
+    _ = vca_add_block(1, 4, 0, 1)
+    _ = vca_add_block(1, 5, 0, 1)
+    _ = vca_add_def(1, 20, VCA_OP_CONST, 0, 0, 12, 0, 0)
+    _ = vca_add_def(1, 21, VCA_OP_CONST, 0, 0, 24, 0, 0)
+    let e0: u64 = vca_add_phi_edge(0, 3, 20)
+    _ = vca_add_phi_edge(0, 4, 21)
+    _ = vca_add_def(1, 22, VCA_OP_PHI, 0, 0, e0, 2, 0)
+    if vca_slice_goal(1, 5, VCA_G_ULE, 22, 24, 0, 0) != VCA_PROVED { return 13 }
+    if vca_slice_goal(1, 5, VCA_G_ALIGN, 22, 4, 0, 0) != VCA_PROVED { return 14 }
+    // Self-cyclic Phi -> VCA_RC_CYCLE (11)
+    let ec: u64 = vca_add_phi_edge(0, 5, 23)
+    _ = vca_add_def(1, 23, VCA_OP_PHI, 0, 0, ec, 1, 0)
+    if vca_slice_goal(1, 5, VCA_G_ULE, 23, 10, 0, 0) != VCA_RC_CYCLE { return 15 }
+
+    // ---- Part C: Interprocedural caller-discharge (`VCA_CLOSED_INTERPROC`) ----
+    // Internal helper fn 2: takes (p0, p1), requires p0 != 0 and p1 <= 15
+    _ = vca_add_fn(2, 0, 2)
+    _ = vca_add_block(2, 0, 0, 0)
+    _ = vca_add_def(2, 0, VCA_OP_PARAM, 0, 0, 0, 0, 0)
+    _ = vca_add_def(2, 1, VCA_OP_PARAM, 0, 0, 1, 0, 0)
+    // Caller fn 3: proves actual args satisfy both goals at call site blk 1
+    _ = vca_add_fn(3, VCA_FN_EXPORT, 2)
+    _ = vca_add_block(3, 0, 0, 0)
+    _ = vca_add_block(3, 1, 0, 1)
+    _ = vca_add_def(3, 0, VCA_OP_PARAM, 0, 0, 0, 0, 0)
+    _ = vca_add_def(3, 1, VCA_OP_PARAM, 0, 0, 1, 0, 0)
+    _ = vca_add_guard(3, 0, VCA_G_NON_NULL, 0, 0, 0, 0)
+    _ = vca_add_guard(3, 1, VCA_G_ULE, 1, 15, 0, 0)
+    let cs: u64 = vca_add_call_site(2, 3, 1, 2, 0)
+    _ = vca_set_call_arg(cs, 0, 0)
+    _ = vca_set_call_arg(cs, 1, 1)
+    if vca_slice_goal(2, 0, VCA_G_ULE, 1, 15, 0, 0) != VCA_MISSING_REQUIRES { return 16 }
+    if vca_try_close_via_callers(2) != VCA_CLOSED_INTERPROC { return 17 }
+    // Exported fn cannot be closed via callers -> VCA_RC_EXTERNAL
+    if vca_try_close_via_callers(3) != VCA_RC_EXTERNAL { return 29 }
+    // Internal helper fn 6 with a caller that does NOT satisfy goal -> VCA_RC_CALLER_MISS
+    _ = vca_add_fn(6, 0, 1)
+    _ = vca_add_block(6, 0, 0, 0)
+    _ = vca_add_def(6, 0, VCA_OP_PARAM, 0, 0, 0, 0, 0)
+    let cs_bad: u64 = vca_add_call_site(6, 3, 0, 1, 0)
+    _ = vca_set_call_arg(cs_bad, 0, 1)
+    if vca_slice_goal(6, 0, VCA_G_ULE, 0, 7, 0, 0) != VCA_MISSING_REQUIRES { return 30 }
+    if vca_try_close_via_callers(6) != VCA_RC_CALLER_MISS { return 31 }
+
+    // ---- Part D: CDY Bi-Abduction synthesis (`MISSING_REQUIRES` + Cap merging + Disjoint) ----
+    _ = vca_add_fn(4, VCA_FN_EXPORT, 3)
+    _ = vca_add_block(4, 0, 0, 0)
+    _ = vca_add_def(4, 0, VCA_OP_PARAM, 0, 0, 0, 0, 0)
+    _ = vca_add_def(4, 1, VCA_OP_PARAM, 0, 0, 1, 0, 0)
+    _ = vca_add_def(4, 2, VCA_OP_PARAM, 0, 0, 2, 0, 0)
+    // Adjacent capability intervals [0, 8) + [8, 16) on p0 (W) -> merged to [0, 16)!
+    if vca_req_cap(4, 0, 0, 8, VCA_RW_WRITE, 100) != 1 { return 18 }
+    if vca_req_cap(4, 0, 8, 8, VCA_RW_WRITE, 101) != 1 { return 19 }
+    if vca_req_cap(4, 1, 0, 8, VCA_RW_READ, 102) != 1 { return 20 }
+    // Also slice a missing bound on p2 <= 31
+    if vca_slice_goal(4, 0, VCA_G_ULE, 2, 31, 0, 0) != VCA_MISSING_REQUIRES { return 21 }
+    let elen4: u64 = vca_synthesize_requires(4)
+    if elen4 == 0
+       or vca_emit_contains("requires(") != 1
+       or vca_emit_contains("cap(p0, 0..16)") != 1
+       or vca_emit_contains("disjoint(p0, p1)") != 1
+       or vca_emit_contains("p2 <= 31") != 1 { return 22 }
+
+    // ---- Part E: All 5 `VCA_UNSAT_BUG` classes ----
+    // 1. RANGE_CONTRADICTION
+    _ = vca_add_fn(5, VCA_FN_EXPORT, 4)
+    if vca_req_range(5, 0, 1, 20, 0, 0, 200) != 1
+       or vca_req_range(5, 0, 0, 0, 1, 10, 201) != 0
+       or vca_has_pred(5, VCA_PK_UNSAT_BUG, 0, VCA_UNSAT_RANGE_CONTRADICTION) != 1 { return 23 }
+    // 2. ALIGN_CONFLICT (p1 % 8 == 0 AND p1 % 8 == 4)
+    if vca_req_align(5, 1, 8, 0, VCA_RW_READ, 202) != 1
+       or vca_req_align(5, 1, 8, 4, VCA_RW_READ, 203) != 0
+       or vca_has_pred(5, VCA_PK_UNSAT_BUG, 1, VCA_UNSAT_ALIGN_CONFLICT) != 1 { return 24 }
+    // 3. NULL_DEREF_CONFLICT
+    if vca_req_nonnull(5, 2, VCA_RW_WRITE, 204) != 1
+       or vca_req_null(5, 2, 205) != 0
+       or vca_has_pred(5, VCA_PK_UNSAT_BUG, 2, VCA_UNSAT_NULL_DEREF_CONFLICT) != 1 { return 25 }
+    // 4. CAP_OVERFLOW
+    if vca_req_cap(5, 3, VCA_I64_MAX - 4, 16, VCA_RW_WRITE, 206) != 0
+       or vca_has_pred(5, VCA_PK_UNSAT_BUG, 3, VCA_UNSAT_CAP_OVERFLOW) != 1 { return 26 }
+    // 5. SELF_DISJOINT_BUG
+    if vca_req_disjoint(5, 0, 0, VCA_RW_BOTH, 207) != 0
+       or vca_has_pred(5, VCA_PK_UNSAT_BUG, 0, VCA_UNSAT_SELF_DISJOINT_BUG) != 1 { return 27 }
+    let elen5: u64 = vca_synthesize_requires(5)
+    if elen5 == 0
+       or vca_emit_contains("VCA_UNSAT_BUG(RANGE_CONTRADICTION, p0)") != 1
+       or vca_emit_contains("VCA_UNSAT_BUG(ALIGN_CONFLICT, p1)") != 1
+       or vca_emit_contains("VCA_UNSAT_BUG(NULL_DEREF_CONFLICT, p2)") != 1
+       or vca_emit_contains("VCA_UNSAT_BUG(CAP_OVERFLOW, p3)") != 1
+       or vca_emit_contains("VCA_UNSAT_BUG(SELF_DISJOINT_BUG, p0)") != 1 { return 28 }
+
+    0

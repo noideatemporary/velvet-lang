@@ -3,6 +3,8 @@
 // (`velvet/prover/prover_types.vlv`) — 100% Pure Velvet!
 // ===========================================================================
 
+include "std/calc_kern_tcb.vlv"
+
 enum OpKind {
     None = 0,
     ConstInt = 1,
@@ -135,10 +137,55 @@ state q_forbids: [u64; 64]
 // Witness concrete values (indexed by var slot 0..31)
 state wit_val: [u64; 32]
 
-// Phase 2D/Wave 36: Proved facts — dead-branch reachability tracker (max 256 branch_ids per query)
+// Phase 2D/Wave 36/Wave 37: Proved facts — dead-branch reachability tracker (max 1024 branch_ids per query)
 //   pf_reach[k] bit 0 = then taken on >=1 feasible leaf; bit 1 = else taken on >=1 feasible leaf
-state pf_bid:   [u64; 256]
-state pf_reach: [u8; 256]
+state pf_bid:   [u64; 1024]
+state pf_reach: [u8; 1024]
+
+// Wave 37: VPF2 unified proved-fact channel constants & per-query SoA (1024 slots)
+const VPF2_DEAD_BR:     u8 = 1
+const VPF2_BC_SAFE:     u8 = 2
+const VPF2_RANGE_U64:   u8 = 3
+const VPF2_RANGE_I64:   u8 = 4
+const VPF2_TNUM:        u8 = 5
+const VPF2_ALIGN:       u8 = 6
+const VPF2_NONZERO:     u8 = 7
+const VPF2_NO_OVERFLOW: u8 = 8
+const VPF2_DISJOINT:    u8 = 9
+
+state pf_cur_fid:    [u32; 1]
+state pf_val_cnt:    [u64; 1]
+state pf_val_ast:    [u32; 1024]
+state pf_val_kind:   [u8; 1024]
+state pf_val_aux8:   [u8; 1024]
+state pf_val_aux16:  [u16; 1024]
+state pf_val_v0:     [u64; 1024]
+state pf_val_v1:     [u64; 1024]
+
+// Wave 37: Per-query tracked AST-ID nodes/vars joined across all feasible proved leaves
+state pf_tr_cnt:     [u64; 1]
+state pf_tr_ast:     [u32; 256]
+state pf_tr_nd:      [u64; 256]
+state pf_tr_is_var:  [u8; 256]
+state pf_tr_sig:     [u8; 256]
+state pf_tr_seen:    [u8; 256]
+state pf_tr_lo:      [u64; 256]
+state pf_tr_hi:      [u64; 256]
+state pf_tr_zm:      [u64; 256]
+state pf_tr_om:      [u64; 256]
+state pf_tr_aln_sh:  [u8; 256]
+state pf_tr_aln_rem: [u64; 256]
+state pf_tr_nz:      [u8; 256]
+state pf_tr_novf:    [u8; 256]
+
+// Wave 37: Per-query explicit no_ovf_ids and disjoint_pairs parsed from JSON
+state pf_no_ovf_cnt: [u64; 1]
+state pf_no_ovf_ast: [u32; 256]
+state pf_disj_cnt:   [u64; 1]
+state pf_disj_p1:    [u32; 128]
+state pf_disj_p2:    [u16; 128]
+state pf_disj_sep:   [u64; 128]
+state pf_disj_seen:  [u8; 128]
 
 // ---------------------------------------------------------------------------
 // Pure Type-Width & Mask Helpers (Wall-1 Verified via Stage 8D Modifiers!)
@@ -216,16 +263,10 @@ fn i64_asr_u(a: i64, k: u64) -> i64 =
     }
 
 fn i64_add_exact(a: i64, b: i64) -> (i64, u64) =
-    let s_u: u64.wrap = u64(a) + u64(b)
-    let s: i64 = i64(s_u)
-    if (b > 0 and s < a) or (b < 0 and s > a) { return (0, 0) }
-    return (s, 1)
+    ck_i64_add_exact(a, b)
 
 fn i64_sub_exact(a: i64, b: i64) -> (i64, u64) =
-    let d_u: u64.wrap = u64(a) - u64(b)
-    let d: i64 = i64(d_u)
-    if (b > 0 and d > a) or (b < 0 and d < a) { return (0, 0) }
-    return (d, 1)
+    ck_i64_sub_exact(a, b)
 
 // Stage 19: Precomputed 256-entry type metadata tables (populated once in prover_init_tables
 // from the Wall-1 verified pure `ty_*` functions above -> 1-cycle lookup in hot solver loops!)
@@ -242,8 +283,8 @@ state hc_gen: [u32; 8192]
 state hc_id:  [u32; 8192]
 state hc_cur: [u32; 2]
 
-// Stage 19/Wave 36: Tracked If-nodes with non-zero branch_id (eliminates O(n_exprs) scan in pf_record_leaf)
-state pf_if_nd: [u64; 256]
+// Stage 19/Wave 36/Wave 37: Tracked If-nodes with non-zero branch_id (eliminates O(n_exprs) scan in pf_record_leaf)
+state pf_if_nd: [u64; 1024]
 
 // Stage 19: Bottom-up per-node `contains OpKind.If` flag (eliminates O(N) guard walks in abs_eval_expr_rec_guard!)
 state expr_has_if: [u8; 65536]
@@ -301,6 +342,11 @@ fn prover_reset_query() cap(io) -> u64 =
     qm[15] = 0
     qm[16] = 0
     qm[21] = 0
+    pf_cur_fid[0] = 0
+    pf_val_cnt[0] = 0
+    pf_tr_cnt[0] = 0
+    pf_no_ovf_cnt[0] = 0
+    pf_disj_cnt[0] = 0
     let ng: u32.wrap = hc_cur[0] + 1
     if ng == 0 {
         hc_gen.fill(0, 8192, 0)

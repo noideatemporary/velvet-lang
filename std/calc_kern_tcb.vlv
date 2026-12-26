@@ -1,0 +1,1078 @@
+// ===========================================================================
+// Velvet Standard Library: Zero-Syscall Stateless Calculus TCB Kernel
+// (`std/calc_kern_tcb.vlv`)
+// ---------------------------------------------------------------------------
+// ZERO syscalls, ZERO `state`, includes `std/calc_kern.vlv`.
+// Uses `cap(io)` ONLY for `loop`/`ptr_read_*`.
+// Shared by native `prove-cli`, Wasm `prove_cli.wasm`, `velvet-cert`,
+// `vlv_x86_verify`, and `velvetc` VCIR.
+// ===========================================================================
+
+include "std/calc_kern.vlv"
+
+// ---------------------------------------------------------------------------
+// 1. Exact Euclidean GCD (u64)
+// ---------------------------------------------------------------------------
+
+fn ck_gcd64(a_in: u64, b_in: u64) cap(io) -> u64 =
+    let a: u64 = a_in
+    let b: u64 = b_in
+    let steps: u64 = 0
+    loop {
+        if b == 0 or steps >= 128 { break }
+        let t: u64 = a % b
+        a = b
+        b = t
+        steps = steps + 1
+    }
+    a
+
+// ---------------------------------------------------------------------------
+// 2. Stateless Exact Reduced Rational Arithmetic `(n: i64, d: i64, ok: u64)`
+//    Maintains `d > 0`, `gcd(|n|, d) == 1`; returns `(0, 1, 0)` on overflow/div0.
+// ---------------------------------------------------------------------------
+
+fn ck_rat_norm(n0: i64, d0: i64) cap(io) -> (i64, i64, u64) =
+    if d0 == 0 { return (0, 1, 0) }
+    if n0 == 0 { return (0, 1, 1) }
+    let n: i64 = n0
+    let d: i64 = d0
+    if d < 0 {
+        let (nn: i64, on: u64) = ck_i64_neg_exact(n)
+        let (nd: i64, od: u64) = ck_i64_neg_exact(d)
+        if on == 0 or od == 0 { return (0, 1, 0) }
+        n = nn
+        d = nd
+    }
+    if d == 1 { return (n, 1, 1) }
+    let g: u64 = ck_gcd64(ck_i64_abs_u64(n), u64(d))
+    if g <= 1 { return (n, d, 1) }
+    let gi: i64 = i64(g)
+    (n / gi, d / gi, 1)
+
+fn ck_rat_add(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64, u64) =
+    if d1 <= 0 or d2 <= 0 { return (0, 1, 0) }
+    if n1 == 0 { return (n2, d2, 1) }
+    if n2 == 0 { return (n1, d1, 1) }
+    if d1 == d2 {
+        let (sn: i64, os: u64) = ck_i64_add_exact(n1, n2)
+        if os == 0 { return (0, 1, 0) }
+        return ck_rat_norm(sn, d1)
+    }
+    let g: u64 = ck_gcd64(u64(d1), u64(d2))
+    let gi: i64 = i64(g)
+    let f1: i64 = d2 / gi
+    let f2: i64 = d1 / gi
+    let (p1: i64, o1: u64) = ck_i64_mul_exact(n1, f1)
+    let (p2: i64, o2: u64) = ck_i64_mul_exact(n2, f2)
+    if o1 == 0 or o2 == 0 { return (0, 1, 0) }
+    let (sn: i64, o3: u64) = ck_i64_add_exact(p1, p2)
+    let (nd: i64, o4: u64) = ck_i64_mul_exact(d1, f1)
+    if o3 == 0 or o4 == 0 { return (0, 1, 0) }
+    ck_rat_norm(sn, nd)
+
+fn ck_rat_sub(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64, u64) =
+    let (nn2: i64, on: u64) = ck_i64_neg_exact(n2)
+    if on == 0 { return (0, 1, 0) }
+    ck_rat_add(n1, d1, nn2, d2)
+
+fn ck_rat_mul(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64, u64) =
+    if d1 <= 0 or d2 <= 0 { return (0, 1, 0) }
+    if n1 == 0 or n2 == 0 { return (0, 1, 1) }
+    let g1: u64 = ck_gcd64(ck_i64_abs_u64(n1), u64(d2))
+    let g2: u64 = ck_gcd64(ck_i64_abs_u64(n2), u64(d1))
+    let a: i64 = if g1 > 1 { n1 / i64(g1) } else { n1 }
+    let b: i64 = if g1 > 1 { d2 / i64(g1) } else { d2 }
+    let c: i64 = if g2 > 1 { n2 / i64(g2) } else { n2 }
+    let d: i64 = if g2 > 1 { d1 / i64(g2) } else { d1 }
+    let (rn: i64, on: u64) = ck_i64_mul_exact(a, c)
+    let (rd: i64, od: u64) = ck_i64_mul_exact(d, b)
+    if on == 0 or od == 0 { return (0, 1, 0) }
+    (rn, rd, 1)
+
+fn ck_rat_div(n1: i64, d1: i64, n2: i64, d2: i64) cap(io) -> (i64, i64, u64) =
+    if d1 <= 0 or d2 <= 0 or n2 == 0 { return (0, 1, 0) }
+    if n1 == 0 { return (0, 1, 1) }
+    if n2 < 0 {
+        let (nn: i64, o1: u64) = ck_i64_neg_exact(n2)
+        if o1 == 0 { return (0, 1, 0) }
+        let (rn: i64, rd: i64, om: u64) = ck_rat_mul(n1, d1, d2, nn)
+        if om == 0 { return (0, 1, 0) }
+        let (nrn: i64, on: u64) = ck_i64_neg_exact(rn)
+        if on == 0 { return (0, 1, 0) }
+        return (nrn, rd, 1)
+    }
+    ck_rat_mul(n1, d1, d2, n2)
+
+// ---------------------------------------------------------------------------
+// 3. Unified Zero-Trust Exact i128 Farkas Certificate Verifier (TCB!)
+//    Parameterized by `a_stride` (i64 elements per row in `a_p`):
+//      - prover_simplex: `a_stride = 32`
+//      - VCIR / prover_cert: `a_stride = 24`
+//    Verifies:
+//      - nr >= 1, nv <= a_stride, all mu[i] >= 0, exists i: mu[i] > 0
+//      - forall j < nv: ub[j] <= 1 and (ub[j] == 1 => lo[j] <= hi[j])
+//      - min_{x in box} sum_j (sum_i mu[i]*a[i,j])*x_j > sum_i mu[i]*b[i]
+//        in exact signed 128-bit arithmetic (fail-closed on any overflow).
+//    Returns 1 iff certified UNSAT, 0 otherwise.
+// ---------------------------------------------------------------------------
+
+fn ck_tcb_verify_farkas_i128(
+    nv: u64, nr: u64, a_stride: u64,
+    a_p: u64, b_p: u64, lo_p: u64, hi_p: u64, ub_p: u64, mu_p: u64
+) cap(io) -> u64 =
+    if nr == 0 or a_stride == 0 or nv > a_stride { return 0 }
+    if a_p == 0 or b_p == 0 or mu_p == 0 { return 0 }
+    if nv > 0 and (lo_p == 0 or hi_p == 0 or ub_p == 0) { return 0 }
+
+    let any_pos: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= nr { break }
+        let mi: i64 = i64(ptr_read_u64(mu_p + i * 8))
+        if mi < 0 { return 0 }
+        if mi > 0 { any_pos = 1 }
+        i = i + 1
+    }
+    if any_pos == 0 { return 0 }
+
+    let j: u64 = 0
+    loop {
+        if j >= nv { break }
+        let ubj: u64 = u64(ptr_read_u8(ub_p + j))
+        if ubj > 1 { return 0 }
+        if ubj == 1 {
+            let loj: i64 = i64(ptr_read_u64(lo_p + j * 8))
+            let hij: i64 = i64(ptr_read_u64(hi_p + j * 8))
+            if loj > hij { return 0 }
+        }
+        j = j + 1
+    }
+
+    let rhs_lo: u64 = 0
+    let rhs_hi: i64 = 0
+    i = 0
+    loop {
+        if i >= nr { break }
+        let mi: i64 = i64(ptr_read_u64(mu_p + i * 8))
+        if mi > 0 {
+            let bi: i64 = i64(ptr_read_u64(b_p + i * 8))
+            let (plo: u64, phi: i64) = ck_i128_mul_i64(mi, bi)
+            let (nlo: u64, nhi: i64, ok: u64) = ck_i128_add_exact(rhs_lo, rhs_hi, plo, phi)
+            if ok == 0 { return 0 }
+            rhs_lo = nlo
+            rhs_hi = nhi
+        }
+        i = i + 1
+    }
+
+    let lhs_lo: u64 = 0
+    let lhs_hi: i64 = 0
+    j = 0
+    loop {
+        if j >= nv { break }
+        let cj: i64 = 0
+        i = 0
+        loop {
+            if i >= nr { break }
+            let mi: i64 = i64(ptr_read_u64(mu_p + i * 8))
+            if mi > 0 {
+                let aij: i64 = i64(ptr_read_u64(a_p + (i * a_stride + j) * 8))
+                if aij != 0 {
+                    let (pr: i64, op: u64) = ck_i64_mul_exact(mi, aij)
+                    if op == 0 { return 0 }
+                    let (sm: i64, os: u64) = ck_i64_add_exact(cj, pr)
+                    if os == 0 { return 0 }
+                    cj = sm
+                }
+            }
+            i = i + 1
+        }
+        if cj > 0 {
+            let loj: i64 = i64(ptr_read_u64(lo_p + j * 8))
+            let (plo: u64, phi: i64) = ck_i128_mul_i64(cj, loj)
+            let (nlo: u64, nhi: i64, ok: u64) = ck_i128_add_exact(lhs_lo, lhs_hi, plo, phi)
+            if ok == 0 { return 0 }
+            lhs_lo = nlo
+            lhs_hi = nhi
+        } else if cj < 0 {
+            if u64(ptr_read_u8(ub_p + j)) == 0 { return 0 }
+            let hij: i64 = i64(ptr_read_u64(hi_p + j * 8))
+            let (plo: u64, phi: i64) = ck_i128_mul_i64(cj, hij)
+            let (nlo: u64, nhi: i64, ok: u64) = ck_i128_add_exact(lhs_lo, lhs_hi, plo, phi)
+            if ok == 0 { return 0 }
+            lhs_lo = nlo
+            lhs_hi = nhi
+        }
+        j = j + 1
+    }
+
+    ck_i128_gt(lhs_lo, lhs_hi, rhs_lo, rhs_hi)
+
+// ---------------------------------------------------------------------------
+// 4. Congruence Domain Transfer Operators (`x == r (mod m)`) & Full-64-Bit CRT
+//    m == 0: singleton `x == r`; m == 1: Top; m >= 2: `x % m == r`
+// ---------------------------------------------------------------------------
+
+fn ck_mod_add(a: u64, b: u64, m: u64) cap(io) -> u64 =
+    if m <= 1 { return 0 }
+    let aa: u64 = a % m
+    let bb: u64 = b % m
+    if aa >= m - bb { aa - (m - bb) } else { aa + bb }
+
+fn ck_mod_sub(a: u64, b: u64, m: u64) cap(io) -> u64 =
+    if m <= 1 { return 0 }
+    let aa: u64 = a % m
+    let bb: u64 = b % m
+    if aa >= bb { aa - bb } else { m - (bb - aa) }
+
+// 100% Wasm-safe Russian-peasant `(a0 * b0) % m` for full 64-bit `m >= 2`.
+fn ck_mod_mul(a0: u64, b0: u64, m: u64) cap(io) -> u64 =
+    if m <= 1 { return 0 }
+    let a: u64 = a0 % m
+    let b: u64 = b0 % m
+    if a == 0 or b == 0 { return 0 }
+    if a < 4294967296 and b < 4294967296 { return (a * b) % m }
+    let res: u64 = 0
+    loop {
+        if b == 0 { break }
+        if (b & 1) != 0 {
+            res = if res >= m - a { res - (m - a) } else { res + a }
+        }
+        b = b >> 1
+        if b != 0 {
+            a = if a >= m - a { a - (m - a) } else { a + a }
+        }
+    }
+    res
+
+// Full-64-bit Extended Euclidean GCD: returns `(g, x)` with `0 <= x < b0` and
+// `(a0 * x) % b0 == g % b0` (so when `g == 1`, `x` is the modular inverse of `a0` mod `b0`).
+// Uses fast signed `i64` Bezout tracking when `b0 <= I64_MAX` and full-64-bit
+// unsigned modular tracking when `b0 >= 2^63`.
+fn ck_ext_gcd(a0: u64, b0: u64) cap(io) -> (u64, u64) =
+    if b0 == 0 { return (a0, 0) }
+    if b0 == 1 { return (1, 0) }
+    if b0 <= CK_I64_MAX_U {
+        let old_r: i64 = i64(a0 % b0)
+        let r: i64 = i64(b0)
+        let old_s: i64 = 1
+        let s: i64 = 0
+        let guard: u64 = 0
+        loop {
+            if r == 0 or guard >= 128 { break }
+            guard = guard + 1
+            let q: i64 = old_r / r
+            let tr: i64 = old_r - q * r
+            old_r = r
+            r = tr
+            let ts: i64 = old_s - q * s
+            old_s = s
+            s = ts
+        }
+        let m: i64 = i64(b0)
+        let pos: i64 = old_s % m
+        let inv: u64 = u64(if pos < 0 { pos + m } else { pos })
+        return (u64(old_r), inv)
+    }
+    let r_u: u64 = b0
+    let nr_u: u64 = a0 % b0
+    let t_u: u64 = 0
+    let nt_u: u64 = 1
+    let guard2: u64 = 0
+    loop {
+        if nr_u == 0 or guard2 >= 128 { break }
+        guard2 = guard2 + 1
+        let q_u: u64 = r_u / nr_u
+        let tr_u: u64 = r_u - q_u * nr_u
+        r_u = nr_u
+        nr_u = tr_u
+        let sub_v: u64 = ck_mod_mul(q_u, nt_u, b0)
+        let ntn: u64 = ck_mod_sub(t_u, sub_v, b0)
+        t_u = nt_u
+        nt_u = ntn
+    }
+    (r_u, t_u)
+
+fn ck_i64_euclid_mod(x: i64, m: u64) cap(io) -> u64 =
+    if m <= 1 { return 0 }
+    if x >= 0 { return u64(x) % m }
+    let rem: u64 = ck_i64_abs_u64(x) % m
+    if rem == 0 { 0 } else { m - rem }
+
+// Snaps signed `[lo, hi]` inward to exact `≡ r (mod m)` endpoints;
+// returns `(0, 0, 0)` on empty intersection (UNSAT!).
+fn ck_range_cong_tighten(lo: i64, hi: i64, m: u64, r: u64) cap(io) -> (i64, i64, u64) =
+    if lo > hi { return (0, 0, 0) }
+    if m == 0 {
+        let rv: i64 = i64(r)
+        if rv < lo or rv > hi { return (0, 0, 0) }
+        return (rv, rv, 1)
+    }
+    if m == 1 { return (lo, hi, 1) }
+    let lo_u: u64.wrap = u64(lo)
+    let hi_u: u64.wrap = u64(hi)
+    let span: u64 = hi_u - lo_u
+    let rm: u64 = r % m
+    let lo_rem: u64 = ck_i64_euclid_mod(lo, m)
+    let add_up: u64 = if rm >= lo_rem { rm - lo_rem } else { m - (lo_rem - rm) }
+    if add_up > span { return (0, 0, 0) }
+    let nlo_u: u64.wrap = lo_u + add_up
+    let nlo: i64 = i64(nlo_u)
+    let hi_rem: u64 = ck_i64_euclid_mod(hi, m)
+    let sub_dn: u64 = if hi_rem >= rm { hi_rem - rm } else { m - (rm - hi_rem) }
+    if sub_dn > span { return (0, 0, 0) }
+    let nhi_u: u64.wrap = hi_u - sub_dn
+    let nhi: i64 = i64(nhi_u)
+    if nlo > nhi { return (0, 0, 0) }
+    (nlo, nhi, 1)
+
+// Snaps unsigned `[lo, hi]` inward to exact `≡ r (mod m)` endpoints;
+// returns `(0, 0, 0)` on empty intersection (UNSAT!).
+fn ck_range_cong_tighten_u64(lo: u64, hi: u64, m: u64, r: u64) cap(io) -> (u64, u64, u64) =
+    if lo > hi { return (0, 0, 0) }
+    if m == 0 {
+        if r < lo or r > hi { return (0, 0, 0) }
+        return (r, r, 1)
+    }
+    if m == 1 { return (lo, hi, 1) }
+    let span: u64 = hi - lo
+    let rm: u64 = r % m
+    let lo_rem: u64 = lo % m
+    let add_up: u64 = if rm >= lo_rem { rm - lo_rem } else { m - (lo_rem - rm) }
+    if add_up > span { return (0, 0, 0) }
+    let nlo: u64 = lo + add_up
+    let hi_rem: u64 = hi % m
+    let sub_dn: u64 = if hi_rem >= rm { hi_rem - rm } else { m - (rm - hi_rem) }
+    if sub_dn > span { return (0, 0, 0) }
+    let nhi: u64 = hi - sub_dn
+    if nlo > nhi { return (0, 0, 0) }
+    (nlo, nhi, 1)
+
+fn ck_dom_cong_add(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64) =
+    if am == 1 or bm == 1 { return (1, 0) }
+    let g: u64 = ck_gcd64(am, bm)
+    if g == 0 {
+        if ar > CK_U64_MAX - br { return (1, 0) }
+        return (0, ar + br)
+    }
+    if g == 1 { return (1, 0) }
+    let ra: u64 = ar % g
+    let rb: u64 = br % g
+    let nr: u64 = if ra >= g - rb { ra - (g - rb) } else { ra + rb }
+    (g, nr)
+
+fn ck_dom_cong_sub(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64) =
+    if am == 1 or bm == 1 { return (1, 0) }
+    let g: u64 = ck_gcd64(am, bm)
+    if g == 0 {
+        if ar >= br { return (0, ar - br) }
+        return (1, 0)
+    }
+    if g == 1 { return (1, 0) }
+    let ra: u64 = ar % g
+    let rb: u64 = br % g
+    let nr: u64 = if ra >= rb { ra - rb } else { g - (rb - ra) }
+    (g, nr)
+
+fn ck_dom_cong_mul(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64) =
+    if am == 0 and ar == 0 { return (0, 0) }
+    if bm == 0 and br == 0 { return (0, 0) }
+    if am == 0 and bm == 0 {
+        let (p: u64, ok: u64) = ck_u64_mul_exact(ar, br)
+        if ok == 0 { return (1, 0) }
+        return (0, p)
+    }
+    if am == 0 {
+        if ar > 1000000000 or bm > 1000000000 { return (1, 0) }
+        let m: u64 = ar * bm
+        if m <= 1 { return (1, 0) }
+        let nr: u64 = if br <= 1000000000 { (ar * br) % m } else { ck_mod_mul(ar, br, m) }
+        return (m, nr)
+    }
+    if bm == 0 {
+        if br > 1000000000 or am > 1000000000 { return (1, 0) }
+        let m: u64 = am * br
+        if m <= 1 { return (1, 0) }
+        let nr: u64 = if ar <= 1000000000 { (ar * br) % m } else { ck_mod_mul(ar, br, m) }
+        return (m, nr)
+    }
+    if am == 1 or bm == 1 { return (1, 0) }
+    if am > 1000000000 or bm > 1000000000 { return (1, 0) }
+    let g1: u64 = ck_gcd64(am * bm, am * (br % bm))
+    let g2: u64 = ck_gcd64(g1, bm * (ar % am))
+    if g2 <= 1 { return (1, 0) }
+    (g2, ck_mod_mul(ar, br, g2))
+
+// O(log m) full-64-bit Extended Euclidean CRT meet:
+//   Returns `(m_out, r_out, 1)` on satisfiable meet, or `(0, 0, 0)` on contradiction!
+//   Soundly retains the larger modulus if `lcm(am, bm)` overflows `u64`.
+fn ck_dom_cong_meet(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64, u64) =
+    if am == 1 { return (bm, ck_cong_norm_r(bm, br), 1) }
+    if bm == 1 { return (am, ck_cong_norm_r(am, ar), 1) }
+    if am == 0 and bm == 0 {
+        if ar == br { return (0, ar, 1) }
+        return (0, 0, 0)
+    }
+    if am == 0 {
+        if (ar % bm) == (br % bm) { return (0, ar, 1) }
+        return (0, 0, 0)
+    }
+    if bm == 0 {
+        if (br % am) == (ar % am) { return (0, br, 1) }
+        return (0, 0, 0)
+    }
+    let ra: u64 = ar % am
+    let rb: u64 = br % bm
+    let g: u64 = ck_gcd64(am, bm)
+    if (ra % g) != (rb % g) { return (0, 0, 0) }
+    if (am % bm) == 0 { return (am, ra, 1) }
+    if (bm % am) == 0 { return (bm, rb, 1) }
+    let m2g: u64 = bm / g
+    let (lcm: u64, lcm_ok: u64) = ck_u64_mul_exact(am, m2g)
+    if lcm_ok == 0 {
+        if am >= bm { return (am, ra, 1) }
+        return (bm, rb, 1)
+    }
+    let diff: u64 =
+        if rb >= ra { ((rb - ra) / g) % m2g }
+        else {
+            let sub_d: u64 = ((ra - rb) / g) % m2g
+            if sub_d == 0 { 0 } else { m2g - sub_d }
+        }
+    let (_g2: u64, inv: u64) = ck_ext_gcd(am / g, m2g)
+    let k: u64 = ck_mod_mul(diff, inv, m2g)
+    let off: u64 = ck_mod_mul(am, k, lcm)
+    let res_r: u64 = if ra >= lcm - off { ra - (lcm - off) } else { ra + off }
+    (lcm, res_r, 1)
+
+fn ck_dom_cong_join(am: u64, ar: u64, bm: u64, br: u64) cap(io) -> (u64, u64) =
+    if am == 1 or bm == 1 { return (1, 0) }
+    if am == 0 and bm == 0 and ar == br { return (0, ar) }
+    let ra: u64 = ck_cong_norm_r(am, ar)
+    let rb: u64 = ck_cong_norm_r(bm, br)
+    let diff: u64 = if ra >= rb { ra - rb } else { rb - ra }
+    let g0: u64 = ck_gcd64(am, bm)
+    let g: u64 = ck_gcd64(g0, diff)
+    if g <= 1 { return (1, 0) }
+    (g, ra % g)
+
+// ---------------------------------------------------------------------------
+// 5. Known-Bits Shift-and-Add Multiply by Constant
+// ---------------------------------------------------------------------------
+
+fn ck_tnum_mul_const(zm: u64, om: u64, c: u64) cap(io) -> (u64, u64) =
+    if (zm & om) != 0 { return (0, 0) }
+    if c == 0 { return (CK_U64_MAX, 0) }
+    if c == 1 { return (zm, om) }
+    let rz: u64 = CK_U64_MAX
+    let ro: u64 = 0
+    let k: u64 = 0
+    let cur: u64 = c
+    loop {
+        if cur == 0 or k >= 64 { break }
+        if (cur & 1) != 0 {
+            let low_z: u64 = if k == 0 { 0 } else { (u64(1) << k) - 1 }
+            let sz_w: u64.wrap = zm << k
+            let so_w: u64.wrap = om << k
+            let sz: u64 = sz_w | low_z
+            let so: u64 = so_w
+            let (nz: u64, no: u64) = ck_tnum_add(rz, ro, sz, so, CK_U64_MAX)
+            rz = nz
+            ro = no
+        }
+        cur = cur >> 1
+        k = k + 1
+    }
+    (rz, ro)
+
+// ---------------------------------------------------------------------------
+// 6. Exact 128-bit Magnitude Division by u64 & Multivariate FD Divisibility
+// ---------------------------------------------------------------------------
+
+// Exact 128-bit sign-magnitude division by u64 `d > 0` (zero state, zero overflow).
+// Writes unsigned remainder to `*rem_p` if `rem_p != 0`. Returns `(ok, qneg, qhi, qlo)`.
+fn ck_s128_div_mod_u64(an: u64, ah: u64, al: u64, d: u64, rem_p: u64) cap(io) -> (u64, u64, u64, u64) =
+    if d == 0 {
+        if rem_p != 0 { _ = ptr_write_u64(rem_p, 0) }
+        return (0, 0, 0, 0)
+    }
+    if ah == 0 and al == 0 {
+        if rem_p != 0 { _ = ptr_write_u64(rem_p, 0) }
+        return (1, 0, 0, 0)
+    }
+    if ah == 0 {
+        let q: u64 = al / d
+        let r: u64 = al % d
+        let qn: u64 = if q == 0 { 0 } else { an }
+        if rem_p != 0 { _ = ptr_write_u64(rem_p, r) }
+        return (1, qn, 0, q)
+    }
+    if d == 1 {
+        if rem_p != 0 { _ = ptr_write_u64(rem_p, 0) }
+        return (1, an, ah, al)
+    }
+    let qh: u64 = 0
+    let ql: u64 = 0
+    let rem_h: u64 = 0
+    let rem_l: u64 = 0
+    let bit: u64 = 128
+    loop {
+        if bit == 0 { break }
+        bit = bit - 1
+        let cur: u64 = if bit >= 64 { (ah >> (bit - 64)) & 1 } else { (al >> bit) & 1 }
+        rem_h = (rem_h << 1) | (rem_l >> 63)
+        rem_l = (rem_l << 1) | cur
+        if ck_u128_cmp(rem_h, rem_l, 0, d) >= 0 {
+            let (nrh: u64, nrl: u64) = ck_u128_sub(rem_h, rem_l, 0, d)
+            rem_h = nrh
+            rem_l = nrl
+            if bit >= 64 { qh = qh | (u64(1) << (bit - 64)) }
+            else { ql = ql | (u64(1) << bit) }
+        }
+    }
+    let qn: u64 = if qh == 0 and ql == 0 { 0 } else { an }
+    if rem_p != 0 { _ = ptr_write_u64(rem_p, rem_l) }
+    (1, qn, qh, ql)
+
+// Verify `div_m | Δ_0^{k0} Δ_1^{k1} Δ_2^{k2} fd(0,0,0)` for all k_j < s_j in-place
+// over caller-owned buffers `fd_n_p: *u8`, `fd_h_p: *u64`, `fd_l_p: *u64`.
+fn ck_dc_check_fd_divisible(
+    fd_n_p: u64, fd_h_p: u64, fd_l_p: u64,
+    s0: u64, s1: u64, s2: u64, div_m: u64
+) cap(io) -> u64 =
+    if div_m <= 1 { return 1 }
+    if fd_n_p == 0 or fd_h_p == 0 or fd_l_p == 0 { return 0 }
+    // Forward differences along axis 2
+    let i0: u64 = 0
+    loop {
+        if i0 >= s0 { break }
+        let i1: u64 = 0
+        loop {
+            if i1 >= s1 { break }
+            let k: u64 = 1
+            loop {
+                if k >= s2 { break }
+                let j: u64 = s2
+                loop {
+                    if j <= k { break }
+                    j = j - 1
+                    let idx1: u64 = (i0 * s1 + i1) * s2 + j
+                    let idx0: u64 = idx1 - 1
+                    let (ok: u64, rn: u64, rh: u64, rl: u64) = ck_s128_sub(
+                        u64(ptr_read_u8(fd_n_p + idx1)), ptr_read_u64(fd_h_p + idx1 * 8), ptr_read_u64(fd_l_p + idx1 * 8),
+                        u64(ptr_read_u8(fd_n_p + idx0)), ptr_read_u64(fd_h_p + idx0 * 8), ptr_read_u64(fd_l_p + idx0 * 8)
+                    )
+                    if ok == 0 { return 0 }
+                    _ = ptr_write_u8(fd_n_p + idx1, rn)
+                    _ = ptr_write_u64(fd_h_p + idx1 * 8, rh)
+                    _ = ptr_write_u64(fd_l_p + idx1 * 8, rl)
+                }
+                k = k + 1
+            }
+            i1 = i1 + 1
+        }
+        i0 = i0 + 1
+    }
+    // Forward differences along axis 1
+    i0 = 0
+    loop {
+        if i0 >= s0 { break }
+        let i2: u64 = 0
+        loop {
+            if i2 >= s2 { break }
+            let k: u64 = 1
+            loop {
+                if k >= s1 { break }
+                let j: u64 = s1
+                loop {
+                    if j <= k { break }
+                    j = j - 1
+                    let idx1: u64 = (i0 * s1 + j) * s2 + i2
+                    let idx0: u64 = idx1 - s2
+                    let (ok: u64, rn: u64, rh: u64, rl: u64) = ck_s128_sub(
+                        u64(ptr_read_u8(fd_n_p + idx1)), ptr_read_u64(fd_h_p + idx1 * 8), ptr_read_u64(fd_l_p + idx1 * 8),
+                        u64(ptr_read_u8(fd_n_p + idx0)), ptr_read_u64(fd_h_p + idx0 * 8), ptr_read_u64(fd_l_p + idx0 * 8)
+                    )
+                    if ok == 0 { return 0 }
+                    _ = ptr_write_u8(fd_n_p + idx1, rn)
+                    _ = ptr_write_u64(fd_h_p + idx1 * 8, rh)
+                    _ = ptr_write_u64(fd_l_p + idx1 * 8, rl)
+                }
+                k = k + 1
+            }
+            i2 = i2 + 1
+        }
+        i0 = i0 + 1
+    }
+    // Forward differences along axis 0
+    let i1: u64 = 0
+    loop {
+        if i1 >= s1 { break }
+        let i2: u64 = 0
+        loop {
+            if i2 >= s2 { break }
+            let k: u64 = 1
+            loop {
+                if k >= s0 { break }
+                let j: u64 = s0
+                loop {
+                    if j <= k { break }
+                    j = j - 1
+                    let idx1: u64 = (j * s1 + i1) * s2 + i2
+                    let idx0: u64 = idx1 - (s1 * s2)
+                    let (ok: u64, rn: u64, rh: u64, rl: u64) = ck_s128_sub(
+                        u64(ptr_read_u8(fd_n_p + idx1)), ptr_read_u64(fd_h_p + idx1 * 8), ptr_read_u64(fd_l_p + idx1 * 8),
+                        u64(ptr_read_u8(fd_n_p + idx0)), ptr_read_u64(fd_h_p + idx0 * 8), ptr_read_u64(fd_l_p + idx0 * 8)
+                    )
+                    if ok == 0 { return 0 }
+                    _ = ptr_write_u8(fd_n_p + idx1, rn)
+                    _ = ptr_write_u64(fd_h_p + idx1 * 8, rh)
+                    _ = ptr_write_u64(fd_l_p + idx1 * 8, rl)
+                }
+                k = k + 1
+            }
+            i2 = i2 + 1
+        }
+        i1 = i1 + 1
+    }
+    let rem_buf: [u64; 1]
+    let tot: u64 = s0 * s1 * s2
+    let p: u64 = 0
+    loop {
+        if p >= tot { break }
+        let (okd: u64, _qn: u64, _qh: u64, _ql: u64) = ck_s128_div_mod_u64(
+            u64(ptr_read_u8(fd_n_p + p)), ptr_read_u64(fd_h_p + p * 8), ptr_read_u64(fd_l_p + p * 8),
+            div_m, ptr_of(rem_buf)
+        )
+        if okd == 0 or rem_buf[0] != 0 { return 0 }
+        p = p + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 7. Stateless Exact Signed 256-Bit Arithmetic (`wide256`, 0 `state`, Wasm-Safe)
+//    4-limb little-endian two's-complement `i256` at pointer `p: u64` (`[u64; 4]`).
+//    Range: [-2^255, 2^255 - 1]. Uses `ck_u128_mul64_hi` (100% Wasm-safe!).
+// ---------------------------------------------------------------------------
+
+fn ck_w256_from_i64(dst: u64, x: i64) cap(io) -> u64 =
+    let sgn: u64 = if x < 0 { CK_U64_MAX } else { 0 }
+    _ = ptr_write_u64(dst, u64(x))
+    _ = ptr_write_u64(dst + 8, sgn)
+    _ = ptr_write_u64(dst + 16, sgn)
+    _ = ptr_write_u64(dst + 24, sgn)
+    1
+
+fn ck_w256_is_zero(a: u64) cap(io) -> u64 =
+    let bits: u64 = ptr_read_u64(a) | ptr_read_u64(a + 8) | ptr_read_u64(a + 16) | ptr_read_u64(a + 24)
+    if bits == 0 { 1 } else { 0 }
+
+// Exact signed 256-bit comparison: returns -1 if a < b, 0 if a == b, 1 if a > b.
+fn ck_w256_cmp(a: u64, b: u64) cap(io) -> i64 =
+    let a3: i64 = i64(ptr_read_u64(a + 24))
+    let b3: i64 = i64(ptr_read_u64(b + 24))
+    if a3 < b3 { return -1 }
+    if a3 > b3 { return 1 }
+    let a2: u64 = ptr_read_u64(a + 16)
+    let b2: u64 = ptr_read_u64(b + 16)
+    if a2 < b2 { return -1 }
+    if a2 > b2 { return 1 }
+    let a1: u64 = ptr_read_u64(a + 8)
+    let b1: u64 = ptr_read_u64(b + 8)
+    if a1 < b1 { return -1 }
+    if a1 > b1 { return 1 }
+    let a0: u64 = ptr_read_u64(a)
+    let b0: u64 = ptr_read_u64(b)
+    if a0 < b0 { -1 } else if a0 > b0 { 1 } else { 0 }
+
+// Exact signed 256-bit addition: `dst = a + b`. Returns 1 iff no signed overflow.
+fn ck_w256_add(dst: u64, a: u64, b: u64) cap(io) -> u64 =
+    let a0: u64 = ptr_read_u64(a);      let b0: u64 = ptr_read_u64(b)
+    let a1: u64 = ptr_read_u64(a + 8);  let b1: u64 = ptr_read_u64(b + 8)
+    let a2: u64 = ptr_read_u64(a + 16); let b2: u64 = ptr_read_u64(b + 16)
+    let a3: u64 = ptr_read_u64(a + 24); let b3: u64 = ptr_read_u64(b + 24)
+    let s0: u64.wrap = a0 + b0
+    let c0: u64 = if s0 < a0 { 1 } else { 0 }
+    let t1: u64.wrap = a1 + b1
+    let c1a: u64 = if t1 < a1 { 1 } else { 0 }
+    let s1: u64.wrap = t1 + c0
+    let c1: u64 = c1a + (if s1 < t1 { 1 } else { 0 })
+    let t2: u64.wrap = a2 + b2
+    let c2a: u64 = if t2 < a2 { 1 } else { 0 }
+    let s2: u64.wrap = t2 + c1
+    let c2: u64 = c2a + (if s2 < t2 { 1 } else { 0 })
+    let t3: u64.wrap = a3 + b3
+    let s3: u64.wrap = t3 + c2
+    let sa: u64 = a3 >> 63
+    let sb: u64 = b3 >> 63
+    let ss: u64 = s3 >> 63
+    if sa == sb and ss != sa { return 0 }
+    _ = ptr_write_u64(dst, s0)
+    _ = ptr_write_u64(dst + 8, s1)
+    _ = ptr_write_u64(dst + 16, s2)
+    _ = ptr_write_u64(dst + 24, s3)
+    1
+
+// Exact signed 256-bit negation: `dst = -a`. Returns 0 on `-2^255` overflow.
+fn ck_w256_neg(dst: u64, a: u64) cap(io) -> u64 =
+    let a0: u64 = ptr_read_u64(a)
+    let a1: u64 = ptr_read_u64(a + 8)
+    let a2: u64 = ptr_read_u64(a + 16)
+    let a3: u64 = ptr_read_u64(a + 24)
+    if a3 == 9223372036854775808 and (a0 | a1 | a2) == 0 { return 0 }
+    let n0: u64 = a0 ^ CK_U64_MAX; let n1: u64 = a1 ^ CK_U64_MAX
+    let n2: u64 = a2 ^ CK_U64_MAX; let n3: u64 = a3 ^ CK_U64_MAX
+    let r0: u64.wrap = n0 + 1
+    let c0: u64 = if r0 == 0 { 1 } else { 0 }
+    let r1: u64.wrap = n1 + c0
+    let c1: u64 = if c0 == 1 and r1 == 0 { 1 } else { 0 }
+    let r2: u64.wrap = n2 + c1
+    let c2: u64 = if c1 == 1 and r2 == 0 { 1 } else { 0 }
+    let r3: u64.wrap = n3 + c2
+    _ = ptr_write_u64(dst, r0)
+    _ = ptr_write_u64(dst + 8, r1)
+    _ = ptr_write_u64(dst + 16, r2)
+    _ = ptr_write_u64(dst + 24, r3)
+    1
+
+// Exact signed 256-bit subtraction: `dst = a - b`. Returns 1 iff no signed overflow.
+fn ck_w256_sub(dst: u64, a: u64, b: u64) cap(io) -> u64 =
+    let nb: [u64; 4]
+    let nbp: u64 = ptr_of(nb)
+    if ck_w256_neg(nbp, b) == 0 {
+        // Special case: b == -2^255; a - (-2^255) = a + 2^255 overflows iff a >= 0!
+        let a3: u64 = ptr_read_u64(a + 24)
+        if (a3 >> 63) == 0 { return 0 }
+        let s3: u64.wrap = a3 + 9223372036854775808
+        _ = ptr_write_u64(dst, ptr_read_u64(a))
+        _ = ptr_write_u64(dst + 8, ptr_read_u64(a + 8))
+        _ = ptr_write_u64(dst + 16, ptr_read_u64(a + 16))
+        _ = ptr_write_u64(dst + 24, s3)
+        return 1
+    }
+    ck_w256_add(dst, a, nbp)
+
+// Exact signed `i256 * i64 -> i256`: `dst = a * k`. Returns 1 iff no signed overflow.
+fn ck_w256_mul_i64(dst: u64, a: u64, k: i64) cap(io) -> u64 =
+    let a0: u64 = ptr_read_u64(a)
+    let a1: u64 = ptr_read_u64(a + 8)
+    let a2: u64 = ptr_read_u64(a + 16)
+    let a3: u64 = ptr_read_u64(a + 24)
+    if k == 0 or (a0 | a1 | a2 | a3) == 0 {
+        return ck_w256_from_i64(dst, 0)
+    }
+    let sa: u64 = a3 >> 63
+    let sk: u64 = if k < 0 { 1 } else { 0 }
+    let u0: u64 = a0; let u1: u64 = a1; let u2: u64 = a2; let u3: u64 = a3
+    if sa == 1 {
+        let n0: u64.wrap = (a0 ^ CK_U64_MAX) + 1
+        let c0: u64 = if n0 == 0 { 1 } else { 0 }
+        let n1: u64.wrap = (a1 ^ CK_U64_MAX) + c0
+        let c1: u64 = if c0 == 1 and n1 == 0 { 1 } else { 0 }
+        let n2: u64.wrap = (a2 ^ CK_U64_MAX) + c1
+        let c2: u64 = if c1 == 1 and n2 == 0 { 1 } else { 0 }
+        let n3: u64.wrap = (a3 ^ CK_U64_MAX) + c2
+        u0 = n0; u1 = n1; u2 = n2; u3 = n3
+    }
+    let ku: u64 = ck_i64_abs_u64(k)
+    let p0_lo: u64.wrap = u0 * ku
+    let p0_hi: u64 = ck_u128_mul64_hi(u0, ku)
+    let p1_lo: u64.wrap = u1 * ku
+    let p1_hi: u64 = ck_u128_mul64_hi(u1, ku)
+    let r1: u64.wrap = p1_lo + p0_hi
+    let c1m: u64 = p1_hi + (if r1 < p1_lo { 1 } else { 0 })
+    let p2_lo: u64.wrap = u2 * ku
+    let p2_hi: u64 = ck_u128_mul64_hi(u2, ku)
+    let r2: u64.wrap = p2_lo + c1m
+    let c2m: u64 = p2_hi + (if r2 < p2_lo { 1 } else { 0 })
+    let p3_lo: u64.wrap = u3 * ku
+    let p3_hi: u64 = ck_u128_mul64_hi(u3, ku)
+    let r3: u64.wrap = p3_lo + c2m
+    let c3m: u64 = p3_hi + (if r3 < p3_lo { 1 } else { 0 })
+    if c3m != 0 { return 0 }
+    let rneg: u64 = sa ^ sk
+    if rneg == 0 {
+        if (r3 >> 63) != 0 { return 0 }
+        _ = ptr_write_u64(dst, p0_lo)
+        _ = ptr_write_u64(dst + 8, r1)
+        _ = ptr_write_u64(dst + 16, r2)
+        _ = ptr_write_u64(dst + 24, r3)
+        return 1
+    }
+    if r3 > 9223372036854775808 or (r3 == 9223372036854775808 and (p0_lo | r1 | r2) != 0) { return 0 }
+    if r3 == 9223372036854775808 {
+        _ = ptr_write_u64(dst, 0)
+        _ = ptr_write_u64(dst + 8, 0)
+        _ = ptr_write_u64(dst + 16, 0)
+        _ = ptr_write_u64(dst + 24, 9223372036854775808)
+        return 1
+    }
+    _ = ptr_write_u64(dst, p0_lo)
+    _ = ptr_write_u64(dst + 8, r1)
+    _ = ptr_write_u64(dst + 16, r2)
+    _ = ptr_write_u64(dst + 24, r3)
+    ck_w256_neg(dst, dst)
+
+// Exact 128 x 128 -> 256-bit unsigned product (Wasm-safe via `ck_u128_mul64_hi`).
+fn ck_w256_mul_u128(dst: u64, alo: u64, ahi: u64, blo: u64, bhi: u64) cap(io) -> u64 =
+    let p00_lo: u64.wrap = alo * blo
+    let p00_hi: u64 = ck_u128_mul64_hi(alo, blo)
+    let p01_lo: u64.wrap = alo * bhi
+    let p01_hi: u64 = ck_u128_mul64_hi(alo, bhi)
+    let p10_lo: u64.wrap = ahi * blo
+    let p10_hi: u64 = ck_u128_mul64_hi(ahi, blo)
+    let p11_lo: u64.wrap = ahi * bhi
+    let p11_hi: u64 = ck_u128_mul64_hi(ahi, bhi)
+
+    let s1a: u64.wrap = p00_hi + p01_lo
+    let c1a: u64 = if s1a < p00_hi { 1 } else { 0 }
+    let r1: u64.wrap = s1a + p10_lo
+    let c1b: u64 = if r1 < s1a { 1 } else { 0 }
+    let carry1: u64 = c1a + c1b
+
+    let s2a: u64.wrap = p01_hi + p10_hi
+    let c2a: u64 = if s2a < p01_hi { 1 } else { 0 }
+    let s2b: u64.wrap = s2a + p11_lo
+    let c2b: u64 = if s2b < s2a { 1 } else { 0 }
+    let r2: u64.wrap = s2b + carry1
+    let c2c: u64 = if r2 < s2b { 1 } else { 0 }
+    let carry2: u64 = c2a + c2b + c2c
+
+    let r3: u64.wrap = p11_hi + carry2
+    _ = ptr_write_u64(dst, p00_lo)
+    _ = ptr_write_u64(dst + 8, r1)
+    _ = ptr_write_u64(dst + 16, r2)
+    _ = ptr_write_u64(dst + 24, r3)
+    1
+
+// Exact signed 128 x 128 -> 256-bit product. Returns 1 iff no signed i256 overflow.
+fn ck_w256_mul_i128(dst: u64, alo0: u64, ahi0: i64, blo0: u64, bhi0: i64) cap(io) -> u64 =
+    let neg_a: u64 = if ahi0 < 0 { 1 } else { 0 }
+    let neg_b: u64 = if bhi0 < 0 { 1 } else { 0 }
+    let alo: u64 = alo0; let ahi: u64 = u64(ahi0)
+    if neg_a == 1 {
+        let na: u64.wrap = (alo ^ CK_U64_MAX) + 1
+        let ca: u64 = if na == 0 { 1 } else { 0 }
+        let ah: u64.wrap = (ahi ^ CK_U64_MAX) + ca
+        alo = na; ahi = ah
+    }
+    let blo: u64 = blo0; let bhi: u64 = u64(bhi0)
+    if neg_b == 1 {
+        let nb: u64.wrap = (blo ^ CK_U64_MAX) + 1
+        let cb: u64 = if nb == 0 { 1 } else { 0 }
+        let bh: u64.wrap = (bhi ^ CK_U64_MAX) + cb
+        blo = nb; bhi = bh
+    }
+    _ = ck_w256_mul_u128(dst, alo, ahi, blo, bhi)
+    let rneg: u64 = neg_a ^ neg_b
+    let r3: u64 = ptr_read_u64(dst + 24)
+    if rneg == 0 {
+        if (r3 >> 63) != 0 { return 0 }
+        return 1
+    }
+    if r3 > 9223372036854775808 or (r3 == 9223372036854775808 and (ptr_read_u64(dst) | ptr_read_u64(dst + 8) | ptr_read_u64(dst + 16)) != 0) {
+        return 0
+    }
+    if r3 == 9223372036854775808 { return 1 }
+    ck_w256_neg(dst, dst)
+
+// ---------------------------------------------------------------------------
+// 7. Freestanding FIPS 180-4 SHA-256 (Prefix-Safe `ck_sha256_*`, 0 `state`)
+// ---------------------------------------------------------------------------
+
+const CK_SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+fn ck_sha256_compress_block(ctx: u64, blk: u64) cap(io) -> u32 =
+    let w: [u32; 64]
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        let o: u64 = i * 4
+        let b0: u32 = u32(ptr_read_u8(blk + o))
+        let b1: u32 = u32(ptr_read_u8(blk + o + 1))
+        let b2: u32 = u32(ptr_read_u8(blk + o + 2))
+        let b3: u32 = u32(ptr_read_u8(blk + o + 3))
+        w[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        i = i + 1
+    }
+    i = 16
+    loop {
+        if i >= 64 { break }
+        let w15: u32.wrap = w[i - 15]
+        let w2: u32.wrap = w[i - 2]
+        let s0: u32.wrap = ((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)
+        let s1: u32.wrap = ((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)
+        let w16: u32.wrap = w[i - 16]
+        let w7: u32.wrap = w[i - 7]
+        w[i] = w16 + s0 + w7 + s1
+        i = i + 1
+    }
+    let a: u32.wrap = u32(ptr_read_u32(ctx))
+    let b: u32.wrap = u32(ptr_read_u32(ctx + 4))
+    let c: u32.wrap = u32(ptr_read_u32(ctx + 8))
+    let d: u32.wrap = u32(ptr_read_u32(ctx + 12))
+    let e: u32.wrap = u32(ptr_read_u32(ctx + 16))
+    let f: u32.wrap = u32(ptr_read_u32(ctx + 20))
+    let g: u32.wrap = u32(ptr_read_u32(ctx + 24))
+    let h: u32.wrap = u32(ptr_read_u32(ctx + 28))
+    i = 0
+    loop {
+        if i >= 64 { break }
+        let s1r: u32.wrap = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))
+        let ch: u32.wrap = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+        let ki: u32.wrap = CK_SHA256_K[i]
+        let wi: u32.wrap = w[i]
+        let t1: u32.wrap = h + s1r + ch + ki + wi
+        let s0r: u32.wrap = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))
+        let maj: u32.wrap = (a & b) ^ (a & c) ^ (b & c)
+        let t2: u32.wrap = s0r + maj
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        i = i + 1
+    }
+    let h0: u32.wrap = u32(ptr_read_u32(ctx))
+    let h1: u32.wrap = u32(ptr_read_u32(ctx + 4))
+    let h2: u32.wrap = u32(ptr_read_u32(ctx + 8))
+    let h3: u32.wrap = u32(ptr_read_u32(ctx + 12))
+    let h4: u32.wrap = u32(ptr_read_u32(ctx + 16))
+    let h5: u32.wrap = u32(ptr_read_u32(ctx + 20))
+    let h6: u32.wrap = u32(ptr_read_u32(ctx + 24))
+    let h7: u32.wrap = u32(ptr_read_u32(ctx + 28))
+    _ = ptr_write_u32(ctx, u64(h0 + a))
+    _ = ptr_write_u32(ctx + 4, u64(h1 + b))
+    _ = ptr_write_u32(ctx + 8, u64(h2 + c))
+    _ = ptr_write_u32(ctx + 12, u64(h3 + d))
+    _ = ptr_write_u32(ctx + 16, u64(h4 + e))
+    _ = ptr_write_u32(ctx + 20, u64(h5 + f))
+    _ = ptr_write_u32(ctx + 24, u64(h6 + g))
+    _ = ptr_write_u32(ctx + 28, u64(h7 + h))
+    1
+
+fn ck_sha256_init(ctx: u64) with Inline cap(io) -> u32 =
+    if ctx == 0 { return 0 }
+    _ = ptr_write_u32(ctx,      0x6a09e667)
+    _ = ptr_write_u32(ctx + 4,  0xbb67ae85)
+    _ = ptr_write_u32(ctx + 8,  0x3c6ef372)
+    _ = ptr_write_u32(ctx + 12, 0xa54ff53a)
+    _ = ptr_write_u32(ctx + 16, 0x510e527f)
+    _ = ptr_write_u32(ctx + 20, 0x9b05688c)
+    _ = ptr_write_u32(ctx + 24, 0x1f83d9ab)
+    _ = ptr_write_u32(ctx + 28, 0x5be0cd19)
+    _ = ptr_write_u64(ctx + 32, 0)
+    _ = ptr_write_u64(ctx + 40, 0)
+    1
+
+fn ck_sha256_update(ctx: u64, data: u64, len: u64) cap(io) -> u32 =
+    if ctx == 0 { return 0 }
+    if len == 0 { return 1 }
+    if data == 0 { return 0 }
+    let total: u64.wrap = ptr_read_u64(ctx + 32)
+    let blen: u64 = ptr_read_u64(ctx + 40)
+    let blk: u64 = ctx + 48
+    let off: u64 = 0
+    total = total + len
+    _ = ptr_write_u64(ctx + 32, total)
+    if blen > 0 {
+        let need: u64 = 64 - blen
+        let take: u64 = if len < need { len } else { need }
+        let i: u64 = 0
+        loop {
+            if i >= take { break }
+            _ = ptr_write_u8(blk + blen + i, u64(ptr_read_u8(data + i)))
+            i = i + 1
+        }
+        blen = blen + take
+        off = take
+        if blen == 64 {
+            _ = ck_sha256_compress_block(ctx, blk)
+            blen = 0
+        }
+    }
+    loop {
+        if len - off < 64 { break }
+        _ = ck_sha256_compress_block(ctx, data + off)
+        off = off + 64
+    }
+    let rem: u64 = len - off
+    if rem > 0 {
+        let j: u64 = 0
+        loop {
+            if j >= rem { break }
+            _ = ptr_write_u8(blk + blen + j, u64(ptr_read_u8(data + off + j)))
+            j = j + 1
+        }
+        blen = blen + rem
+    }
+    _ = ptr_write_u64(ctx + 40, blen)
+    1
+
+fn ck_sha256_final(ctx: u64, out32: u64) cap(io) -> u32 =
+    if ctx == 0 or out32 == 0 { return 0 }
+    let total: u64 = ptr_read_u64(ctx + 32)
+    let blen: u64 = ptr_read_u64(ctx + 40)
+    if blen >= 64 { return 0 }
+    let blk: u64 = ctx + 48
+    _ = ptr_write_u8(blk + blen, 0x80)
+    blen = blen + 1
+    if blen > 56 {
+        loop {
+            if blen >= 64 { break }
+            _ = ptr_write_u8(blk + blen, 0)
+            blen = blen + 1
+        }
+        _ = ck_sha256_compress_block(ctx, blk)
+        blen = 0
+    }
+    loop {
+        if blen >= 56 { break }
+        _ = ptr_write_u8(blk + blen, 0)
+        blen = blen + 1
+    }
+    let bits: u64.wrap = total << 3
+    _ = ptr_write_u8(blk + 56, (bits >> 56) & 255)
+    _ = ptr_write_u8(blk + 57, (bits >> 48) & 255)
+    _ = ptr_write_u8(blk + 58, (bits >> 40) & 255)
+    _ = ptr_write_u8(blk + 59, (bits >> 32) & 255)
+    _ = ptr_write_u8(blk + 60, (bits >> 24) & 255)
+    _ = ptr_write_u8(blk + 61, (bits >> 16) & 255)
+    _ = ptr_write_u8(blk + 62, (bits >> 8) & 255)
+    _ = ptr_write_u8(blk + 63, bits & 255)
+    _ = ck_sha256_compress_block(ctx, blk)
+    let j: u64 = 0
+    loop {
+        if j >= 8 { break }
+        let w: u64 = u64(ptr_read_u32(ctx + j * 4))
+        let o: u64 = j * 4
+        _ = ptr_write_u8(out32 + o,     (w >> 24) & 255)
+        _ = ptr_write_u8(out32 + o + 1, (w >> 16) & 255)
+        _ = ptr_write_u8(out32 + o + 2, (w >> 8) & 255)
+        _ = ptr_write_u8(out32 + o + 3, w & 255)
+        j = j + 1
+    }
+    _ = ptr_write_u64(ctx + 40, 0)
+    1
+
+fn ck_sha256_bytes(data: u64, len: u64, out32: u64) cap(io) -> u32 =
+    let ctx: [u64; 14]
+    let cp: u64 = ptr_of(ctx)
+    if ck_sha256_init(cp) == 0 { return 0 }
+    if len > 0 {
+        if ck_sha256_update(cp, data, len) == 0 { return 0 }
+    }
+    ck_sha256_final(cp, out32)

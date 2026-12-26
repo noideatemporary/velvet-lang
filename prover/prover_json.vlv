@@ -25,8 +25,8 @@ const OUT_PF_FALSE:   [u8] = ",\"always\":false}"
 const OUT_PF_END:     [u8] = "]}"
 const OUT_NAME_HDR:   [u8] = ",\"name\":\""
 
-// Wave 36: Proved bounds-check AST IDs recorded per query (emitted as `proved_facts.bc_safe` on proved queries)
-state pf_bc_ast:  [u64; 256]
+// Wave 36/37: Proved bounds-check AST IDs recorded per query (emitted as `proved_facts.bc_safe` on proved queries)
+state pf_bc_ast:  [u64; 1024]
 state pf_bc_cnt:  [u64; 1]
 
 fn pf_bc_push(aid: u64) cap(io) -> u64 =
@@ -34,22 +34,195 @@ fn pf_bc_push(aid: u64) cap(io) -> u64 =
     let n: u64 = pf_bc_cnt[0]
     let i: u64 = 0
     loop {
-        if i >= n or i >= 256 { break }
+        if i >= n or i >= 1024 { break }
         if pf_bc_ast[i] == aid { return 0 }
         i = i + 1
     }
-    if n < 256 {
+    if n < 1024 {
         pf_bc_ast[n] = aid
         pf_bc_cnt[0] = n + 1
         return 1
     }
     0
 
+fn pf_track_push(aid: u32, nd: u64, is_var: u8, ty: u64) cap(io) -> u64 =
+    if aid == 0 { return 0 }
+    if ty_is_float(ty) == 1 or ty == TyKind.Bool { return 0 }
+    let n: u64 = pf_tr_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= n or i >= 256 { break }
+        if pf_tr_ast[i] == aid and pf_tr_is_var[i] == is_var and pf_tr_nd[i] == nd { return 0 }
+        i = i + 1
+    }
+    if n < 256 {
+        pf_tr_ast[n] = aid
+        pf_tr_nd[n] = nd
+        pf_tr_is_var[n] = is_var
+        pf_tr_sig[n] = u8(ty_is_signed(ty))
+        pf_tr_seen[n] = 0
+        pf_tr_lo[n] = 0
+        pf_tr_hi[n] = 0
+        pf_tr_zm[n] = 0
+        pf_tr_om[n] = 0
+        pf_tr_aln_sh[n] = 0
+        pf_tr_aln_rem[n] = 0
+        pf_tr_nz[n] = 0
+        pf_tr_novf[n] = 0
+        pf_tr_cnt[0] = n + 1
+        return 1
+    }
+    0
+
+fn pf_no_ovf_push(aid: u32) cap(io) -> u64 =
+    if aid == 0 { return 0 }
+    let n: u64 = pf_no_ovf_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= n or i >= 256 { break }
+        if pf_no_ovf_ast[i] == aid { return 0 }
+        i = i + 1
+    }
+    if n < 256 {
+        pf_no_ovf_ast[n] = aid
+        pf_no_ovf_cnt[0] = n + 1
+        return 1
+    }
+    0
+
+fn pf_disj_push(p1: u32, p2: u16, sep: u64) cap(io) -> u64 =
+    let n: u64 = pf_disj_cnt[0]
+    if n >= 128 { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if pf_disj_p1[i] == p1 and pf_disj_p2[i] == p2 { return 0 }
+        i = i + 1
+    }
+    pf_disj_p1[n] = p1
+    pf_disj_p2[n] = p2
+    pf_disj_sep[n] = if sep > 0 { sep } else { 1 }
+    pf_disj_seen[n] = 0
+    pf_disj_cnt[0] = n + 1
+    1
+
+fn pf_val_push(aid: u32, kind: u8, aux8: u8, aux16: u16, v0: u64, v1: u64) cap(io) -> u64 =
+    let n: u64 = pf_val_cnt[0]
+    if n >= 1024 { return 0 }
+    pf_val_ast[n] = aid
+    pf_val_kind[n] = kind
+    pf_val_aux8[n] = aux8
+    pf_val_aux16[n] = aux16
+    pf_val_v0[n] = v0
+    pf_val_v1[n] = v1
+    pf_val_cnt[0] = n + 1
+    1
+
+// Materialize all proved facts from the current query into `pf_val_*` SoA.
+// Clears everything if `qm[19] == 1` (`td_fallback`)!
+fn vpf2_materialize_facts() cap(io) -> u64 =
+    pf_val_cnt[0] = 0
+    if qm[19] == 1 { return 0 }
+    // 1. DEAD_BR
+    let nbf: u64 = if qm[16] <= 1024 { qm[16] } else { 1024 }
+    let k: u64 = 0
+    loop {
+        if k >= nbf { break }
+        let r: u8 = pf_reach[k]
+        if r == 1 or r == 2 {
+            let _p: u64 = pf_val_push(u32(pf_bid[k]), VPF2_DEAD_BR, if r == 1 { 1 } else { 0 }, 0, 0, 0)
+        }
+        k = k + 1
+    }
+    // 2. BC_SAFE
+    let nbc: u64 = if pf_bc_cnt[0] <= 1024 { pf_bc_cnt[0] } else { 1024 }
+    k = 0
+    loop {
+        if k >= nbc { break }
+        let _p: u64 = pf_val_push(u32(pf_bc_ast[k]), VPF2_BC_SAFE, 0, 0, 0, 0)
+        k = k + 1
+    }
+    // 3..8. Tracked node/var joined facts (RANGE_U64, RANGE_I64, TNUM, ALIGN, NONZERO, NO_OVERFLOW)
+    let ntr: u64 = if pf_tr_cnt[0] <= 256 { pf_tr_cnt[0] } else { 256 }
+    k = 0
+    loop {
+        if k >= ntr { break }
+        if pf_tr_seen[k] == 1 {
+            let aid: u32 = pf_tr_ast[k]
+            if pf_tr_sig[k] == 0 {
+                if pf_tr_lo[k] <= pf_tr_hi[k] {
+                    let _p3: u64 = pf_val_push(aid, VPF2_RANGE_U64, 0, 0, pf_tr_lo[k], pf_tr_hi[k])
+                }
+            } else {
+                if i64(pf_tr_lo[k]) <= i64(pf_tr_hi[k]) {
+                    let _p4: u64 = pf_val_push(aid, VPF2_RANGE_I64, 0, 0, pf_tr_lo[k], pf_tr_hi[k])
+                }
+            }
+            if pf_tr_zm[k] != 0 or pf_tr_om[k] != 0 {
+                let _p5: u64 = pf_val_push(aid, VPF2_TNUM, 0, 0, pf_tr_zm[k], pf_tr_om[k])
+            }
+            if pf_tr_aln_sh[k] >= 1 {
+                let _p6: u64 = pf_val_push(aid, VPF2_ALIGN, pf_tr_aln_sh[k], 0, pf_tr_aln_rem[k], 0)
+            }
+            if pf_tr_nz[k] == 1 {
+                let _p7: u64 = pf_val_push(aid, VPF2_NONZERO, 0, 0, 0, 0)
+            }
+            if pf_tr_novf[k] == 1 {
+                let _p8: u64 = pf_val_push(aid, VPF2_NO_OVERFLOW, 0, 0, 0, 0)
+            }
+        }
+        k = k + 1
+    }
+    // 8b. Explicit no_ovf_ids
+    let nno: u64 = if pf_no_ovf_cnt[0] <= 256 { pf_no_ovf_cnt[0] } else { 256 }
+    k = 0
+    loop {
+        if k >= nno { break }
+        let _p8b: u64 = pf_val_push(pf_no_ovf_ast[k], VPF2_NO_OVERFLOW, 0, 0, 0, 0)
+        k = k + 1
+    }
+    // 9. DISJOINT
+    let ndj: u64 = if pf_disj_cnt[0] <= 128 { pf_disj_cnt[0] } else { 128 }
+    k = 0
+    loop {
+        if k >= ndj { break }
+        if pf_disj_sep[k] > 0 {
+            let _p9: u64 = pf_val_push(pf_disj_p1[k], VPF2_DISJOINT, 0, pf_disj_p2[k], pf_disj_sep[k], 0)
+        }
+        k = k + 1
+    }
+    pf_val_cnt[0]
+
+// Encode current query's `pf_val_*` SoA into fixed 32-byte LE VPF2 records at `dst_ptr`.
+// Returns number of 32-byte records written (bytes = count * 32).
+fn vpf2_encode_query(dst_ptr: u64, cap_b: u64, fid: u32) cap(io) -> u32 =
+    if qm[19] == 1 or dst_ptr == 0 or cap_b < 32 { return 0 }
+    let n: u64 = pf_val_cnt[0]
+    if n > 1024 { n = 1024 }
+    let max_rec: u64 = cap_b >> 5
+    if n > max_rec { n = max_rec }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let rp: u64 = dst_ptr + (i << 5)
+        _ = ptr_write_u32(rp, u64(fid))
+        _ = ptr_write_u32(rp + 4, u64(pf_val_ast[i]))
+        _ = ptr_write_u8(rp + 8, u64(pf_val_kind[i]))
+        _ = ptr_write_u8(rp + 9, u64(pf_val_aux8[i]))
+        _ = ptr_write_u16(rp + 10, u64(pf_val_aux16[i]))
+        _ = ptr_write_u32(rp + 12, 0)
+        _ = ptr_write_u64(rp + 16, pf_val_v0[i])
+        _ = ptr_write_u64(rp + 24, pf_val_v1[i])
+        i = i + 1
+    }
+    u32(n)
+
 // Iterative JSON expression parser stack (max depth 1024)
 state jp_node:    [u64; 1024]
 state jp_field:   [u8; 1024]
 state jp_alias:   [u64; 1024]
 state jp_cf_flag: [u8; 1024] // bit0=saw "v", bit1=saw "bits", bit2=saw explicit "ty", bits4..5=child a implicit ConstFloat (1="v", 2="bits")
+state jp_ast_id:  [u32; 1024]
 
 // Overflow `let` DAG-alias table (vars beyond the 32 solver slots, up to 128 total vars!)
 // Keeping var_arena/env/DBM/ce_var/wit_val strictly <= 32 avoids OOB in fixed-32 solver modules
@@ -246,7 +419,7 @@ fn expr_intern(cur: u64) cap(io) -> u64 =
             hc_id[slot] = u32(cur)
             if opk == OpKind.If and bid != 0 {
                 let nc: u64 = qm[21]
-                if nc < 256 { pf_if_nd[nc] = cur }
+                if nc < 1024 { pf_if_nd[nc] = cur }
                 qm[21] = nc + 1
             }
             return cur
@@ -267,7 +440,7 @@ fn expr_intern(cur: u64) cap(io) -> u64 =
     }
     if opk == OpKind.If and bid != 0 {
         let nc2: u64 = qm[21]
-        if nc2 < 256 { pf_if_nd[nc2] = cur }
+        if nc2 < 1024 { pf_if_nd[nc2] = cur }
         qm[21] = nc2 + 1
     }
     cur
@@ -660,6 +833,7 @@ fn json_parse_expr() cap(io) -> u64 =
     jp_field[0] = 0
     jp_alias[0] = 0
     jp_cf_flag[0] = 0
+    jp_ast_id[0] = 0
     let sp: u64 = 1
     let steps: u64 = 0
     loop {
@@ -675,8 +849,10 @@ fn json_parse_expr() cap(io) -> u64 =
             qm[12] = qm[12] + 1
             let al: u64 = jp_alias[sp - 1]
             let cf_end: u8 = jp_cf_flag[sp - 1]
+            let ast_end: u32 = jp_ast_id[sp - 1]
             jp_alias[sp - 1] = 0
             jp_cf_flag[sp - 1] = 0
+            jp_ast_id[sp - 1] = 0
             let cur_op_end: u64 = ExprNode.get(expr_arena, cur, op)
             if cur_op_end == OpKind.IsNan or cur_op_end == OpKind.Finite {
                 if (cf_end & 4) == 0 {
@@ -725,6 +901,17 @@ fn json_parse_expr() cap(io) -> u64 =
                 }
             }
             let canon: u64 = if al != 0 { al } else { expr_intern(cur) }
+            if ast_end != 0 and canon != 0 {
+                let c_op: u64 = ExprNode.get(expr_arena, canon, op)
+                let c_ty: u64 = ExprNode.get(expr_arena, canon, ty)
+                if c_op == OpKind.Var {
+                    let _ptv: u64 = pf_track_push(ast_end, ExprNode.get(expr_arena, canon, a), 1, c_ty)
+                } else if c_op >= OpKind.Lt and c_op <= OpKind.Ge {
+                    let _apbc: u64 = pf_bc_push(u64(ast_end))
+                } else {
+                    let _pte: u64 = pf_track_push(ast_end, canon, 0, c_ty)
+                }
+            }
             if canon != cur {
                 if sp > 1 {
                     let par: u64 = jp_node[sp - 2]
@@ -858,6 +1045,7 @@ fn json_parse_expr() cap(io) -> u64 =
                     jp_node[sp] = child
                     jp_alias[sp] = 0
                     jp_cf_flag[sp] = 0
+                    jp_ast_id[sp] = 0
                     sp = sp + 1
                 }
             } else if kl == 6 and in_match_lit(ko, 4, 118, 105, 114, 95) == 1
@@ -866,7 +1054,7 @@ fn json_parse_expr() cap(io) -> u64 =
             } else if kl == 6 and in_match_lit(ko, 4, 97, 115, 116, 95) == 1
                       and in_byte(ko + 4) == 105 and in_byte(ko + 5) == 100 {
                 let aid_e: u64 = in_parse_nonneg_u64()
-                let _ap: u64 = pf_bc_push(aid_e)
+                jp_ast_id[sp - 1] = u32(aid_e)
             } else {
                 qm[11] = 1
                 break
@@ -947,7 +1135,7 @@ fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
                         if pi >= 64 { qm[11] = 1; break }
                         pi = pi + 1
                         qm[12] = qm[12] + 1
-                        let pno: u64 = 0; let pnl: u64 = 0; let pty: u64 = TyKind.U64
+                        let pno: u64 = 0; let pnl: u64 = 0; let pty: u64 = TyKind.U64; let paid: u32 = 0
                         let pk: u64 = 0
                         loop {
                             if qm[11] != 0 or pk >= 16 { break }
@@ -967,12 +1155,18 @@ fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
                                     let (vo, vl) = in_parse_str()
                                     pty = classify_ty(vo, vl)
                                     if pty == 999 { qm[11] = 1 }
+                                } else if fkl == 6 and in_match_lit(fko, 4, 97, 115, 116, 95) == 1
+                                          and in_byte(fko + 4) == 105 and in_byte(fko + 5) == 100 {
+                                    paid = u32(in_parse_nonneg_u64())
                                 } else {
                                     let _sk: u64 = in_skip_val()
                                 }
                             } else { qm[11] = 1; break }
                         }
-                        let _vd: u64 = var_declare(pno, pnl, pty, 1, 0)
+                        let pvid: u64 = var_declare(pno, pnl, pty, 1, 0)
+                        if paid != 0 and qm[11] == 0 {
+                            let _ptp: u64 = pf_track_push(paid, pvid, 1, pty)
+                        }
                         qm[2] = qm[2] + 1
                     } else { qm[11] = 1; break }
                 }
@@ -999,7 +1193,7 @@ fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
                         if li >= 128 { qm[11] = 2; break }
                         li = li + 1
                         qm[12] = qm[12] + 1
-                        let lno: u64 = 0; let lnl: u64 = 0; let lty: u64 = TyKind.U64; let lex: u64 = 0
+                        let lno: u64 = 0; let lnl: u64 = 0; let lty: u64 = TyKind.U64; let lex: u64 = 0; let laid: u32 = 0
                         let lk: u64 = 0
                         loop {
                             if qm[11] != 0 or lk >= 16 { break }
@@ -1021,6 +1215,9 @@ fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
                                     if lty == 999 { qm[11] = 1 }
                                 } else if fkl == 4 and in_match_lit(fko, 4, 101, 120, 112, 114) == 1 {
                                     lex = json_parse_expr()
+                                } else if fkl == 6 and in_match_lit(fko, 4, 97, 115, 116, 95) == 1
+                                          and in_byte(fko + 4) == 105 and in_byte(fko + 5) == 100 {
+                                    laid = u32(in_parse_nonneg_u64())
                                 } else {
                                     let _sk: u64 = in_skip_val()
                                 }
@@ -1033,6 +1230,9 @@ fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
                                 else { 0 }
                             if is_tv_alias == 0 and jlet_cnt[1] == 0 and qm[1] < 32 and jlet_lookup(lno, lnl) >= 128 {
                                 let vid: u64 = var_declare(lno, lnl, lty, 0, lex)
+                                if laid != 0 and qm[11] == 0 {
+                                    let _ptl: u64 = pf_track_push(laid, vid, 1, lty)
+                                }
                                 let nl_i: u64 = qm[4]
                                 if nl_i < 64 { q_lets[nl_i] = vid; qm[4] = nl_i + 1 }
                                 else if qm[11] == 0 { qm[11] = 2 }
@@ -1067,6 +1267,9 @@ fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
                                         jlet_ty[jc] = lty
                                         jlet_expr[jc] = lex_eff
                                         jlet_cnt[0] = jc + 1
+                                        if laid != 0 and lex_eff != 0 {
+                                            let _ptla: u64 = pf_track_push(laid, lex_eff, 0, lty)
+                                        }
                                         if jlet_expr_may_fault(lex) == 1 {
                                             let _fg: u64 = jlet_emit_fault_guard(lex)
                                         }
@@ -1153,7 +1356,7 @@ fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
                 let bci: u64 = 0
                 let bc_closed: u64 = 0
                 loop {
-                    if qm[11] != 0 or bci >= 512 { break }
+                    if qm[11] != 0 or bci >= 2048 { break }
                     bci = bci + 1
                     let _wbc: u64 = in_skip_ws()
                     let bch: u64 = in_byte(qm[12])
@@ -1165,6 +1368,78 @@ fn json_parse_query_line(line_start: u64, line_end: u64) cap(io) -> u64 =
                     } else { qm[11] = 1; break }
                 }
                 if bc_closed == 0 { qm[11] = 1 }
+            } else if kl == 5 and in_match_lit(ko, 4, 102, 110, 95, 105) == 1 and in_byte(ko + 4) == 100 {
+                // "fn_id": <u32>
+                if (seen_keys & 512) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 512
+                pf_cur_fid[0] = u32(in_parse_nonneg_u64())
+            } else if kl == 10 and in_match_lit(ko, 4, 110, 111, 95, 111) == 1
+                      and in_byte(ko + 4) == 118 and in_byte(ko + 5) == 102 and in_byte(ko + 6) == 95
+                      and in_byte(ko + 7) == 105 and in_byte(ko + 8) == 100 and in_byte(ko + 9) == 115 {
+                // "no_ovf_ids": [<u32>, ...]
+                if (seen_keys & 1024) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 1024
+                if in_byte(qm[12]) != 91 { qm[11] = 1; break }
+                qm[12] = qm[12] + 1
+                let noi: u64 = 0
+                let no_closed: u64 = 0
+                loop {
+                    if qm[11] != 0 or noi >= 512 { break }
+                    noi = noi + 1
+                    let _wno: u64 = in_skip_ws()
+                    let nch: u64 = in_byte(qm[12])
+                    if nch == 93 { qm[12] = qm[12] + 1; no_closed = 1; break }
+                    if nch == 44 { qm[12] = qm[12] + 1 }
+                    else if nch >= 48 and nch <= 57 {
+                        let aid_no: u64 = in_parse_nonneg_u64()
+                        let _apn: u64 = pf_no_ovf_push(u32(aid_no))
+                    } else { qm[11] = 1; break }
+                }
+                if no_closed == 0 { qm[11] = 1 }
+            } else if kl == 14 and in_match_lit(ko, 4, 100, 105, 115, 106) == 1
+                      and in_byte(ko + 4) == 111 and in_byte(ko + 5) == 105 and in_byte(ko + 6) == 110
+                      and in_byte(ko + 7) == 116 and in_byte(ko + 8) == 95 and in_byte(ko + 9) == 112
+                      and in_byte(ko + 10) == 97 and in_byte(ko + 11) == 105 and in_byte(ko + 12) == 114
+                      and in_byte(ko + 13) == 115 {
+                // "disjoint_pairs": [[p1, p2], ...] (optional 3rd elem min_sep)
+                if (seen_keys & 2048) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 2048
+                if in_byte(qm[12]) != 91 { qm[11] = 1; break }
+                qm[12] = qm[12] + 1
+                let dji: u64 = 0
+                let dj_closed: u64 = 0
+                loop {
+                    if qm[11] != 0 or dji >= 256 { break }
+                    dji = dji + 1
+                    let _wdj: u64 = in_skip_ws()
+                    let dch: u64 = in_byte(qm[12])
+                    if dch == 93 { qm[12] = qm[12] + 1; dj_closed = 1; break }
+                    if dch == 44 { qm[12] = qm[12] + 1 }
+                    else if dch == 91 {
+                        qm[12] = qm[12] + 1
+                        let dp1: u64 = in_parse_nonneg_u64()
+                        let _wd1: u64 = in_skip_ws()
+                        if in_byte(qm[12]) != 44 { qm[11] = 1; break }
+                        qm[12] = qm[12] + 1
+                        let dp2: u64 = in_parse_nonneg_u64()
+                        let _wd2: u64 = in_skip_ws()
+                        let dsep: u64 = 1
+                        if in_byte(qm[12]) == 44 {
+                            qm[12] = qm[12] + 1
+                            dsep = in_parse_nonneg_u64()
+                            let _wd3: u64 = in_skip_ws()
+                        }
+                        if in_byte(qm[12]) != 93 { qm[11] = 1; break }
+                        qm[12] = qm[12] + 1
+                        let _apdj: u64 = pf_disj_push(u32(dp1), u16(dp2), dsep)
+                    } else { qm[11] = 1; break }
+                }
+                if dj_closed == 0 { qm[11] = 1 }
+            } else if kl == 5 and in_match_lit(ko, 4, 118, 105, 110, 100) == 1 and in_byte(ko + 4) == 49 {
+                // Optional `"vind1":[...]` loop-coupling metadata (consumed by vlv_x86_tv)
+                if (seen_keys & 4096) != 0 { qm[11] = 1; break }
+                seen_keys = seen_keys | 4096
+                let _skv: u64 = in_skip_val()
             } else {
                 qm[11] = 1
                 break
@@ -1285,8 +1560,8 @@ fn out_emit_proved(paths: u64) cap(io) -> u64 =
         i = i + 1
     }
     let _d: u64 = out_push_dec(paths)
-    // Emit proved_facts (dead_branches up to 256 and/or bc_safe up to 256) on proved queries!
-    let nbf: u64 = if qm[16] <= 256 { qm[16] } else { 256 }
+    // Emit proved_facts (dead_branches up to 1024 and/or bc_safe up to 1024) on proved queries!
+    let nbf: u64 = if qm[16] <= 1024 { qm[16] } else { 1024 }
     let has_dead: u64 = 0
     let dk: u64 = 0
     loop {
@@ -1294,7 +1569,7 @@ fn out_emit_proved(paths: u64) cap(io) -> u64 =
         if pf_reach[dk] == 1 or pf_reach[dk] == 2 { has_dead = 1 }
         dk = dk + 1
     }
-    let nbc: u64 = if pf_bc_cnt[0] <= 256 { pf_bc_cnt[0] } else { 256 }
+    let nbc: u64 = if pf_bc_cnt[0] <= 1024 { pf_bc_cnt[0] } else { 1024 }
     if has_dead == 1 or nbc > 0 {
         let h0: u64 = 0
         loop {

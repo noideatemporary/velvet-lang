@@ -1352,6 +1352,37 @@ Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point
   - Added `0F BE`/`0F BF` (`movsx`) decoding & symbolic lifting plus VEX store CSR bounds checks across `vlv_x86_len.vlv`, `vlv_x86_verify_core.vlv`, and `vlv_x86_tv_core.vlv`.
 - **End-to-End Verification:** `6/6 S2 == S3` bit-identical bootstrap, `prove-cli --self-test` `"ok"`, `velvet-verify`, `browser_frontend.wasm` & `browser_prove_cli.wasm`, `test_painpoints_regression` **72/72** (normal, `--bounds-check`, `--vcir=0`, `--vcir=2`), `test_std_w31` **143/143**, `test_std_stage43`, `stage20/22/24/25` (live Intel RPL-S Vulkan 256/256), `fuzz_stage67` **260/260 (`failed=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 export, `w93_unified` (`1.76 s`, self-test `"ok"`), and `w94_unified` (`1.74 s`, self-test `"ok"`).
 
+---
+
+## Waves 37–42 Live Results (Unified `VPF2` + IPA + `VCRT_SEC_VCIR`, Full Coupled VCIR Mid-End, Calculus-Only `mod`, Zero-Tech-Debt Consolidation, Stolen Prover Math, and Zig-Style Exhaustive I/O)
+
+Promoted `build/` SHA-256 & byte sizes (`S2 == S3` 6/6 deterministic fixed-point match; 0 syscalls in `browser_frontend.wasm` & `browser_prove_cli.wasm`):
+- `vlv_frontend`: `9748d468c79e154f2d4bcddfffedd465c20e0fd92ecb1b7630e49156463b48d7` (`1,629,712 B`)
+- `velvet-be`: `b3b52b90946f7722a0650338afb433a270d64fe68b8e5b11fa0a983bb46793ce` (`660,656 B`)
+- `velvet-cert`: `475001bd0c31e42b2a06a36f377840f4772dd7992023df175bae616904ae6811` (`419,984 B`)
+- `velvet-interop`: `ca9a3a7c5a3f87157f61b15d7b9a2ae8f748a880c050085a6502f02dfa6f1441` (`258,576 B`)
+- `prove-cli`: `e0ca2e8b01641d6b33dab5e1864fd407c1dbe3a97133ac1801d6070f119eb962` (`945,248 B`)
+- `velvetc`: `04baf877aedd6c0b3ace3026e7f79858c550be4eef2c2a58308661d837c93395` (`131,264 B`)
+- `velvet-verify`: `153,168 B` | `browser_frontend.wasm`: `4,236,636 B` | `browser_prove_cli.wasm`: `1,629,704 B`
+
+### Verified Shipped in Waves 37–42
+- **Wave 37 — Unified `VPF2` Fact Channel, Whole-Program IPA, `VCRT_SEC_VCIR`, AVX2 Masked Ops & Wall-3 `VIND1`/VEX TV:**
+  - `prover/prover_{types,json,solver,main,cert,s26_cli}.vlv`: 9-fact binary `VPF2` channel (8-core `MAP_SHARED` bit-identical to `-j1`) + `VCRT_SEC_VCIR = 7` rewrite certificate section (+ 5 tamper tests in `--self-test`).
+  - `velvetc/vlv_vcir_ipa.vlv` & `velvetc/vlv_vcir_cert.vlv`: Zero-syscall CSR call graph + iterative Tarjan SCC + bottom-up effect/bloom/return summaries + top-down call-site lattice & 28-bit pairwise disjointness propagation; 5 zero-trust TCB rewrite witness verifiers + `"VCIR1\0\0\0"` serializer.
+  - `velvetc/vlv_{x86_backend_core,win64_backend,x86_len,x86_verify_core,x86_tv_core}.vlv`: AVX2 `opc 179 sub=64..74` (`vcmpps/pd`, `vpcmpeqd/gtd`, `vblendvps/pd/vb`, `vbroadcastsd`, `hsum_f64`, `vmin/maxpd`, `vpmin/maxsd`), `opc 243 mode=2` (`SELECT_CT_ULT`), `0xC2` imm8 length, VEX store CSR checks, `VIND1` 3-part inductive loop TV, and 8-lane symbolic YMM/VEX lifting.
+- **Wave 38 — Full Coupled 2-Round VCIR Mid-End (`velvetc/vlv_vcir*.vlv`, `velvetc/velvetc.vlv`, `velvetc/browser/browser_frontend.vlv`):**
+  - Zero-tempfile `memfd_create` `--facts-out-fd` -> `--facts-fd` VPF2 bridge (`bf_vpf` `cmd=6/8` on Wasm), `--vcir-cert` across all 7 targets, target-parametrized E-Graph (`--vcir-target=0..4`), expanded VCIR coverage (`f32`/`f64`, `Ptr`/`MutPtr`, `lbuf`, `while`/`loop`+`break`, `match`, scalarized structs/tuples, RPO live-range slot reuse), coupled 2-round pipeline, CFG LICM, dynamic-`lo` LSR with empty-loop guard, adjacent loop fusion, and VCIR-native multi-statement/horizontal-reduction/masked AVX2 vectorizer.
+- **Wave 39 — Calculus-Only `mod` & Algebraic Modifiers 2.0 (`velvetc/vlv_fe_{lex,mod,parse,check,vir}.vlv`, `velvetc/vlv_vcir*.vlv`):**
+  - Contextual `mod` shorthand keyword (alongside `modifier`) with hard purity gate (`ERR_IMPURE_MOD` `g[42]=78`), algebraic `+` modifier bundles (`ERR_MOD_CONFLICT` `g[42]=79`), multi-`proceed`/branching/CPS inline fusion, `ConstantTime ∘ Checked` branchless clamping (`ERR_CT_CHECKED_LEN` `g[42]=80`, 0 branches & 0 traps), `AutoDiff` (`g[42]=81`), `Memoize(N)` (`g[42]=82`), `Parallel(N)` (`g[42]=83`), and `SoA` (`g[42]=84`, 32B-aligned `vmovaps`).
+- **Wave 40 — Zero-Technical-Debt Consolidation (`std/calc_kern{,_tcb}.vlv`, `velvetc/vlv_fe_*.vlv`, `prover/*`):**
+  - Extracted pure `std/calc_kern.vlv` (570 LOC, 0 `cap(io)`, 0 `state`, 0 `loop`, 0 syscalls; 43/43 Wall-1 proved in `0.31 s`) and zero-syscall `std/calc_kern_tcb.vlv` (unified `i128` Farkas TCB, CRT64, `wide256`, prefix-safe `CK_SHA256_K`/`ck_sha256_*` delegated by `std/sha256_freestanding.vlv`), deduplicating `-848 LOC` from `prover/` and `-615 LOC` from `vlv_vcir*`.
+  - Retired legacy `//#dead`/`//#bc_safe` text pragmas to O(1) `vpf_lookup` (retaining `strip_user_dead_pragmas`), deleted unreachable `--superopt` branch, fixed `opc 243 mode=2` read mask, and mechanically split 44.7K-LOC `velvetc/vlv_frontend_core.vlv` into a 13-line umbrella + 8 submodules (`vlv_fe_{state,lex,mod,parse,check,vir,math,export}.vlv`).
+- **Wave 41 — Zig-Inspired Exhaustive I/O & Error-State Discipline (`std/io_safe.vlv`, `tests/test_wave41_strict_io.vlv`, `velvetc/vlv_fe_*.vlv`, `velvetc/vlv_vcir*.vlv`):**
+  - Contextual `error enum` & `must_use enum`, 2-register `T ! E` / `() ! E` error unions, contextual `Ok(v)`/`Ok`/`Err(e)`, `try`/`catch` (with `|e|` binding), `discard_err(...)`, hard compile errors `g[42]=85..90` on silent/wildcard `_ = ...` discarding and raw `sys_*` inside `with StrictIo` / `--strict-io`, O(1) `mod_flags[0] & 16` zero-overhead fast path when unused, pre-Wall-1 desugaring, and VCIR 2-slot tagged-enum scalarization + IPA `Ok(v)` variant summaries feeding dominating facts into VCIR Pass 1.
+- **Wave 42 — Prover Math Stolen from `w96_unified` (`prover/prover_mod_cong.vlv`, `prover/prover_disc_calc.vlv`, `std/mod_shapes.vlv`, `velvetc/vlv_vcir_{xbus,abduct,fpdom}.vlv`):**
+  - Full-64-bit ext-GCD CRT64 + arbitrary-modulus multi-variable linear congruence closure (`prover_mod_cong.vlv`, zero-trust TCB replay + O(nv) pure-pow2 fast path), exact $\mathbb{Z}$ coupled multi-variable Discrete Calculus, verified `std/mod_shapes.vlv` (21/21 Wall-1 proved), 7-packet cross-domain `xbus` reduced-product pass (dominator-sound same-block backward inversion + exact `ck_range_cong_tighten_u64` snapping), demand-driven interprocedural backward-slicing abduction (`vlv_vcir_abduct.vlv`), and pure-integer IEEE-754 finite-range/`fptosi` + `Interval-Coll` byte-interval framing + `rstruct` ownership (`vlv_vcir_fpdom.vlv`).
+- **End-to-End Verification:** `6/6 S2 == S3` bit-identical bootstrap (13 s total), `prove-cli --self-test` **14/14 `"ok"`**, `std/calc_kern.vlv` **43/43 proved** (`0.31 s`), `std/mod_shapes.vlv` **21/21 proved**, `velvet-verify`, `browser_frontend.wasm` & `browser_prove_cli.wasm`, `test_painpoints_regression` **76/76** (normal, `--bounds-check`, `--vcir-cert`, `--vcir=2`), `test_wave41_strict_io` (`--vcir-cert`), `test_stage79_modifiers`, `test_std_stage54`, `test_std_w31` **143/143**, `test_std_stage43`, `stage20/22/24/25` (live Intel RPL-S Vulkan 256/256), `fuzz_stage67` **260/260 (`failed=0`, `miscompiles=0`, `abstentions=0`)**, **13/13** `apps/vshowcase/*.vlv` `--cert`, Lean 4.16 `--export-lean std/calc_kern.vlv`, `w93_unified` (`2.30 s`, self-test `"ok"`), and `w94_unified` (`2.35 s`, self-test `"ok"`).
+
 
 
 

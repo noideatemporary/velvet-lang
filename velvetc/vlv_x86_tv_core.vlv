@@ -151,6 +151,7 @@ state wl_fl:   [u32; 64]       // flags lhs sym_id
 state wl_fr:   [u32; 64]       // flags rhs sym_id
 state wl_regs: [u32; 1024]     // 64 * 16 GPR sym_ids (rax=0..r15=15)
 state wl_xmm:  [u32; 1024]     // 64 * 16 XMM sym_ids (xmm0=0..xmm15=15) for SSE2 scalar f64
+state wl_ymm:  [u32; 8192]     // Wave 37: 64 * 16 * 8 compact 8-lane symbolic YMM state (32 KiB .bss)
 state wl_fp_v: [u8; 64]        // per-path fp_flag valid (1 iff last flag-setting op was ucomisd/ucomiss)
 state wl_fp_f32:[u8; 64]       // per-path fp_flag precision (1 = ucomiss f32, 0 = ucomisd f64)
 state wl_fp_l: [u32; 64]       // per-path ucomisd/ucomiss lhs sym_id
@@ -181,6 +182,20 @@ state lp_acc:  [u32; 8]        // slot indices of loop accumulators w0..w7 (immu
 state lp_acc_al: [u32; 8]     // aligned slot order for na>=2 (set ONLY by __loop_init)
 state lp_acc_st: [u32; 4]     // [0]=vid, [1]=align_done, [2]=used_before_init
 state lp_nxt:  [u32; 12]       // [0]=x86_next_i, [1]=x86_cont_cond, [2..9]=x86_next_w0..w7
+
+// Wave 37: VIND1 3-part zero-trust auxiliary loop-accumulator coupling state
+state vind_meta: [u32; 4]      // [0]=vid, [1]=n_vind (k_aux), [2]=active, [3]=orig_na
+state vind_hint: [u32; 8]      // slot_hint (0xFFFFFFFF if none)
+state vind_deg:  [u32; 8]      // polynomial degree 0..3
+state vind_div:  [u64; 8]      // positive divisor (>= 1)
+state vind_c0:   [i64; 8]
+state vind_c1:   [i64; 8]
+state vind_c2:   [i64; 8]
+state vind_c3:   [i64; 8]
+state vind_bp:   [u32; 8]      // base_p param idx (0..15, or 0xFFFFFFFF if none)
+state vind_sl:   [u32; 8]      // partitioned x86 slot indices for auxiliary recurrences
+state vind_main: [u32; 8]      // compacted main accumulator slot indices (0..json_na_w)
+state vind_out:  [u32; 8]      // symbolic step outputs for vind_sl[0..k_aux)
 
 // Substitution scratch for lifting `call rel32` to earlier lifted functions
 state call_args: [u32; 16]
@@ -2939,6 +2954,30 @@ fn tv_wmask(pc0: u32, f1: u32) -> u32 =
         }
         return 0x10000
     }
+    if pc == pc0 and (b == 0xC5 or b == 0xC4) {
+        let vl_w: u32 = x86_step_len(pc0, f1, 0)
+        if vl_w == 0 or pc0 + vl_w > f1 { return 0x10000 }
+        let vmap_w: u32 = if b == 0xC5 { 1 } else { u32(elf[pc + 1] & 31) }
+        let vop_w: u8 = if b == 0xC5 { elf[pc + 2] } else { elf[pc + 3] }
+        let vpp_w: u32 = if b == 0xC5 { u32(elf[pc + 1] & 3) } else { u32(elf[pc + 2] & 3) }
+        if b == 0xC5 and vop_w == 0x77 { return 0 }
+        let mpc_w: u32 = if b == 0xC5 { pc + 3 } else { pc + 4 }
+        if mpc_w >= f1 { return 0x10000 }
+        let mrm_w: u8 = elf[mpc_w]
+        let md_w: u32 = u32((mrm_w >> 6) & 3)
+        let vr_w: u32 = u32(((elf[pc + 1] >> 7) ^ 1) << 3)
+        let vb_w: u32 = if b == 0xC5 { 0 } else { u32((((elf[pc + 1] >> 5) & 1) ^ 1) << 3) }
+        if vmap_w == 1 and vop_w == 0xD7 {
+            return u32(1) << (u32((mrm_w >> 3) & 7) | vr_w)
+        }
+        if vmap_w == 1 and vop_w == 0x7E and vpp_w == 1 {
+            return if md_w == 3 { u32(1) << (u32(mrm_w & 7) | vb_w) } else { 0 }
+        }
+        if vmap_w == 1 and vop_w == 0x2C and (vpp_w == 2 or vpp_w == 3) {
+            return u32(1) << (u32((mrm_w >> 3) & 7) | vr_w)
+        }
+        return 0
+    }
     if b == 0x99 { return 4 }
     if b >= 0xB8 and b <= 0xBF { return u32(1) << (u32(b - 0xB8) | rex_b) }
     if b == 0x05 or b == 0x2D or b == 0x25 or b == 0x0D or b == 0x35 { return 1 }
@@ -3206,6 +3245,9 @@ fn wl_copy_slot(dst: u32, src: u32) cap(io) -> u32 =
     let db: u32 = dst * 16; let sb: u32 = src * 16
     let i: u32 = 0
     loop { if i >= 16 { break }; wl_regs[db + i] = wl_regs[sb + i]; wl_xmm[db + i] = wl_xmm[sb + i]; i = i + 1 }
+    let dyb: u32 = dst * 128; let syb: u32 = src * 128
+    i = 0
+    loop { if i >= 128 { break }; wl_ymm[dyb + i] = wl_ymm[syb + i]; i = i + 1 }
     let dsb: u32 = dst * 32; let ssb: u32 = src * 32
     i = 0
     loop { if i >= 32 { break }; wl_stk[dsb + i] = wl_stk[ssb + i]; i = i + 1 }
@@ -3297,6 +3339,16 @@ fn wl_merge_into(i: u32, j: u32, exact_only: u32) cap(io) -> u32 =
         }
         k = k + 1
     }
+    let iyb: u32 = i * 128; let jyb: u32 = j * 128
+    k = 0
+    loop {
+        if k >= 128 { break }
+        let ya: u32 = wl_ymm[iyb + k]; let yb: u32 = wl_ymm[jyb + k]
+        if ya != yb {
+            wl_ymm[iyb + k] = if ya == 0 or yb == 0 { 0 } else if use_sw == 1 { s_new(19, yb, ya, sel, 0) } else { s_new(19, ya, yb, sel, 0) }
+        }
+        k = k + 1
+    }
     let isb: u32 = i * 32; let jsb: u32 = j * 32
     k = 0
     loop {
@@ -3340,6 +3392,8 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
     _ = fr_copy(0, 8)
     let r: u32 = 0
     loop { if r >= 16 { break }; wl_regs[r] = reg_in[r]; wl_xmm[r] = 0; r = r + 1 }
+    let yl0: u32 = 0
+    loop { if yl0 >= 128 { break }; wl_ymm[yl0] = 0; yl0 = yl0 + 1 }
     wl_fp_v[0] = 0; wl_fp_f32[0] = 0; wl_fp_l[0] = 0; wl_fp_r[0] = 0; wl_fp_m[0] = 0
     wl_fpt_v[0] = 0; wl_fpt_f32[0] = 0; wl_fpt_l[0] = 0; wl_fpt_r[0] = 0; wl_fpt_m[0] = 0; wl_fpt_p[0] = 1
     let fpret_val: [u32; 4]
@@ -3427,11 +3481,15 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
         let fpt_p: u8 = wl_fpt_p[best]
         let regs: [u32; 16]
         let xmm:  [u32; 16]
+        let ymm:  [u32; 128]
         let stk:  [u32; 32]
         let rb: u32 = best * 16
+        let yb: u32 = best * 128
         let sb: u32 = best * 32
         r = 0
         loop { if r >= 16 { break }; regs[r] = wl_regs[rb + r]; xmm[r] = wl_xmm[rb + r]; r = r + 1 }
+        yl0 = 0
+        loop { if yl0 >= 128 { break }; ymm[yl0] = wl_ymm[yb + yl0]; yl0 = yl0 + 1 }
         sk = 0
         loop { if sk >= 32 { break }; stk[sk] = wl_stk[sb + sk]; sk = sk + 1 }
         _ = fr_copy(8 + best, 4)
@@ -3476,8 +3534,9 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                     wl_rdx_sf[sp] = rdx_sf; wl_rdx_sw[sp] = rdx_sw
                     wl_fp_v[sp] = fp_v; wl_fp_f32[sp] = fp_f32; wl_fp_l[sp] = fp_l; wl_fp_r[sp] = fp_r; wl_fp_m[sp] = fp_m
                     wl_fpt_v[sp] = fpt_v; wl_fpt_f32[sp] = fpt_f32; wl_fpt_l[sp] = fpt_l; wl_fpt_r[sp] = fpt_r; wl_fpt_m[sp] = fpt_m; wl_fpt_p[sp] = fpt_p
-                    let prb: u32 = sp * 16; let psb: u32 = sp * 32
+                    let prb: u32 = sp * 16; let pyb: u32 = sp * 128; let psb: u32 = sp * 32
                     r = 0; loop { if r >= 16 { break }; wl_regs[prb + r] = regs[r]; wl_xmm[prb + r] = xmm[r]; r = r + 1 }
+                    yl0 = 0; loop { if yl0 >= 128 { break }; wl_ymm[pyb + yl0] = ymm[yl0]; yl0 = yl0 + 1 }
                     sk = 0; loop { if sk >= 32 { break }; wl_stk[psb + sk] = stk[sk]; sk = sk + 1 }
                     _ = fr_copy(4, 8 + sp)
                     sp = wl_push_merge(sp, f1)
@@ -3686,6 +3745,453 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                     xmm[dstf] = s_new(fop, xmm[dstf], xmm[srcf], 0, 0)
                 } else { ok = 0; break }
                 pc = qf2 + 3
+                if pc > sym_err[1] { sym_err[1] = pc }
+            } else if has_rex == 0 and (b == 0xC5 or b == 0xC4) {
+                // Wave 37: VEX2/VEX3 AVX/AVX2 scalar + 8-lane packed YMM symbolic lifting
+                let vlen: u32 = x86_step_len(ipc, f1, 0)
+                if vlen == 0 or ipc + vlen > f1 { ok = 0; break }
+                let vmap: u32 = if b == 0xC5 { 1 } else { u32(elf[pc + 1] & 31) }
+                let vop: u8 = if b == 0xC5 { elf[pc + 2] } else { elf[pc + 3] }
+                if b == 0xC5 and vop == 0x77 {
+                    // `vzeroupper`: zero upper 128-bit lanes 4..7 of ymm0..15, keep lower 0..3 & xmm
+                    let zr: u32 = 0
+                    loop {
+                        if zr >= 16 { break }
+                        ymm[zr * 8 + 4] = 0; ymm[zr * 8 + 5] = 0; ymm[zr * 8 + 6] = 0; ymm[zr * 8 + 7] = 0
+                        zr = zr + 1
+                    }
+                    pc = ipc + vlen
+                    if pc > sym_err[1] { sym_err[1] = pc }
+                    continue
+                }
+                let vr: u32 = u32(((elf[pc + 1] >> 7) ^ 1) << 3)
+                let vb: u32 = if b == 0xC5 { 0 } else { u32((((elf[pc + 1] >> 5) & 1) ^ 1) << 3) }
+                let vw: u32 = if b == 0xC5 { 0 } else { u32((elf[pc + 2] >> 7) & 1) }
+                let va: u32 = if b == 0xC5 { u32(((elf[pc + 1] >> 3) & 15) ^ 15) } else { u32(((elf[pc + 2] >> 3) & 15) ^ 15) }
+                let vl: u32 = if b == 0xC5 { u32((elf[pc + 1] >> 2) & 1) } else { u32((elf[pc + 2] >> 2) & 1) }
+                let vpp: u32 = if b == 0xC5 { u32(elf[pc + 1] & 3) } else { u32(elf[pc + 2] & 3) }
+                let mrm_pc: u32 = if b == 0xC5 { pc + 3 } else { pc + 4 }
+                let mrmv: u8 = elf[mrm_pc]
+                let mdv: u32 = u32((mrmv >> 6) & 3)
+                let vd: u32 = u32((mrmv >> 3) & 7) | vr
+                let vrm: u32 = u32(mrmv & 7) | vb
+                let vimm: u8 = elf[ipc + vlen - 1]
+                let handled_v: u32 = 0
+
+                if vmap == 1 and vop == 0x6E and vpp == 1 and mdv == 3 {
+                    // `vmovd/vmovq xmm_d, r32/r64`
+                    let mv: u32 = regs[vrm]
+                    if mv == 0 { ok = 0; break }
+                    let nv: u32 =
+                        if vw == 1 { mv }
+                        else if sym_op[mv] == 2 { s_const(sym_val[mv] & 0xFFFFFFFF) }
+                        else if is_f32_sym(mv) == 1 { mv }
+                        else { zext32_if(0, mv) }
+                    xmm[vd] = nv
+                    ymm[vd * 8] = nv
+                    let zl: u32 = 1
+                    loop { if zl >= 8 { break }; ymm[vd * 8 + zl] = 0; zl = zl + 1 }
+                    handled_v = 1
+                } else if vmap == 1 and vop == 0x7E and vpp == 1 and mdv == 3 {
+                    // `vmovd/vmovq r32/r64, xmm_d`
+                    let mv: u32 = if xmm[vd] != 0 { xmm[vd] } else { ymm[vd * 8] }
+                    if mv == 0 { ok = 0; break }
+                    regs[vrm] =
+                        if vw == 1 { mv }
+                        else if sym_op[mv] == 2 { s_const(sym_val[mv] & 0xFFFFFFFF) }
+                        else if is_f32_sym(mv) == 1 { mv }
+                        else { zext32_if(0, mv) }
+                    if vrm == 0 or vrm == 2 { rdx_sf = 0 }
+                    fr_all[202 + vrm] = 0
+                    handled_v = 1
+                } else if vmap == 1 and vop == 0x2E and (vpp == 0 or vpp == 1) and mdv == 3 {
+                    // `vucomiss` (vpp=0) / `vucomisd` (vpp=1)
+                    let xl: u32 = if xmm[vd] != 0 { xmm[vd] } else { ymm[vd * 8] }
+                    let xr: u32 = if xmm[vrm] != 0 { xmm[vrm] } else { ymm[vrm * 8] }
+                    let is_f32_v: u8 = if vpp == 0 { 1 } else { 0 }
+                    if xl == 0 or xr == 0 { ok = 0; break }
+                    let f_endv: u32 =
+                        if stop_mode == 0 and regs[0] != 0 and sym_op[regs[0]] == 2 and sym_val[regs[0]] == 0 {
+                            try_fold_ucomis_seq(start_pc, ipc + vlen, f1, xl, xr, is_f32_v)
+                        } else { 0 }
+                    if f_endv != 0 {
+                        regs[0] = fp_fold_out[0]
+                        fr_all[202] = 0
+                        if fp_fold_out[1] == 1 { regs[1] = s_const(0); fr_all[203] = 0 }
+                        rdx_sf = 0; fp_v = 0; fp_f32 = 0; fp_l = 0; fp_r = 0; fp_m = 0
+                        fpt_v = 0; fpt_f32 = 0; fpt_l = 0; fpt_r = 0; fpt_m = 0; fpt_p = 0
+                        fl = 0; fr = 0; fl_w32 = 0
+                        pc = f_endv
+                        if pc > sym_err[1] { sym_err[1] = pc }
+                        continue
+                    }
+                    fp_v = 1; fp_f32 = is_f32_v; fp_l = xl; fp_r = xr; fp_m = 15
+                    if fpt_v == 1 { fpt_p = 0 }
+                    fpt_v = 1; fpt_f32 = is_f32_v; fpt_l = xl; fpt_r = xr; fpt_m = 15
+                    fl = 0; fr = 0; fl_w32 = 0
+                    handled_v = 1
+                } else if vmap == 1 and (vpp == 2 or vpp == 3) and mdv == 3
+                          and (vop == 0x10 or vop == 0x11 or vop == 0x51 or vop == 0x58 or vop == 0x5C or vop == 0x59 or vop == 0x5E or vop == 0x5D or vop == 0x5F)
+                {
+                    // VEX scalar f32 (vpp=2) / f64 (vpp=3): vmov/vsqrt/vadd/vsub/vmul/vdiv/vmin/vmax ss/sd
+                    let is_f32_s: u8 = if vpp == 2 { 1 } else { 0 }
+                    if vop == 0x10 or vop == 0x11 {
+                        let sr: u32 = if vop == 0x10 { vrm } else { vd }
+                        let dr: u32 = if vop == 0x10 { vd } else { vrm }
+                        let sv: u32 = if xmm[sr] != 0 { xmm[sr] } else { ymm[sr * 8] }
+                        if sv == 0 { ok = 0; break }
+                        xmm[dr] = sv; ymm[dr * 8] = sv
+                    } else if vop == 0x51 {
+                        let sv: u32 = if xmm[vrm] != 0 { xmm[vrm] } else { ymm[vrm * 8] }
+                        if sv == 0 { ok = 0; break }
+                        let rv: u32 = s_new_fp(38, sv, 0, 0, 0, is_f32_s)
+                        xmm[vd] = rv; ymm[vd * 8] = rv
+                    } else {
+                        let lv: u32 = if xmm[va] != 0 { xmm[va] } else { ymm[va * 8] }
+                        let rv0: u32 = if xmm[vrm] != 0 { xmm[vrm] } else { ymm[vrm * 8] }
+                        if lv == 0 or rv0 == 0 { ok = 0; break }
+                        let resv: u32 =
+                            if vop == 0x58 { s_new_fp(34, lv, rv0, 0, 0, is_f32_s) }
+                            else if vop == 0x5C { s_new_fp(35, lv, rv0, 0, 0, is_f32_s) }
+                            else if vop == 0x59 { s_new_fp(36, lv, rv0, 0, 0, is_f32_s) }
+                            else if vop == 0x5E { s_new_fp(37, lv, rv0, 0, 0, is_f32_s) }
+                            else if vop == 0x5D { s_new(19, lv, rv0, s_new_fp(41, lv, rv0, 0, 0, is_f32_s), 0) }
+                            else { s_new(19, lv, rv0, s_new_fp(43, lv, rv0, 0, 0, is_f32_s), 0) }
+                        xmm[vd] = resv; ymm[vd * 8] = resv
+                    }
+                    handled_v = 1
+                } else if vmap == 1 and (vop == 0x10 or vop == 0x28 or vop == 0x6F or vop == 0x11 or vop == 0x29 or vop == 0x7F) {
+                    // Packed loads/stores: vmovups/upd/aps/apd/dqa/dqu (reg-reg, [rbp+disp], or mem)
+                    let is_st: u32 = if vop == 0x11 or vop == 0x29 or vop == 0x7F { 1 } else { 0 }
+                    if mdv == 3 {
+                        let dr: u32 = if is_st == 1 { vrm } else { vd }
+                        let sr: u32 = if is_st == 1 { vd } else { vrm }
+                        let nl: u32 = if vl != 0 { 8 } else { 4 }
+                        let li: u32 = 0
+                        loop {
+                            if li >= 8 { break }
+                            ymm[dr * 8 + li] = if li < nl { ymm[sr * 8 + li] } else { 0 }
+                            li = li + 1
+                        }
+                        xmm[dr] = if ymm[dr * 8] != 0 { ymm[dr * 8] } else { xmm[sr] }
+                        handled_v = 1
+                    } else if (mdv == 1 or mdv == 2) and vrm == 5 {
+                        // Stack spill/reload `[rbp + disp]`
+                        let dsp_v: u64 = if mdv == 1 { sext8(elf[mrm_pc + 1]) } else { sext32(tv_rd32(mrm_pc + 1)) }
+                        let nq: u32 = if vl != 0 { 4 } else { 2 }
+                        let qi: u32 = 0
+                        let st_ok: u32 = 1
+                        loop {
+                            if qi >= nq { break }
+                            let dsp_q: u64.wrap = dsp_v + u64(qi) * 8
+                            let sl_q: u32 = fr_rbp_slot(dsp_q)
+                            if sl_q >= 32 { st_ok = 0; break }
+                            if is_st == 1 {
+                                stk[sl_q] = ymm[vd * 8 + qi]
+                                fr_all[218 + sl_q] = 0
+                            } else {
+                                ymm[vd * 8 + qi] = stk[sl_q]
+                            }
+                            qi = qi + 1
+                        }
+                        if st_ok == 0 { _ = fr_fail(ipc); ok = 0; break }
+                        if is_st == 0 {
+                            let zq: u32 = nq
+                            loop { if zq >= 8 { break }; ymm[vd * 8 + zq] = 0; zq = zq + 1 }
+                            xmm[vd] = ymm[vd * 8]
+                        }
+                        handled_v = 1
+                    } else if is_st == 0 {
+                        // Packed load from memory `[reg + disp]` (rodata constant pool or symbolic lane load)
+                        let nl: u32 = if vl != 0 { 8 } else { 4 }
+                        let base_s: u32 = if vrm < 16 { regs[vrm] } else { 0 }
+                        if base_s != 0 and sym_op[base_s] == 31 {
+                            let ro_f: u32 = u32(sym_val[base_s])
+                            let li: u32 = 0
+                            loop {
+                                if li >= 8 { break }
+                                if li < nl and ro_f + li * 4 + 4 <= f1 {
+                                    ymm[vd * 8 + li] = s_const(u64(tv_rd32(ro_f + li * 4)))
+                                } else {
+                                    ymm[vd * 8 + li] = 0
+                                }
+                                li = li + 1
+                            }
+                        } else {
+                            let li: u32 = 0
+                            loop {
+                                if li >= 8 { break }
+                                ymm[vd * 8 + li] = if li < nl { s_new(32, vd, li, 0, 0) } else { 0 }
+                                li = li + 1
+                            }
+                        }
+                        xmm[vd] = ymm[vd * 8]
+                        handled_v = 1
+                    } else {
+                        // Packed store to memory `[reg + disp]` (non-stack): preserve GPR/stack state
+                        handled_v = 1
+                    }
+                } else if vmap == 1 and mdv == 3
+                          and (vpp == 0 or vpp == 1)
+                          and (vop == 0x58 or vop == 0x5C or vop == 0x59 or vop == 0x5E or vop == 0x5D or vop == 0x5F)
+                {
+                    // Packed FP ALU: vadd/vsub/vmul/vdiv/vmin/vmax ps(vpp=0)/pd(vpp=1)
+                    let is_f32_p: u8 = if vpp == 0 { 1 } else { 0 }
+                    let nl: u32 = if vpp == 0 { (if vl != 0 { 8 } else { 4 }) } else { (if vl != 0 { 4 } else { 2 }) }
+                    let li: u32 = 0
+                    loop {
+                        if li >= 8 { break }
+                        if li < nl {
+                            let la: u32 = ymm[va * 8 + li]
+                            let lb: u32 = ymm[vrm * 8 + li]
+                            if la == 0 or lb == 0 { ok = 0; break }
+                            ymm[vd * 8 + li] =
+                                if vop == 0x58 { s_new_fp(34, la, lb, 0, 0, is_f32_p) }
+                                else if vop == 0x5C { s_new_fp(35, la, lb, 0, 0, is_f32_p) }
+                                else if vop == 0x59 { s_new_fp(36, la, lb, 0, 0, is_f32_p) }
+                                else if vop == 0x5E { s_new_fp(37, la, lb, 0, 0, is_f32_p) }
+                                else if vop == 0x5D { s_new(19, la, lb, s_new_fp(41, la, lb, 0, 0, is_f32_p), 0) }
+                                else { s_new(19, la, lb, s_new_fp(43, la, lb, 0, 0, is_f32_p), 0) }
+                        } else {
+                            ymm[vd * 8 + li] = 0
+                        }
+                        li = li + 1
+                    }
+                    if ok == 0 { break }
+                    xmm[vd] = ymm[vd * 8]
+                    handled_v = 1
+                } else if vmap == 1 and mdv == 3 and vpp == 1
+                          and (vop == 0xFE or vop == 0xFA or vop == 0xD4 or vop == 0xFB or vop == 0xDB or vop == 0xEB or vop == 0xEF or vop == 0x76 or vop == 0x66)
+                {
+                    // Packed int ALU: vpaddd/vpsubd/vpaddq/vpsubq/vpand/vpor/vpxor/vpcmpeqd/vpcmpgtd
+                    let is_q: u32 = if vop == 0xD4 or vop == 0xFB { 1 } else { 0 }
+                    let nl: u32 = if is_q == 1 { (if vl != 0 { 4 } else { 2 }) } else { (if vl != 0 { 8 } else { 4 }) }
+                    let is_zero_idiom: u32 = if vop == 0xEF and va == vrm { 1 } else { 0 }
+                    let li: u32 = 0
+                    loop {
+                        if li >= 8 { break }
+                        if li < nl {
+                            if is_zero_idiom == 1 {
+                                ymm[vd * 8 + li] = s_const(0)
+                            } else {
+                                let la: u32 = ymm[va * 8 + li]
+                                let lb: u32 = ymm[vrm * 8 + li]
+                                if la == 0 or lb == 0 { ok = 0; break }
+                                ymm[vd * 8 + li] =
+                                    if vop == 0xFE { zext32_if(0, s_bin(3, la, lb)) }
+                                    else if vop == 0xFA { zext32_if(0, s_bin(4, la, lb)) }
+                                    else if vop == 0xD4 { s_bin(3, la, lb) }
+                                    else if vop == 0xFB { s_bin(4, la, lb) }
+                                    else if vop == 0xDB { s_bin(8, la, lb) }
+                                    else if vop == 0xEB { s_bin(9, la, lb) }
+                                    else if vop == 0xEF { s_bin(10, la, lb) }
+                                    else if vop == 0x76 { s_new(19, s_const(0xFFFFFFFF), s_const(0), s_bin(13, la, lb), 0) }
+                                    else { s_new(19, s_const(0xFFFFFFFF), s_const(0), s_bin(28, la, lb), 0) }
+                            }
+                        } else {
+                            ymm[vd * 8 + li] = 0
+                        }
+                        li = li + 1
+                    }
+                    if ok == 0 { break }
+                    xmm[vd] = ymm[vd * 8]
+                    handled_v = 1
+                } else if vmap == 1 and mdv == 3 and (vpp == 0 or vpp == 1) and vop == 0xC2 {
+                    // `vcmpps` (vpp=0) / `vcmppd` (vpp=1) with imm8 predicate
+                    let is_f32_c: u8 = if vpp == 0 { 1 } else { 0 }
+                    let nl: u32 = if vpp == 0 { (if vl != 0 { 8 } else { 4 }) } else { (if vl != 0 { 4 } else { 2 }) }
+                    let pred: u32 = u32(vimm & 31)
+                    let cmp_op: u8 =
+                        if pred == 0 or pred == 8 or pred == 16 or pred == 24 { 39 }
+                        else if pred == 1 or pred == 17 { 41 }
+                        else if pred == 2 or pred == 18 { 42 }
+                        else if pred == 3 or pred == 19 { 45 }
+                        else if pred == 4 or pred == 12 or pred == 20 or pred == 28 { 40 }
+                        else if pred == 13 or pred == 29 { 44 }
+                        else if pred == 14 or pred == 30 { 43 }
+                        else { 0 }
+                    if cmp_op == 0 { ok = 0; break }
+                    let all1: u64 = if vpp == 0 { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF }
+                    let li: u32 = 0
+                    loop {
+                        if li >= 8 { break }
+                        if li < nl {
+                            let la: u32 = ymm[va * 8 + li]
+                            let lb: u32 = ymm[vrm * 8 + li]
+                            if la == 0 or lb == 0 { ok = 0; break }
+                            let cc_s: u32 = if cmp_op == 45 { s_new(46, s_new_fp(45, la, 0, 0, 0, is_f32_c), s_new_fp(45, lb, 0, 0, 0, is_f32_c), 0, 0) }
+                                            else { s_new_fp(cmp_op, la, lb, 0, 0, is_f32_c) }
+                            ymm[vd * 8 + li] = s_new(19, s_const(all1), s_const(0), cc_s, 0)
+                        } else {
+                            ymm[vd * 8 + li] = 0
+                        }
+                        li = li + 1
+                    }
+                    if ok == 0 { break }
+                    xmm[vd] = ymm[vd * 8]
+                    handled_v = 1
+                } else if vmap == 1 and mdv == 3 and vop == 0x7C and (vpp == 1 or vpp == 3) {
+                    // `vhaddps` (vpp=3) / `vhaddpd` (vpp=1) horizontal add
+                    let tmp_h: [u32; 8]
+                    let li: u32 = 0
+                    loop { if li >= 8 { break }; tmp_h[li] = 0; li = li + 1 }
+                    if vpp == 3 {
+                        let a0: u32 = ymm[va * 8]; let a1: u32 = ymm[va * 8 + 1]; let a2: u32 = ymm[va * 8 + 2]; let a3: u32 = ymm[va * 8 + 3]
+                        let b0: u32 = ymm[vrm * 8]; let b1: u32 = ymm[vrm * 8 + 1]; let b2: u32 = ymm[vrm * 8 + 2]; let b3: u32 = ymm[vrm * 8 + 3]
+                        if a0 == 0 or a1 == 0 or a2 == 0 or a3 == 0 or b0 == 0 or b1 == 0 or b2 == 0 or b3 == 0 { ok = 0; break }
+                        tmp_h[0] = s_new_fp(34, a0, a1, 0, 0, 1)
+                        tmp_h[1] = s_new_fp(34, a2, a3, 0, 0, 1)
+                        tmp_h[2] = s_new_fp(34, b0, b1, 0, 0, 1)
+                        tmp_h[3] = s_new_fp(34, b2, b3, 0, 0, 1)
+                        if vl != 0 {
+                            let a4: u32 = ymm[va * 8 + 4]; let a5: u32 = ymm[va * 8 + 5]; let a6: u32 = ymm[va * 8 + 6]; let a7: u32 = ymm[va * 8 + 7]
+                            let b4: u32 = ymm[vrm * 8 + 4]; let b5: u32 = ymm[vrm * 8 + 5]; let b6: u32 = ymm[vrm * 8 + 6]; let b7: u32 = ymm[vrm * 8 + 7]
+                            if a4 == 0 or a5 == 0 or a6 == 0 or a7 == 0 or b4 == 0 or b5 == 0 or b6 == 0 or b7 == 0 { ok = 0; break }
+                            tmp_h[4] = s_new_fp(34, a4, a5, 0, 0, 1)
+                            tmp_h[5] = s_new_fp(34, a6, a7, 0, 0, 1)
+                            tmp_h[6] = s_new_fp(34, b4, b5, 0, 0, 1)
+                            tmp_h[7] = s_new_fp(34, b6, b7, 0, 0, 1)
+                        }
+                    } else {
+                        let a0: u32 = ymm[va * 8]; let a1: u32 = ymm[va * 8 + 1]
+                        let b0: u32 = ymm[vrm * 8]; let b1: u32 = ymm[vrm * 8 + 1]
+                        if a0 == 0 or a1 == 0 or b0 == 0 or b1 == 0 { ok = 0; break }
+                        tmp_h[0] = s_new_fp(34, a0, a1, 0, 0, 0)
+                        tmp_h[1] = s_new_fp(34, b0, b1, 0, 0, 0)
+                        if vl != 0 {
+                            let a2: u32 = ymm[va * 8 + 2]; let a3: u32 = ymm[va * 8 + 3]
+                            let b2: u32 = ymm[vrm * 8 + 2]; let b3: u32 = ymm[vrm * 8 + 3]
+                            if a2 == 0 or a3 == 0 or b2 == 0 or b3 == 0 { ok = 0; break }
+                            tmp_h[2] = s_new_fp(34, a2, a3, 0, 0, 0)
+                            tmp_h[3] = s_new_fp(34, b2, b3, 0, 0, 0)
+                        }
+                    }
+                    li = 0
+                    loop { if li >= 8 { break }; ymm[vd * 8 + li] = tmp_h[li]; li = li + 1 }
+                    xmm[vd] = ymm[vd * 8]
+                    handled_v = 1
+                } else if vmap == 2 and mdv == 3 and vpp == 1 and (vop == 0x40 or vop == 0x39 or vop == 0x3D or vop == 0xB8) {
+                    // `vpmulld` (0x40), `vpminsd` (0x39), `vpmaxsd` (0x3D), `vfmadd231ps/pd` (0xB8)
+                    let is_fma: u32 = if vop == 0xB8 { 1 } else { 0 }
+                    let is_f64_f: u32 = if is_fma == 1 and vw == 1 { 1 } else { 0 }
+                    let nl: u32 = if is_f64_f == 1 { (if vl != 0 { 4 } else { 2 }) } else { (if vl != 0 { 8 } else { 4 }) }
+                    let li: u32 = 0
+                    loop {
+                        if li >= 8 { break }
+                        if li < nl {
+                            let la: u32 = ymm[va * 8 + li]
+                            let lb: u32 = ymm[vrm * 8 + li]
+                            if la == 0 or lb == 0 { ok = 0; break }
+                            if is_fma == 1 {
+                                let lc: u32 = ymm[vd * 8 + li]
+                                if lc == 0 { ok = 0; break }
+                                let f32f: u8 = if is_f64_f == 1 { 0 } else { 1 }
+                                ymm[vd * 8 + li] = s_new_fp(34, lc, s_new_fp(36, la, lb, 0, 0, f32f), 0, 0, f32f)
+                            } else if vop == 0x40 {
+                                ymm[vd * 8 + li] = zext32_if(0, s_bin(5, la, lb))
+                            } else if vop == 0x39 {
+                                ymm[vd * 8 + li] = s_new(19, la, lb, s_bin(26, la, lb), 0)
+                            } else {
+                                ymm[vd * 8 + li] = s_new(19, la, lb, s_bin(28, la, lb), 0)
+                            }
+                        } else {
+                            ymm[vd * 8 + li] = 0
+                        }
+                        li = li + 1
+                    }
+                    if ok == 0 { break }
+                    xmm[vd] = ymm[vd * 8]
+                    handled_v = 1
+                } else if vmap == 2 and mdv == 3 and vpp == 1 and vop == 0x02 {
+                    // `vphaddd` horizontal 32-bit integer add
+                    let tmp_i: [u32; 8]
+                    let li: u32 = 0
+                    loop { if li >= 8 { break }; tmp_i[li] = 0; li = li + 1 }
+                    let a0: u32 = ymm[va * 8]; let a1: u32 = ymm[va * 8 + 1]; let a2: u32 = ymm[va * 8 + 2]; let a3: u32 = ymm[va * 8 + 3]
+                    let b0: u32 = ymm[vrm * 8]; let b1: u32 = ymm[vrm * 8 + 1]; let b2: u32 = ymm[vrm * 8 + 2]; let b3: u32 = ymm[vrm * 8 + 3]
+                    if a0 == 0 or a1 == 0 or a2 == 0 or a3 == 0 or b0 == 0 or b1 == 0 or b2 == 0 or b3 == 0 { ok = 0; break }
+                    tmp_i[0] = zext32_if(0, s_bin(3, a0, a1))
+                    tmp_i[1] = zext32_if(0, s_bin(3, a2, a3))
+                    tmp_i[2] = zext32_if(0, s_bin(3, b0, b1))
+                    tmp_i[3] = zext32_if(0, s_bin(3, b2, b3))
+                    if vl != 0 {
+                        let a4: u32 = ymm[va * 8 + 4]; let a5: u32 = ymm[va * 8 + 5]; let a6: u32 = ymm[va * 8 + 6]; let a7: u32 = ymm[va * 8 + 7]
+                        let b4: u32 = ymm[vrm * 8 + 4]; let b5: u32 = ymm[vrm * 8 + 5]; let b6: u32 = ymm[vrm * 8 + 6]; let b7: u32 = ymm[vrm * 8 + 7]
+                        if a4 == 0 or a5 == 0 or a6 == 0 or a7 == 0 or b4 == 0 or b5 == 0 or b6 == 0 or b7 == 0 { ok = 0; break }
+                        tmp_i[4] = zext32_if(0, s_bin(3, a4, a5))
+                        tmp_i[5] = zext32_if(0, s_bin(3, a6, a7))
+                        tmp_i[6] = zext32_if(0, s_bin(3, b4, b5))
+                        tmp_i[7] = zext32_if(0, s_bin(3, b6, b7))
+                    }
+                    li = 0
+                    loop { if li >= 8 { break }; ymm[vd * 8 + li] = tmp_i[li]; li = li + 1 }
+                    xmm[vd] = ymm[vd * 8]
+                    handled_v = 1
+                } else if vmap == 2 and mdv == 3 and vpp == 1 and (vop == 0x18 or vop == 0x19 or vop == 0x58 or vop == 0x59) {
+                    // `vbroadcastss` (0x18) / `vbroadcastsd` (0x19) / `vpbroadcastd` (0x58) / `vpbroadcastq` (0x59)
+                    let sv: u32 = if xmm[vrm] != 0 { xmm[vrm] } else { ymm[vrm * 8] }
+                    if sv == 0 { ok = 0; break }
+                    let nl: u32 = if vop == 0x19 or vop == 0x59 { (if vl != 0 { 4 } else { 2 }) } else { (if vl != 0 { 8 } else { 4 }) }
+                    let li: u32 = 0
+                    loop {
+                        if li >= 8 { break }
+                        ymm[vd * 8 + li] = if li < nl { sv } else { 0 }
+                        li = li + 1
+                    }
+                    xmm[vd] = sv
+                    handled_v = 1
+                } else if vmap == 3 and mdv == 3 and vpp == 1 and (vop == 0x4A or vop == 0x4B or vop == 0x4C) {
+                    // `vblendvps` (0x4A) / `vblendvpd` (0x4B) / `vpblendvb` (0x4C)
+                    let vm: u32 = u32((vimm >> 4) & 15)
+                    let nl: u32 = if vop == 0x4B { (if vl != 0 { 4 } else { 2 }) } else { (if vl != 0 { 8 } else { 4 }) }
+                    let tmp_b: [u32; 8]
+                    let li: u32 = 0
+                    loop {
+                        if li >= 8 { break }
+                        if li < nl {
+                            let la: u32 = ymm[va * 8 + li]
+                            let lb: u32 = ymm[vrm * 8 + li]
+                            let lm: u32 = ymm[vm * 8 + li]
+                            if la == 0 or lb == 0 or lm == 0 { ok = 0; break }
+                            tmp_b[li] = s_new(19, lb, la, s_bin(14, lm, s_const(0)), 0)
+                        } else {
+                            tmp_b[li] = 0
+                        }
+                        li = li + 1
+                    }
+                    if ok == 0 { break }
+                    li = 0
+                    loop { if li >= 8 { break }; ymm[vd * 8 + li] = tmp_b[li]; li = li + 1 }
+                    xmm[vd] = ymm[vd * 8]
+                    handled_v = 1
+                } else if vmap == 3 and mdv == 3 and vpp == 1 and (vop == 0x19 or vop == 0x39) {
+                    // `vextractf128` (0x19) / `vextracti128` (0x39): dst=vrm, src=vd, imm8
+                    let tmp_e: [u32; 8]
+                    let li: u32 = 0
+                    loop { if li >= 8 { break }; tmp_e[li] = 0; li = li + 1 }
+                    let is_8lane: u32 = if ymm[vd * 8 + 4] != 0 { 1 } else { 0 }
+                    if (vimm & 1) == 1 {
+                        if is_8lane == 1 {
+                            tmp_e[0] = ymm[vd * 8 + 4]; tmp_e[1] = ymm[vd * 8 + 5]
+                            tmp_e[2] = ymm[vd * 8 + 6]; tmp_e[3] = ymm[vd * 8 + 7]
+                        } else {
+                            tmp_e[0] = ymm[vd * 8 + 2]; tmp_e[1] = ymm[vd * 8 + 3]
+                        }
+                    } else {
+                        if is_8lane == 1 {
+                            tmp_e[0] = ymm[vd * 8]; tmp_e[1] = ymm[vd * 8 + 1]
+                            tmp_e[2] = ymm[vd * 8 + 2]; tmp_e[3] = ymm[vd * 8 + 3]
+                        } else {
+                            tmp_e[0] = ymm[vd * 8]; tmp_e[1] = ymm[vd * 8 + 1]
+                        }
+                    }
+                    li = 0
+                    loop { if li >= 8 { break }; ymm[vrm * 8 + li] = tmp_e[li]; li = li + 1 }
+                    xmm[vrm] = ymm[vrm * 8]
+                    handled_v = 1
+                }
+                if handled_v == 0 { ok = 0; break }
+                pc = ipc + vlen
                 if pc > sym_err[1] { sym_err[1] = pc }
             } else if b >= 0x50 and b <= 0x57 {
                 // `push r64`: [S0 - (D + 8)] <- r (value AND entry tag), D += 8.
@@ -4711,8 +5217,9 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                             wl_rdx_sf[sp] = rdx_sf; wl_rdx_sw[sp] = rdx_sw
                             wl_fp_v[sp] = fp_v; wl_fp_f32[sp] = fp_f32; wl_fp_l[sp] = fp_l; wl_fp_r[sp] = fp_r; wl_fp_m[sp] = take_m
                             wl_fpt_v[sp] = fpt_v; wl_fpt_f32[sp] = fpt_f32; wl_fpt_l[sp] = fpt_l; wl_fpt_r[sp] = fpt_r; wl_fpt_m[sp] = fpt_m & tm; wl_fpt_p[sp] = fpt_p
-                            let trb: u32 = sp * 16; let tsb: u32 = sp * 32
+                            let trb: u32 = sp * 16; let tyb: u32 = sp * 128; let tsb: u32 = sp * 32
                             r = 0; loop { if r >= 16 { break }; wl_regs[trb + r] = regs[r]; wl_xmm[trb + r] = xmm[r]; r = r + 1 }
+                            yl0 = 0; loop { if yl0 >= 128 { break }; wl_ymm[tyb + yl0] = ymm[yl0]; yl0 = yl0 + 1 }
                             sk = 0; loop { if sk >= 32 { break }; wl_stk[tsb + sk] = stk[sk]; sk = sk + 1 }
                             _ = fr_copy(4, 8 + sp)
                             sp = sp + 1
@@ -4740,8 +5247,9 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                             wl_rdx_sf[sp] = rdx_sf; wl_rdx_sw[sp] = rdx_sw
                             wl_fp_v[sp] = 0; wl_fp_f32[sp] = 0; wl_fp_l[sp] = 0; wl_fp_r[sp] = 0; wl_fp_m[sp] = 0
                             wl_fpt_v[sp] = fpt_v; wl_fpt_f32[sp] = fpt_f32; wl_fpt_l[sp] = fpt_l; wl_fpt_r[sp] = fpt_r; wl_fpt_m[sp] = fpt_m; wl_fpt_p[sp] = 0
-                            let trb: u32 = sp * 16; let tsb: u32 = sp * 32
+                            let trb: u32 = sp * 16; let tyb: u32 = sp * 128; let tsb: u32 = sp * 32
                             r = 0; loop { if r >= 16 { break }; wl_regs[trb + r] = regs[r]; wl_xmm[trb + r] = xmm[r]; r = r + 1 }
+                            yl0 = 0; loop { if yl0 >= 128 { break }; wl_ymm[tyb + yl0] = ymm[yl0]; yl0 = yl0 + 1 }
                             sk = 0; loop { if sk >= 32 { break }; wl_stk[tsb + sk] = stk[sk]; sk = sk + 1 }
                             _ = fr_copy(4, 8 + sp)
                             sp = wl_push_merge(sp, f1)
@@ -4817,8 +5325,9 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                         wl_rdx_sf[sp] = rdx_sf; wl_rdx_sw[sp] = rdx_sw
                         wl_fp_v[sp] = fp_v; wl_fp_f32[sp] = fp_f32; wl_fp_l[sp] = fp_l; wl_fp_r[sp] = fp_r; wl_fp_m[sp] = take_m
                         wl_fpt_v[sp] = fpt_v; wl_fpt_f32[sp] = fpt_f32; wl_fpt_l[sp] = fpt_l; wl_fpt_r[sp] = fpt_r; wl_fpt_m[sp] = fpt_m & tm; wl_fpt_p[sp] = fpt_p
-                        let trb: u32 = sp * 16; let tsb: u32 = sp * 32
+                        let trb: u32 = sp * 16; let tyb: u32 = sp * 128; let tsb: u32 = sp * 32
                         r = 0; loop { if r >= 16 { break }; wl_regs[trb + r] = regs[r]; wl_xmm[trb + r] = xmm[r]; r = r + 1 }
+                        yl0 = 0; loop { if yl0 >= 128 { break }; wl_ymm[tyb + yl0] = ymm[yl0]; yl0 = yl0 + 1 }
                         sk = 0; loop { if sk >= 32 { break }; wl_stk[tsb + sk] = stk[sk]; sk = sk + 1 }
                         _ = fr_copy(4, 8 + sp)
                         sp = sp + 1
@@ -4844,8 +5353,9 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                         wl_rdx_sf[sp] = rdx_sf; wl_rdx_sw[sp] = rdx_sw
                         wl_fp_v[sp] = 0; wl_fp_f32[sp] = 0; wl_fp_l[sp] = 0; wl_fp_r[sp] = 0; wl_fp_m[sp] = 0
                         wl_fpt_v[sp] = fpt_v; wl_fpt_f32[sp] = fpt_f32; wl_fpt_l[sp] = fpt_l; wl_fpt_r[sp] = fpt_r; wl_fpt_m[sp] = fpt_m; wl_fpt_p[sp] = 0
-                        let trb: u32 = sp * 16; let tsb: u32 = sp * 32
+                        let trb: u32 = sp * 16; let tyb: u32 = sp * 128; let tsb: u32 = sp * 32
                         r = 0; loop { if r >= 16 { break }; wl_regs[trb + r] = regs[r]; wl_xmm[trb + r] = xmm[r]; r = r + 1 }
+                        yl0 = 0; loop { if yl0 >= 128 { break }; wl_ymm[tyb + yl0] = ymm[yl0]; yl0 = yl0 + 1 }
                         sk = 0; loop { if sk >= 32 { break }; wl_stk[tsb + sk] = stk[sk]; sk = sk + 1 }
                         _ = fr_copy(4, 8 + sp)
                         sp = wl_push_merge(sp, f1)
@@ -5912,6 +6422,137 @@ fn find_loop_json_na(vid: u32) cap(io) -> u32 =
     }
     0
 
+fn j_parse_i64(pos: u32, lim: u32) cap(io) -> i64 =
+    let p: u32 = pos
+    loop { if p >= lim or (jbuf[p] != 32 and jbuf[p] != 9) { break }; p = p + 1 }
+    let neg: u32 = 0
+    if p < lim and jbuf[p] == 45 { neg = 1; p = p + 1 }
+    let acc: u64.wrap = 0
+    loop {
+        if p >= lim or jbuf[p] < 48 or jbuf[p] > 57 { break }
+        acc = acc * 10 + u64(jbuf[p] - 48)
+        p = p + 1
+    }
+    if neg == 1 {
+        let z: u64.wrap = 0
+        i64(z - acc)
+    } else {
+        i64(acc)
+    }
+
+// Wave 37: Parse optional `"vind1":[{"slot_hint":...,"deg":...,"div":...,"c0":...,"c1":...,"c2":...,"c3":...,"base_p":...},...]`
+// from `def_<fn>__loop_step` for `vid`. Returns number of entries parsed (0..8).
+fn find_parse_loop_vind1(vid: u32) cap(io) -> u32 =
+    let scan: u32 = 0
+    let jend: u32 = o_len[6]
+    loop {
+        if scan >= jend { break }
+        let le: u32 = scan
+        loop { if le >= jend or jbuf[le] == 10 { break }; le = le + 1 }
+        if le > scan + 30 {
+            let pd: u32 = j_find(scan, le, "\"name\":\"def_", 12)
+            let pv: u32 = j_find(scan, le, "\"vir_id\":", 9)
+            if pd < le and pv < le and j_find(pd, pv, "__loop_step", 11) < pv {
+                if j_parse_u32(pv + 9, le) == vid {
+                    let pk: u32 = j_find(scan, le, "\"vind1\":[", 9)
+                    if pk >= le { return 0 }
+                    let p: u32 = pk + 9
+                    let nv: u32 = 0
+                    loop {
+                        if p >= le or nv >= 8 { break }
+                        let ch: u8 = jbuf[p]
+                        if ch == 93 { break }
+                        if ch == 123 {
+                            let oe: u32 = p + 1
+                            loop { if oe >= le or jbuf[oe] == 125 { break }; oe = oe + 1 }
+                            if oe >= le { break }
+                            let p_sh: u32 = j_find(p, oe, "\"slot_hint\":", 12)
+                            let p_dg: u32 = j_find(p, oe, "\"deg\":", 6)
+                            let p_dv: u32 = j_find(p, oe, "\"div\":", 6)
+                            let p_c0: u32 = j_find(p, oe, "\"c0\":", 5)
+                            let p_c1: u32 = j_find(p, oe, "\"c1\":", 5)
+                            let p_c2: u32 = j_find(p, oe, "\"c2\":", 5)
+                            let p_c3: u32 = j_find(p, oe, "\"c3\":", 5)
+                            let p_bp: u32 = j_find(p, oe, "\"base_p\":", 9)
+                            vind_hint[nv] = if p_sh < oe { j_parse_u32(p_sh + 12, oe) } else { 0xFFFFFFFF }
+                            let dg: u32 = if p_dg < oe { j_parse_u32(p_dg + 6, oe) } else { 1 }
+                            vind_deg[nv] = if dg <= 3 { dg } else { 3 }
+                            let dv: i64 = if p_dv < oe { j_parse_i64(p_dv + 6, oe) } else { 1 }
+                            vind_div[nv] = if dv >= 1 { u64(dv) } else { 1 }
+                            vind_c0[nv] = if p_c0 < oe { j_parse_i64(p_c0 + 5, oe) } else { 0 }
+                            vind_c1[nv] = if p_c1 < oe { j_parse_i64(p_c1 + 5, oe) } else { 0 }
+                            vind_c2[nv] = if p_c2 < oe { j_parse_i64(p_c2 + 5, oe) } else { 0 }
+                            vind_c3[nv] = if p_c3 < oe { j_parse_i64(p_c3 + 5, oe) } else { 0 }
+                            let bp_i: i64 = if p_bp < oe { j_parse_i64(p_bp + 9, oe) } else { -1 }
+                            vind_bp[nv] = if bp_i >= 0 and bp_i < 16 { u32(bp_i) } else { 0xFFFFFFFF }
+                            nv = nv + 1
+                            p = oe + 1
+                        } else {
+                            p = p + 1
+                        }
+                    }
+                    return nv
+                }
+            }
+        }
+        scan = le + 1
+    }
+    0
+
+// Wave 37: Build symbolic Newton/polynomial invariant I_j(i_sym) = [base_p +] (c0 + c1*i + c2*C(i,2) + c3*C(i,3)) / div
+fn vind_add_term(acc: u32, coef: i64, basis: u32) -> u32 =
+    if coef == 0 { return acc }
+    if coef > 0 {
+        let t: u32 = if basis == 0 { s_const(u64(coef)) } else if coef == 1 { basis } else { s_bin(5, s_const(u64(coef)), basis) }
+        if acc == 0 { t } else { s_bin(3, acc, t) }
+    } else {
+        let z0: u64.wrap = 0
+        let mag: u64 = z0 - u64(coef)
+        let t: u32 = if basis == 0 { s_const(mag) } else if mag == 1 { basis } else { s_bin(5, s_const(mag), basis) }
+        let base_a: u32 = if acc == 0 { s_const(0) } else { acc }
+        s_bin(4, base_a, t)
+    }
+
+fn vind_build_inv(j: u32, i_sym: u32) -> u32 =
+    if i_sym == 0 or j >= 8 { return 0 }
+    let deg: u32 = vind_deg[j]
+    let div_d: u64 = vind_div[j]
+    let acc: u32 = vind_add_term(0, vind_c0[j], 0)
+    if deg >= 1 {
+        acc = vind_add_term(acc, vind_c1[j], i_sym)
+    }
+    if deg >= 2 and vind_c2[j] != 0 {
+        let c2_b: u32 = s_bin(6, s_bin(5, i_sym, s_bin(4, i_sym, s_const(1))), s_const(2))
+        acc = vind_add_term(acc, vind_c2[j], c2_b)
+    }
+    if deg >= 3 and vind_c3[j] != 0 {
+        let c3_num: u32 = s_bin(5, s_bin(5, i_sym, s_bin(4, i_sym, s_const(1))), s_bin(4, i_sym, s_const(2)))
+        let c3_b: u32 = s_bin(6, c3_num, s_const(6))
+        acc = vind_add_term(acc, vind_c3[j], c3_b)
+    }
+    if acc == 0 { acc = s_const(0) }
+    if div_d > 1 { acc = s_bin(6, acc, s_const(div_d)) }
+    if vind_bp[j] < 16 {
+        acc = s_bin(3, s_var(vind_bp[j]), acc)
+    }
+    acc
+
+fn ob_jbuf_strip_vind1(s: u32, e: u32) cap(io) -> u32 =
+    let pk: u32 = j_find(s, e, ",\"vind1\":[", 10)
+    if pk >= e {
+        return ob_jbuf(s, e - s)
+    }
+    _ = ob_jbuf(s, pk - s)
+    let p: u32 = pk + 10
+    let dep: u32 = 1
+    loop {
+        if p >= e or dep == 0 { break }
+        if jbuf[p] == 91 { dep = dep + 1 }
+        else if jbuf[p] == 93 { dep = dep - 1 }
+        p = p + 1
+    }
+    ob_jbuf(p, e - p)
+
 fn process_loop_json_line(lstart: u32, lend: u32, p_def: u32, vid: u32, vc_kind: u32) cap(io) -> u32 =
     let p_nfp: u32 = j_find(lstart, lend, "\"n_fn_params\":", 14)
     if p_nfp >= lend { return 0 }
@@ -5942,6 +6583,78 @@ fn process_loop_json_line(lstart: u32, lend: u32, p_def: u32, vid: u32, vc_kind:
             s_da = s_da + 1
         }
     }
+    // Wave 37: VIND1 auxiliary recurrence partitioning when lp_meta[8] > json_na_w
+    if vind_meta[0] != vid or vind_meta[2] == 0 {
+        vind_meta[0] = vid; vind_meta[1] = 0; vind_meta[2] = 0; vind_meta[3] = lp_meta[8]
+        if lp_meta[8] > json_na_w and lp_meta[8] <= 8 {
+            let k_aux: u32 = lp_meta[8] - json_na_w
+            let n_vind: u32 = find_parse_loop_vind1(vid)
+            if n_vind == k_aux and k_aux > 0 and k_aux <= 8 {
+                let used_v: [u8; 8]
+                let ui: u32 = 0
+                loop { if ui >= 8 { break }; used_v[ui] = 0; ui = ui + 1 }
+                let vj: u32 = 0
+                loop {
+                    if vj >= k_aux { break }
+                    let pick: u32 = 99
+                    // Pass 0: exact slot_hint match
+                    let si: u32 = 0
+                    loop {
+                        if si >= lp_meta[8] { break }
+                        if used_v[si] == 0 and vind_hint[vj] != 0xFFFFFFFF and lp_acc[si] == vind_hint[vj] {
+                            pick = si; break
+                        }
+                        si = si + 1
+                    }
+                    // Pass 1: slot not live at exit
+                    if pick >= lp_meta[8] {
+                        si = lp_meta[8]
+                        loop {
+                            if si == 0 { break }
+                            si = si - 1
+                            if used_v[si] == 0 and lp_exit[lp_acc[si]] == 0 {
+                                pick = si; break
+                            }
+                        }
+                    }
+                    // Pass 2: fallback last remaining slot
+                    if pick >= lp_meta[8] {
+                        si = lp_meta[8]
+                        loop {
+                            if si == 0 { break }
+                            si = si - 1
+                            if used_v[si] == 0 { pick = si; break }
+                        }
+                    }
+                    if pick < lp_meta[8] {
+                        vind_sl[vj] = lp_acc[pick]
+                        used_v[pick] = 1
+                    }
+                    vj = vj + 1
+                }
+                let mc: u32 = 0
+                ui = 0
+                loop {
+                    if ui >= lp_meta[8] { break }
+                    if used_v[ui] == 0 and mc < 8 {
+                        vind_main[mc] = lp_acc[ui]
+                        mc = mc + 1
+                    }
+                    ui = ui + 1
+                }
+                ui = 0
+                loop {
+                    if ui >= mc { break }
+                    lp_acc[ui] = vind_main[ui]
+                    ui = ui + 1
+                }
+                lp_meta[8] = mc
+                vind_meta[1] = k_aux
+                vind_meta[2] = 1
+            }
+        }
+    }
+    let k_vind: u32 = if vind_meta[2] == 1 and vind_meta[0] == vid { vind_meta[1] } else { 0 }
 
     let f1: u32 = fn_end[vid]
     let hdr: u32 = lp_meta[2]
@@ -6200,7 +6913,19 @@ fn process_loop_json_line(lstart: u32, lend: u32, p_def: u32, vid: u32, vc_kind:
             _ = ob_s("}")
             k = k + 1
         }
-        // Asserts: __x86_init_i == i, __x86_init_w<k> == w_k, plus all original asserts!
+        // Wave 37: VIND1 base-case lets (__x86_init_v<j> and __vind_init_<j>)
+        let vj0: u32 = 0
+        loop {
+            if vj0 >= k_vind { break }
+            let vi_inv0: u32 = vind_build_inv(vj0, lp_init[slot_i])
+            if vi_inv0 == 0 or lp_init[vind_sl[vj0]] == 0 { return 0 }
+            _ = ob_s(",{\"name\":\"__x86_init_v"); _ = tv_ob_u64(u64(vj0))
+            _ = ob_s("\",\"ty\":\"u64\",\"expr\":"); _ = emit_sym_json(lp_init[vind_sl[vj0]], 0); _ = ob_s("}")
+            _ = ob_s(",{\"name\":\"__vind_init_"); _ = tv_ob_u64(u64(vj0))
+            _ = ob_s("\",\"ty\":\"u64\",\"expr\":"); _ = emit_sym_json(vi_inv0, 0); _ = ob_s("}")
+            vj0 = vj0 + 1
+        }
+        // Asserts: __x86_init_i == i, __x86_init_w<k> == w_k, VIND1 base-case eqs, plus all original asserts!
         _ = ob_s("],\"asserts\":[{\"op\":\"eq\",\"ty\":\"")
         _ = ob_mach_ty(llet_tyo[base_l], llet_tyl[base_l])
         _ = ob_s("\",\"a\":{\"op\":\"var\",\"name\":\"__x86_init_i\"},\"b\":{\"op\":\"var\",\"name\":\"")
@@ -6217,6 +6942,16 @@ fn process_loop_json_line(lstart: u32, lend: u32, p_def: u32, vid: u32, vc_kind:
             _ = ob_jbuf(llet_off[base_l + 1 + k], llet_len[base_l + 1 + k])
             _ = ob_s("\"}}")
             k = k + 1
+        }
+        vj0 = 0
+        loop {
+            if vj0 >= k_vind { break }
+            _ = ob_s(",{\"op\":\"eq\",\"ty\":\"u64\",\"a\":{\"op\":\"var\",\"name\":\"__x86_init_v")
+            _ = tv_ob_u64(u64(vj0))
+            _ = ob_s("\"},\"b\":{\"op\":\"var\",\"name\":\"__vind_init_")
+            _ = tv_ob_u64(u64(vj0))
+            _ = ob_s("\"}}")
+            vj0 = vj0 + 1
         }
         let after_asr: u32 = p_asr + 13
         if after_asr < lend and jbuf[after_asr] != 93 { _ = ob_b(44) }
@@ -6248,6 +6983,15 @@ fn process_loop_json_line(lstart: u32, lend: u32, p_def: u32, vid: u32, vc_kind:
             reg_in[acc_k] = s_var(n_fn_params + 1 + k)
             k = k + 1
         }
+        // Wave 37: VIND1 step assumption: reg_in[vind_sl[j]] == I_j(i)
+        let vj1: u32 = 0
+        loop {
+            if vj1 >= k_vind { break }
+            let inv_in: u32 = vind_build_inv(vj1, s_var(n_fn_params))
+            if inv_in == 0 { return 0 }
+            reg_in[vind_sl[vj1]] = inv_in
+            vj1 = vj1 + 1
+        }
         // Step header to lift exact x86-64 continuation condition
         _ = fr_copy(2, 0)
         if exec_x86_region(hdr, f1, 0, 2) == 0 { return 0 }
@@ -6266,6 +7010,12 @@ fn process_loop_json_line(lstart: u32, lend: u32, p_def: u32, vid: u32, vc_kind:
             let acc_k2: u32 = if na >= 2 and na <= 8 { lp_acc_al[k] } else { lp_acc[k] }
             lp_nxt[2 + k] = reg_out[acc_k2]
             k = k + 1
+        }
+        vj1 = 0
+        loop {
+            if vj1 >= k_vind { break }
+            vind_out[vj1] = reg_out[vind_sl[vj1]]
+            vj1 = vj1 + 1
         }
 
         cur_ret_ty_off[0] = p_ty_off[n_fn_params]; cur_ret_ty_off[1] = p_ty_len[n_fn_params]
@@ -6291,7 +7041,19 @@ fn process_loop_json_line(lstart: u32, lend: u32, p_def: u32, vid: u32, vc_kind:
             _ = ob_s("}")
             k = k + 1
         }
-        // Asserts: x86_cont_cond, __x86_next_i == __spec_next_i, __x86_next_w<k> == __spec_next_w<k>, + original asserts!
+        // Wave 37: VIND1 step lets (__x86_next_v<j> and __vind_next_<j>)
+        vj1 = 0
+        loop {
+            if vj1 >= k_vind { break }
+            let inv_nx: u32 = vind_build_inv(vj1, x_next_i)
+            if inv_nx == 0 or vind_out[vj1] == 0 { return 0 }
+            _ = ob_s(",{\"name\":\"__x86_next_v"); _ = tv_ob_u64(u64(vj1))
+            _ = ob_s("\",\"ty\":\"u64\",\"expr\":"); _ = emit_sym_json(vind_out[vj1], 0); _ = ob_s("}")
+            _ = ob_s(",{\"name\":\"__vind_next_"); _ = tv_ob_u64(u64(vj1))
+            _ = ob_s("\",\"ty\":\"u64\",\"expr\":"); _ = emit_sym_json(inv_nx, 0); _ = ob_s("}")
+            vj1 = vj1 + 1
+        }
+        // Asserts: x86_cont_cond, __x86_next_i == __spec_next_i, __x86_next_w<k> == __spec_next_w<k>, VIND1 step eqs, + original asserts!
         cur_ret_ty_off[0] = p_ty_off[n_fn_params]; cur_ret_ty_off[1] = p_ty_len[n_fn_params]
         _ = ob_s("],\"asserts\":[")
         _ = emit_sym_json(cont_c, 0)
@@ -6310,9 +7072,19 @@ fn process_loop_json_line(lstart: u32, lend: u32, p_def: u32, vid: u32, vc_kind:
             _ = ob_s("\"}}")
             k = k + 1
         }
+        vj1 = 0
+        loop {
+            if vj1 >= k_vind { break }
+            _ = ob_s(",{\"op\":\"eq\",\"ty\":\"u64\",\"a\":{\"op\":\"var\",\"name\":\"__x86_next_v")
+            _ = tv_ob_u64(u64(vj1))
+            _ = ob_s("\"},\"b\":{\"op\":\"var\",\"name\":\"__vind_next_")
+            _ = tv_ob_u64(u64(vj1))
+            _ = ob_s("\"}}")
+            vj1 = vj1 + 1
+        }
         let after_asr: u32 = p_asr + 13
         if after_asr < lend and jbuf[after_asr] != 93 { _ = ob_b(44) }
-        _ = ob_jbuf(after_asr, lend - after_asr)
+        _ = ob_jbuf_strip_vind1(after_asr, lend)
         _ = ob_b(10)
         if sym_err[0] != 0 { return 0 }
         o_len[1] = o_len[1] + 1
@@ -6350,6 +7122,15 @@ fn process_loop_json_line(lstart: u32, lend: u32, p_def: u32, vid: u32, vc_kind:
     if exec_x86_region(hdr, f1, 0, 2) == 0 { return 0 }
     let hdr_hi: u32 = reg_hdr[1]
     reg_in[slot_i] = hdr_hi
+    // Wave 37: VIND1 exit seeding: reg_in[vind_sl[j]] = I_j(hdr_hi)
+    let vj2: u32 = 0
+    loop {
+        if vj2 >= k_vind { break }
+        let inv_ex: u32 = vind_build_inv(vj2, hdr_hi)
+        if inv_ex == 0 { return 0 }
+        reg_in[vind_sl[vj2]] = inv_ex
+        vj2 = vj2 + 1
+    }
     _ = fr_copy(2, 0)
     if exec_x86_region(hdr, f1, 0, 2) == 0 { return 0 }
     let exit_c: u32 = jcc_to_sym_w(exit_cc, reg_hdr[0], reg_hdr[1], u32(fl_hdr_w32[0]))

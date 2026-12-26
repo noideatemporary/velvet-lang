@@ -78,6 +78,26 @@ const VC_OP_PTR_ADD:    u8 = 40   // a=ptr, b=idx, c=elem_sz
 const VC_OP_PTR_DIFF:   u8 = 41   // a=ptr1, b=ptr2, c=elem_sz
 const VC_OP_CALL:       u8 = 42   // a=callee_fid, b=arg_start, c=nargs
 const VC_OP_PURE_BI:    u8 = 43   // a=BI_* code, b=arg0, c=arg1
+// IEEE-754 Float Ops (f32: ty==10, f64: ty==7; bit-exact opaque to integer Howell/LSR/E-Graph)
+const VC_OP_FADD:       u8 = 44
+const VC_OP_FSUB:       u8 = 45
+const VC_OP_FMUL:       u8 = 46
+const VC_OP_FDIV:       u8 = 47
+const VC_OP_FSQRT:      u8 = 48   // a=src
+const VC_OP_FNEG:       u8 = 49   // a=src
+const VC_OP_FCMP:       u8 = 50   // a=lhs, b=rhs, c=bop(11..16), imm=is_f32(0/1)
+const VC_OP_FCVT:       u8 = 51   // a=src, b=vir_opc(142,143,168,169,194,195,254)
+const VC_OP_FCONST:     u8 = 52   // imm=ieee754 raw bits (u32 for f32, u64 for f64)
+
+// ---- Target ISA IDs (`vcir_mode[4]`) ----
+const VC_TGT_X86_64:    u64 = 0
+const VC_TGT_ARM64:     u64 = 1
+const VC_TGT_WASM:      u64 = 2
+const VC_TGT_SPIRV:     u64 = 3
+const VC_TGT_PTX:       u64 = 4
+
+// ---- Special Fact Opcodes ----
+const VC_FACT_DISJOINT: u8 = 101  // lhs and rhs have provably disjoint provenance roots
 
 // ---- Value Flags (`vc_flags`) ----
 const VC_FLG_WRAP:      u8 = 1
@@ -87,6 +107,7 @@ const VC_FLG_CHECKED:   u8 = 8
 const VC_FLG_SECRET:    u8 = 16
 const VC_FLG_ELIDED:    u8 = 32
 const VC_FLG_PINNED:    u8 = 64
+const VC_FLG_CT_CLAMP:  u8 = 128
 
 // ---- Block Terminators (`vc_blk_term`) ----
 const VC_TERM_NONE:     u8 = 0
@@ -100,14 +121,17 @@ const VC_TERM_TRAP:     u8 = 4
 // vcir_mode[1]: 1=emit canonical Wave 36 opcodes (242/243/246), 0=legacy VIR4 opcodes
 // vcir_mode[2]: 1=cert/strict-pure mode (preserves __loop_step lockstep & standard shifts)
 // vcir_mode[3]: 1=initialized (auto-defaults to [1, 1, 0, 1] when 0)
-state vcir_mode:        [u64; 4]
+// vcir_mode[4]: target ISA (0=X86_64, 1=ARM64, 2=WASM, 3=SPIRV, 4=PTX)
+// vcir_mode[5]: 1=vcir_cert active
+state vcir_mode:        [u64; 8]
 
 // vcir_stats:
 //   [0]=fns_compiled, [1]=fns_fallback, [2]=bc_elided, [3]=masks_elided,
 //   [4]=ext_elided, [5]=branches_folded, [6]=howell_collapsed, [7]=lsr_loops,
 //   [8]=egraph_rewrites, [9]=gvn_hits, [10]=mccarthy_fwd, [11]=ct_selects,
-//   [12]=spx_proved, [13]=align_folded, [14]=dce_removed, [15]=reserved
-state vcir_stats:       [u64; 16]
+//   [12]=spx_proved, [13]=align_folded, [14]=dce_removed, [15]=licm_hoisted,
+//   [16]=loops_fused, [17]=loops_vectorized, [18]=vpf2_seeded, [19]=ipa_hits
+state vcir_stats:       [u64; 24]
 
 // ---- Function-Level VCIR Metadata ----
 // vc_meta[0]=n_vals, [1]=n_blks, [2]=n_phis, [3]=n_hw, [4]=n_dc,
@@ -167,6 +191,9 @@ state vc_blk_rpo_ord:   [u16; 512]    // block -> RPO index (0 = entry)
 state vc_rpo_list:      [u16; 512]    // RPO index -> block
 state vc_blk_dom_c0:    [u16; 512]    // first child in dominator tree
 state vc_blk_dom_nx:    [u16; 512]    // next sibling in dominator tree
+// Multi-return tuple values per block (`fn_ret_arity <= 4`)
+state vc_ret_arity:     [u8; 512]
+state vc_ret_vids:      [u32; 2048]   // blk*4 + k
 
 // ---- Phi Nodes (512 phis, <= 4 incoming edges each) ----
 state vc_phi_vid:       [u32; 512]
@@ -211,17 +238,42 @@ state vc_loop_hi:       [u32; 64]
 state vc_loop_sig:      [u8; 64]
 state vc_loop_autovec:  [u8; 64]
 state vc_loop_nvars:    [u8; 64]
+state vc_loop_vec_ok:   [u8; 64]
+state vc_loop_vec_ety:  [u8; 64]
+state vc_loop_vec_kind: [u8; 64]    // 1=multi-stmt map/masked, 2=horiz reduction
+state vc_loop_vec_rop:  [u8; 64]    // 1=add, 2=max, 3=min
+state vc_loop_vec_rphi: [u32; 64]
+state vc_loop_vec_rval: [u32; 64]
+state vc_loop_vec_fma:  [u8; 64]
+state vc_loop_fused:    [u8; 64]
 
-// ---- Flow-Sensitive McCarthy Per-Block Store Log (64 entries) ----
+// ---- Flow-Sensitive McCarthy Per-Block Store & Call Barrier Log (64 entries) ----
+state vc_st_kind:       [u8; 64]    // 0=store, 1=call
 state vc_st_root:       [u32; 64]
 state vc_st_off_lo:     [i64; 64]
 state vc_st_off_hi:     [i64; 64]
 state vc_st_addr:       [u32; 64]
 state vc_st_idx:        [u32; 64]
 state vc_st_val:        [u32; 64]
+state vc_st_vid:        [u32; 64]   // store vid or callee fid
+state vc_st_sid:        [u32; 64]   // global state id or 0xFFFFFFFF
+state vc_st_aux0:       [u64; 64]   // call w_st_bloom
+state vc_st_aux1:       [u64; 64]   // call w_ptr_mask
+state vc_st_cflg:       [u16; 64]   // call barrier flags
 state vc_st_sz:         [u8; 64]
 state vc_st_sgn:        [u8; 64]
 state vc_st_cnt:        [u64; 1]
+state vc_mc_bar_buf:    [u8; 1536]  // 64 * 24 B witness barrier scratch
+
+// ---- Pairwise Provenance Disjointness Cache (per-fn, up to 64 pairs) ----
+state vc_disj_r1:       [u32; 64]
+state vc_disj_r2:       [u32; 64]
+state vc_disj_cnt:      [u64; 1]
+
+// ---- RPO Live-Range Slot Reuse Scratch (for vcir_emit_vir4) ----
+state vc_val_rpo_pos:   [u32; 4096]
+state vc_val_last_use:  [u32; 4096]
+state vc_slot_busy:     [u8; 192]
 
 // ---- RPO DFS Scratch (iterative, zero recursion) ----
 state vc_dfs_blk:       [u16; 512]
@@ -256,10 +308,14 @@ fn vc_is_pure_op(op: u8) -> u64 =
        or (op >= VC_OP_AND and op <= VC_OP_SELECT)
        or op == VC_OP_ALIGN_CHK or op == VC_OP_ARR_ADDR
        or op == VC_OP_PTR_ADD or op == VC_OP_PTR_DIFF
-       or op == VC_OP_PURE_BI {
+       or op == VC_OP_PURE_BI
+       or (op >= VC_OP_FADD and op <= VC_OP_FCONST) {
         return 1
     }
     0
+
+fn vc_is_float_op(op: u8) -> u64 =
+    if op >= VC_OP_FADD and op <= VC_OP_FCONST { 1 } else { 0 }
 
 fn vc_is_side_effect_op(op: u8) -> u64 =
     if op == VC_OP_STORE or op == VC_OP_CALL or op == VC_OP_BOUNDS_CHK { 1 } else { 0 }
@@ -284,6 +340,74 @@ fn vc_reset_ir() cap(io) -> u64 =
     }
     vc_meta[12] = 1
     vc_st_cnt[0] = 0
+    vc_disj_cnt[0] = 0
+    i = 0
+    loop {
+        if i >= VC_MAX_LOOPS { break }
+        vc_loop_vec_ok[i] = 0
+        vc_loop_vec_ety[i] = 0
+        vc_loop_vec_kind[i] = 0
+        vc_loop_vec_rop[i] = 0
+        vc_loop_vec_rphi[i] = VC_NONE
+        vc_loop_vec_rval[i] = VC_NONE
+        vc_loop_vec_fma[i] = 0
+        vc_loop_fused[i] = 0
+        i = i + 1
+    }
+    1
+
+fn vc_record_disjoint_roots(r1: u32, r2: u32) cap(io) -> u64 =
+    if r1 == 0 or r2 == 0 or r1 == r2 { return 0 }
+    let a: u32 = if r1 < r2 { r1 } else { r2 }
+    let b: u32 = if r1 < r2 { r2 } else { r1 }
+    let n: u64 = vc_disj_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if vc_disj_r1[i] == a and vc_disj_r2[i] == b { return 1 }
+        i = i + 1
+    }
+    if n >= 64 { return 0 }
+    vc_disj_r1[n] = a
+    vc_disj_r2[n] = b
+    vc_disj_cnt[0] = n + 1
+    1
+
+fn vc_roots_marked_disjoint(r1: u32, r2: u32) cap(io) -> u64 =
+    if r1 == 0 or r2 == 0 or r1 == r2 { return 0 }
+    let a: u32 = if r1 < r2 { r1 } else { r2 }
+    let b: u32 = if r1 < r2 { r2 } else { r1 }
+    let n: u64 = vc_disj_cnt[0]
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if vc_disj_r1[i] == a and vc_disj_r2[i] == b { return 1 }
+        i = i + 1
+    }
+    0
+
+// Unlink value `v` from its current block and append it to the tail of `dst_blk` (used by LICM).
+fn vc_move_val_to_blk(v: u32, dst_blk: u16) cap(io) -> u64 =
+    if v == VC_NONE or u64(v) >= vc_meta[0] or dst_blk == VC_BLK_NONE { return 0 }
+    let vi: u64 = u64(v)
+    let sb: u64 = u64(vc_blk[vi])
+    let db: u64 = u64(dst_blk)
+    if sb == db { return 1 }
+    let pv: u32 = vc_prev[vi]
+    let nv: u32 = vc_next[vi]
+    if pv == VC_NONE { vc_blk_head[sb] = nv } else { vc_next[u64(pv)] = nv }
+    if nv == VC_NONE { vc_blk_tail[sb] = pv } else { vc_prev[u64(nv)] = pv }
+    vc_blk[vi] = dst_blk
+    vc_next[vi] = VC_NONE
+    let dt: u32 = vc_blk_tail[db]
+    vc_prev[vi] = dt
+    if dt == VC_NONE {
+        vc_blk_head[db] = v
+        vc_blk_tail[db] = v
+    } else {
+        vc_next[u64(dt)] = v
+        vc_blk_tail[db] = v
+    }
     1
 
 fn vc_resolve(v0: u32) cap(io) -> u32 =
@@ -869,6 +993,10 @@ fn vc_canon_operands() cap(io) -> u64 =
                 } else if op == VC_OP_PURE_BI {
                     vc_b[vi] = vc_resolve(vc_b[vi])
                     vc_c[vi] = vc_resolve(vc_c[vi])
+                } else if op == VC_OP_FCONST {
+                    let _fc0: u64 = 0
+                } else if op == VC_OP_FSQRT or op == VC_OP_FNEG or op == VC_OP_FCVT {
+                    vc_a[vi] = vc_resolve(vc_a[vi])
                 } else if op != VC_OP_CONST and op != VC_OP_PARAM and op != VC_OP_ARR_ADDR {
                     vc_a[vi] = vc_resolve(vc_a[vi])
                     if op != VC_OP_ZEXT and op != VC_OP_SEXT and op != VC_OP_TRUNC and op != VC_OP_NOT {
@@ -882,7 +1010,17 @@ fn vc_canon_operands() cap(io) -> u64 =
             v = vc_next[vi]
         }
         let t: u8 = vc_blk_term[b]
-        if t == VC_TERM_BR or t == VC_TERM_RET {
+        if t == VC_TERM_BR {
+            vc_blk_cond[b] = vc_resolve(vc_blk_cond[b])
+        } else if t == VC_TERM_RET {
+            if vc_ret_arity[b] >= 2 {
+                let rk: u64 = 0
+                loop {
+                    if rk >= u64(vc_ret_arity[b]) { break }
+                    vc_ret_vids[b * 4 + rk] = vc_resolve(vc_ret_vids[b * 4 + rk])
+                    rk = rk + 1
+                }
+            }
             vc_blk_cond[b] = vc_resolve(vc_blk_cond[b])
         }
         ri = ri + 1
@@ -932,6 +1070,10 @@ fn vc_count_uses() cap(io) -> u64 =
                 } else if op == VC_OP_PURE_BI {
                     _ = vc_bump_use(vc_b[vi])
                     _ = vc_bump_use(vc_c[vi])
+                } else if op == VC_OP_FCONST {
+                    let _fc1: u64 = 0
+                } else if op == VC_OP_FSQRT or op == VC_OP_FNEG or op == VC_OP_FCVT {
+                    _ = vc_bump_use(vc_a[vi])
                 } else if op != VC_OP_CONST and op != VC_OP_PARAM and op != VC_OP_ARR_ADDR {
                     _ = vc_bump_use(vc_a[vi])
                     if op != VC_OP_ZEXT and op != VC_OP_SEXT and op != VC_OP_TRUNC and op != VC_OP_NOT {
@@ -945,8 +1087,19 @@ fn vc_count_uses() cap(io) -> u64 =
             v = vc_next[vi]
         }
         let t: u8 = vc_blk_term[b]
-        if t == VC_TERM_BR or t == VC_TERM_RET {
+        if t == VC_TERM_BR {
             _ = vc_bump_use(vc_blk_cond[b])
+        } else if t == VC_TERM_RET {
+            if vc_ret_arity[b] >= 2 {
+                let rk: u64 = 0
+                loop {
+                    if rk >= u64(vc_ret_arity[b]) { break }
+                    _ = vc_bump_use(vc_ret_vids[b * 4 + rk])
+                    rk = rk + 1
+                }
+            } else {
+                _ = vc_bump_use(vc_blk_cond[b])
+            }
         }
         ri = ri + 1
     }

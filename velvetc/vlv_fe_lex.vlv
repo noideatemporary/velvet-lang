@@ -1,0 +1,3214 @@
+// ---------------------------------------------------------------------------
+// 1. Formally Proved Pure Primitive, Classifier & Buffer Helpers
+// ---------------------------------------------------------------------------
+
+// Stage 23: `fe_init_arenas()` is supplied by CLI or Browser entrypoint (sets `fe_arena[0..4]`)
+
+fn fe_mem_copy(dst: u64, src_p: u64, n: u64) with Inline cap(io) -> u32 =
+    if n > 0 {
+        let ds: slice[u8] = slice_raw(dst, n)
+        let ss: slice[u8] = slice_raw(src_p, n)
+        ds.copy_from(0, ss, 0, n)
+    }
+    0
+
+fn src_b(i: u32) with Inline cap(io) -> u8 = ptr_read_u8(fe_arena[0] + u64(i))
+fn out_b(i: u32) with Inline cap(io) -> u8 = ptr_read_u8(fe_arena[1] + u64(i))
+fn out_w(i: u32, v: u8) with Inline cap(io) -> u32 = let _r: u64 = ptr_write_u8(fe_arena[1] + u64(i), v); 0
+fn ro_b(i: u32) with Inline cap(io) -> u8 = ptr_read_u8(fe_arena[4] + u64(i))
+fn ro_w(i: u32, v: u8) with Inline cap(io) -> u32 = let _r: u64 = ptr_write_u8(fe_arena[4] + u64(i), v); 0
+
+fn is_alpha(c: u8) -> u32
+    ensures result <= 1
+=
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 { 1 } else { 0 }
+
+fn is_digit(c: u8) -> u32
+    ensures result <= 1
+=
+    if c >= 48 and c <= 57 { 1 } else { 0 }
+
+fn is_alnum(c: u8) -> u32
+    ensures result <= 1
+=
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or (c >= 48 and c <= 57)
+    { 1 } else { 0 }
+
+fn is_hex(c: u8) -> u32
+    ensures result <= 1
+=
+    if (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102) { 1 } else { 0 }
+
+fn hex_val(c: u8) -> u64
+    ensures result <= 15
+=
+    let cw: u32.wrap = u32(c)
+    let r: u32.wrap =
+        if cw >= 48 and cw <= 57 { cw - 48 }
+        else if cw >= 65 and cw <= 70 { cw - 55 }
+        else if cw >= 97 and cw <= 102 { cw - 87 }
+        else { 0 }
+    u64(r & 15)
+
+fn tok_eq_tok(t1: u32, t2: u32) cap(io) -> u32 =
+    let k1: u8 = tok_kind[t1]
+    let k2: u8 = tok_kind[t2]
+    let eq: u32 = 0
+    if k1 == 3 and k2 == 3 {
+        let s1: u32 = u32(tok_sym[t1])
+        let s2: u32 = u32(tok_sym[t2])
+        if s1 != 0 and s2 != 0 {
+            eq = if s1 == s2 { 1 } else { 0 }
+        } else {
+            let l1: u32 = tok_len[t1]
+            let l2: u32 = tok_len[t2]
+            if l1 == l2 and l1 > 0 and l1 <= 64 {
+                let p1: u32 = tok_pos[t1]
+                let p2: u32 = tok_pos[t2]
+                if p1 <= 2097088 and p2 <= 2097088 {
+                    if t1 == t2 {
+                        eq = 1
+                    } else {
+                        for i in 0..l1 max 64
+                            with (ok: u32 = 1)
+                            invariant ok <= 1
+                        {
+                            if src_b(p1 + i) != src_b(p2 + i) {
+                                ok = 0
+                            }
+                        }
+                        eq = ok
+                    }
+                }
+            }
+        }
+    } else if k1 == k2 {
+        if k1 >= 12 and k1 <= 40 {
+            eq = 1
+        } else {
+            let l1: u32 = tok_len[t1]
+            let l2: u32 = tok_len[t2]
+            if l1 == l2 and l1 > 0 and l1 <= 64 {
+                let p1: u32 = tok_pos[t1]
+                let p2: u32 = tok_pos[t2]
+                if p1 <= 2097088 and p2 <= 2097088 {
+                    if t1 == t2 {
+                        eq = 1
+                    } else {
+                        for i in 0..l1 max 64
+                            with (ok: u32 = 1)
+                            invariant ok <= 1
+                        {
+                            if src_b(p1 + i) != src_b(p2 + i) {
+                                ok = 0
+                            }
+                        }
+                        eq = ok
+                    }
+                }
+            }
+        }
+    }
+    eq
+
+fn get_tok_val(t: u32) cap(io) with Inline -> u64 =
+    let s: u32 = u32(tok_sym[t])
+    if s < 32768 { u64(s) }
+    else if s < 65535 { big_num_val[s - 32768] }
+    else { tok_val[t] }
+
+fn sym_ptr(s: u32) with Inline cap(io) -> u64 =
+    sym_meta[0] + u64(s) * 48
+
+fn sym_ok(s: u32) with Inline cap(io) -> u32 =
+    if s != 0 and u64(s) < sym_meta[2] { 1 } else { 0 }
+
+fn sym_ht_rehash(new_ht: u64, new_cap: u64) cap(io) -> u32 =
+    let mask: u64 = new_cap - 1
+    let rec_base: u64 = sym_meta[0]
+    let n: u64 = sym_meta[4]
+    let sid: u64 = 100
+    loop {
+        if sid >= n { break }
+        let h: u64 = u64(ptr_read_u32(rec_base + sid * 48))
+        let slot: u64 = h & mask
+        let stp: u64 = 0
+        loop {
+            if stp >= new_cap { break }
+            if ptr_read_u32(new_ht + (slot << 2)) == 0 {
+                _ = ptr_write_u32(new_ht + (slot << 2), u32(sid))
+                break
+            }
+            slot = (slot + 1) & mask
+            stp = stp + 1
+        }
+        sid = sid + 1
+    }
+    0
+
+fn sym_intern(pos: u32, ln: u32, h_id: u32) cap(io) -> u32 =
+    if sym_meta[4] + 1 >= sym_meta[2] {
+        if fe_sym_grow_rec() == 0 {
+            if g[42] == 0 { g[42] = 52; g[43] = pos }
+            return 0
+        }
+    }
+    if sym_meta[4] * 2 >= sym_meta[3] {
+        if fe_sym_grow_ht() == 0 {
+            if g[42] == 0 { g[42] = 52; g[43] = pos }
+            return 0
+        }
+    }
+    let src_base: u64 = fe_arena[0]
+    let rec_base: u64 = sym_meta[0]
+    let ht_base: u64 = sym_meta[1]
+    let ht_cap: u64 = sym_meta[3]
+    let ht_mask: u64 = sym_meta[5]
+    let slot: u64 = u64(h_id) & ht_mask
+    let stp: u64 = 0
+    loop {
+        if stp >= ht_cap { break }
+        let cur_s: u32 = ptr_read_u32(ht_base + (slot << 2))
+        if cur_s == 0 {
+            let ns_id: u64 = sym_meta[4]
+            if ns_id >= sym_meta[2] { break }
+            sym_meta[4] = ns_id + 1
+            _ = ptr_write_u32(ht_base + (slot << 2), u32(ns_id))
+            let rp: u64 = rec_base + ns_id * 48
+            _ = ptr_write_u32(rp, h_id)
+            _ = ptr_write_u32(rp + 4, pos)
+            _ = ptr_write_u32(rp + 8, ln)
+            return u32(ns_id)
+        }
+        let cp: u64 = rec_base + u64(cur_s) * 48
+        if ptr_read_u32(cp) == h_id and ptr_read_u32(cp + 8) == ln {
+            let sp0: u32 = ptr_read_u32(cp + 4)
+            if ln <= 8 and pos <= 16777208 and sp0 <= 16777208 {
+                if ((ptr_read_u64(src_base + u64(sp0)) ^ ptr_read_u64(src_base + u64(pos))) & MASK_LE8[ln]) == 0 {
+                    return cur_s
+                }
+            } else {
+                let eq_b: u32 = 1
+                let bi: u32 = 0
+                loop {
+                    if bi >= ln { break }
+                    if ptr_read_u8(src_base + u64(sp0 + bi)) != ptr_read_u8(src_base + u64(pos + bi)) { eq_b = 0; break }
+                    bi = bi + 1
+                }
+                if eq_b == 1 { return cur_s }
+            }
+        }
+        slot = (slot + 1) & ht_mask
+        stp = stp + 1
+    }
+    if g[42] == 0 { g[42] = 52; g[43] = pos }
+    0
+
+fn tok_hash_of(ntok: u32) cap(io) -> u32 =
+    let nt: u32 = if ntok < 2097152 { ntok } else { 0 }
+    if tok_kind[nt] == 3 {
+        let s: u32 = tok_sym[nt]
+        if sym_ok(s) == 1 { return ptr_read_u32(sym_ptr(s)) }
+    }
+    0
+
+fn tok_starts_sys(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l >= 4 and p <= 16777211 {
+        if src_b(p) == 115 and src_b(p + 1) == 121 and src_b(p + 2) == 115 and src_b(p + 3) == 95 {
+            res = 1
+        }
+    }
+    res
+
+fn is_ptr_ty(tc: u8) -> u32 =
+    if tc == 81 or tc == 82 { 1 } else { 0 }
+
+fn is_view_ty(tc: u8) -> u32 =
+    if tc == 11 or tc == 81 or tc == 82 { 1 } else { 0 }
+
+fn tok_is_ptr_ty(t: u32) cap(io) -> u8 =
+    if t >= 2097152 or tok_kind[t] != 3 { return 0 }
+    let l: u32 = tok_len[t]
+    let p: u32 = tok_pos[t]
+    if l == 3 and p <= 16777212 {
+        if src_b(p) == 80 and src_b(p + 1) == 116 and src_b(p + 2) == 114 { return 81 }
+    } else if l == 6 and p <= 16777209 {
+        if src_b(p) == 77 and src_b(p + 1) == 117 and src_b(p + 2) == 116 and src_b(p + 3) == 80 and src_b(p + 4) == 116 and src_b(p + 5) == 114 { return 82 }
+    }
+    0
+
+// Wave 34B pure capability-pointer & verified-SIMD intrinsics:
+// 1=ptr_from, 2=mut_ptr_from, 3=ptr_sub, 4=mut_ptr_sub, 5=ptr_split, 6=mut_ptr_split,
+// 7=slice_split, 8=ptr_add, 9=ptr_diff, 10=ptr_sdiff, 11=ptr_is_aligned, 12=ptr_disjoint,
+// 13=ptr_read, 14=ptr_deref (or unary `*`), 15=ptr_write, 16=ptr_u16_le, 17=ptr_u32_le,
+// 18=ptr_u64_le, 19=simd_load_ptr, 20=simd_store_ptr
+fn match_w34_ptr_bi(t: u32) cap(io) -> u32 =
+    if t >= 2097152 { return 0 }
+    let k: u8 = tok_kind[t]
+    if k == 70 { return 14 }
+    if k != 3 { return 0 }
+    let l: u32 = tok_len[t]
+    if l < 7 or l > 14 { return 0 }
+    let p: u32 = tok_pos[t]
+    if p > 16777198 { return 0 }
+    let c0: u8 = src_b(p)
+    if c0 == 112 {
+        if l == 7 {
+            if tok_eq_cstr(t, "ptr_sub") == 1 { return 3 }
+            if tok_eq_cstr(t, "ptr_add") == 1 { return 8 }
+        } else if l == 8 {
+            if tok_eq_cstr(t, "ptr_from") == 1 { return 1 }
+            if tok_eq_cstr(t, "ptr_diff") == 1 { return 9 }
+            if tok_eq_cstr(t, "ptr_read") == 1 { return 13 }
+        } else if l == 9 {
+            if tok_eq_cstr(t, "ptr_split") == 1 { return 5 }
+            if tok_eq_cstr(t, "ptr_sdiff") == 1 { return 10 }
+            if tok_eq_cstr(t, "ptr_deref") == 1 { return 14 }
+            if tok_eq_cstr(t, "ptr_write") == 1 { return 15 }
+        } else if l == 10 {
+            if tok_eq_cstr(t, "ptr_u16_le") == 1 { return 16 }
+            if tok_eq_cstr(t, "ptr_u32_le") == 1 { return 17 }
+            if tok_eq_cstr(t, "ptr_u64_le") == 1 { return 18 }
+        } else if l == 12 {
+            if tok_eq_cstr(t, "ptr_disjoint") == 1 { return 12 }
+        } else if l == 14 {
+            if tok_eq_cstr(t, "ptr_is_aligned") == 1 { return 11 }
+        }
+    } else if c0 == 109 {
+        if l == 11 and tok_eq_cstr(t, "mut_ptr_sub") == 1 { return 4 }
+        if l == 12 and tok_eq_cstr(t, "mut_ptr_from") == 1 { return 2 }
+        if l == 13 and tok_eq_cstr(t, "mut_ptr_split") == 1 { return 6 }
+    } else if c0 == 115 {
+        if l == 11 and tok_eq_cstr(t, "slice_split") == 1 { return 7 }
+        if l == 13 and tok_eq_cstr(t, "simd_load_ptr") == 1 { return 19 }
+        if l == 14 and tok_eq_cstr(t, "simd_store_ptr") == 1 { return 20 }
+    }
+    0
+
+fn tok_is_pure_simd_alu(t: u32) cap(io) -> u32 =
+    let bi: u32 = match_any_builtin(t)
+    if (bi >= u32(BI_SIMD_SPLAT_U8) and bi <= u32(BI_SIMD_END)) or (bi >= u32(BI_SIMD_MULLO_I32) and bi <= u32(BI_SIMD_AESENCLAST)) { 1 } else { 0 }
+
+fn tok_starts_cap_bi(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = tok_starts_sys(t)
+    if res == 0 and k == 3 and l >= 4 and p <= 16777211 {
+        if src_b(p) == 102 and src_b(p + 1) == 102 and src_b(p + 2) == 105 and src_b(p + 3) == 95 {
+            res = 1
+        } else if src_b(p) == 112 and src_b(p + 1) == 116 and src_b(p + 2) == 114 and src_b(p + 3) == 95 {
+            if bi_requires_cap(match_any_builtin(t)) == 1 { res = 1 }
+        } else if l >= 5 and p <= 16777210 and src_b(p) == 115 and src_b(p + 1) == 105 and src_b(p + 2) == 109 and src_b(p + 3) == 100 and src_b(p + 4) == 95 {
+            if bi_requires_cap(match_any_builtin(t)) == 1 and tok_is_pure_simd_alu(t) == 0 { res = 1 }
+        } else if l >= 7 and p <= 16777208 and src_b(p) == 97 and src_b(p + 1) == 116 and src_b(p + 2) == 111 and src_b(p + 3) == 109 and src_b(p + 4) == 105 and src_b(p + 5) == 99 and src_b(p + 6) == 95 {
+            res = 1
+        } else if l == 9 and p <= 16777206 and src_b(p) == 102 and src_b(p + 1) == 110 and src_b(p + 2) == 95 and src_b(p + 3) == 99 and src_b(p + 4) == 98 and src_b(p + 5) == 95 and src_b(p + 6) == 112 and src_b(p + 7) == 116 and src_b(p + 8) == 114 {
+            res = 1
+        } else if l == 9 and p <= 16777206 and src_b(p) == 115 and src_b(p + 1) == 108 and src_b(p + 2) == 105 and src_b(p + 3) == 99 and src_b(p + 4) == 101 and src_b(p + 5) == 95 and src_b(p + 6) == 114 and src_b(p + 7) == 97 and src_b(p + 8) == 119 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_f32(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 3 and p <= 16777212 {
+        if src_b(p) == 102 and src_b(p + 1) == 51 and src_b(p + 2) == 50 { res = 1 }
+    }
+    res
+
+fn tok_is_slice(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 5 and p <= 16777210 {
+        if src_b(p) == 115 and src_b(p + 1) == 108 and src_b(p + 2) == 105 and src_b(p + 3) == 99 and src_b(p + 4) == 101 { res = 1 }
+    }
+    res
+
+fn tok_is_slice_raw(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 9 and p <= 16777206 {
+        if src_b(p) == 115 and src_b(p + 1) == 108 and src_b(p + 2) == 105 and src_b(p + 3) == 99 and src_b(p + 4) == 101 and src_b(p + 5) == 95 and src_b(p + 6) == 114 and src_b(p + 7) == 97 and src_b(p + 8) == 119 { res = 1 }
+    }
+    res
+
+fn tok_is_slice_sub(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 9 and p <= 16777206 {
+        if src_b(p) == 115 and src_b(p + 1) == 108 and src_b(p + 2) == 105 and src_b(p + 3) == 99 and src_b(p + 4) == 101 and src_b(p + 5) == 95 and src_b(p + 6) == 115 and src_b(p + 7) == 117 and src_b(p + 8) == 98 { res = 1 }
+    }
+    res
+
+fn tok_is_slice_le_w(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    if k == 3 and l == 12 and p <= 16777203 {
+        if src_b(p) == 115 and src_b(p + 1) == 108 and src_b(p + 2) == 105 and src_b(p + 3) == 99 and src_b(p + 4) == 101 and src_b(p + 5) == 95 and src_b(p + 6) == 117 and src_b(p + 9) == 95 and src_b(p + 10) == 108 and src_b(p + 11) == 101 {
+            if src_b(p + 7) == 49 and src_b(p + 8) == 54 { return 2 }
+            if src_b(p + 7) == 51 and src_b(p + 8) == 50 { return 4 }
+            if src_b(p + 7) == 54 and src_b(p + 8) == 52 { return 8 }
+        }
+    } else if k == 3 and l == 10 and p <= 16777205 {
+        if src_b(p) == 112 and src_b(p + 1) == 116 and src_b(p + 2) == 114 and src_b(p + 3) == 95 and src_b(p + 4) == 117 and src_b(p + 7) == 95 and src_b(p + 8) == 108 and src_b(p + 9) == 101 {
+            if src_b(p + 5) == 49 and src_b(p + 6) == 54 { return 2 }
+            if src_b(p + 5) == 51 and src_b(p + 6) == 50 { return 4 }
+            if src_b(p + 5) == 54 and src_b(p + 6) == 52 { return 8 }
+        }
+    }
+    0
+
+fn tok_is_wrap(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 4 and p <= 16777211 {
+        if ((src_b(p) ^ 119) | (src_b(p + 1) ^ 114) | (src_b(p + 2) ^ 97) | (src_b(p + 3) ^ 112)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_secret(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 6 and p <= 16777210 {
+        if ((src_b(p) ^ 115) | (src_b(p + 1) ^ 101) | (src_b(p + 2) ^ 99) | (src_b(p + 3) ^ 114) | (src_b(p + 4) ^ 101) | (src_b(p + 5) ^ 116)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_result(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 6 and p <= 16777210 {
+        if ((src_b(p) ^ 114) | (src_b(p + 1) ^ 101) | (src_b(p + 2) ^ 115) | (src_b(p + 3) ^ 117) | (src_b(p + 4) ^ 108) | (src_b(p + 5) ^ 116)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_main(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 4 and p <= 16777212 {
+        if ((src_b(p) ^ 109) | (src_b(p + 1) ^ 97) | (src_b(p + 2) ^ 105) | (src_b(p + 3) ^ 110)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_fill(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 4 and p <= 16777212 {
+        if ((src_b(p) ^ 102) | (src_b(p + 1) ^ 105) | (src_b(p + 2) ^ 108) | (src_b(p + 3) ^ 108)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_wild(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 1 and p <= 16777215 {
+        if src_b(p) == 95 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_len(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 3 and p <= 16777212 {
+        if ((src_b(p) ^ 108) | (src_b(p + 1) ^ 101) | (src_b(p + 2) ^ 110)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_witness(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 7 and p <= 16777208 {
+        if ((src_b(p) ^ 119) | (src_b(p + 1) ^ 105) | (src_b(p + 2) ^ 116) | (src_b(p + 3) ^ 110) | (src_b(p + 4) ^ 101) | (src_b(p + 5) ^ 115) | (src_b(p + 6) ^ 115)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_count(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 5 and p <= 16777210 {
+        if ((src_b(p) ^ 67) | (src_b(p + 1) ^ 79) | (src_b(p + 2) ^ 85) | (src_b(p + 3) ^ 78) | (src_b(p + 4) ^ 84)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_get(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 3 and p <= 16777212 {
+        if ((src_b(p) ^ 103) | (src_b(p + 1) ^ 101) | (src_b(p + 2) ^ 116)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_set(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 3 and p <= 16777212 {
+        if ((src_b(p) ^ 115) | (src_b(p + 1) ^ 101) | (src_b(p + 2) ^ 116)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_read(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 4 and p <= 16777212 {
+        if ((src_b(p) ^ 114) | (src_b(p + 1) ^ 101) | (src_b(p + 2) ^ 97) | (src_b(p + 3) ^ 100)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_write(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 5 and p <= 16777210 {
+        if ((src_b(p) ^ 119) | (src_b(p + 1) ^ 114) | (src_b(p + 2) ^ 105) | (src_b(p + 3) ^ 116) | (src_b(p + 4) ^ 101)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_zero(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 4 and p <= 16777211 {
+        if ((src_b(p) ^ 122) | (src_b(p + 1) ^ 101) | (src_b(p + 2) ^ 114) | (src_b(p + 3) ^ 111)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_seal(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 4 and p <= 16777212 {
+        if ((src_b(p) ^ 115) | (src_b(p + 1) ^ 101) | (src_b(p + 2) ^ 97) | (src_b(p + 3) ^ 108)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_raw(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 3 and p <= 16777212 {
+        if ((src_b(p) ^ 114) | (src_b(p + 1) ^ 97) | (src_b(p + 2) ^ 119)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_proceed(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 7 and p <= 16777208 {
+        if ((src_b(p) ^ 112) | (src_b(p + 1) ^ 114) | (src_b(p + 2) ^ 111) | (src_b(p + 3) ^ 99) | (src_b(p + 4) ^ 101) | (src_b(p + 5) ^ 101) | (src_b(p + 6) ^ 100)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_inline_mod(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 6 and p <= 16777209 {
+        if ((src_b(p) ^ 73) | (src_b(p + 1) ^ 110) | (src_b(p + 2) ^ 108) | (src_b(p + 3) ^ 105) | (src_b(p + 4) ^ 110) | (src_b(p + 5) ^ 101)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_summary_mod(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 7 and p <= 16777208 {
+        if ((src_b(p) ^ 83) | (src_b(p + 1) ^ 117) | (src_b(p + 2) ^ 109) | (src_b(p + 3) ^ 109) | (src_b(p + 4) ^ 97) | (src_b(p + 5) ^ 114) | (src_b(p + 6) ^ 121)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_gpu_mod(t: u32) cap(io) -> u32 =
+    let p: u32 = tok_pos[t]
+    if tok_kind[t] == 3 and tok_len[t] == 3 and p <= 16777212 {
+        if src_b(p) == 71 and src_b(p + 1) == 80 and src_b(p + 2) == 85 { return 1 }
+    }
+    0
+
+fn tok_is_checked_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "Checked")
+fn tok_is_ct_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "ConstantTime")
+fn tok_is_vec_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "Vectorize")
+fn tok_is_pure_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "Pure")
+fn tok_is_noalias_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "NoAlias")
+fn tok_is_autodiff_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "AutoDiff")
+fn tok_is_memoize_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "Memoize")
+fn tok_is_parallel_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "Parallel")
+fn tok_is_soa_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "SoA")
+fn tok_is_strict_io_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "StrictIo")
+fn tok_is_must_use_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "MustUse")
+fn tok_is_raw_io_mod(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "RawIo")
+fn tok_is_discard_err(t: u32) cap(io) -> u32 = tok_eq_cstr(t, "discard_err")
+
+fn tok_eq_cstr(t: u32, s: u64) cap(io) -> u32 =
+    if t >= 2097152 or tok_kind[t] != 3 { return 0 }
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let i: u32 = 0
+    loop {
+        if i >= l { break }
+        let b: u8 = ptr_read_u8(s + u64(i))
+        if b == 0 or src_b(p + i) != b { return 0 }
+        i = i + 1
+    }
+    if ptr_read_u8(s + u64(l)) == 0 { 1 } else { 0 }
+
+fn gblob_lookup(sym: u32) cap(io) -> (u32, u32, u32) =
+    let n: u32 = gblob_cnt[0]
+    let i: u32 = 0
+    loop {
+        if i >= n { break }
+        if gblob_sym[i] == sym { return (gblob_ro_off[i], gblob_len[i], 1) }
+        i = i + 1
+    }
+    (0, 0, 0)
+
+// Stage 25: Builtin GPU intrinsics (lowered to VIR4 opcodes 210..237 when NOT shadowed by user `fn`)
+// Returns (vir_opc, imm8, ret_ty, arity): ret_ty 0=u64, 1=u32, 5=i32, 10=f32. vir_opc==0 means not a GPU intrinsic.
+fn match_gpu_bi(ft: u32) cap(io) -> (u8, u8, u8, u8) =
+    if ft >= 2097152 or tok_kind[ft] != 3 { return (0, 0, 0, 0) }
+    let p: u32 = tok_pos[ft]
+    let l: u32 = tok_len[ft]
+    if l < 9 or l > 20 or p + 4 > 16777216 { return (0, 0, 0, 0) }
+    if src_b(p) != 103 or src_b(p + 1) != 112 or src_b(p + 2) != 117 or src_b(p + 3) != 95 { return (0, 0, 0, 0) }
+    if tok_eq_cstr(ft, "gpu_tid_x") == 1 { return (210, 0, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_tid_y") == 1 { return (210, 1, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_tid_z") == 1 { return (210, 2, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_ctaid_x") == 1 { return (211, 0, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_ctaid_y") == 1 { return (211, 1, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_ctaid_z") == 1 { return (211, 2, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_ntid_x") == 1 { return (212, 0, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_ntid_y") == 1 { return (212, 1, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_ntid_z") == 1 { return (212, 2, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_nctaid_x") == 1 { return (213, 0, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_nctaid_y") == 1 { return (213, 1, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_nctaid_z") == 1 { return (213, 2, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_global_id") == 1 or tok_eq_cstr(ft, "gpu_global_id_x") == 1 { return (214, 0, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_global_id_y") == 1 { return (214, 1, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_global_id_z") == 1 { return (214, 2, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_lane_id") == 1 { return (215, 0, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_warp_id") == 1 { return (216, 0, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_bar_sync") == 1 or tok_eq_cstr(ft, "gpu_barrier") == 1 { return (217, 0, 1, 0) }
+    if tok_eq_cstr(ft, "gpu_shfl_bfly_f32") == 1 { return (218, 0, 10, 2) }
+    if tok_eq_cstr(ft, "gpu_shfl_bfly_u32") == 1 { return (219, 0, 1, 2) }
+    if tok_eq_cstr(ft, "gpu_fma_f32") == 1 { return (220, 0, 10, 3) }
+    if tok_eq_cstr(ft, "gpu_max_f32") == 1 { return (221, 0, 10, 2) }
+    if tok_eq_cstr(ft, "gpu_min_f32") == 1 { return (222, 0, 10, 2) }
+    if tok_eq_cstr(ft, "gpu_ex2_f32") == 1 { return (223, 0, 10, 1) }
+    if tok_eq_cstr(ft, "gpu_rsqrt_f32") == 1 { return (224, 0, 10, 1) }
+    if tok_eq_cstr(ft, "gpu_i32_to_f32") == 1 { return (225, 0, 10, 1) }
+    if tok_eq_cstr(ft, "gpu_f32_to_i32") == 1 { return (226, 0, 5, 1) }
+    if tok_eq_cstr(ft, "gpu_dp4a_s32") == 1 { return (227, 0, 5, 3) }
+    if tok_eq_cstr(ft, "gpu_f16_to_f32") == 1 { return (228, 0, 10, 1) }
+    if tok_eq_cstr(ft, "gpu_load_f32") == 1 { return (229, 0, 10, 2) }
+    if tok_eq_cstr(ft, "gpu_store_f32") == 1 { return (230, 0, 1, 3) }
+    if tok_eq_cstr(ft, "gpu_smem_ptr") == 1 { return (231, 0, 0, 0) }
+    if tok_eq_cstr(ft, "gpu_smem_load_f32") == 1 { return (232, 0, 10, 1) }
+    if tok_eq_cstr(ft, "gpu_smem_store_f32") == 1 { return (233, 0, 1, 2) }
+    if tok_eq_cstr(ft, "gpu_smem_load_u32") == 1 { return (234, 0, 1, 1) }
+    if tok_eq_cstr(ft, "gpu_smem_store_u32") == 1 { return (235, 0, 1, 2) }
+    if tok_eq_cstr(ft, "gpu_atomic_add_f32") == 1 { return (236, 0, 10, 2) }
+    if tok_eq_cstr(ft, "gpu_atomic_add_u32") == 1 { return (237, 0, 1, 2) }
+    (0, 0, 0, 0)
+
+fn match_gpu_bi_opc(ft: u32) cap(io) -> u8 =
+    let (opc, _i8, _rt, _ar) = match_gpu_bi(ft)
+    opc
+
+// PP-59: bare-x64 intrinsics (VIR4 opcodes 238..241, all require cap(io)). 238..240 are privileged and
+// need --target bare-x64; 241 (fences, rdtscp, raw-pointer atomics) is unprivileged (PP-104: linux-x64 too).
+// Returns (vir_opc, imm8, ret_ty, arity): ret_ty 0=u64, 1=u32, 3=u8, 6=u16. vir_opc==0 means not a hw intrinsic.
+fn match_hw_bi(ft: u32) cap(io) -> (u8, u8, u8, u8) =
+    if ft >= 2097152 or tok_kind[ft] != 3 { return (0, 0, 0, 0) }
+    let p: u32 = tok_pos[ft]
+    let l: u32 = tok_len[ft]
+    if l < 6 or l > 20 or p + 4 > 16777216 { return (0, 0, 0, 0) }
+    if l == 18 and src_b(p) == 97 and tok_eq_cstr(ft, "atomic_cmpxchg_ptr") == 1 { return (241, 0, 0, 3) }
+    // PP-104: unprivileged raw-pointer atomics (opcode 241, linux-x64 + bare-x64; `p` must be 8-byte aligned)
+    if src_b(p) == 97 {
+        if tok_eq_cstr(ft, "atomic_load_acquire") == 1 { return (241, 5, 0, 1) }
+        if tok_eq_cstr(ft, "atomic_store_release") == 1 { return (241, 6, 1, 2) }
+        if tok_eq_cstr(ft, "atomic_xadd_ptr") == 1 { return (241, 7, 0, 2) }
+        if tok_eq_cstr(ft, "atomic_xchg_ptr") == 1 { return (241, 8, 0, 2) }
+        return (0, 0, 0, 0)
+    }
+    if src_b(p) != 104 or src_b(p + 1) != 119 or src_b(p + 2) != 95 { return (0, 0, 0, 0) }
+    if tok_eq_cstr(ft, "hw_cpuid") == 1 { return (238, 0, 1, 3) }
+    if tok_eq_cstr(ft, "hw_rdmsr") == 1 { return (238, 1, 0, 1) }
+    if tok_eq_cstr(ft, "hw_wrmsr") == 1 { return (238, 2, 1, 2) }
+    if tok_eq_cstr(ft, "hw_read_cr0") == 1 { return (238, 3, 0, 0) }
+    if tok_eq_cstr(ft, "hw_read_cr3") == 1 { return (238, 4, 0, 0) }
+    if tok_eq_cstr(ft, "hw_read_cr4") == 1 { return (238, 5, 0, 0) }
+    if tok_eq_cstr(ft, "hw_write_cr0") == 1 { return (238, 6, 1, 1) }
+    if tok_eq_cstr(ft, "hw_write_cr3") == 1 { return (238, 7, 1, 1) }
+    if tok_eq_cstr(ft, "hw_write_cr4") == 1 { return (238, 8, 1, 1) }
+    if tok_eq_cstr(ft, "hw_cr2") == 1 { return (238, 9, 0, 0) }
+    if tok_eq_cstr(ft, "hw_in8") == 1 { return (239, 0, 3, 1) }
+    if tok_eq_cstr(ft, "hw_in16") == 1 { return (239, 1, 6, 1) }
+    if tok_eq_cstr(ft, "hw_in32") == 1 { return (239, 2, 1, 1) }
+    if tok_eq_cstr(ft, "hw_out8") == 1 { return (239, 3, 1, 2) }
+    if tok_eq_cstr(ft, "hw_out16") == 1 { return (239, 4, 1, 2) }
+    if tok_eq_cstr(ft, "hw_out32") == 1 { return (239, 5, 1, 2) }
+    if tok_eq_cstr(ft, "hw_lgdt") == 1 { return (240, 0, 1, 1) }
+    if tok_eq_cstr(ft, "hw_lidt") == 1 { return (240, 1, 1, 1) }
+    if tok_eq_cstr(ft, "hw_ltr") == 1 { return (240, 2, 1, 1) }
+    if tok_eq_cstr(ft, "hw_cli") == 1 { return (240, 3, 1, 0) }
+    if tok_eq_cstr(ft, "hw_sti") == 1 { return (240, 4, 1, 0) }
+    if tok_eq_cstr(ft, "hw_hlt") == 1 { return (240, 5, 1, 0) }
+    if tok_eq_cstr(ft, "hw_iretq") == 1 { return (240, 6, 1, 1) }
+    if tok_eq_cstr(ft, "hw_invlpg") == 1 { return (240, 7, 1, 1) }
+    if tok_eq_cstr(ft, "hw_swapgs") == 1 { return (240, 8, 1, 0) }
+    if tok_eq_cstr(ft, "hw_sgdt") == 1 { return (240, 9, 1, 1) }
+    if tok_eq_cstr(ft, "hw_sidt") == 1 { return (240, 10, 1, 1) }
+    if tok_eq_cstr(ft, "hw_reload_segs") == 1 { return (240, 11, 1, 2) }
+    if tok_eq_cstr(ft, "hw_mfence") == 1 { return (241, 1, 1, 0) }
+    if tok_eq_cstr(ft, "hw_sfence") == 1 { return (241, 2, 1, 0) }
+    if tok_eq_cstr(ft, "hw_lfence") == 1 { return (241, 3, 1, 0) }
+    if tok_eq_cstr(ft, "hw_rdtscp") == 1 { return (241, 4, 0, 1) }
+    if tok_eq_cstr(ft, "hw_prefetch_t0") == 1 { return (241, 9, 1, 1) }
+    (0, 0, 0, 0)
+
+fn match_hw_bi_opc(ft: u32) cap(io) -> u8 =
+    let (opc, _i8, _rt, _ar) = match_hw_bi(ft)
+    opc
+
+fn tok_is_offset_kw(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 6 and p <= 16777209 {
+        if ((src_b(p) ^ 111) | (src_b(p + 1) ^ 102) | (src_b(p + 2) ^ 102) | (src_b(p + 3) ^ 115) | (src_b(p + 4) ^ 101) | (src_b(p + 5) ^ 116)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+fn tok_is_sizeof_kw(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l == 6 and p <= 16777209 {
+        if ((src_b(p) ^ 115) | (src_b(p + 1) ^ 105) | (src_b(p + 2) ^ 122) | (src_b(p + 3) ^ 101) | (src_b(p + 4) ^ 111) | (src_b(p + 5) ^ 102)) == 0 {
+            res = 1
+        }
+    }
+    res
+
+// Stage 14A Minimalist Core Builtin Matchers (4 length-partitioned tables, 87 builtins + `main`):
+//   BTA: len 4..7  (7 entries)
+//   BT0: len 8..10 (22 entries)
+//   BT1: len 11..12 (30 entries)
+//   BT2: len 13..18 (29 entries)
+fn tok_match_builtin_a(t: u32) cap(io) -> u32 =
+    let k: u8 = tok_kind[t]
+    let p: u32 = tok_pos[t]
+    let l: u32 = tok_len[t]
+    let res: u32 = 0
+    if k == 3 and l >= 4 and l <= 7 and p <= 16777172 {
+        for e in 0..7 max 7 {
+            if res == 0 and u32(BTA_LEN[e]) == l {
+                let eo: u32 = u32(BTA_OFF[e])
+                for j in 0..l max 7 with (ok: u32 = 1) {
+                    if src_b(p + j) != BTA_STR[eo + j] { ok = 0 }
+                }
+                if ok == 1 { res = u32(BTA_CODE[e]) }
+            }
+        }
+    }
+    res
+
+fn src_eq_bt0(p: u32, eo: u32, el: u32) cap(io) -> u32 =
+    let res: u32 = 0
+    if eo + el <= 198 {
+        for i in 0..el max 10
+            with (ok: u32 = 1)
+            invariant ok <= 1
+        {
+            if src_b(p + i) != BT0_STR[eo + i] { ok = 0 }
+        }
+        res = ok
+    }
+    res
+
+fn src_eq_bt1(p: u32, eo: u32, el: u32) cap(io) -> u32 =
+    let res: u32 = 0
+    if eo + el <= 350 {
+        for i in 0..el max 12
+            with (ok: u32 = 1)
+            invariant ok <= 1
+        {
+            if src_b(p + i) != BT1_STR[eo + i] { ok = 0 }
+        }
+        res = ok
+    }
+    res
+
+fn src_eq_bt2(p: u32, eo: u32, el: u32) cap(io) -> u32 =
+    let res: u32 = 0
+    if eo + el <= 422 {
+        for i in 0..el max 18
+            with (ok: u32 = 1)
+            invariant ok <= 1
+        {
+            if src_b(p + i) != BT2_STR[eo + i] { ok = 0 }
+        }
+        res = ok
+    }
+    res
+
+fn src_eq_kwl(p: u32, eo: u32, el: u32) cap(io) -> u32 =
+    let res: u32 = 0
+    if eo + el <= 112 {
+        for i in 0..el max 9
+            with (ok: u32 = 1)
+            invariant ok <= 1
+        {
+            if src_b(p + i) != KWL_STR[eo + i] { ok = 0 }
+        }
+        res = ok
+    }
+    res
+
+fn match_any_builtin(ft: u32) cap(io) -> u32 =
+    let t_ok: u32 = if ft < 2097152 { ft } else { 0 }
+    let k: u8 = tok_kind[t_ok]
+    if k != 3 { return 0 }
+    let s_bi: u32 = tok_sym[t_ok]
+    if sym_ok(s_bi) == 1 {
+        let cb: u8 = ptr_read_u8(sym_ptr(s_bi) + 40)
+        if cb != 0 { return u32(cb - 1) }
+    }
+    let p: u32 = tok_pos[t_ok]
+    let l: u32 = tok_len[t_ok]
+    if p > 16777172 or l < 4 or l > 24 {
+        if sym_ok(s_bi) == 1 { _ = ptr_write_u8(sym_ptr(s_bi) + 40, 1) }
+        return 0
+    }
+    let res: u32 = 0
+    if l <= 7 {
+        res = tok_match_builtin_a(t_ok)
+    } else {
+    let c0: u8 = src_b(p)
+    if l <= 10 {
+        let e: u32 = 0
+        loop {
+            if e >= 22 or res != 0 { break }
+            let el: u32 = u32(BT0_LEN[e])
+            if el == l {
+                let eo: u32 = u32(BT0_OFF[e])
+                if eo <= 197 and BT0_STR[eo] == c0 {
+                    if src_eq_bt0(p, eo, el) == 1 { res = u32(BT0_CODE[e]) }
+                }
+            }
+            e = e + 1
+        }
+    } else if l <= 12 {
+        let e: u32 = 0
+        loop {
+            if e >= 30 or res != 0 { break }
+            let el: u32 = u32(BT1_LEN[e])
+            if el == l {
+                let eo: u32 = u32(BT1_OFF[e])
+                if eo <= 349 and BT1_STR[eo] == c0 {
+                    if src_eq_bt1(p, eo, el) == 1 { res = u32(BT1_CODE[e]) }
+                }
+            }
+            e = e + 1
+        }
+    } else {
+        let e: u32 = 0
+        loop {
+            if e >= 30 or res != 0 { break }
+            let el: u32 = u32(BT2_LEN[e])
+            if el == l {
+                let eo: u32 = u32(BT2_OFF[e])
+                if eo <= 421 and BT2_STR[eo] == c0 {
+                    if src_eq_bt2(p, eo, el) == 1 { res = u32(BT2_CODE[e]) }
+                }
+            }
+            e = e + 1
+        }
+    }
+    }
+    if res == 0 and l == 13 and tok_eq_cstr(t_ok, "declassify_ct") == 1 {
+        res = u32(BI_DECLASSIFY_CT)
+    } else if res == 0 and l == 12 and tok_eq_cstr(t_ok, "ptr_read_i64") == 1 {
+        res = u32(BI_PTR_READ_I64)
+    } else if res == 0 and l == 13 and tok_eq_cstr(t_ok, "ptr_write_i64") == 1 {
+        res = u32(BI_PTR_WRITE_I64)
+    } else if res == 0 and l == 5 and tok_eq_cstr(t_ok, "ctz64") == 1 {
+        res = u32(BI_CTZ_U64)
+    } else if res == 0 and l == 14 and tok_eq_cstr(t_ok, "simd_mullo_i32") == 1 {
+        res = u32(BI_SIMD_MULLO_I32)
+    } else if res == 0 and l == 14 and tok_eq_cstr(t_ok, "simd_mullo_i16") == 1 {
+        res = u32(BI_SIMD_MULLO_I16)
+    } else if res == 0 and l == 13 and tok_eq_cstr(t_ok, "simd_hmax_f32") == 1 {
+        res = u32(BI_SIMD_HMAX_F32)
+    } else if res == 0 and ((l == 24 and tok_eq_cstr(t_ok, "simd_broadcast_lane0_f32") == 1) or (l == 20 and tok_eq_cstr(t_ok, "simd_bcast_lane0_f32") == 1)) {
+        res = u32(BI_SIMD_BCAST_LANE0_F32)
+    } else if res == 0 and l == 22 and tok_eq_cstr(t_ok, "simd_broadcast_f32_mem") == 1 {
+        res = u32(BI_SIMD_BCAST_F32)
+    } else if res == 0 and l == 13 and tok_eq_cstr(t_ok, "simd_clmul_lo") == 1 {
+        res = u32(BI_SIMD_CLMUL_LO)
+    } else if res == 0 and l == 13 and tok_eq_cstr(t_ok, "simd_clmul_hi") == 1 {
+        res = u32(BI_SIMD_CLMUL_HI)
+    } else if res == 0 and l == 13 and tok_eq_cstr(t_ok, "simd_clmul_lh") == 1 {
+        res = u32(BI_SIMD_CLMUL_LH)
+    } else if res == 0 and l == 13 and tok_eq_cstr(t_ok, "simd_clmul_hl") == 1 {
+        res = u32(BI_SIMD_CLMUL_HL)
+    } else if res == 0 and l == 11 and tok_eq_cstr(t_ok, "simd_aesenc") == 1 {
+        res = u32(BI_SIMD_AESENC)
+    } else if res == 0 and l == 15 and tok_eq_cstr(t_ok, "simd_aesenclast") == 1 {
+        res = u32(BI_SIMD_AESENCLAST)
+    }
+    if sym_ok(s_bi) == 1 { _ = ptr_write_u8(sym_ptr(s_bi) + 40, u8((res + 1) & 255)) }
+    res
+
+fn check_builtin_arity(ft: u32, acnt: u32) cap(io) -> u32 =
+    let ft_ok: u32 = if ft < 2097152 { ft } else { 0 }
+    if tok_is_discard_err(ft_ok) == 1 {
+        mod_flags[0] = mod_flags[0] | 16
+        if acnt != 1 and g[42] == 0 {
+            g[42] = 2
+            g[43] = tok_pos[ft_ok]
+        }
+        return 0
+    }
+    let wb34: u32 = match_w34_ptr_bi(ft_ok)
+    if wb34 != 0 {
+        mod_flags[0] = mod_flags[0] | 2
+        let exp_w: u32 =
+            if wb34 == 1 or wb34 == 2 or wb34 == 14 { 1 }
+            else if wb34 == 3 or wb34 == 4 or wb34 == 15 { 3 }
+            else { 2 }
+        if acnt != exp_w and g[42] == 0 {
+            g[42] = 2
+            g[43] = tok_pos[ft_ok]
+        }
+        return 0
+    }
+    let bi: u32 = match_any_builtin(ft_ok)
+    if bi == u32(BI_DECLASSIFY_CT) or bi == u32(BI_PTR_READ_I64) or bi == u32(BI_SIMD_HMAX_F32) {
+        if acnt != 1 and g[42] == 0 {
+            g[42] = 2
+            g[43] = tok_pos[ft_ok]
+        }
+    } else if bi == u32(BI_PTR_WRITE_I64) or bi == u32(BI_SIMD_BCAST_LANE0_F32) {
+        if acnt != 2 and g[42] == 0 {
+            g[42] = 2
+            g[43] = tok_pos[ft_ok]
+        }
+    } else if bi == u32(BI_SIMD_MULLO_I32) or bi == u32(BI_SIMD_MULLO_I16) or (bi >= u32(BI_SIMD_CLMUL_LO) and bi <= u32(BI_SIMD_AESENCLAST)) {
+        if acnt != 3 and g[42] == 0 {
+            g[42] = 2
+            g[43] = tok_pos[ft_ok]
+        }
+    } else if bi >= BI_POPCNT_U64 and bi <= BI_MAX {
+        let exp: u32 = u32(BT_ARITY[bi])
+        let bad: u32 =
+            if exp == 254 { (if acnt < 1 or acnt > 7 { 1 } else { 0 }) }
+            else if exp == 255 { (if acnt < 1 or acnt > 13 { 1 } else { 0 }) }
+            else { (if acnt != exp { 1 } else { 0 }) }
+        if bad == 1 and g[42] == 0 {
+            g[42] = 2
+            g[43] = tok_pos[ft_ok]
+        }
+    }
+    bi
+
+fn ast_new(kind: u8, op_c: u8, a: u32, b: u32, c: u32, d: u32, val: u64) -> u32
+    ensures result <= 4194303
+=
+    let id: u32 = g[3]
+    let out_id: u32 = 0
+    if id >= 1 and id < 4194304 {
+        let ct_raw: u32 = g[2]
+        let ct: u32 = if ct_raw < 2097152 { ct_raw } else { 0 }
+        ast_kind[id] = kind
+        if op_c != 0 { ast_op[id] = op_c }
+        if a != 0 { ast_a[id] = a }
+        if b != 0 { ast_b[id] = b }
+        if c != 0 { ast_c[id] = c }
+        if d != 0 { ast_d[id] = d }
+        if val != 0 { ast_val[id] = val }
+        ast_pos[id] = tok_pos[ct]
+        g[3] = id + 1
+        out_id = id
+    } else if g[42] == 0 {
+        let ct_raw2: u32 = g[2]
+        let ct2: u32 = if ct_raw2 < 2097152 { ct_raw2 } else { 0 }
+        g[42] = 3
+        g[43] = tok_pos[ct2]
+        err_ovf_tbl[0] = 5
+    }
+    out_id
+
+
+fn ast_new_int(val: u64) cap(io) -> u32 =
+    let id: u32 = g[3]
+    if id >= 1 and id < 4194304 {
+        let ct_raw: u32 = g[2]
+        let ct: u32 = if ct_raw < 2097152 { ct_raw } else { 0 }
+        ast_kind[id] = 1
+        if val != 0 { ast_val[id] = val }
+        ast_pos[id] = tok_pos[ct]
+        g[3] = id + 1
+        return id
+    }
+    if g[42] == 0 {
+        let ct_raw2: u32 = g[2]
+        g[42] = 3
+        g[43] = tok_pos[if ct_raw2 < 2097152 { ct_raw2 } else { 0 }]
+        err_ovf_tbl[0] = 5
+    }
+    0
+
+fn tb_lookup(tok: u32) cap(io) -> u32 =
+    let sp: u32 = tb_sp[0]
+    if sp == 0 or tok >= 2097152 or tok_kind[tok] != 3 { return 255 }
+    let sym: u32 = tok_sym[tok]
+    if sym == 0 { return 255 }
+    let i: u32 = sp
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if tb_sym[i] == sym {
+            return if tb_arity[i] >= 2 { i } else { 255 }
+        }
+    }
+    255
+
+fn tb_push(tok: u32, ar: u8, t0: u32, t1: u32, t2: u32, t3: u32) cap(io) -> u32 =
+    let sp: u32 = tb_sp[0]
+    if sp >= 64 or tok >= 2097152 { return 0 }
+    let sym: u32 = tok_sym[tok]
+    if sym == 0 { return 0 }
+    tb_sym[sp] = sym
+    tb_arity[sp] = ar
+    tb_temps[(sp * 4) + 0] = t0
+    tb_temps[(sp * 4) + 1] = t1
+    tb_temps[(sp * 4) + 2] = t2
+    tb_temps[(sp * 4) + 3] = t3
+    tb_sp[0] = sp + 1
+    1
+
+fn tb_shadow(tok: u32) cap(io) -> u32 =
+    if tb_lookup(tok) < 64 { return tb_push(tok, 0, 0, 0, 0, 0) }
+    0
+
+fn tb_reject_bare(tok: u32) cap(io) -> u32 =
+    if tb_lookup(tok) < 64 {
+        if g[42] == 0 {
+            g[42] = 63
+            g[43] = tok_pos[if tok < 2097152 { tok } else { 0 }]
+        }
+        return 1
+    }
+    0
+
+fn ast_new_var(tok: u32) cap(io) -> u32 =
+    let _tb_b: u32 = tb_reject_bare(tok)
+    let id: u32 = g[3]
+    if id >= 1 and id < 4194304 {
+        let ct_raw: u32 = g[2]
+        let ct: u32 = if ct_raw < 2097152 { ct_raw } else { 0 }
+        ast_kind[id] = 2
+        if tok != 0 { ast_a[id] = tok }
+        ast_pos[id] = tok_pos[ct]
+        g[3] = id + 1
+        return id
+    }
+    if g[42] == 0 {
+        let ct_raw2: u32 = g[2]
+        g[42] = 3
+        g[43] = tok_pos[if ct_raw2 < 2097152 { ct_raw2 } else { 0 }]
+        err_ovf_tbl[0] = 5
+    }
+    0
+
+fn ast_new4(kind: u8, op_c: u8, a: u32, b: u32) cap(io) -> u32 =
+    let id: u32 = g[3]
+    if id >= 1 and id < 4194304 {
+        let ct_raw: u32 = g[2]
+        let ct: u32 = if ct_raw < 2097152 { ct_raw } else { 0 }
+        ast_kind[id] = kind
+        if op_c != 0 { ast_op[id] = op_c }
+        if a != 0 { ast_a[id] = a }
+        if b != 0 { ast_b[id] = b }
+        ast_pos[id] = tok_pos[ct]
+        g[3] = id + 1
+        return id
+    }
+    if g[42] == 0 {
+        let ct_raw2: u32 = g[2]
+        g[42] = 3
+        g[43] = tok_pos[if ct_raw2 < 2097152 { ct_raw2 } else { 0 }]
+        err_ovf_tbl[0] = 5
+    }
+    0
+
+// Stage 17: cached boolean literal nodes (0 = false, 1 = true) for short-circuit lowering.
+fn sc_lit_node(v: u32) -> u32 =
+    let k: u32 = if v == 0 { 0 } else { 1 }
+    if sc_lit01[k] == 0 {
+        sc_lit01[k] = ast_new(1, 0, 0, 0, 0, 0, u64(k))
+    }
+    sc_lit01[k]
+
+fn out_push_byte(b: u8) cap(io) -> u32 =
+    let p: u32 = g[13]
+    let res: u32 = 16777216
+    if p < 16777216 {
+        _ = out_w(p, b)
+        g[13] = p + 1
+        res = p + 1
+    } else if g[42] == 0 {
+        let ct_b: u32 = if g[2] < 2097152 { g[2] } else { 0 }
+        g[42] = 3
+        g[43] = tok_pos[ct_b]
+        err_ovf_tbl[0] = 2
+    }
+    res
+
+fn out_push_u16_le(v: u32) cap(io) -> u32 =
+    let p: u32 = g[13]
+    let res: u32 = 16777216
+    if p <= 16777214 {
+        _ = out_w(p, u8(v & 255))
+        _ = out_w(p + 1, u8((v >> 8) & 255))
+        g[13] = p + 2
+        res = p + 2
+    } else if g[42] == 0 {
+        let ct_u16: u32 = if g[2] < 2097152 { g[2] } else { 0 }
+        g[42] = 3
+        g[43] = tok_pos[ct_u16]
+        err_ovf_tbl[0] = 2
+    }
+    res
+
+fn out_push_tok(t: u32) cap(io) -> u32 =
+    let sp: u32 = tok_pos[t]
+    let sl: u32 = tok_len[t]
+    let cl: u32 = if sl <= 64 { sl } else { 64 }
+    let op_base: u32 = g[13]
+    let res: u32 = if op_base <= 16777216 { op_base } else { 16777216 }
+    if sp <= 16777152 {
+        if op_base <= 16777152 {
+            for i in 0..cl max 64 {
+                _ = out_w(op_base + i, src_b(sp + i))
+            }
+            let nxt: u32.wrap = op_base + cl
+            g[13] = nxt
+            res = if nxt <= 16777216 { nxt } else { 16777216 }
+        } else if g[42] == 0 {
+            let ct_tk: u32 = if g[2] < 2097152 { g[2] } else { 0 }
+            g[42] = 3
+            g[43] = tok_pos[ct_tk]
+            err_ovf_tbl[0] = 2
+        }
+    }
+    res
+
+fn u64_dec_len(v: u64) -> u32
+    ensures result >= 1 and result <= 20
+=
+    let hi: u64 = v >> 32
+    if hi >= 2328306437 { 20 }
+    else if hi == 2328306436 and (v & 0xFFFFFFFF) >= 2313682944 { 20 }
+    else if hi >= 2147483648 { 19 }
+    else if v >= 1000000000000000000 { 19 }
+    else if v >= 100000000000000000 { 18 }
+    else if v >= 10000000000000000 { 17 }
+    else if v >= 1000000000000000 { 16 }
+    else if v >= 100000000000000 { 15 }
+    else if v >= 10000000000000 { 14 }
+    else if v >= 1000000000000 { 13 }
+    else if v >= 100000000000 { 12 }
+    else if v >= 10000000000 { 11 }
+    else if v >= 1000000000 { 10 }
+    else if v >= 100000000 { 9 }
+    else if v >= 10000000 { 8 }
+    else if v >= 1000000 { 7 }
+    else if v >= 100000 { 6 }
+    else if v >= 10000 { 5 }
+    else if v >= 1000 { 4 }
+    else if v >= 100 { 3 }
+    else if v >= 10 { 2 }
+    else { 1 }
+
+fn out_push_cstr(p: u64) cap(io) -> u32 =
+    let i: u64 = 0
+    loop {
+        if i >= 256 { break }
+        let b: u8 = ptr_read_u8(p + i)
+        if b == 0 { break }
+        _ = out_push_byte(b)
+        i = i + 1
+    }
+    u32(i)
+
+fn tok_eq_decreases(t: u32) cap(io) -> u32 =
+    let t_ok: u32 = if t < 2097152 { t } else { 0 }
+    let p_raw: u32 = tok_pos[t_ok]
+    let p: u32 = if p_raw <= 16777202 { p_raw } else { 0 }
+    if tok_kind[t_ok] == 3 and tok_len[t_ok] == 9 and p_raw <= 16777202
+        and src_b(p) == 100 and src_b(p + 1) == 101 and src_b(p + 2) == 99 and src_b(p + 3) == 114
+        and src_b(p + 4) == 101 and src_b(p + 5) == 97 and src_b(p + 6) == 115 and src_b(p + 7) == 101
+        and src_b(p + 8) == 115
+    { 1 } else { 0 }
+
+fn out_push_u64(val: u64) cap(io) -> u32 =
+    let dlen: u32 = u64_dec_len(val)
+    let base: u32 = g[13]
+    let res: u32 = if base <= 16777216 { base } else { 16777216 }
+    if base <= 16777196 {
+        for k in 0..20 max 20
+            with (cur: u64 = val)
+        {
+            if k < dlen {
+                let q: u64 = cur / 10
+                let rem: u64 = cur % 10
+                let dig: u64.wrap = rem + 48
+                let idx: u32 = base + ((dlen - 1) - k)
+                _ = out_w(idx, u8(dig))
+                cur = q
+            }
+        }
+        g[13] = base + dlen
+        res = base + dlen
+    } else if g[42] == 0 {
+        let ct_u64: u32 = if g[2] < 2097152 { g[2] } else { 0 }
+        g[42] = 3
+        g[43] = tok_pos[ct_u64]
+        err_ovf_tbl[0] = 2
+    }
+    res
+
+fn emit_vir_insn(opc: u8, dst: u8, src_r: u8, imm8: u8, imm32: u32) cap(io) -> u32 =
+    if opc >= 33 and opc <= 34 {
+        let sl_u: u32 = u32(imm8)
+        if sl_u > g[28] { g[28] = sl_u }
+    }
+    let n: u32 = g[11]
+    if n < 2097152 {
+        let w: u64 = u64(opc) | (u64(dst) << 8) | (u64(src_r) << 16) | (u64(imm8) << 24) | (u64(imm32) << 32)
+        ptr_write_u64(fe_arena[3] + (u64(n) << 3), w)
+        g[11] = n + 1
+        return n + 1
+    }
+    if g[42] == 0 {
+        let ct_vi: u32 = if g[2] < 2097152 { g[2] } else { 0 }
+        g[42] = 3
+        g[43] = tok_pos[ct_vi]
+        err_ovf_tbl[0] = 10
+    }
+    2097152
+
+fn emit_vir_lbl_op(opc: u8, lbl: u32) cap(io) with Inline -> u32 =
+    emit_vir_insn(opc, 0, 0, 0, lbl)
+
+fn alloc_lbl() -> u32
+    ensures result <= 4294967294
+=
+    let l: u32 = g[12]
+    let res: u32 = if l < 4294967294 { l } else { 4294967294 }
+    if l < 4294967294 {
+        g[12] = l + 1
+    } else if g[42] == 0 {
+        let lbl_pos: u32 = cur_vir_pos[0]
+        if lbl_pos == 0 and g[33] < 16384 {
+            let ft_l: u32 = fn_name_tok[g[33]]
+            if ft_l < 2097152 { lbl_pos = tok_pos[ft_l] }
+        }
+        g[42] = 3
+        g[43] = lbl_pos
+        err_ovf_tbl[0] = 29
+    }
+    res
+
+// ---------------------------------------------------------------------------
+// 2. Formally Proved Lexer String Scanner
+// ---------------------------------------------------------------------------
+// Keyword & Type Token Kinds:
+//   10=state, 11=const, 12=fn, 14=cap, 15=requires, 16=ensures,
+//   17=let, 18=if, 20=else, 21=for, 22=in, 23=max, 24=loop, 25=break,
+//   26=and, 27=or, 28=not, 29=true, 30=false, 31=with, 32=invariant, 33=law,
+//   34=return, 37=match, 38=modifier, 39=trust, 44=bool,
+//   47=enum, 48=struct, 49=opaque, 85=continue
+
+fn scan_string_len(pos: u32, slen: u32) cap(io) -> u32 =
+    for k in 0..16383 max 16383
+        with (ln: u32 = 1, go: u32 = 1, esc: u32 = 0)
+        invariant ln >= 1 and ln <= 16384
+    {
+        if go == 1 and ln < 16384 {
+            let idx: u32 = pos + ln
+            if idx < slen {
+                let b: u8 = src_b(idx)
+                ln = ln + 1
+                if esc == 1 {
+                    esc = 0
+                } else if b == 92 {
+                    esc = 1
+                } else if b == 34 or b == 10 {
+                    go = 0
+                }
+            } else {
+                go = 0
+            }
+        } else {
+            break
+        }
+    }
+    ln
+
+// ---------------------------------------------------------------------------
+// 3. Wall 2 Default-Deny Capability Gate (Formally Proved!)
+// ---------------------------------------------------------------------------
+
+fn check_wall2_caps(ntoks: u32) cap(io) -> u32 =
+    let lim: u32 = if ntoks <= 2097151 { ntoks } else { 2097151 }
+    for i in 0..lim max 2097151
+        with (found: u32 = 0)
+        invariant found <= 1
+    {
+        if found == 1 { break }
+        let k: u8 = tok_kind[i]
+        if (k == 24 and not (i + 1 < lim and tok_kind[i + 1] == 23)) or (k == 14 and (i + 1 < lim and tok_kind[i + 1] == 50) and not (i > 0 and (tok_kind[i - 1] == 12 or tok_kind[i - 1] == 38 or tok_kind[i - 1] == 50 or tok_kind[i - 1] == 57 or tok_kind[i - 1] == 61 or tok_kind[i - 1] == 78 or tok_kind[i - 1] == 17 or tok_kind[i - 1] == 34))) {
+            found = 1
+        } else if k == 3 and i + 1 < lim and tok_kind[i + 1] == 50 and not (i > 0 and (tok_kind[i - 1] == 12 or tok_kind[i - 1] == 33 or tok_kind[i - 1] == 38)) {
+            if tok_starts_cap_bi(i) == 1 {
+                found = 1
+            }
+        }
+    }
+    found
+
+fn find_wall2_cap_pos(ntoks: u32) cap(io) -> u32 =
+    let lim: u32 = if ntoks <= 2097151 { ntoks } else { 2097151 }
+    let pos_out: u32 = 0
+    let hit: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= lim or hit == 1 { break }
+        let k: u8 = tok_kind[i]
+        if (k == 24 and not (i + 1 < lim and tok_kind[i + 1] == 23)) or (k == 14 and (i + 1 < lim and tok_kind[i + 1] == 50) and not (i > 0 and (tok_kind[i - 1] == 12 or tok_kind[i - 1] == 38 or tok_kind[i - 1] == 50 or tok_kind[i - 1] == 57 or tok_kind[i - 1] == 61 or tok_kind[i - 1] == 78 or tok_kind[i - 1] == 17 or tok_kind[i - 1] == 34))) {
+            pos_out = tok_pos[i]; hit = 1
+        } else if k == 3 and i + 1 < lim and tok_kind[i + 1] == 50 and not (i > 0 and (tok_kind[i - 1] == 12 or tok_kind[i - 1] == 33 or tok_kind[i - 1] == 38)) and tok_starts_cap_bi(i) == 1 {
+            pos_out = tok_pos[i]; hit = 1
+        }
+        i = i + 1
+    }
+    pos_out
+
+fn set_ty_err(pos: u32, kind_code: u32, exp_ty: u32, got_ty: u32, exp_meta: u32, got_meta: u32) cap(io) -> u32 =
+    if g[42] == 0 {
+        g[42] = kind_code
+        g[43] = pos
+        err_diag[0] = 1
+        err_diag[1] = exp_ty
+        err_diag[2] = got_ty
+        err_diag[3] = exp_meta
+        err_diag[4] = got_meta
+    }
+    0
+
+fn mo_set_bad(nd: u32, fallback_pos: u32, kind_code: u32) cap(io) -> u32 =
+    if mo_bad[0] == 0 {
+        if nd >= 1 and nd < 4194304 {
+            let p_nd: u32 = ast_pos[nd]
+            mo_bad[0] = if p_nd != 0 { p_nd } else { fallback_pos }
+            mo_bad[1] = if kind_code != 0 { kind_code } else { u32(ast_kind[nd]) }
+        } else {
+            mo_bad[0] = fallback_pos
+            mo_bad[1] = kind_code
+        }
+    }
+    0
+
+fn out_push_diag_ty_d(tc: u32, meta: u32, depth: u32) cap(io) -> u32 =
+    if depth >= 4 { _ = out_push_cstr("?"); return 0 }
+    if tc <= 7 or (tc >= 17 and tc <= 80) or (tc >= 129 and tc <= 192) {
+        _ = out_push_ty(u8(tc))
+    } else if tc == 9 {
+        let vec_ec: u32 = (meta >> 4) & 15
+        let vec_ln: u32 = meta & 15
+        if vec_ec >= 1 and vec_ec <= 10 and vec_ln >= 1 and vec_ln <= 5 {
+            _ = out_push_cstr("Vec[")
+            if vec_ec == 1 { _ = out_push_cstr("u8") }
+            else if vec_ec == 2 { _ = out_push_cstr("i8") }
+            else if vec_ec == 3 { _ = out_push_cstr("u16") }
+            else if vec_ec == 4 { _ = out_push_cstr("i16") }
+            else if vec_ec == 5 { _ = out_push_cstr("u32") }
+            else if vec_ec == 6 { _ = out_push_cstr("i32") }
+            else if vec_ec == 7 { _ = out_push_cstr("f32") }
+            else if vec_ec == 8 { _ = out_push_cstr("u64") }
+            else if vec_ec == 9 { _ = out_push_cstr("i64") }
+            else { _ = out_push_cstr("f64") }
+            _ = out_push_cstr(", ")
+            _ = out_push_u64(u64(1) << u64(vec_ln))
+            _ = out_push_byte(93)
+        } else {
+            _ = out_push_cstr("simd")
+        }
+    } else if tc == 10 {
+        _ = out_push_cstr("f32")
+    } else if tc == 15 {
+        _ = out_push_cstr("()")
+    } else if tc == 11 {
+        _ = out_push_cstr("slice[")
+        if meta < 250 { _ = out_push_diag_ty_d(meta, 0, depth + 1) } else { _ = out_push_cstr("?") }
+        _ = out_push_byte(93)
+    } else if tc == 81 {
+        _ = out_push_cstr("Ptr[")
+        if meta < 250 { _ = out_push_diag_ty_d(meta, 0, depth + 1) } else { _ = out_push_cstr("?") }
+        _ = out_push_byte(93)
+    } else if tc == 82 {
+        _ = out_push_cstr("MutPtr[")
+        if meta < 250 { _ = out_push_diag_ty_d(meta, 0, depth + 1) } else { _ = out_push_cstr("?") }
+        _ = out_push_byte(93)
+    } else if tc == 12 {
+        if meta < 256 and rec_name_tok[meta] < 2097152 { _ = out_push_tok(rec_name_tok[meta]) }
+        else { _ = out_push_cstr("struct") }
+    } else if tc == 13 {
+        if meta < 256 and enum_name_tok[meta] < 2097152 { _ = out_push_tok(enum_name_tok[meta]) }
+        else { _ = out_push_cstr("enum") }
+    } else if tc == 14 {
+        _ = out_push_cstr("fn")
+    } else if tc == 250 {
+        if meta < 250 {
+            _ = out_push_byte(91)
+            _ = out_push_diag_ty_d(meta, 0, depth + 1)
+            _ = out_push_byte(93)
+        } else {
+            _ = out_push_cstr("array")
+        }
+    } else if tc == 251 {
+        _ = out_push_cstr("int")
+    } else if tc == 252 or tc == 254 {
+        _ = out_push_cstr("float")
+    } else if tc == 253 {
+        _ = out_push_cstr("tuple(")
+        _ = out_push_u64(u64(meta))
+        _ = out_push_byte(41)
+    } else {
+        _ = out_push_cstr("unknown")
+    }
+    0
+
+fn set_ct_err(pos: u32, rsn: u8) cap(io) -> u32 =
+    if g[39] == 0 {
+        g[39] = 1
+        g[40] = pos
+        sec_err_rsn[0] = rsn
+    }
+    0
+
+fn out_push_ct_reason() cap(io) -> u32 =
+    let r: u8 = sec_err_rsn[0]
+    if r == 0 { return 0 }
+    _ = out_push_cstr(" (")
+    if r == 1 { _ = out_push_cstr("secret_div_or_mod") }
+    else if r == 2 { _ = out_push_cstr("secret_shift_count") }
+    else if r == 3 { _ = out_push_cstr("secret_compare_or_bool_op") }
+    else if r == 4 { _ = out_push_cstr("secret_branch_cond") }
+    else if r == 5 { _ = out_push_cstr("secret_array_index") }
+    else if r == 6 { _ = out_push_cstr("secret_store_to_public_array — declare `state arr: [T; N].secret`") }
+    else if r == 7 { _ = out_push_cstr("secret_return_mismatch — return `T.secret` or wrap verdict with `declassify_ct(...)`") }
+    else if r == 8 { _ = out_push_cstr("secret_arg_to_public_param") }
+    else if r == 9 { _ = out_push_cstr("secret_loop_bound") }
+    else if r == 10 { _ = out_push_cstr("secret_struct_field_public") }
+    else if r == 11 { _ = out_push_cstr("secret_checker_limit") }
+    else { _ = out_push_cstr("constant_time") }
+    _ = out_push_byte(41)
+    0
+
+fn out_push_unsup_kind(k: u32) cap(io) -> u32 =
+    if k == 0 { return 0 }
+    if k >= 100 {
+        _ = out_push_cstr(" (")
+        if k == 101 { _ = out_push_cstr("mutual_recursion") }
+        else if k == 102 { _ = out_push_cstr("path_budget_exceeded — add `with Summary` to large pure helpers with `ensures` to reuse contracts modularly") }
+        else if k == 103 { _ = out_push_cstr("unsupported_sig_type") }
+        else if k == 104 { _ = out_push_cstr("missing_final_expr") }
+        else if k == 105 { _ = out_push_cstr("unproved_abstract_callee") }
+        else if k == 106 { _ = out_push_cstr("steps_limit_exceeded") }
+        else if k == 107 { _ = out_push_cstr("pure_call_exceeds_16_args — split or pack parameters to <= 16 args") }
+        else { _ = out_push_cstr("unsupported") }
+        _ = out_push_byte(41)
+        return 0
+    }
+    _ = out_push_cstr(" (ast_kind=")
+    _ = out_push_u64(u64(k))
+    _ = out_push_cstr(": ")
+    if k == 1 { _ = out_push_cstr("int_lit") }
+    else if k == 2 { _ = out_push_cstr("var") }
+    else if k == 3 { _ = out_push_cstr("binop") }
+    else if k == 4 { _ = out_push_cstr("neg") }
+    else if k == 5 { _ = out_push_cstr("not") }
+    else if k == 6 { _ = out_push_cstr("if_expr") }
+    else if k == 7 { _ = out_push_cstr("call") }
+    else if k == 8 { _ = out_push_cstr("index") }
+    else if k == 10 { _ = out_push_cstr("let") }
+    else if k == 11 { _ = out_push_cstr("assign") }
+    else if k == 12 { _ = out_push_cstr("arr_assign") }
+    else if k == 13 { _ = out_push_cstr("if_stmt") }
+    else if k == 14 { _ = out_push_cstr("for_loop") }
+    else if k == 15 { _ = out_push_cstr("loop") }
+    else if k == 16 { _ = out_push_cstr("break") }
+    else if k == 17 { _ = out_push_cstr("expr_stmt") }
+    else if k == 18 { _ = out_push_cstr("cast") }
+    else if k == 19 { _ = out_push_cstr("copy_from") }
+    else if k == 20 { _ = out_push_cstr("fill") }
+    else if k == 21 { _ = out_push_cstr("match_expr") }
+    else if k == 24 { _ = out_push_cstr("match_stmt") }
+    else if k == 25 { _ = out_push_cstr("local_buf") }
+    else if k == 26 { _ = out_push_cstr("let_expr") }
+    else if k == 27 { _ = out_push_cstr("field_len") }
+    else if k == 30 { _ = out_push_cstr("tuple_return") }
+    else if k == 31 { _ = out_push_cstr("tuple_let") }
+    else if k == 32 { _ = out_push_cstr("paren") }
+    else if k == 34 { _ = out_push_cstr("float_lit") }
+    else if k == 35 { _ = out_push_cstr("str_lit") }
+    else if k == 36 { _ = out_push_cstr("bool_lit") }
+    else if k == 37 { _ = out_push_cstr("tuple_lit") }
+    else if k == 38 { _ = out_push_cstr("continue") }
+    else if k == 39 { _ = out_push_cstr("rec_get") }
+    else if k == 40 { _ = out_push_cstr("rec_set") }
+    else if k == 41 { _ = out_push_cstr("rec_zero") }
+    else if k == 42 { _ = out_push_cstr("tuple_assign") }
+    else if k == 43 { _ = out_push_cstr("struct_lit") }
+    else if k == 44 { _ = out_push_cstr("field_access") }
+    else if k == 45 { _ = out_push_cstr("field_assign") }
+    else if k == 46 { _ = out_push_cstr("enum_lit") }
+    else if k == 47 { _ = out_push_cstr("enum_part") }
+    else if k == 48 { _ = out_push_cstr("bitnot") }
+    else if k == 50 { _ = out_push_cstr("seq_expr") }
+    else { _ = out_push_cstr("other") }
+    _ = out_push_byte(41)
+    0
+
+// err_kind: 0=wall2 capability_denied, 1=wall2 constant_time_violation, 2=syntax error, 3=wrong arg count, 4=overflow, 5=opaque, 6=buf_in_recursion
+fn emit_err_loc(pos: u32, err_kind: u32) cap(io) -> u32 =
+    let lim: u32 = if pos <= g[0] { pos } else { g[0] }
+    let lim_ok: u32 = if lim <= 16777216 { lim } else { 16777216 }
+    let line: u32 = 1
+    let col: u32 = 1
+    let fn_s: u32 = 0
+    let fn_len: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= lim_ok { break }
+        if col == 1 and i + 8 < lim_ok and src_b(i) == 47 and src_b(i + 1) == 47 and src_b(i + 2) == 35 and src_b(i + 3) == 102 and src_b(i + 4) == 105 and src_b(i + 5) == 108 and src_b(i + 6) == 101 and src_b(i + 7) == 32 {
+            // Parse `//#file <filename> <line>\n`
+            let p: u32 = i + 8
+            let fs: u32 = p
+            loop {
+                if p >= lim_ok or src_b(p) == 32 or src_b(p) == 10 { break }
+                p = p + 1
+            }
+            let fe: u32 = p
+            if p < lim_ok and src_b(p) == 32 { p = p + 1 }
+            let nln: u32 = 0
+            loop {
+                if p >= lim_ok { break }
+                let ch: u8 = src_b(p)
+                if ch >= 48 and ch <= 57 {
+                    nln = (nln * 10) + u32(ch - 48)
+                    p = p + 1
+                } else { break }
+            }
+            loop {
+                if p >= lim_ok { break }
+                let ch2: u8 = src_b(p)
+                p = p + 1
+                if ch2 == 10 { break }
+            }
+            if fe > fs and fe - fs <= 2048 {
+                fn_s = fs
+                fn_len = fe - fs
+                line = if nln >= 1 { nln } else { 1 }
+                col = 1
+            }
+            i = p
+        } else {
+            if src_b(i) == 10 {
+                line = line + 1
+                col = 1
+            } else {
+                col = col + 1
+            }
+            i = i + 1
+        }
+    }
+    g[13] = 0
+    if err_kind == 0 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_WALL2), u64(34))
+        g[13] = 34
+    } else if err_kind == 1 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CT), u64(40))
+        g[13] = 40
+        _ = out_push_ct_reason()
+    } else if err_kind == 3 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_ARITY), u64(31))
+        g[13] = 31
+    } else if err_kind == 4 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_OVERFLOW), u64(30))
+        g[13] = 30
+    } else if err_kind == 5 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_OPAQUE), u64(37))
+        g[13] = 37
+    } else if err_kind == 7 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BT_ARR), u64(34))
+        g[13] = 34
+    } else if err_kind == 8 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_UNDEF_FN), u64(34))
+        g[13] = 34
+    } else if err_kind == 9 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TOO_MANY), u64(ERR_TOO_MANY.len))
+        g[13] = ERR_TOO_MANY.len
+    } else if err_kind == 10 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TOO_MANY_LOC), u64(31))
+        g[13] = 31
+    } else if err_kind == 11 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_UNDEF_ID), u64(36))
+        g[13] = 36
+    } else if err_kind == 12 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CONT_LOOP), u64(36))
+        g[13] = 36
+    } else if err_kind == 13 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_HEX_OVF), u64(34))
+        g[13] = 34
+    } else if err_kind == 14 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_YMM_CLOB), u64(38))
+        g[13] = 38
+    } else if err_kind == 15 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_PURE_UNSUP), u64(ERR_PURE_UNSUP.len))
+        g[13] = ERR_PURE_UNSUP.len
+    } else if err_kind == 16 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_DUP_PARAM), u64(ERR_DUP_PARAM.len))
+        g[13] = ERR_DUP_PARAM.len
+    } else if err_kind == 17 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_DUP_FN), u64(ERR_DUP_FN.len))
+        g[13] = ERR_DUP_FN.len
+    } else if err_kind == 18 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_INT_OVF), u64(ERR_INT_OVF.len))
+        g[13] = ERR_INT_OVF.len
+    } else if err_kind == 19 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_UNCLOSED_STR), u64(ERR_UNCLOSED_STR.len))
+        g[13] = ERR_UNCLOSED_STR.len
+    } else if err_kind == 20 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BAD_QUAL), u64(ERR_BAD_QUAL.len))
+        g[13] = ERR_BAD_QUAL.len
+    } else if err_kind == 21 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_LET_RNG), u64(ERR_LET_RNG.len))
+        g[13] = ERR_LET_RNG.len
+    } else if err_kind == 22 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_UNDEF_MOD), u64(ERR_UNDEF_MOD.len))
+        g[13] = ERR_UNDEF_MOD.len
+    } else if err_kind == 23 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_OPQ_MISMATCH), u64(ERR_OPQ_MISMATCH.len))
+        g[13] = ERR_OPQ_MISMATCH.len
+    } else if err_kind == 24 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_UNKNOWN_TY), u64(ERR_UNKNOWN_TY.len))
+        g[13] = ERR_UNKNOWN_TY.len
+    } else if err_kind == 25 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_NON_EXH), u64(ERR_NON_EXH.len))
+        g[13] = ERR_NON_EXH.len
+    } else if err_kind == 26 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_FN_CAP), u64(ERR_FN_CAP.len))
+        g[13] = ERR_FN_CAP.len
+    } else if err_kind == 27 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BAD_RANGE), u64(ERR_BAD_RANGE.len))
+        g[13] = ERR_BAD_RANGE.len
+    } else if err_kind == 28 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BAD_NUM), u64(ERR_BAD_NUM.len))
+        g[13] = ERR_BAD_NUM.len
+    } else if err_kind == 29 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_EMPTY_SRC), u64(ERR_EMPTY_SRC.len))
+        g[13] = ERR_EMPTY_SRC.len
+    } else if err_kind == 30 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_FN_SIG), u64(ERR_FN_SIG.len))
+        g[13] = ERR_FN_SIG.len
+    } else if err_kind == 31 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TY_MISMATCH), u64(ERR_TY_MISMATCH.len))
+        g[13] = ERR_TY_MISMATCH.len
+    } else if err_kind == 32 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CONST_SL), u64(ERR_CONST_SL.len))
+        g[13] = ERR_CONST_SL.len
+    } else if err_kind == 33 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_DUP_TYPE), u64(ERR_DUP_TYPE.len))
+        g[13] = ERR_DUP_TYPE.len
+    } else if err_kind == 34 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BAD_STRUCT), u64(ERR_BAD_STRUCT.len))
+        g[13] = ERR_BAD_STRUCT.len
+    } else if err_kind == 35 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BAD_ENUM), u64(ERR_BAD_ENUM.len))
+        g[13] = ERR_BAD_ENUM.len
+    } else if err_kind == 36 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CT), u64(40))
+        g[13] = 40
+        _ = out_push_ct_reason()
+    } else if err_kind == 37 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_LIT_RANGE), u64(ERR_LIT_RANGE.len))
+        g[13] = ERR_LIT_RANGE.len
+    } else if err_kind == 38 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_SMT2_UNSUP), u64(ERR_SMT2_UNSUP.len))
+        g[13] = ERR_SMT2_UNSUP.len
+    } else if err_kind == 39 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_FIELD_RNG), u64(ERR_FIELD_RNG.len))
+        g[13] = ERR_FIELD_RNG.len
+    } else if err_kind == 40 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_STRUCT_FLDS), u64(ERR_STRUCT_FLDS.len))
+        g[13] = ERR_STRUCT_FLDS.len
+    } else if err_kind == 41 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BAD_ESC), u64(ERR_BAD_ESC.len))
+        g[13] = ERR_BAD_ESC.len
+    } else if err_kind == 42 {
+        // Stage 17b: `type_mismatch` of a bare array passed where `slice[T]` is expected (+ hint below)
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TY_MISMATCH), u64(ERR_TY_MISMATCH.len))
+        g[13] = ERR_TY_MISMATCH.len
+    } else if err_kind == 43 {
+        // Stage 17c: Reject chained comparisons (`a <= x <= b`) without explicit parentheses
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CHAIN_CMP), u64(ERR_CHAIN_CMP.len))
+        g[13] = ERR_CHAIN_CMP.len
+    } else if err_kind == 44 {
+        // Stage 18 (S16-11): Compile-time out-of-bounds `copy_from`
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_COPY_OOB), u64(ERR_COPY_OOB.len))
+        g[13] = ERR_COPY_OOB.len
+    } else if err_kind == 45 {
+        // Stage 24: Exceeded available SIMD YMM registers (14 when ymm0/ymm1 auto-reserved, 16 otherwise)
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TOO_MANY_YMM), u64(ERR_TOO_MANY_YMM.len))
+        g[13] = ERR_TOO_MANY_YMM.len
+    } else if err_kind == 47 {
+        // Stage 25: Invalid comptime constant expression (`error[E0604]`)
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CT_EVAL), u64(ERR_CT_EVAL.len))
+        g[13] = ERR_CT_EVAL.len
+    } else if err_kind == 48 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CAP_KW), u64(ERR_CAP_KW.len))
+        g[13] = ERR_CAP_KW.len
+    } else if err_kind == 49 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BAD_PTR_OF), u64(ERR_BAD_PTR_OF.len))
+        g[13] = ERR_BAD_PTR_OF.len
+    } else if err_kind == 50 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_DUP_MATCH), u64(ERR_DUP_MATCH.len))
+        g[13] = ERR_DUP_MATCH.len
+    } else if err_kind == 51 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_NEST_DEPTH), u64(ERR_NEST_DEPTH.len))
+        g[13] = ERR_NEST_DEPTH.len
+    } else if err_kind == 53 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_SYM_FULL), u64(ERR_SYM_FULL.len))
+        g[13] = ERR_SYM_FULL.len
+    } else if err_kind == 54 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_WRONG_ARITY), u64(ERR_WRONG_ARITY.len))
+        g[13] = ERR_WRONG_ARITY.len
+    } else if err_kind == 55 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_UNKNOWN_LBL), u64(ERR_UNKNOWN_LBL.len))
+        g[13] = ERR_UNKNOWN_LBL.len
+    } else if err_kind == 56 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_STK_ARR_SZ), u64(ERR_STK_ARR_SZ.len))
+        g[13] = ERR_STK_ARR_SZ.len
+    } else if err_kind == 57 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_STK_ALIGN), u64(ERR_STK_ALIGN.len))
+        g[13] = ERR_STK_ALIGN.len
+    } else if err_kind == 58 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TUPLE_SLICE), u64(ERR_TUPLE_SLICE.len))
+        g[13] = ERR_TUPLE_SLICE.len
+    } else if err_kind == 59 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CONST_SLICE_DECL), u64(ERR_CONST_SLICE_DECL.len))
+        g[13] = ERR_CONST_SLICE_DECL.len
+    } else if err_kind == 60 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_SCALAR_STATE), u64(ERR_SCALAR_STATE.len))
+        g[13] = ERR_SCALAR_STATE.len
+    } else if err_kind == 61 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_STR_ARR_OVF), u64(ERR_STR_ARR_OVF.len))
+        g[13] = ERR_STR_ARR_OVF.len
+    } else if err_kind == 62 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_STR_ARR_LEN), u64(ERR_STR_ARR_LEN.len))
+        g[13] = ERR_STR_ARR_LEN.len
+    } else if err_kind == 64 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TUPLE_BARE), u64(ERR_TUPLE_BARE.len))
+        g[13] = ERR_TUPLE_BARE.len
+    } else if err_kind == 65 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TUPLE_OOB), u64(ERR_TUPLE_OOB.len))
+        g[13] = ERR_TUPLE_OOB.len
+    } else if err_kind == 67 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_DUP_CONST), u64(ERR_DUP_CONST.len))
+        g[13] = ERR_DUP_CONST.len
+    } else if err_kind == 68 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_AS_CAST), u64(ERR_AS_CAST.len))
+        g[13] = ERR_AS_CAST.len
+    } else if err_kind == 69 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BAD_YMM_PIN), u64(ERR_BAD_YMM_PIN.len))
+        g[13] = ERR_BAD_YMM_PIN.len
+    } else if err_kind == 70 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_PTR_PROV), u64(ERR_PTR_PROV.len))
+        g[13] = ERR_PTR_PROV.len
+    } else if err_kind == 71 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_DANGLING_RET), u64(ERR_DANGLING_RET.len))
+        g[13] = ERR_DANGLING_RET.len
+    } else if err_kind == 74 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_BC_STRICT), u64(ERR_BC_STRICT.len))
+        g[13] = ERR_BC_STRICT.len
+    } else if err_kind == 75 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_VEC_STRICT), u64(ERR_VEC_STRICT.len))
+        g[13] = ERR_VEC_STRICT.len
+    } else if err_kind == 76 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_PURE_MOD), u64(ERR_PURE_MOD.len))
+        g[13] = ERR_PURE_MOD.len
+    } else if err_kind == 77 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CT_SPECULATIVE), u64(ERR_CT_SPECULATIVE.len))
+        g[13] = ERR_CT_SPECULATIVE.len
+    } else if err_kind == 78 {
+        _ = out_push_cstr("ERROR [velvetc:vcir_cert_failed] VCIR rewrite witness verification failed\n")
+    } else if err_kind == 79 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_IMPURE_MOD), u64(ERR_IMPURE_MOD.len))
+        g[13] = ERR_IMPURE_MOD.len
+    } else if err_kind == 80 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_MOD_CONFLICT), u64(ERR_MOD_CONFLICT.len))
+        g[13] = ERR_MOD_CONFLICT.len
+    } else if err_kind == 81 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_CT_CHECKED_LEN), u64(ERR_CT_CHECKED_LEN.len))
+        g[13] = ERR_CT_CHECKED_LEN.len
+    } else if err_kind == 82 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_AUTODIFF_INVALID), u64(ERR_AUTODIFF_INVALID.len))
+        g[13] = ERR_AUTODIFF_INVALID.len
+    } else if err_kind == 83 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_MEMOIZE_INVALID), u64(ERR_MEMOIZE_INVALID.len))
+        g[13] = ERR_MEMOIZE_INVALID.len
+    } else if err_kind == 84 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_PARALLEL_RACY), u64(ERR_PARALLEL_RACY.len))
+        g[13] = ERR_PARALLEL_RACY.len
+    } else if err_kind == 85 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_SOA_INVALID), u64(ERR_SOA_INVALID.len))
+        g[13] = ERR_SOA_INVALID.len
+    } else if err_kind == 86 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_ERR_ENUM_PAYLOAD), u64(ERR_ERR_ENUM_PAYLOAD.len))
+        g[13] = ERR_ERR_ENUM_PAYLOAD.len
+    } else if err_kind == 87 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_MUST_USE_DISCARD), u64(ERR_MUST_USE_DISCARD.len))
+        g[13] = ERR_MUST_USE_DISCARD.len
+    } else if err_kind == 88 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TRY_NOT_EU), u64(ERR_TRY_NOT_EU.len))
+        g[13] = ERR_TRY_NOT_EU.len
+    } else if err_kind == 89 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_TRY_ERR_MISMATCH), u64(ERR_TRY_ERR_MISMATCH.len))
+        g[13] = ERR_TRY_ERR_MISMATCH.len
+    } else if err_kind == 90 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_RAW_SYS_STRICT), u64(ERR_RAW_SYS_STRICT.len))
+        g[13] = ERR_RAW_SYS_STRICT.len
+    } else if err_kind == 91 {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_DISC_ERR_STRICT), u64(ERR_DISC_ERR_STRICT.len))
+        g[13] = ERR_DISC_ERR_STRICT.len
+    } else {
+        _ = fe_mem_copy(fe_arena[1], ptr_of(ERR_SYN), u64(31))
+        g[13] = 31
+    }
+    if err_kind == 4 and err_ovf_tbl[0] != 0 {
+        let ot: u32 = err_ovf_tbl[0]
+        _ = out_push_cstr(" (")
+        if ot == 1 { _ = out_push_cstr("json_steps") }
+        else if ot == 2 { _ = out_push_cstr("out_buf") }
+        else if ot == 3 { _ = out_push_cstr("sub_env") }
+        else if ot == 4 { _ = out_push_cstr("json_stack") }
+        else if ot == 5 { _ = out_push_cstr("ast_nodes") }
+        else if ot == 6 { _ = out_push_cstr("arr_reads") }
+        else if ot == 7 { _ = out_push_cstr("tokens") }
+        else if ot == 8 { _ = out_push_cstr("structs") }
+        else if ot == 9 { _ = out_push_cstr("struct_fields") }
+        else if ot == 10 { _ = out_push_cstr("vir_insns") }
+        else if ot == 11 { _ = out_push_cstr("src_buf") }
+        else if ot == 12 { _ = out_push_cstr("contracts") }
+        else if ot == 13 { _ = out_push_cstr("expr_val_stack") }
+        else if ot == 14 { _ = out_push_cstr("expr_op_stack") }
+        else if ot == 15 { _ = out_push_cstr("ct_tokens") }
+        else if ot == 16 { _ = out_push_cstr("ct_instances") }
+        else if ot == 17 { _ = out_push_cstr("ct_depth") }
+        else if ot == 18 { _ = out_push_cstr("type_depth") }
+        else if ot == 19 { _ = out_push_cstr("fn_sigs") }
+        else if ot == 20 { _ = out_push_cstr("state_size") }
+        else if ot == 21 { _ = out_push_cstr("state_arena") }
+        else if ot == 22 { _ = out_push_cstr("state_decl") }
+        else if ot == 23 { _ = out_push_cstr("rodata_buf") }
+        else if ot == 24 { _ = out_push_cstr("enum_variants") }
+        else if ot == 25 { _ = out_push_cstr("enums") }
+        else if ot == 26 { _ = out_push_cstr("opaque_types") }
+        else if ot == 27 { _ = out_push_cstr("local_bufs") }
+        else if ot == 28 { _ = out_push_cstr("match_variants") }
+        else if ot == 29 { _ = out_push_cstr("vir_labels") }
+        else if ot == 30 { _ = out_push_cstr("fn_sig_params") }
+        else if ot == 31 { _ = out_push_cstr("local_buf_len") }
+        else if ot == 32 { _ = out_push_cstr("local_buf_size") }
+        else if ot == 33 { _ = out_push_cstr("local_buf_arena") }
+        else if ot == 34 { _ = out_push_cstr("loop_invariants, limit=64") }
+        else if ot == 35 { _ = out_push_cstr("requires_clauses") }
+        else if ot == 36 { _ = out_push_cstr("ensures_clauses") }
+        else if ot == 37 { _ = out_push_cstr("match_arms") }
+        else if ot == 38 { _ = out_push_cstr("json_buf") }
+        else if ot == 39 { _ = out_push_cstr("parse_expr_steps") }
+        else if ot == 40 { _ = out_push_cstr("parse_fn_body_steps") }
+        else if ot == 41 { _ = out_push_cstr("fn_ht, limit=32768") }
+        else if ot == 44 { _ = out_push_cstr("ct_scalar_consts, limit=16384") }
+        else if ot == 45 { _ = out_push_cstr("ct_templates, limit=256") }
+        else if ot == 46 { _ = out_push_cstr("st_ht, limit=32768") }
+        else if ot == 47 { _ = out_push_cstr("cn_ht, limit=32768") }
+        else if ot == 48 { _ = out_push_cstr("chk_locals, limit=192") }
+        else if ot == 50 { _ = out_push_cstr("gpu_blobs, limit=128") }
+        else if ot == 51 { _ = out_push_cstr("loop_labels, limit=4096") }
+        else if ot == 52 { _ = out_push_cstr("for_with_accumulators, limit=8") }
+        else if ot == 53 { _ = out_push_cstr("vir_temp_slots, limit=247") }
+        else if ot == 54 { _ = out_push_cstr("const_decl, limit=16384") }
+        else if ot == 55 { _ = out_push_cstr("vir_expr_stack, limit=1023") }
+        else if ot == 56 { _ = out_push_cstr("vir_stmt_stack, limit=511") }
+        else if ot == 57 { _ = out_push_cstr("decreases_worklist, limit=128") }
+        else if ot == 58 { _ = out_push_cstr("sum_calls_stack, limit=511") }
+        else if ot == 59 { _ = out_push_cstr("deferred_call_postfixes, limit=4096") }
+        else if ot == 60 { _ = out_push_cstr("top_decls, limit=65536") }
+        else if ot == 61 { _ = out_push_cstr("fn_params, limit=65536") }
+        else if ot == 62 { _ = out_push_cstr("fn_decl, limit=16383") }
+        else { _ = out_push_cstr("table") }
+        _ = out_push_byte(41)
+    }
+    let p0: u32 = g[13]
+    if fn_len > 0 and fn_s + fn_len <= 16777216 {
+        _ = fe_mem_copy(fe_arena[1] + u64(p0), ptr_of(ERR_AT_FILE), u64(4))
+        g[13] = p0 + 4
+        let k: u32 = 0
+        loop {
+            if k >= fn_len { break }
+            out_push_byte(src_b(fn_s + k))
+            k = k + 1
+        }
+        out_push_byte(58)
+    } else {
+        _ = fe_mem_copy(fe_arena[1] + u64(p0), ptr_of(ERR_AT_LINE), u64(9))
+        g[13] = p0 + 9
+    }
+    out_push_u64(u64(line))
+    out_push_byte(58)
+    out_push_u64(u64(col))
+    if (err_kind == 31 or err_kind == 42) and err_diag[0] == 1 {
+        _ = out_push_cstr(" (expected ")
+        _ = out_push_diag_ty_d(err_diag[1], err_diag[3], 0)
+        _ = out_push_cstr(", got ")
+        _ = out_push_diag_ty_d(err_diag[2], err_diag[4], 0)
+        _ = out_push_byte(41)
+    } else if err_kind == 15 and err_diag[0] == 2 {
+        _ = out_push_unsup_kind(err_diag[1])
+    } else if err_kind == 11 and err_diag[0] == 3 {
+        let utok: u32 = err_diag[1]
+        if utok < 2097152 {
+            _ = out_push_cstr(": error[E0425]: undeclared identifier '")
+            _ = out_push_tok(utok)
+            _ = out_push_byte(39)
+        }
+    } else if err_kind == 54 and err_diag[0] == 5 {
+        _ = out_push_cstr(" (expected ")
+        _ = out_push_u64(u64(err_diag[1]))
+        _ = out_push_cstr(" args, got ")
+        _ = out_push_u64(u64(err_diag[2]))
+        _ = out_push_byte(41)
+    } else if err_kind == 0 and err_diag[0] == 6 {
+        if err_diag[1] == 1 {
+            _ = out_push_cstr(" — mutating global `state` requires `cap(io)` or `--allow-cap`")
+        } else if err_diag[1] == 2 {
+            _ = out_push_cstr(" — `cap(io)` denied in strict pure mode; pass `--allow-cap`")
+        }
+    }
+    out_push_byte(10)
+    // Stage 10L DX: Print offending source line + `^` caret under column
+    let sl_ok: u32 = if g[0] <= 16777216 { g[0] } else { 16777216 }
+    if sl_ok > 0 {
+        let ls: u32 = lim_ok
+        if ls == sl_ok and ls > 0 { ls = ls - 1 }
+        if ls < sl_ok and src_b(ls) == 10 and ls > 0 { ls = ls - 1 }
+        loop {
+            if ls == 0 or src_b(ls - 1) == 10 { break }
+            ls = ls - 1
+        }
+        let le: u32 = ls
+        let max_le: u32 = if ls + 200 <= sl_ok { ls + 200 } else { sl_ok }
+        loop {
+            if le >= max_le or src_b(le) == 10 or src_b(le) == 13 { break }
+            le = le + 1
+        }
+        if le > ls {
+            out_push_byte(32); out_push_byte(32); out_push_byte(124); out_push_byte(32)
+            let si: u32 = ls
+            loop {
+                if si >= le { break }
+                let ch: u8 = src_b(si)
+                out_push_byte(if ch >= 32 and ch < 127 { ch } else { 32 })
+                si = si + 1
+            }
+            out_push_byte(10)
+            out_push_byte(32); out_push_byte(32); out_push_byte(124); out_push_byte(32)
+            let coff: u32 = if lim_ok >= ls { lim_ok - ls } else { 0 }
+            if coff > 200 { coff = 200 }
+            let ci: u32 = 0
+            loop {
+                if ci >= coff { break }
+                out_push_byte(32)
+                ci = ci + 1
+            }
+            out_push_byte(94)
+            out_push_byte(10)
+        }
+    }
+    if err_kind == 42 {
+        let hp: u32 = g[13]
+        if hp + HINT_SLICE_ARR.len <= 16777216 {
+            _ = fe_mem_copy(fe_arena[1] + u64(hp), ptr_of(HINT_SLICE_ARR), u64(HINT_SLICE_ARR.len))
+            g[13] = hp + HINT_SLICE_ARR.len
+        }
+    }
+    let elen: u32 = g[13]
+    fe_res[1] = 0
+    fe_res[2] = elen
+    elen
+
+fn wall2_gate(mode: u32 in 0..=8, has_cap: u32 in 0..=1) -> u32
+    ensures result <= 1
+=
+    if (mode == 0 or mode == 2 or mode == 7) and has_cap == 1 { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 4. Formally Proved Parser Tables, Lookahead & Symbol Resolvers
+// ---------------------------------------------------------------------------
+
+fn binop_code(tk: u8) cap(io) with Inline -> u8 =
+    if tk < 80 { BINOP_LUT[u32(tk)] } else { 0 }
+
+fn binop_prec(bop: u8) cap(io) with Inline -> u8 =
+    if bop < 20 { BINOP_PREC_LUT[u32(bop)] } else { 0 }
+
+fn ty_bitwidth(tc: u8) cap(io) with Inline -> u32 =
+    u32(TY_BW_LUT[u32(tc)])
+
+fn type_elem_sz(tc: u8) cap(io) with Inline -> u32 =
+    u32(TY_ESZ_LUT[u32(tc)])
+
+fn type_elem_sz_meta(tc: u8, meta: u8) cap(io) -> u32 =
+    if tc == 12 and u32(meta) < 256 and rec_size[u32(meta)] > 0 { rec_size[u32(meta)] }
+    else { type_elem_sz(tc) }
+
+fn type_is_signed(tc: u8) cap(io) with Inline -> u8 =
+    TY_SGN_LUT[u32(tc)]
+
+fn is_int_ty(tc: u8) cap(io) with Inline -> u32 =
+    u32(IS_INT_TY_LUT[u32(tc)])
+
+fn is_narrow_uint_ty(tc: u8) -> u32
+    ensures result <= 1
+=
+    if tc == 1 or tc == 3 or tc == 6 or (tc >= 17 and tc <= 79) { 1 } else { 0 }
+
+fn is_narrow_int_ty(tc: u8) -> u32
+    ensures result <= 1
+=
+    if tc == 1 or tc == 3 or tc == 5 or tc == 6 or (tc >= 17 and tc <= 79) or (tc >= 129 and tc <= 191) { 1 } else { 0 }
+
+fn is_top_decl(tk: u8) -> u32
+    ensures result <= 1
+=
+    if tk == 0 or tk == 10 or tk == 11 or tk == 12 or tk == 33 or tk == 38 or tk == 47 or tk == 48 or tk == 49 { 1 } else { 0 }
+
+fn is_top_witness_cur() cap(io) -> u32 =
+    let c: u32 = if g[2] < 2097151 { g[2] } else { 2097151 }
+    if tok_kind[c] == 3 and tok_is_witness(c) == 1 and peek_tk(1) == 3 and peek_tk(2) == 50 { 1 } else { 0 }
+
+fn is_top_mod_cur() cap(io) -> u32 =
+    let c: u32 = if g[2] < 2097151 { g[2] } else { 2097151 }
+    if tok_kind[c] == 3 and tok_eq_cstr(c, "mod") == 1 and peek_tk(1) == 3 {
+        let t2: u8 = peek_tk(2)
+        if t2 == 50 or t2 == 54 or t2 == 61 or t2 == 60 or t2 == 14 or t2 == 15 or t2 == 16 { return 1 }
+    }
+    0
+
+fn is_top_enum_mod_cur() cap(io) -> u32 =
+    let c: u32 = if g[2] < 2097151 { g[2] } else { 2097151 }
+    if tok_kind[c] == 3 and peek_tk(1) == 47 {
+        if tok_eq_cstr(c, "error") == 1 { return 1 }
+        if tok_eq_cstr(c, "must_use") == 1 { return 2 }
+    }
+    0
+
+fn cur_tk() cap(io) with Inline -> u8 =
+    let c: u32 = g[2]
+    let c_ok: u32 = if c < 2097151 { c } else { 2097151 }
+    tok_kind[c_ok]
+
+fn peek_tk(delta: u32) cap(io) with Inline -> u8 =
+    let c: u32 = g[2]
+    let idx: u32 = if c < 2096895 { c + delta } else { 2097151 }
+    tok_kind[idx]
+
+fn adv_tok() cap(io) with Inline -> u32 =
+    let c: u32 = g[2]
+    let n: u32 = g[1]
+    let lim: u32 = if n <= 2097151 { n } else { 2097151 }
+    let nc: u32 = if c < lim { c + 1 } else { lim }
+    g[2] = nc
+    nc
+
+fn ep_push_val(nd: u32) cap(io) with Inline -> u32 =
+    let vsp: u32 = g[23]
+    let res: u32 = 128
+    if vsp < 128 {
+        ep_val[vsp] = nd
+        g[23] = vsp + 1
+        res = vsp + 1
+    } else if g[42] == 0 {
+        let ct: u32 = if g[2] < 2097152 { g[2] } else { 0 }
+        g[42] = 3
+        g[43] = tok_pos[ct]
+        err_ovf_tbl[0] = 13
+    }
+    res
+
+fn ep_push_op(opc: u8, prec: u8, aux: u32, aux2: u32, aux3: u32) cap(io) with Inline -> u32 =
+    let osp: u32 = g[22]
+    let res: u32 = 128
+    if osp < 128 {
+        ep_op[osp] = opc
+        ep_prec[osp] = prec
+        ep_aux[osp] = aux
+        ep_aux2[osp] = aux2
+        ep_aux3[osp] = aux3
+        let nxt: u32.wrap = osp + 1
+        g[22] = nxt
+        res = if nxt <= 128 { nxt } else { 128 }
+    } else if g[42] == 0 {
+        let ct: u32 = if g[2] < 2097152 { g[2] } else { 0 }
+        g[42] = 3
+        g[43] = tok_pos[ct]
+        err_ovf_tbl[0] = 14
+    }
+    res
+
+fn count_arg_list(head: u32 in 0..=4194303) -> u32
+    ensures result <= 32
+=
+    for k in 0..32 max 32
+        with (cur: u32 = head, cnt: u32 = 0)
+        invariant cur <= 4194303
+        invariant cnt <= k
+    {
+        if cur != 0 {
+            cnt = cnt + 1
+            let nxt: u32 = ast_d[cur]
+            cur = if nxt < 4194304 { nxt } else { 0 }
+        } else {
+            break
+        }
+    }
+    cnt
+
+fn get_arg_k(head: u32 in 0..=4194303, idx: u32 in 0..=31) -> u32
+    ensures result <= 4194303
+=
+    for i in 0..32 max 32
+        with (cur: u32 = head, ans: u32 = 0)
+        invariant cur <= 4194303
+        invariant ans <= 4194303
+    {
+        if cur != 0 {
+            if i == idx {
+                let ae: u32 = ast_a[cur]
+                ans = if ae < 4194304 { ae } else { 0 }
+                break
+            }
+            let nxt: u32 = ast_d[cur]
+            cur = if nxt < 4194304 { nxt } else { 0 }
+        } else {
+            break
+        }
+    }
+    ans
+
+fn is_match_stmt_ahead() -> u32
+    ensures result <= 1
+=
+    let raw_s: u32 = g[2]
+    let start: u32 = if raw_s <= 2097151 { raw_s } else { 2097151 }
+    let raw_l: u32 = g[1]
+    let lim_ok: u32 = if raw_l <= 2097151 { raw_l } else { 2097151 }
+    for k in 1..128 max 127
+        with (in_br: u32 = 0, res: u32 = 2)
+        invariant in_br <= 1
+        invariant res <= 2
+    {
+        if res == 2 {
+            let idx: u32.wrap = start + k
+            if idx < lim_ok {
+                let tk: u8 = tok_kind[idx]
+                if in_br == 0 {
+                    if tk == 54 { in_br = 1 }
+                } else if tk == 79 {
+                    let nxt_i: u32.wrap = idx + 1
+                    let ntk: u8 = 0
+                    if nxt_i < lim_ok { ntk = tok_kind[nxt_i] }
+                    if ntk == 54 or ntk == 17 or ntk == 21 or ntk == 24 or ntk == 25 or ntk == 34 {
+                        res = 1
+                    } else if ntk == 3 {
+                        let nxt2: u32.wrap = nxt_i + 1
+                        let ntk2: u8 = 0
+                        if nxt2 < lim_ok { ntk2 = tok_kind[nxt2] }
+                        res = if ntk2 == 61 { 1 } else { 0 }
+                    } else {
+                        res = 0
+                    }
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if res == 1 { 1 } else { 0 }
+
+fn is_arr_assign_ahead() -> u32
+    ensures result <= 2
+=
+    let raw_s: u32 = g[2]
+    let start: u32 = if raw_s <= 2097151 { raw_s } else { 2097151 }
+    let raw_l: u32 = g[1]
+    let lim_ok: u32 = if raw_l <= 2097151 { raw_l } else { 2097151 }
+    for k in 2..64 max 62
+        with (bdep: u32.wrap = 1, res: u32 = 3)
+        invariant res <= 3
+    {
+        if res == 3 {
+            let idx: u32.wrap = start + k
+            if idx < lim_ok {
+                let tk: u8 = tok_kind[idx]
+                if tk == 52 {
+                    bdep = bdep + 1
+                } else if tk == 53 {
+                    if bdep <= 1 {
+                        let nxt_i: u32.wrap = idx + 1
+                        let nxt: u8 = 0
+                        if nxt_i < lim_ok { nxt = tok_kind[nxt_i] }
+                        if nxt == 61 {
+                            res = 1
+                        } else if nxt == 78 {
+                            let n2_i: u32.wrap = idx + 2
+                            let n3_i: u32.wrap = idx + 3
+                            let t2: u8 = if n2_i < lim_ok { tok_kind[n2_i] } else { 0 }
+                            let t3: u8 = if n3_i < lim_ok { tok_kind[n3_i] } else { 0 }
+                            res = if (t2 == 3 or (t2 >= 10 and t2 <= 49)) and t3 == 61 { 2 } else { 0 }
+                        } else {
+                            res = 0
+                        }
+                    } else {
+                        bdep = bdep - 1
+                    }
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if res == 1 { 1 } else if res == 2 { 2 } else { 0 }
+
+fn bs_append(sp: u32, nd: u32) cap(io) with Inline -> u32 =
+    if nd != 0 {
+        let h: u32 = bs_head[sp]
+        let t: u32 = bs_tail[sp]
+        if h == 0 {
+            bs_head[sp] = nd
+            bs_tail[sp] = nd
+        } else if t >= 1 and t < 4194304 {
+            ast_d[t] = nd
+            bs_tail[sp] = nd
+        }
+    }
+    nd
+
+fn decode_str_to_rodata(st_tok: u32) cap(io) -> u32 =
+    let sp: u32 = tok_pos[st_tok]
+    let sl: u32 = tok_len[st_tok]
+    let cl: u32 = if sl <= 16384 { sl } else { 16384 }
+    let out_w: u32 = 0
+    if sp <= 16777216 and cl <= 16777216 - sp {
+        for i in 0..cl max 16384
+            with (esc: u32 = 0, uval: u32.wrap = 0, written: u32.wrap = 0)
+        {
+            let b: u8 = src_b(sp + i)
+            if esc == 1 {
+                if b == 117 {
+                    esc = 2
+                    uval = 0
+                } else if b == 120 {
+                    // Stage 17: `\xHH` raw byte escape (distinct states 6/7 so `\x80..\xFF` stay 1 byte)
+                    esc = 6
+                    uval = 0
+                } else {
+                    let db: u8 =
+                        if b == 110 { 10 }
+                        else if b == 114 { 13 }
+                        else if b == 116 { 9 }
+                        else if b == 98 { 8 }
+                        else if b == 48 { 0 }
+                        else if b == 34 { 34 }
+                        else if b == 92 { 92 }
+                        else { b }
+                    let rp: u32 = g[7]
+                    if rp < 2097152 {
+                        _ = ro_w(rp, db)
+                        let nrp: u32.wrap = rp + 1
+                        g[7] = nrp
+                        written = written + 1
+                    }
+                    esc = 0
+                }
+            } else if esc == 2 or esc == 3 or esc == 4 {
+                let bw: u32.wrap = u32(b)
+                let hv: u32.wrap =
+                    if bw >= 48 and bw <= 57 { bw - 48 }
+                    else if bw >= 65 and bw <= 70 { bw - 55 }
+                    else if bw >= 97 and bw <= 102 { bw - 87 }
+                    else { 0 }
+                uval = (uval << 4) | (hv & 15)
+                esc = esc + 1
+            } else if esc == 5 {
+                let bw: u32.wrap = u32(b)
+                let hv: u32.wrap =
+                    if bw >= 48 and bw <= 57 { bw - 48 }
+                    else if bw >= 65 and bw <= 70 { bw - 55 }
+                    else if bw >= 97 and bw <= 102 { bw - 87 }
+                    else { 0 }
+                let cp: u32.wrap = (uval << 4) | (hv & 15)
+                let rp: u32 = g[7]
+                if cp <= 127 {
+                    if rp < 2097152 {
+                        _ = ro_w(rp, u8(cp & 127))
+                        let nrp: u32.wrap = rp + 1
+                        g[7] = nrp
+                        written = written + 1
+                    }
+                } else if cp <= 2047 {
+                    if rp <= 2097150 {
+                        _ = ro_w(rp, u8((192 | (cp >> 6)) & 255))
+                        _ = ro_w(rp + 1, u8((128 | (cp & 63)) & 255))
+                        let nrp: u32.wrap = rp + 2
+                        g[7] = nrp
+                        written = written + 2
+                    }
+                } else if rp <= 2097149 {
+                    _ = ro_w(rp, u8((224 | (cp >> 12)) & 255))
+                    _ = ro_w(rp + 1, u8((128 | ((cp >> 6) & 63)) & 255))
+                    _ = ro_w(rp + 2, u8((128 | (cp & 63)) & 255))
+                    let nrp: u32.wrap = rp + 3
+                    g[7] = nrp
+                    written = written + 3
+                }
+                esc = 0
+            } else if esc == 6 {
+                let bw: u32.wrap = u32(b)
+                let hv: u32.wrap =
+                    if bw >= 48 and bw <= 57 { bw - 48 }
+                    else if bw >= 65 and bw <= 70 { bw - 55 }
+                    else if bw >= 97 and bw <= 102 { bw - 87 }
+                    else { 0 }
+                uval = (hv & 15) << 4
+                esc = 7
+            } else if esc == 7 {
+                let bw: u32.wrap = u32(b)
+                let hv: u32.wrap =
+                    if bw >= 48 and bw <= 57 { bw - 48 }
+                    else if bw >= 65 and bw <= 70 { bw - 55 }
+                    else if bw >= 97 and bw <= 102 { bw - 87 }
+                    else { 0 }
+                let db: u8 = u8((uval | (hv & 15)) & 255)
+                let rp: u32 = g[7]
+                if rp < 2097152 {
+                    _ = ro_w(rp, db)
+                    let nrp: u32.wrap = rp + 1
+                    g[7] = nrp
+                    written = written + 1
+                }
+                esc = 0
+            } else if b == 92 {
+                esc = 1
+            } else {
+                let rp: u32 = g[7]
+                if rp < 2097152 {
+                    _ = ro_w(rp, b)
+                    let nrp: u32.wrap = rp + 1
+                    g[7] = nrp
+                    written = written + 1
+                }
+            }
+        }
+        out_w = if written <= 16384 { written } else { 16384 }
+    }
+    out_w
+
+fn vw_ovf_pos() -> u32 =
+    if cur_vir_pos[0] != 0 { cur_vir_pos[0] }
+    else if g[33] < 16384 and fn_name_tok[g[33]] < 2097152 { tok_pos[fn_name_tok[g[33]]] }
+    else if sec_cur_fid[0] < 16384 and fn_name_tok[sec_cur_fid[0]] < 2097152 { tok_pos[fn_name_tok[sec_cur_fid[0]]] }
+    else { 0 }
+
+fn vw_push(sp: u32 in 0..=1023, k: u8, a: u32, b: u32, c: u32) -> u32
+    ensures result <= 1023
+=
+    let res: u32 = 1023
+    if sp < 1023 {
+        vw_kind[sp] = k
+        vw_a[sp] = a
+        vw_b[sp] = b
+        vw_c[sp] = c
+        vw_d[sp] = 0
+        res = sp + 1
+    } else if g[42] == 0 {
+        g[42] = 3
+        g[43] = vw_ovf_pos()
+        err_ovf_tbl[0] = 55
+    }
+    res
+
+fn vw_push_d(sp: u32 in 0..=1023, k: u8, a: u32, b: u32, c: u32, d: u32) -> u32
+    ensures result <= 1023
+=
+    let res: u32 = 1023
+    if sp < 1023 {
+        vw_kind[sp] = k
+        vw_a[sp] = a
+        vw_b[sp] = b
+        vw_c[sp] = c
+        vw_d[sp] = d
+        res = sp + 1
+    } else if g[42] == 0 {
+        g[42] = 3
+        g[43] = vw_ovf_pos()
+        err_ovf_tbl[0] = 55
+    }
+    res
+
+fn sw_push(sp: u32, k: u8, a: u32, b: u32, c: u32) cap(io) with Inline -> u32 =
+    let res: u32 = 511
+    if sp < 511 {
+        sw_kind[sp] = k
+        sw_a[sp] = a
+        sw_b[sp] = b
+        sw_c[sp] = c
+        res = sp + 1
+    } else if g[42] == 0 {
+        g[42] = 3
+        g[43] = vw_ovf_pos()
+        err_ovf_tbl[0] = 56
+    }
+    res
+
+fn jw_push(sp: u32 in 0..=511, k: u8, a: u32) -> u32
+    ensures result <= 511
+=
+    let res: u32 = 511
+    if sp < 511 {
+        jw_kind[sp] = k
+        jw_a[sp] = a
+        res = sp + 1
+    } else {
+        jw_ovf[0] = 1
+        if g[42] == 0 {
+            g[42] = 3
+            g[43] = vw_ovf_pos()
+            err_ovf_tbl[0] = 4
+        }
+    }
+    res
+
+fn get_fn_final_expr(fid: u32 in 0..=16383) -> u32
+    ensures result <= 4194303
+=
+    let head: u32 = fn_body_head[fid]
+    let h_ok: u32 = if head < 4194304 { head } else { 0 }
+    for k in 0..64 max 64
+        with (cur: u32 = h_ok, last: u32 = 0)
+        invariant cur <= 4194303
+        invariant last <= 4194303
+    {
+        if cur != 0 {
+            if ast_kind[cur] == 17 {
+                let ex: u32 = ast_a[cur]
+                last = if ex < 4194304 { ex } else { 0 }
+            }
+            let nxt: u32 = ast_d[cur]
+            cur = if nxt < 4194304 { nxt } else { 0 }
+        }
+    }
+    last
+
+// ---------------------------------------------------------------------------
+// 5. Formally Proved VIR4 Binary Module Packers & Math JSON Formatters
+// ---------------------------------------------------------------------------
+
+fn pack_vir4_hdr(nvf: u32, ef: u32, ro: u32, bp: u32, ni: u32, fl: u32) cap(io) -> u32 =
+    _ = out_w(0, 0x56); _ = out_w(1, 0x49); _ = out_w(2, 0x52); _ = out_w(3, 0x34)
+    _ = out_w(4, u8(nvf & 255)); _ = out_w(5, u8((nvf >> 8) & 255))
+    _ = out_w(6, u8(ef & 255));  _ = out_w(7, u8((ef >> 8) & 255))
+    _ = out_w(8, u8(ro & 255));  _ = out_w(9, u8((ro >> 8) & 255))
+    _ = out_w(10, u8((ro >> 16) & 255)); _ = out_w(11, u8((ro >> 24) & 255))
+    _ = out_w(12, u8(bp & 255)); _ = out_w(13, u8((bp >> 8) & 255))
+    _ = out_w(14, u8((bp >> 16) & 255)); _ = out_w(15, u8((bp >> 24) & 255))
+    _ = out_w(16, u8(ni & 255)); _ = out_w(17, u8((ni >> 8) & 255))
+    _ = out_w(18, u8((ni >> 16) & 255)); _ = out_w(19, u8((ni >> 24) & 255))
+    _ = out_w(20, u8(fl & 255)); _ = out_w(21, 0); _ = out_w(22, 0); _ = out_w(23, 0)
+    24
+
+fn pack_vir4_body(ro: u32, ni: u32) cap(io) -> u32 =
+    let ibytes: u32 = ni * 8
+    let ioff: u32 = 24 + ro
+    let total: u32 = ioff + ibytes
+    _ = fe_mem_copy(fe_arena[1] + u64(24), fe_arena[4], u64(ro))
+    _ = fe_mem_copy(fe_arena[1] + u64(ioff), fe_arena[3], u64(ibytes))
+    total
+
+fn out_jfrag(fid: u32) cap(io) -> u32 =
+    let p: u32 = g[13]
+    if p <= 16777176 {
+        let off: u32 = if fid < 18 { u32(JF0_OFF[fid]) } else { u32(JF1_OFF[fid - 18]) }
+        let ln: u32 = if fid < 18 { u32(JF0_LEN[fid]) } else { u32(JF1_LEN[fid - 18]) }
+        let dst: u64 = fe_arena[1] + u64(p)
+        let src_p: u64 = (if fid < 18 { ptr_of(JF0_STR) } else { ptr_of(JF1_STR) }) + u64(off)
+        ptr_write_u64(dst, ptr_read_u64(src_p))
+        if ln > 8 {
+            ptr_write_u64(dst + 8, ptr_read_u64(src_p + 8))
+            if ln > 16 {
+                ptr_write_u64(dst + 16, ptr_read_u64(src_p + 16))
+                if ln > 24 {
+                    ptr_write_u64(dst + 24, ptr_read_u64(src_p + 24))
+                    if ln > 32 { ptr_write_u8(dst + 32, ptr_read_u8(src_p + 32)) }
+                }
+            }
+        }
+        let nxt: u32 = p + ln
+        g[13] = nxt
+        return nxt
+    }
+    if g[42] == 0 {
+        let ct_jf: u32 = if g[2] < 2097152 { g[2] } else { 0 }
+        g[42] = 3
+        g[43] = tok_pos[ct_jf]
+        err_ovf_tbl[0] = 38
+    }
+    16777216
+
+fn out_push_ty(tc: u8) cap(io) -> u32 =
+    let p: u32 = g[13]
+    let res: u32 = if p <= 16777216 { p } else { 16777216 }
+    if p <= 16777208 {
+        if (tc >= 17 and tc <= 80) or (tc >= 129 and tc <= 192) {
+            let is_s: u32 = if tc >= 129 { 1 } else { 0 }
+            let w: u32 = if is_s == 1 { u32(tc - 128) } else { u32(tc - 16) }
+            _ = out_w(p, if is_s == 1 { 105 } else { 117 })
+            let nxt: u32.wrap = p + 1
+            if w >= 10 {
+                let d0: u32 = w / 10
+                let d1: u32 = w % 10
+                _ = out_w(nxt, u8(48 + d0))
+                _ = out_w(nxt + 1, u8(48 + d1))
+                nxt = nxt + 2
+            } else {
+                _ = out_w(nxt, u8(48 + w))
+                nxt = nxt + 1
+            }
+            g[13] = nxt
+            res = if nxt <= 16777216 { nxt } else { 16777216 }
+        } else if tc == 10 {
+            _ = out_w(p, 102)
+            _ = out_w(p + 1, 51)
+            _ = out_w(p + 2, 50)
+            let nxt: u32.wrap = p + 3
+            g[13] = nxt
+            res = if nxt <= 16777216 { nxt } else { 16777216 }
+        } else if tc == 15 {
+            _ = out_w(p, 40)
+            _ = out_w(p + 1, 41)
+            let nxt: u32.wrap = p + 2
+            g[13] = nxt
+            res = if nxt <= 16777216 { nxt } else { 16777216 }
+        } else {
+            let idx: u32 = if tc <= 7 { u32(tc) } else { 5 }
+            let off: u32 = u32(TY_OFF[idx])
+            let ln: u32 = u32(TY_LEN[idx])
+            _ = fe_mem_copy(fe_arena[1] + u64(p), ptr_of(TY_STR) + u64(off), u64(ln))
+            let nxt: u32.wrap = p + ln
+            g[13] = nxt
+            res = if nxt <= 16777216 { nxt } else { 16777216 }
+        }
+    } else if g[42] == 0 {
+        let ct_ty: u32 = if g[2] < 2097152 { g[2] } else { 0 }
+        g[42] = 3
+        g[43] = tok_pos[ct_ty]
+        err_ovf_tbl[0] = 2
+    }
+    res
+
+fn out_bop(bop: u8) cap(io) -> u32 =
+    let p: u32 = g[13]
+    let res: u32 = if p <= 16777216 { p } else { 16777216 }
+    if p <= 16777208 {
+        let idx: u32 = if bop >= 1 and bop <= 18 { u32(bop - 1) } else { 17 }
+        let off: u32 = u32(BOP_OFF[idx])
+        let ln: u32 = u32(BOP_LEN[idx])
+        _ = fe_mem_copy(fe_arena[1] + u64(p), ptr_of(BOP_STR) + u64(off), u64(ln))
+        let nxt: u32.wrap = p + ln
+        g[13] = nxt
+        res = if nxt <= 16777216 { nxt } else { 16777216 }
+    }
+    res
+
+// ---------------------------------------------------------------------------
+// 6. Formal Security & Safety Proofs (Wall 1 & Wall 2)
+// ---------------------------------------------------------------------------
+
+law wall2_no_bypass_vir4():
+    wall2_gate(0, 1) != 0
+
+law wall2_no_bypass_math():
+    wall2_gate(2, 1) != 0
+
+law wall2_allow_cap_modes():
+    wall2_gate(1, 1) == 0 and wall2_gate(3, 1) == 0
+
+law wall2_allow_pure(m: u32 in 0..=6):
+    wall2_gate(m, 0) == 0
+
+fn vir4_body_sz(ro: u32 in 0..=2097152, ni: u32 in 0..=2097152) -> u32
+    ensures result == 24 + ro + (ni * 8) and result <= 18874392
+=
+    24 + ro + (ni * 8)
+
+law vir4_pack_no_overflow(ro: u32 in 0..=2097152, ni: u32 in 0..=2097152):
+    vir4_body_sz(ro, ni) <= 18874392
+
+law vir4_pack_exact(ro: u32 in 0..=2097152, ni: u32 in 0..=2097152):
+    vir4_body_sz(ro, ni) == 24 + ro + (ni * 8)
+
+law dec_len_in_bounds(v: u64):
+    u64_dec_len(v) >= 1 and u64_dec_len(v) <= 20
+
+// ---------------------------------------------------------------------------
+// 7. Modular Native Compiler Pass Drivers (Zero-Inlining Native Calls)
+// ---------------------------------------------------------------------------
+
+// `avx2_skip_line_comment` and `avx2_skip_spaces` are provided by the CLI (AVX2) or Browser (scalar) entrypoint.
+
+fn lex_source(slen: u32) cap(io) -> u32 =
+    let sl_ok: u32 = if slen <= 16777216 { slen } else { 16777216 }
+    let pos: u32 = 0
+    let ntok: u32 = 0
+    let src_base: u64 = fe_arena[0]
+    let has_avx2: u64 = cpu_has_simd()
+    let had_nl: u8 = 0
+    g[0] = sl_ok
+    g[7] = 0
+    if fe_sym_init() == 0 {
+        g[42] = 52
+        g[43] = 0
+        return 0
+    }
+    big_num_cnt[0] = 0
+    gblob_cnt[0] = 0
+    saw_comptime[0] = 0
+    if sl_ok < 16777215 {
+        _ = ptr_write_u8(src_base + u64(sl_ok), 10)
+        synth_src_cur[0] = sl_ok + 1
+    } else {
+        synth_src_cur[0] = sl_ok
+    }
+    loop {
+        if pos >= sl_ok or ntok >= 2097151 {
+            break
+        }
+        let c: u8 = ptr_read_u8(src_base + u64(pos))
+        let cls: u8 = CHAR_CLS[u32(c)]
+        if (cls & 1) != 0 {
+            if c == 10 { had_nl = 1 }
+            pos = pos + 1
+            if pos < sl_ok {
+                let bw0: u8 = ptr_read_u8(src_base + u64(pos))
+                if (CHAR_CLS[u32(bw0)] & 1) != 0 {
+                    if bw0 == 32 and pos + 8 <= sl_ok and ptr_read_u64(src_base + u64(pos)) == 0x2020202020202020 {
+                        pos = pos + 8
+                        if has_avx2 == 1 and pos + 32 <= sl_ok and ptr_read_u64(src_base + u64(pos)) == 0x2020202020202020 {
+                            pos = avx2_skip_spaces(pos, sl_ok)
+                        } else {
+                            loop {
+                                if pos + 8 > sl_ok or ptr_read_u64(src_base + u64(pos)) != 0x2020202020202020 { break }
+                                pos = pos + 8
+                            }
+                        }
+                    }
+                    loop {
+                        if pos >= sl_ok { break }
+                        let bw: u8 = ptr_read_u8(src_base + u64(pos))
+                        if (CHAR_CLS[u32(bw)] & 1) == 0 { break }
+                        if bw == 10 { had_nl = 1 }
+                        pos = pos + 1
+                    }
+                }
+            }
+        } else if (cls & 2) != 0 {
+            let h_id: u32.wrap = (2166136261 ^ u32(c)) * 16777619
+            let p_end: u32 = if pos + 64 <= sl_ok { pos + 64 } else { sl_ok }
+            let p_cur: u32 = pos + 1
+            loop {
+                if p_cur >= p_end { break }
+                let bid: u8 = ptr_read_u8(src_base + u64(p_cur))
+                if (CHAR_CLS[u32(bid)] & 8) == 0 { break }
+                h_id = (h_id ^ u32(bid)) * 16777619
+                p_cur = p_cur + 1
+            }
+            let ln: u32 = p_cur - pos
+            let kk: u8 = 3
+            if ln == 2 and pos <= 16777212 {
+                let c1: u8 = ptr_read_u8(src_base + u64(pos + 1))
+                if c == 102 and c1 == 110 { kk = 12 }
+                else if c == 105 {
+                    if c1 == 102 { kk = 18 }
+                    else if c1 == 110 { kk = 22 }
+                } else if c == 111 and c1 == 114 { kk = 27 }
+            } else if ln == 3 and pos <= 16777212 {
+                let c1: u8 = ptr_read_u8(src_base + u64(pos + 1))
+                let c2: u8 = ptr_read_u8(src_base + u64(pos + 2))
+                if c == 108 {
+                    if c1 == 101 and c2 == 116 { kk = 17 }
+                    else if c1 == 97 and c2 == 119 { kk = 33 }
+                } else if c == 97 and c1 == 110 and c2 == 100 { kk = 26 }
+                else if c == 102 and c1 == 111 and c2 == 114 { kk = 21 }
+                else if c == 99 and c1 == 97 and c2 == 112 { kk = 14 }
+                else if c == 109 and c1 == 97 and c2 == 120 { kk = 23 }
+                else if c == 110 and c1 == 111 and c2 == 116 { kk = 28 }
+                else if c == 116 and c1 == 114 and c2 == 121 { kk = 88 }
+            } else if ln >= 4 and ln <= 9 and pos <= 16777200 {
+                if ln == 5 and c == 99 and ptr_read_u8(src_base + u64(pos + 1)) == 97 and ptr_read_u8(src_base + u64(pos + 2)) == 116 and ptr_read_u8(src_base + u64(pos + 3)) == 99 and ptr_read_u8(src_base + u64(pos + 4)) == 104 {
+                    kk = 89
+                } else {
+                    if ln == 8 and c == 99 and ptr_read_u8(src_base + u64(pos + 1)) == 111 and ptr_read_u8(src_base + u64(pos + 2)) == 109 and ptr_read_u8(src_base + u64(pos + 3)) == 112 and ptr_read_u8(src_base + u64(pos + 4)) == 116 and ptr_read_u8(src_base + u64(pos + 5)) == 105 and ptr_read_u8(src_base + u64(pos + 6)) == 109 and ptr_read_u8(src_base + u64(pos + 7)) == 101 {
+                        saw_comptime[0] = 1
+                    }
+                    let ks: u32 = (h_id >> 24) & 63
+                    if KWL_HT_HASH[ks] == h_id {
+                        let ki: u32 = u32(KWL_HT_IDX[ks])
+                        if u32(KWL_LEN[ki]) == ln and src_eq_kwl(pos, u32(KWL_OFF[ki]), ln) == 1 {
+                            kk = KWL_HT_CODE[ks]
+                        }
+                    }
+                }
+            }
+            tok_kind[ntok] = kk
+            tok_pos[ntok] = pos
+            tok_len[ntok] = ln
+            if kk == 11 and ntok > 0 and tok_kind[ntok - 1] == 52 {
+                saw_comptime[0] = 1
+            }
+            if had_nl != 0 {
+                let w_nl: u32 = ntok >> 6
+                tok_nl_bits[w_nl] = tok_nl_bits[w_nl] | (u64(1) << u64(ntok & 63))
+                had_nl = 0
+            }
+            if kk == 3 {
+                let sym_id: u32 = sym_intern(pos, ln, h_id)
+                if g[42] != 0 { return ntok }
+                tok_sym[ntok] = sym_id
+            }
+            ntok = ntok + 1
+            pos = p_cur
+        } else if (cls & 4) != 0 {
+            if c == 48 and pos + 2 <= sl_ok and (ptr_read_u8(src_base + u64(pos + 1)) == 120 or ptr_read_u8(src_base + u64(pos + 1)) == 88) {
+                let ln: u32 = 2
+                let v: u64.wrap = 0
+                let hdigs: u32 = 0
+                loop {
+                    if ln >= 32 or pos + ln >= sl_ok { break }
+                    let bh: u8 = ptr_read_u8(src_base + u64(pos + ln))
+                    if bh == 95 {
+                        ln = ln + 1
+                    } else if (CHAR_CLS[u32(bh)] & 16) != 0 {
+                        let hv: u32 = if bh <= 57 { u32(bh - 48) } else if bh <= 70 { u32(bh - 55) } else { u32(bh - 87) }
+                        v = (v << 4) | u64(hv)
+                        hdigs = hdigs + 1
+                        ln = ln + 1
+                    } else {
+                        break
+                    }
+                }
+                if hdigs == 0 and g[42] == 0 { g[42] = 27; g[43] = pos }
+                else if hdigs > 16 and g[42] == 0 { g[42] = 12; g[43] = pos }
+                tok_kind[ntok] = 1
+                tok_pos[ntok] = pos
+                tok_len[ntok] = ln
+                if v < 32768 {
+                    if v != 0 { tok_sym[ntok] = u16(v) }
+                } else {
+                    let bni: u32 = big_num_cnt[0]
+                    if bni < 32767 {
+                        big_num_val[bni] = v
+                        big_num_cnt[0] = bni + 1
+                        tok_sym[ntok] = u16(32768 + bni)
+                    } else {
+                        tok_sym[ntok] = 65535
+                        tok_val[ntok] = v
+                    }
+                }
+                if had_nl != 0 {
+                    let w_nl: u32 = ntok >> 6
+                    tok_nl_bits[w_nl] = tok_nl_bits[w_nl] | (u64(1) << u64(ntok & 63))
+                    had_nl = 0
+                }
+                ntok = ntok + 1
+                pos = pos + ln
+            } else if c == 48 and pos + 2 <= sl_ok and (ptr_read_u8(src_base + u64(pos + 1)) == 111 or ptr_read_u8(src_base + u64(pos + 1)) == 79) {
+                let ln: u32 = 2
+                let v: u64.wrap = 0
+                let odigs: u32 = 0
+                let bad_oct: u32 = 0
+                let oct_ovf: u32 = 0
+                loop {
+                    if ln >= 128 or pos + ln >= sl_ok { break }
+                    let bo: u8 = ptr_read_u8(src_base + u64(pos + ln))
+                    if bo == 95 {
+                        ln = ln + 1
+                    } else if bo >= 48 and bo <= 55 {
+                        if (v >> 61) != 0 { oct_ovf = 1 }
+                        v = (v << 3) | u64(bo - 48)
+                        odigs = odigs + 1
+                        ln = ln + 1
+                    } else if (CHAR_CLS[u32(bo)] & 8) != 0 {
+                        bad_oct = 1
+                        ln = ln + 1
+                    } else {
+                        break
+                    }
+                }
+                if (odigs == 0 or bad_oct != 0) and g[42] == 0 { g[42] = 27; g[43] = pos }
+                else if oct_ovf != 0 and g[42] == 0 { g[42] = 17; g[43] = pos }
+                tok_kind[ntok] = 1
+                tok_pos[ntok] = pos
+                tok_len[ntok] = ln
+                if v < 32768 {
+                    if v != 0 { tok_sym[ntok] = u16(v) }
+                } else {
+                    let bni_o: u32 = big_num_cnt[0]
+                    if bni_o < 32767 {
+                        big_num_val[bni_o] = v
+                        big_num_cnt[0] = bni_o + 1
+                        tok_sym[ntok] = u16(32768 + bni_o)
+                    } else {
+                        tok_sym[ntok] = 65535
+                        tok_val[ntok] = v
+                    }
+                }
+                if had_nl != 0 {
+                    let w_nl: u32 = ntok >> 6
+                    tok_nl_bits[w_nl] = tok_nl_bits[w_nl] | (u64(1) << u64(ntok & 63))
+                    had_nl = 0
+                }
+                ntok = ntok + 1
+                pos = pos + ln
+            } else {
+                let v: u64.wrap = u64(c - 48)
+                let ln: u32 = 1
+                let ip_s: u32 = pos + 1
+                let dec_ovf: u32 = 0
+                loop {
+                    if ip_s >= sl_ok { break }
+                    let bd: u8 = ptr_read_u8(src_base + u64(ip_s))
+                    if bd >= 48 and bd <= 57 {
+                        if ln < 32 {
+                            let d: u64 = u64(bd - 48)
+                            if v > 1844674407370955161 or (v == 1844674407370955161 and d > 5) {
+                                dec_ovf = 1
+                            }
+                            v = (v * 10) + d
+                            ln = ln + 1
+                        }
+                        ip_s = ip_s + 1
+                    } else if bd == 95 {
+                        if ln < 32 { ln = ln + 1 }
+                        ip_s = ip_s + 1
+                    } else {
+                        break
+                    }
+                }
+                let is_flt_lit: u32 = 0
+                let flt_end: u32 = ip_s
+                if ip_s < sl_ok {
+                    let ch_f: u8 = ptr_read_u8(src_base + u64(ip_s))
+                    if ch_f == 46 or ch_f == 101 or ch_f == 69 {
+                        let fp_s: u32 = ip_s
+                        if fp_s + 1 < sl_ok and ptr_read_u8(src_base + u64(fp_s)) == 46 and (CHAR_CLS[u32(ptr_read_u8(src_base + u64(fp_s + 1)))] & 4) != 0 {
+                            is_flt_lit = 1
+                            fp_s = fp_s + 1
+                            loop {
+                                if fp_s >= sl_ok { break }
+                                let bf: u8 = ptr_read_u8(src_base + u64(fp_s))
+                                if (CHAR_CLS[u32(bf)] & 4) == 0 and bf != 95 { break }
+                                fp_s = fp_s + 1
+                            }
+                        }
+                        if fp_s < sl_ok and (ptr_read_u8(src_base + u64(fp_s)) == 101 or ptr_read_u8(src_base + u64(fp_s)) == 69) {
+                            let ep_s: u32 = fp_s + 1
+                            if ep_s < sl_ok and (ptr_read_u8(src_base + u64(ep_s)) == 43 or ptr_read_u8(src_base + u64(ep_s)) == 45) { ep_s = ep_s + 1 }
+                            if ep_s < sl_ok and (CHAR_CLS[u32(ptr_read_u8(src_base + u64(ep_s)))] & 4) != 0 {
+                                is_flt_lit = 1
+                                loop {
+                                    if ep_s >= sl_ok { break }
+                                    let be: u8 = ptr_read_u8(src_base + u64(ep_s))
+                                    if (CHAR_CLS[u32(be)] & 4) == 0 and be != 95 { break }
+                                    ep_s = ep_s + 1
+                                }
+                                fp_s = ep_s
+                            }
+                        }
+                        flt_end = fp_s
+                    }
+                }
+                if is_flt_lit == 1 {
+                    let fl_len: u32 = flt_end - pos
+                    tok_kind[ntok] = 4
+                    tok_pos[ntok] = pos
+                    tok_len[ntok] = fl_len
+                    let fv: u64 = parse_dec_float_bits(pos, fl_len, 0)
+                    if fv < 32768 {
+                        if fv != 0 { tok_sym[ntok] = u16(fv) }
+                    } else {
+                        let bni_f: u32 = big_num_cnt[0]
+                        if bni_f < 32767 {
+                            big_num_val[bni_f] = fv
+                            big_num_cnt[0] = bni_f + 1
+                            tok_sym[ntok] = u16(32768 + bni_f)
+                        } else {
+                            tok_sym[ntok] = 65535
+                            tok_val[ntok] = fv
+                        }
+                    }
+                    if had_nl != 0 {
+                        let w_nl: u32 = ntok >> 6
+                        tok_nl_bits[w_nl] = tok_nl_bits[w_nl] | (u64(1) << u64(ntok & 63))
+                        had_nl = 0
+                    }
+                    ntok = ntok + 1
+                    pos = flt_end
+                } else {
+                    if dec_ovf == 1 and g[42] == 0 { g[42] = 17; g[43] = pos }
+                    tok_kind[ntok] = 1
+                    tok_pos[ntok] = pos
+                    tok_len[ntok] = ln
+                    if v < 32768 {
+                        if v != 0 { tok_sym[ntok] = u16(v) }
+                    } else {
+                        let bni_d: u32 = big_num_cnt[0]
+                        if bni_d < 32767 {
+                            big_num_val[bni_d] = v
+                            big_num_cnt[0] = bni_d + 1
+                            tok_sym[ntok] = u16(32768 + bni_d)
+                        } else {
+                            tok_sym[ntok] = 65535
+                            tok_val[ntok] = v
+                        }
+                    }
+                    if had_nl != 0 {
+                        let w_nl: u32 = ntok >> 6
+                        tok_nl_bits[w_nl] = tok_nl_bits[w_nl] | (u64(1) << u64(ntok & 63))
+                        had_nl = 0
+                    }
+                    ntok = ntok + 1
+                    pos = if pos + ln <= sl_ok { pos + ln } else { sl_ok }
+                }
+            }
+        } else if c == 47 and pos + 1 < sl_ok and src_b(pos + 1) == 47 {
+            if pos + 13 < sl_ok and src_b(pos + 2) == 35 and src_b(pos + 3) == 103 and src_b(pos + 4) == 112 and src_b(pos + 5) == 117 and src_b(pos + 6) == 95 and src_b(pos + 7) == 98 and src_b(pos + 8) == 108 and src_b(pos + 9) == 111 and src_b(pos + 10) == 98 and src_b(pos + 11) == 32 {
+                // Stage 25 pragma: `//#gpu_blob <name> <byte_len> <hex_bytes>\n` -> decode directly into 4B-aligned .rodata!
+                let gp: u32 = pos + 12
+                let ns0: u32 = gp
+                loop {
+                    if gp >= sl_ok or (CHAR_CLS[u32(src_b(gp))] & 8) == 0 { break }
+                    gp = gp + 1
+                }
+                let nln: u32 = gp - ns0
+                if gp < sl_ok and src_b(gp) == 32 { gp = gp + 1 }
+                let blen: u32 = 0
+                loop {
+                    if gp >= sl_ok or (CHAR_CLS[u32(src_b(gp))] & 4) == 0 { break }
+                    if blen < 1048576 { blen = blen * 10 + u32(src_b(gp) - 48) }
+                    gp = gp + 1
+                }
+                if gp < sl_ok and src_b(gp) == 32 { gp = gp + 1 }
+                if nln >= 1 and nln <= 64 {
+                    if gblob_cnt[0] >= 128 {
+                        if g[42] == 0 { g[42] = 3; g[43] = ns0; err_ovf_tbl[0] = 50 }
+                        return ntok
+                    }
+                    let gsym: u32 = intern_ident_at(ns0, nln)
+                    if g[42] != 0 { return ntok }
+                    let ro0: u32 = (g[7] + 3) & 0xFFFFFFFC
+                    let gi_b: u32 = 0
+                    loop {
+                        if gi_b >= blen or gp + 1 >= sl_ok { break }
+                        let h0: u8 = src_b(gp)
+                        let h1: u8 = src_b(gp + 1)
+                        let v0: u32 = if h0 >= 48 and h0 <= 57 { u32(h0 - 48) } else if h0 >= 65 and h0 <= 70 { u32(h0 - 55) } else if h0 >= 97 and h0 <= 102 { u32(h0 - 87) } else { 0 }
+                        let v1: u32 = if h1 >= 48 and h1 <= 57 { u32(h1 - 48) } else if h1 >= 65 and h1 <= 70 { u32(h1 - 55) } else if h1 >= 97 and h1 <= 102 { u32(h1 - 87) } else { 0 }
+                        if ro0 + gi_b < 2097140 { _ = ro_w(ro0 + gi_b, u8((v0 << 4) | v1)) }
+                        gp = gp + 2
+                        gi_b = gi_b + 1
+                    }
+                    if ro0 + gi_b < 2097140 { _ = ro_w(ro0 + gi_b, 0) }
+                    let ro_end: u32 = ((ro0 + gi_b + 1) + 3) & 0xFFFFFFFC
+                    if ro_end < 2097150 { g[7] = ro_end }
+                    let gbi: u32 = gblob_cnt[0]
+                    gblob_sym[gbi] = gsym
+                    gblob_ro_off[gbi] = ro0
+                    gblob_len[gbi] = gi_b
+                    gblob_cnt[0] = gbi + 1
+                }
+                loop {
+                    if gp >= sl_ok { break }
+                    let chg: u8 = src_b(gp)
+                    gp = gp + 1
+                    if chg == 10 { had_nl = 1; break }
+                }
+                pos = gp
+            } else if has_avx2 == 1 and pos + 34 <= sl_ok {
+                pos = avx2_skip_line_comment(pos + 2, sl_ok)
+                if pos > 0 and src_b(pos - 1) == 10 { had_nl = 1 }
+            } else {
+                // Stage 16: Skip an ENTIRE `//` line comment up to `\n` (or EOF) with NO length cap,
+                // so a long comment can never be re-lexed mid-way (e.g. a smuggled `//#dead` pragma)!
+                let cp: u32 = pos + 2
+                loop {
+                    if cp >= sl_ok { break }
+                    let ch_c: u8 = src_b(cp)
+                    cp = cp + 1
+                    if ch_c == 10 { had_nl = 1; break }
+                }
+                pos = cp
+            }
+        } else if c == 34 {
+                let ln: u32 = scan_string_len(pos, sl_ok)
+                let str_closed: u32 = 0
+                if ln >= 2 and pos + ln <= sl_ok and src_b(pos + ln - 1) == 34 {
+                    let bs: u32 = 0
+                    let bp: u32 = pos + ln - 1
+                    loop {
+                        if bp <= pos + 1 { break }
+                        bp = bp - 1
+                        if src_b(bp) == 92 { bs = bs + 1 } else { break }
+                    }
+                    if (bs & 1) == 0 { str_closed = 1 }
+                }
+                if str_closed == 0 and g[42] == 0 {
+                    g[42] = 18
+                    g[43] = pos
+                }
+                if str_closed == 1 and g[42] == 0 {
+                    // Stage 17: only `\n \r \t \0 \" \\ \xHH \uHHHH` are escapes; anything else is rejected
+                    let ep: u32 = pos + 1
+                    let eend: u32 = pos + ln - 1
+                    loop {
+                        if ep >= eend or g[42] != 0 { break }
+                        if src_b(ep) == 92 and ep + 1 < eend {
+                            let e1: u8 = src_b(ep + 1)
+                            let nhex: u32 = if e1 == 120 { 2 } else if e1 == 117 { 4 } else { 0 }
+                            if nhex == 0 and e1 != 110 and e1 != 114 and e1 != 116 and e1 != 98 and e1 != 48 and e1 != 34 and e1 != 92 {
+                                g[42] = 40
+                                g[43] = ep
+                            } else if nhex != 0 {
+                                let hk: u32 = 0
+                                loop {
+                                    if hk >= nhex { break }
+                                    let hp: u32 = ep + 2 + hk
+                                    let hb: u8 = if hp < eend { src_b(hp) } else { 0 }
+                                    if (CHAR_CLS[u32(hb)] & 16) == 0 {
+                                        g[42] = 40
+                                        g[43] = ep
+                                        break
+                                    }
+                                    hk = hk + 1
+                                }
+                            }
+                            ep = ep + 2 + nhex
+                        } else {
+                            ep = ep + 1
+                        }
+                    }
+                }
+                tok_kind[ntok] = 2
+                tok_pos[ntok] = if pos + 1 <= sl_ok { pos + 1 } else { sl_ok }
+                tok_len[ntok] = if ln >= 2 { ln - 2 } else { 0 }
+                if had_nl != 0 {
+                    let w_nl: u32 = ntok >> 6
+                    tok_nl_bits[w_nl] = tok_nl_bits[w_nl] | (u64(1) << u64(ntok & 63))
+                    had_nl = 0
+                }
+                ntok = ntok + 1
+                pos = if pos + ln <= sl_ok { pos + ln } else { sl_ok }
+        } else if c == 39 and pos + 1 < sl_ok and (CHAR_CLS[u32(src_b(pos + 1))] & 2) != 0 {
+            let lpos: u32 = pos + 1
+            let lh: u32.wrap = (2166136261 ^ u32(src_b(lpos))) * 16777619
+            let lp_end: u32 = if lpos + 64 <= sl_ok { lpos + 64 } else { sl_ok }
+            let lp_cur: u32 = lpos + 1
+            loop {
+                if lp_cur >= lp_end { break }
+                let lbid: u8 = ptr_read_u8(src_base + u64(lp_cur))
+                if (CHAR_CLS[u32(lbid)] & 8) == 0 { break }
+                lh = (lh ^ u32(lbid)) * 16777619
+                lp_cur = lp_cur + 1
+            }
+            let lln: u32 = lp_cur - lpos
+            let lsym: u32 = sym_intern(lpos, lln, lh)
+            if g[42] != 0 { return ntok }
+            tok_kind[ntok] = 86
+            tok_pos[ntok] = pos
+            tok_len[ntok] = lp_cur - pos
+            tok_sym[ntok] = lsym
+            if had_nl != 0 {
+                let w_nl: u32 = ntok >> 6
+                tok_nl_bits[w_nl] = tok_nl_bits[w_nl] | (u64(1) << u64(ntok & 63))
+                had_nl = 0
+            }
+            ntok = ntok + 1
+            pos = lp_cur
+        } else {
+                let ptk: u8 = if c < 128 { P1_LUT[u32(c)] } else { 0 }
+                let pln: u32 = 1
+                if (cls & 32) != 0 and pos + 1 < sl_ok {
+                    let c2p: u8 = src_b(pos + 1)
+                    if c == 61 {
+                        if c2p == 61 { ptk = 62; pln = 2 }
+                        else if c2p == 62 { ptk = 79; pln = 2 }
+                    } else if c == 60 {
+                        if c2p == 61 { ptk = 65; pln = 2 }
+                        else if c2p == 60 { ptk = 76; pln = 2 }
+                    } else if c == 62 {
+                        if c2p == 61 { ptk = 67; pln = 2 }
+                        else if c2p == 62 { ptk = 77; pln = 2 }
+                    } else if c == 45 and c2p == 62 {
+                        ptk = 60; pln = 2
+                    } else if c == 46 and c2p == 46 {
+                        ptk = 59; pln = 2
+                    } else if c == 33 and c2p == 61 {
+                        ptk = 63; pln = 2
+                    }
+                }
+                tok_kind[ntok] = ptk
+                tok_pos[ntok] = pos
+                tok_len[ntok] = pln
+                if had_nl != 0 {
+                    let w_nl: u32 = ntok >> 6
+                    tok_nl_bits[w_nl] = tok_nl_bits[w_nl] | (u64(1) << u64(ntok & 63))
+                    had_nl = 0
+                }
+                if ptk != 0 {
+                    ntok = ntok + 1
+                } else if g[42] == 0 {
+                    g[42] = 1
+                    g[43] = pos
+                }
+                pos = if pos + pln <= sl_ok { pos + pln } else { sl_ok }
+        }
+    }
+    if pos < sl_ok and ntok >= 2097151 and g[42] == 0 {
+        g[42] = 3
+        g[43] = pos
+        err_ovf_tbl[0] = 7
+    }
+    tok_kind[ntok] = 0
+    tok_pos[ntok] = sl_ok
+    tok_len[ntok] = 0
+    g[1] = ntok
+    ntok
+

@@ -7,6 +7,8 @@
 // `.bss` state arrays with explicit reentrancy guards, verified by Stage 8E!).
 // ===========================================================================
 
+include "prover_mod_cong.vlv"
+
 // Proof certificate counters read by the independent TCB `prover_checker.vlv`:
 //   cert[0] = total_leaves_expected (starts at 1; +1 on every binary split)
 //   cert[1] = leaves_proved
@@ -120,40 +122,11 @@ fn kb_low_zero_mask(zm: u64) -> u64 =
 // `sigma = sm + sv`, `chi = sigma ^ sv`, `mu = chi | am | bm`, `rv = sv & ~mu`.
 // Sound for every bitwidth `w <= 64` (bits >= w are forced known-zero via `~tmask`).
 fn kb_tnum_add(azm: u64, aom: u64, bzm: u64, bom: u64, tmask: u64) -> (u64, u64) =
-    let all1: u64 = 18446744073709551615
-    if (azm & aom) != 0 or (bzm & bom) != 0 { return (tmask ^ all1, 0) }
-    let av: u64 = aom & tmask
-    let am: u64 = ((azm | aom) ^ all1) & tmask
-    let bv: u64 = bom & tmask
-    let bm: u64 = ((bzm | bom) ^ all1) & tmask
-    let sm: u64.wrap = am + bm
-    let sv: u64.wrap = av + bv
-    let sigma: u64.wrap = sm + sv
-    let chi: u64 = sigma ^ sv
-    let mu: u64 = chi | am | bm
-    let rv: u64 = sv & (mu ^ all1)
-    let rzm: u64 = ((rv | mu) ^ all1) | (tmask ^ all1)
-    let rom: u64 = rv & tmask
-    (rzm, rom)
+    ck_tnum_add(azm, aom, bzm, bom, tmask)
 
 // Wave 34A: Exact 1-step borrow tnum subtraction `(a - b) & tmask`.
-// Directly propagates borrow uncertainty without intermediate `~b + 1` loss.
 fn kb_tnum_sub(azm: u64, aom: u64, bzm: u64, bom: u64, tmask: u64) -> (u64, u64) =
-    let all1: u64 = 18446744073709551615
-    if (azm & aom) != 0 or (bzm & bom) != 0 { return (tmask ^ all1, 0) }
-    let av: u64 = aom & tmask
-    let am: u64 = ((azm | aom) ^ all1) & tmask
-    let bv: u64 = bom & tmask
-    let bm: u64 = ((bzm | bom) ^ all1) & tmask
-    let dv: u64.wrap = av - bv
-    let alpha: u64.wrap = dv + am
-    let beta: u64.wrap = dv - bm
-    let chi: u64 = alpha ^ beta
-    let mu: u64 = chi | am | bm
-    let rv: u64 = dv & (mu ^ all1)
-    let rzm: u64 = ((rv | mu) ^ all1) | (tmask ^ all1)
-    let rom: u64 = rv & tmask
-    (rzm, rom)
+    ck_tnum_sub(azm, aom, bzm, bom, tmask)
 
 // Wave 34A: Exact power-of-2 `(aln, rem)` + shift-and-add tnum multiplication `(a * b) & tmask`.
 // Preserves `k_out = min(bits, ka + kb, ka + ctz(rb), kb + ctz(ra))` low known bits (so 4-aligned * 4-aligned -> 16-aligned
@@ -11401,6 +11374,207 @@ fn env_apply_ne_holes(f: u64) cap(io) -> u64 =
     }
     1
 
+// Wave 42A: Multi-Variable Linear Congruence Closure Frame Synchronization.
+// Fast-path skips in O(nv) when no variable or atom carries a non-trivial modulus.
+// Feeds per-var congruences, linear `E % m == r` atoms, and exact DBM equalities
+// `v_i - v_j == c`, certifying UNSAT via zero-trust `tcb_verify_mod_cong_unsat()`.
+fn mc_sync_frame(f: u64, nv_in: u64) cap(io) -> u64 =
+    if f >= 64 or env_bot[f] != 0 or nv_in == 0 or nv_in > MC_MAX_V { return 0 }
+    let nv: u64 = nv_in
+    let fb: u64 = f * 32
+    let na: u64 = if qm[20] <= 64 { qm[20] } else { 64 }
+    let dc: u64 = if env_dec_cnt[f] <= 32 { env_dec_cnt[f] } else { 32 }
+    let tot: u64 = na + dc
+
+    // Quick presence check: skip when query has neither a `Rem` atom nor a non-power-of-2
+    // congruence coupled with DBM relations (tnum + Howell mod 2^w already handle pure pow2!).
+    let has_cong: u64 = 0
+    if env_has_rel[f] != 0 {
+        let v0: u64 = 0
+        loop {
+            if v0 >= nv { break }
+            let cm0: u64 = env_cm[fb + v0]
+            if var_flt_c[v0] == 0 and var_sig_c[v0] == 0 and cm0 >= 2 and (cm0 & (cm0 - 1)) != 0 {
+                has_cong = 1; break
+            }
+            v0 = v0 + 1
+        }
+    }
+    let v: u64 = 0
+    if has_cong == 0 {
+        let ai: u64 = 0
+        loop {
+            if ai >= tot { break }
+            let hnd: u64 = if ai < na { asm_atom_nd[ai] } else { env_dec_nd[f * 32 + (ai - na)] }
+            let hv: u8 = if ai < na { asm_atom_val[ai] } else { env_dec_val[f * 32 + (ai - na)] }
+            if hnd != 0 {
+                let hop: u64 = ExprNode.get(expr_arena, hnd, op)
+                if (hop == OpKind.Eq and hv == 1) or (hop == OpKind.Ne and hv == 0) {
+                    let ha: u64 = ExprNode.get(expr_arena, hnd, a)
+                    let hb: u64 = ExprNode.get(expr_arena, hnd, b)
+                    if (ha != 0 and ExprNode.get(expr_arena, ha, op) == OpKind.Rem)
+                       or (hb != 0 and ExprNode.get(expr_arena, hb, op) == OpKind.Rem) {
+                        has_cong = 1; break
+                    }
+                }
+            }
+            ai = ai + 1
+        }
+    }
+    if has_cong == 0 { return 0 }
+
+    _ = mc_reset(nv)
+    let mc_c: [u64; 16]
+    let cp: u64 = ptr_of(mc_c)
+
+    // 1. Feed existing per-variable congruences `x_v == cr (mod cm)`
+    v = 0
+    loop {
+        if v >= nv or mc_unsat[0] == 1 { break }
+        if var_flt_c[v] == 0 and var_sig_c[v] == 0 and env_cm[fb + v] >= 2 {
+            let z: u64 = 0
+            loop { if z >= nv { break }; mc_c[z] = 0; z = z + 1 }
+            mc_c[v] = 1
+            _ = mc_add_gen(cp, env_cr[fb + v], env_cm[fb + v])
+        }
+        v = v + 1
+    }
+
+    // 2. Feed linear `E % m == r` atoms from assumes and frame decisions
+    let ai2: u64 = 0
+    loop {
+        if ai2 >= tot or mc_unsat[0] == 1 { break }
+        let hnd: u64 = if ai2 < na { asm_atom_nd[ai2] } else { env_dec_nd[f * 32 + (ai2 - na)] }
+        let hv: u8 = if ai2 < na { asm_atom_val[ai2] } else { env_dec_val[f * 32 + (ai2 - na)] }
+        if hnd != 0 {
+            let hop: u64 = ExprNode.get(expr_arena, hnd, op)
+            let hty: u64 = ExprNode.get(expr_arena, hnd, ty)
+            if ((hop == OpKind.Eq and hv == 1) or (hop == OpKind.Ne and hv == 0)) and ft_flt(hty) == 0 and ft_sig(hty) == 0 {
+                let ha: u64 = ExprNode.get(expr_arena, hnd, a)
+                let hb: u64 = ExprNode.get(expr_arena, hnd, b)
+                let rem_nd: u64 = 0
+                let val_nd: u64 = 0
+                if ha != 0 and ExprNode.get(expr_arena, ha, op) == OpKind.Rem { rem_nd = ha; val_nd = hb }
+                else if hb != 0 and ExprNode.get(expr_arena, hb, op) == OpKind.Rem { rem_nd = hb; val_nd = ha }
+                if rem_nd != 0 and val_nd != 0 and edge_ok(f, rem_nd, hty) == 1 and edge_ok(f, val_nd, hty) == 1 {
+                    let ra: u64 = ExprNode.get(expr_arena, rem_nd, a)
+                    let rb: u64 = ExprNode.get(expr_arena, rem_nd, b)
+                    if ra != 0 and rb != 0 and ExprNode.get(expr_arena, rb, op) == OpKind.ConstInt
+                       and edge_ok(f, ra, node_val_ty(rem_nd)) == 1 {
+                        let m_val: u64 = ExprNode.get(expr_arena, rb, val) & ft_mask(node_val_ty(rem_nd))
+                        let (rlo: u64, rhi: u64, rov: u64, rsp: u64) = abs_eval_expr(f, val_nd)
+                        if m_val >= 2 and rov == 0 and rsp == 0 and rlo == rhi {
+                            if rlo >= m_val {
+                                env_bot[f] = 1
+                                env_gen[0] = env_gen[0] + 1
+                                return 1
+                            }
+                            if sp_out[1] == 0 and expr_to_lin(f, ra, 0) == 1 {
+                                let lin_ok: u64 = 1
+                                let k: u64 = nv
+                                loop {
+                                    if k >= 32 { break }
+                                    if lin_a[k] != 0 { lin_ok = 0; break }
+                                    k = k + 1
+                                }
+                                let j: u64 = 0
+                                loop {
+                                    if j >= nv or lin_ok == 0 { break }
+                                    if lin_a[j] != 0 and (var_flt_c[j] != 0 or var_sig_c[j] != 0) { lin_ok = 0; break }
+                                    mc_c[j] = ck_i64_euclid_mod(lin_a[j], m_val)
+                                    j = j + 1
+                                }
+                                if lin_ok == 1 {
+                                    let c0_m: u64 = ck_i64_euclid_mod(lin_a[32], m_val)
+                                    let rhs_m: u64 = ck_mod_sub(rlo % m_val, c0_m, m_val)
+                                    _ = mc_add_gen(cp, rhs_m, m_val)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ai2 = ai2 + 1
+    }
+
+    // 3. Bridge exact DBM equalities `v_i - v_j == c` into every active modulus
+    if mc_unsat[0] == 0 and env_has_rel[f] != 0 and mc_ng[0] > 0 {
+        let dbase: u64 = f * 1024
+        let ng0: u64 = mc_ng[0]
+        let gi: u64 = 0
+        loop {
+            if gi >= ng0 or mc_unsat[0] == 1 or mc_ng[0] >= MC_MAX_G { break }
+            let m_act: u64 = mc_orig_m[gi]
+            let seen_m: u64 = 0
+            let gj: u64 = 0
+            loop {
+                if gj >= gi { break }
+                if mc_orig_m[gj] == m_act { seen_m = 1; break }
+                gj = gj + 1
+            }
+            if seen_m == 0 and m_act >= 2 {
+                let ri: u64 = 0
+                loop {
+                    if ri >= nv or mc_unsat[0] == 1 or mc_ng[0] >= MC_MAX_G { break }
+                    if var_flt_c[ri] == 0 and var_sig_c[ri] == 0 {
+                        let rj: u64 = ri + 1
+                        loop {
+                            if rj >= nv or mc_unsat[0] == 1 or mc_ng[0] >= MC_MAX_G { break }
+                            if var_flt_c[rj] == 0 and var_sig_c[rj] == 0 {
+                                let ij: u64 = dbase + ri * 32 + rj
+                                let ji: u64 = dbase + rj * 32 + ri
+                                if dbm_has[ij] == 1 and dbm_has[ji] == 1 and dbm_c[ij] != CK_I64_MIN and dbm_c[ji] == -dbm_c[ij] {
+                                    let z2: u64 = 0
+                                    loop { if z2 >= nv { break }; mc_c[z2] = 0; z2 = z2 + 1 }
+                                    mc_c[ri] = 1
+                                    mc_c[rj] = m_act - 1
+                                    let rhs_d: u64 = ck_i64_euclid_mod(dbm_c[ij], m_act)
+                                    _ = mc_add_gen(cp, rhs_d, m_act)
+                                }
+                            }
+                            rj = rj + 1
+                        }
+                    }
+                    ri = ri + 1
+                }
+            }
+            gi = gi + 1
+        }
+    }
+
+    // 4. Zero-trust TCB contradiction check OR propagate tightened congruences back!
+    if mc_unsat[0] == 1 {
+        if tcb_verify_mod_cong_unsat() == 1 {
+            env_bot[f] = 1
+            env_dirty[f] = 1
+            env_gen[0] = env_gen[0] + 1
+            return 1
+        }
+        return 0
+    }
+    let tightened: u64 = 0
+    v = 0
+    loop {
+        if v >= nv or env_bot[f] != 0 { break }
+        if var_flt_c[v] == 0 and var_sig_c[v] == 0 {
+            let (cm_d: u64, cr_d: u64) = mc_get_var_cong(v)
+            if cm_d >= 2 {
+                let old_m: u64 = env_cm[fb + v]
+                let old_r: u64 = env_cr[fb + v]
+                let _tc_d: u64 = env_tighten_cong(f, v, cm_d, cr_d)
+                if env_bot[f] != 0 or env_cm[fb + v] != old_m or env_cr[fb + v] != old_r {
+                    tightened = 1
+                }
+            }
+        }
+        v = v + 1
+    }
+    if tightened == 1 and env_bot[f] == 0 {
+        let _cl_mc: u64 = env_close(f, nv)
+    }
+    tightened
+
 fn check_frame_complete(f: u64) cap(io) -> u64 =
     hr_active_ok[0] = 0
     sp_out[0] = 0
@@ -11433,6 +11607,8 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
     let _cl0: u64 = env_close(f, nv)
     if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
     let _hs0: u64 = hr_sync_frame(f, nv, 0)
+    if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
+    let _mc0: u64 = mc_sync_frame(f, nv)
     if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
 
     // 2. Process all `lets` sequentially (interval + known-bits + DBM + affine form + bit-pack alias)
@@ -11566,6 +11742,8 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
         li = li + 1
     }
     let _hs1: u64 = hr_sync_frame(f, nv, 1)
+    if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
+    let _mc1: u64 = mc_sync_frame(f, nv)
     if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
     if env_bot[f] == 0 and sp_out[1] == 0 and nv >= 2 and (qm[20] + env_dec_cnt[f] + hw_cnt[f]) >= 3 {
         if spx_try_refute_frame(f, nv) == 1 {
@@ -11707,72 +11885,234 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
     cert_cur_just[0] = 1
     1
 
-fn pf_record_leaf(f: u64) cap(io) -> u64 =
-    // Stage 19: O(0) fast exit when the query has zero `If` nodes with `branch_id != 0`!
-    let n_if: u64 = qm[21]
-    if n_if == 0 { return 1 }
-    if n_if <= 256 {
-        let idx: u64 = 0
-        loop {
-            if idx >= n_if { break }
-            let id: u64 = pf_if_nd[idx]
-            let bid: u64 = ExprNode.get(expr_arena, id, branch_id)
-            if bid != 0 {
-                let nbf: u64 = qm[16]
-                let slot: u64 = 999
-                let k: u64 = 0
-                loop {
-                    if k >= nbf or k >= 256 or slot != 999 { break }
-                    if pf_bid[k] == bid { slot = k }
-                    k = k + 1
-                }
-                if slot == 999 and nbf < 256 {
-                    slot = nbf
-                    pf_bid[slot] = bid
-                    pf_reach[slot] = 0
-                    qm[16] = nbf + 1
-                }
-                if slot < 256 {
-                    let pc: u64 = abs_check_pred_nosplit(f, ExprNode.get(expr_arena, id, a))
-                    if pc == 1 { pf_reach[slot] = pf_reach[slot] | 1 }
-                    else if pc == 2 { pf_reach[slot] = pf_reach[slot] | 2 }
-                    else { pf_reach[slot] = pf_reach[slot] | 3 }
-                }
-            }
-            idx = idx + 1
-        }
-        return 1
-    }
-    let ne: u64 = qm[0]
-    let id: u64 = 1
+fn pf_ctz64(v: u64) cap(io) -> u8 =
+    if v == 0 { return 63 }
+    let x: u64 = v
+    let c: u8 = 0
     loop {
-        if id > ne { break }
-        if ExprNode.get(expr_arena, id, op) == OpKind.If {
-            let bid: u64 = ExprNode.get(expr_arena, id, branch_id)
-            if bid != 0 {
-                let nbf: u64 = qm[16]
-                let slot: u64 = 999
-                let k: u64 = 0
-                loop {
-                    if k >= nbf or k >= 256 or slot != 999 { break }
-                    if pf_bid[k] == bid { slot = k }
-                    k = k + 1
+        if c >= 63 or (x & 1) != 0 { break }
+        x = x >> 1
+        c = c + 1
+    }
+    c
+
+fn pf_leaf_align(zm: u64, om: u64, cm: u64, cr: u64) cap(io) -> (u8, u64) =
+    let known: u64 = zm | om
+    let tz: u8 = 0
+    loop {
+        if tz >= 63 { break }
+        if ((known >> u64(tz)) & 1) == 0 { break }
+        tz = tz + 1
+    }
+    let sh: u8 = tz
+    let rem: u64 = if sh == 0 { 0 } else { om & ((u64(1) << u64(sh)) - 1) }
+    if cm == 0 {
+        // Exact constant cr: aligned to 2^63 with remainder cr & ((1<<63)-1)
+        let sh_c: u8 = 63
+        let rem_c: u64 = cr & ((u64(1) << 63) - 1)
+        return (sh_c, rem_c)
+    } else if cm >= 2 {
+        let csh: u8 = pf_ctz64(cm)
+        if csh > sh {
+            sh = csh
+            rem = cr & ((u64(1) << u64(sh)) - 1)
+        }
+    }
+    (sh, rem)
+
+fn pf_align_join(s1: u8, r1: u64, s2: u8, r2: u64) cap(io) -> (u8, u64) =
+    let s: u8 = if s1 < s2 { s1 } else { s2 }
+    loop {
+        if s == 0 { return (0, 0) }
+        let m: u64 = (u64(1) << u64(s)) - 1
+        if (r1 & m) == (r2 & m) { return (s, r1 & m) }
+        s = s - 1
+    }
+    (0, 0)
+
+fn pf_record_leaf(f: u64) cap(io) -> u64 =
+    // 1. Dead-branch reachability (up to 1024 branch_ids)
+    let n_if: u64 = qm[21]
+    if n_if > 0 {
+        if n_if <= 1024 {
+            let idx: u64 = 0
+            loop {
+                if idx >= n_if { break }
+                let id: u64 = pf_if_nd[idx]
+                let bid: u64 = ExprNode.get(expr_arena, id, branch_id)
+                if bid != 0 {
+                    let nbf: u64 = qm[16]
+                    let slot: u64 = 9999
+                    let k: u64 = 0
+                    loop {
+                        if k >= nbf or k >= 1024 or slot != 9999 { break }
+                        if pf_bid[k] == bid { slot = k }
+                        k = k + 1
+                    }
+                    if slot == 9999 and nbf < 1024 {
+                        slot = nbf
+                        pf_bid[slot] = bid
+                        pf_reach[slot] = 0
+                        qm[16] = nbf + 1
+                    }
+                    if slot < 1024 {
+                        let pc: u64 = abs_check_pred_nosplit(f, ExprNode.get(expr_arena, id, a))
+                        if pc == 1 { pf_reach[slot] = pf_reach[slot] | 1 }
+                        else if pc == 2 { pf_reach[slot] = pf_reach[slot] | 2 }
+                        else { pf_reach[slot] = pf_reach[slot] | 3 }
+                    }
                 }
-                if slot == 999 and nbf < 256 {
-                    slot = nbf
-                    pf_bid[slot] = bid
-                    pf_reach[slot] = 0
-                    qm[16] = nbf + 1
+                idx = idx + 1
+            }
+        } else {
+            let ne: u64 = qm[0]
+            let id: u64 = 1
+            loop {
+                if id > ne { break }
+                if ExprNode.get(expr_arena, id, op) == OpKind.If {
+                    let bid: u64 = ExprNode.get(expr_arena, id, branch_id)
+                    if bid != 0 {
+                        let nbf: u64 = qm[16]
+                        let slot: u64 = 9999
+                        let k: u64 = 0
+                        loop {
+                            if k >= nbf or k >= 1024 or slot != 9999 { break }
+                            if pf_bid[k] == bid { slot = k }
+                            k = k + 1
+                        }
+                        if slot == 9999 and nbf < 1024 {
+                            slot = nbf
+                            pf_bid[slot] = bid
+                            pf_reach[slot] = 0
+                            qm[16] = nbf + 1
+                        }
+                        if slot < 1024 {
+                            let pc: u64 = abs_check_pred_nosplit(f, ExprNode.get(expr_arena, id, a))
+                            if pc == 1 { pf_reach[slot] = pf_reach[slot] | 1 }
+                            else if pc == 2 { pf_reach[slot] = pf_reach[slot] | 2 }
+                            else { pf_reach[slot] = pf_reach[slot] | 3 }
+                        }
+                    }
                 }
-                if slot < 256 {
-                    let pc: u64 = abs_check_pred_nosplit(f, ExprNode.get(expr_arena, id, a))
-                    if pc == 1 { pf_reach[slot] = pf_reach[slot] | 1 }
-                    else if pc == 2 { pf_reach[slot] = pf_reach[slot] | 2 }
-                    else { pf_reach[slot] = pf_reach[slot] | 3 }
+                id = id + 1
+            }
+        }
+    }
+
+    // 2. VPF2 tracked value facts joined across ALL feasible proved leaves
+    let ntr: u64 = if pf_tr_cnt[0] <= 256 { pf_tr_cnt[0] } else { 256 }
+    if ntr == 0 { return 1 }
+    let leaf_lo: [u64; 256]
+    let leaf_hi: [u64; 256]
+    let leaf_ok: [u8; 256]
+    let t: u64 = 0
+    loop {
+        if t >= ntr { break }
+        leaf_ok[t] = 0
+        if pf_tr_seen[t] != 2 {
+            let lo: u64 = 0
+            let hi: u64 = 0
+            let ovf: u64 = 0
+            let spf: u64 = 0
+            let zm: u64 = 0
+            let om: u64 = 0
+            let cm: u64 = 1
+            let cr: u64 = 0
+            let is_chk: u64 = 0
+            if pf_tr_is_var[t] == 1 {
+                let vid: u64 = pf_tr_nd[t]
+                if vid < 32 and f < 64 {
+                    let eidx: u64 = f * 32 + vid
+                    lo = env_lo[eidx]; hi = env_hi[eidx]
+                    zm = env_zm[eidx]; om = env_om[eidx]
+                    cm = env_cm[eidx]; cr = env_cr[eidx]
+                } else {
+                    spf = 1
+                }
+            } else {
+                let nd: u64 = pf_tr_nd[t]
+                let (elo: u64, ehi: u64, eovf: u64, esp: u64) = abs_eval_expr(f, nd)
+                lo = elo; hi = ehi; ovf = eovf; spf = esp
+                zm = sp_out[4]; om = sp_out[5]; cm = sp_out[6]; cr = sp_out[7]
+                let opk: u64 = ExprNode.get(expr_arena, nd, op)
+                let md: u64 = ExprNode.get(expr_arena, nd, mode)
+                if md == ArithMode.Checked and (opk == OpKind.Add or opk == OpKind.Sub or opk == OpKind.Mul or opk == OpKind.Neg or opk == OpKind.Shl or opk == OpKind.Shr) {
+                    is_chk = 1
+                }
+            }
+            if spf != 0 {
+                pf_tr_seen[t] = 2
+            } else {
+                leaf_lo[t] = lo; leaf_hi[t] = hi; leaf_ok[t] = 1
+                let (ash: u8, arem: u64) = pf_leaf_align(zm, om, cm, cr)
+                let nz: u8 =
+                    if om != 0 { 1 }
+                    else if pf_tr_sig[t] == 0 and lo > 0 { 1 }
+                    else if pf_tr_sig[t] == 1 and (i64(lo) > 0 or i64(hi) < 0) { 1 }
+                    else { 0 }
+                let novf: u8 = if is_chk == 1 and ovf == 0 { 1 } else { 0 }
+                if pf_tr_seen[t] == 0 {
+                    pf_tr_lo[t] = lo
+                    pf_tr_hi[t] = hi
+                    pf_tr_zm[t] = zm
+                    pf_tr_om[t] = om
+                    pf_tr_aln_sh[t] = ash
+                    pf_tr_aln_rem[t] = arem
+                    pf_tr_nz[t] = nz
+                    pf_tr_novf[t] = novf
+                    pf_tr_seen[t] = 1
+                } else {
+                    if pf_tr_sig[t] == 0 {
+                        pf_tr_lo[t] = dom_iv_join_lo(pf_tr_lo[t], lo)
+                        pf_tr_hi[t] = dom_iv_join_hi(pf_tr_hi[t], hi)
+                    } else {
+                        if i64(lo) < i64(pf_tr_lo[t]) { pf_tr_lo[t] = lo }
+                        if i64(hi) > i64(pf_tr_hi[t]) { pf_tr_hi[t] = hi }
+                    }
+                    pf_tr_zm[t] = pf_tr_zm[t] & zm
+                    pf_tr_om[t] = pf_tr_om[t] & om
+                    let (jsh: u8, jrem: u64) = pf_align_join(pf_tr_aln_sh[t], pf_tr_aln_rem[t], ash, arem)
+                    pf_tr_aln_sh[t] = jsh
+                    pf_tr_aln_rem[t] = jrem
+                    pf_tr_nz[t] = pf_tr_nz[t] & nz
+                    pf_tr_novf[t] = pf_tr_novf[t] & novf
                 }
             }
         }
-        id = id + 1
+        t = t + 1
+    }
+
+    // 3. Disjoint pair separation refinement when both p1 and p2 match tracked unsigned AST IDs
+    let ndj: u64 = if pf_disj_cnt[0] <= 128 { pf_disj_cnt[0] } else { 128 }
+    let di: u64 = 0
+    loop {
+        if di >= ndj { break }
+        let p1: u32 = pf_disj_p1[di]
+        let p2: u32 = u32(pf_disj_p2[di])
+        let t1: u64 = 999
+        let t2: u64 = 999
+        let ti: u64 = 0
+        loop {
+            if ti >= ntr { break }
+            if leaf_ok[ti] == 1 and pf_tr_sig[ti] == 0 {
+                if pf_tr_ast[ti] == p1 and t1 == 999 { t1 = ti }
+                if pf_tr_ast[ti] == p2 and t2 == 999 { t2 = ti }
+            }
+            ti = ti + 1
+        }
+        if t1 < ntr and t2 < ntr {
+            let sep: u64 =
+                if leaf_lo[t2] > leaf_hi[t1] { leaf_lo[t2] - leaf_hi[t1] }
+                else if leaf_lo[t1] > leaf_hi[t2] { leaf_lo[t1] - leaf_hi[t2] }
+                else { 0 }
+            if pf_disj_seen[di] == 0 {
+                pf_disj_sep[di] = sep
+                pf_disj_seen[di] = 1
+            } else if sep < pf_disj_sep[di] {
+                pf_disj_sep[di] = sep
+            }
+        }
+        di = di + 1
     }
     1
 
@@ -11825,6 +12165,11 @@ fn solve_current_query() cap(io) -> u64 =
         cert[6] = 0
         cert_leaf_cnt[0] = 0
         qm[16] = 0
+        pf_val_cnt[0] = 0
+        let rst_i: u64 = 0
+        loop { if rst_i >= pf_tr_cnt[0] or rst_i >= 256 { break }; pf_tr_seen[rst_i] = 0; rst_i = rst_i + 1 }
+        rst_i = 0
+        loop { if rst_i >= pf_disj_cnt[0] or rst_i >= 128 { break }; pf_disj_seen[rst_i] = 0; rst_i = rst_i + 1 }
         solve_budget[0] = 0
         sp_out[1] = 0
         sp_out[2] = 0
@@ -11982,6 +12327,11 @@ fn td_fallback(nv: u64) cap(io) -> u64 =
     cert_leaf_path[0] = 0
     cert_leaf_cnt[0] = 1
     qm[16] = 0
+    pf_val_cnt[0] = 0
+    pf_bc_cnt[0] = 0
+    pf_tr_cnt[0] = 0
+    pf_no_ovf_cnt[0] = 0
+    pf_disj_cnt[0] = 0
     qm[19] = 1
     qm[14] = npts
     1

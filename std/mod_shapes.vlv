@@ -1,0 +1,392 @@
+// ===========================================================================
+// Velvet Standard Library: Verified Systems Data-Structure Shape Contracts
+// (`std/mod_shapes.vlv`) — 100% Pure Velvet, 0 Syscalls, 0 `state`!
+// ===========================================================================
+// Provides compile-time Wall-1 proof modifiers and pure/zero-syscall shape
+// invariant helpers for core systems data structures:
+//   1. `RingBuf`      (`tail == (head + cnt) % cap`, `cnt <= cap`, wrap-safe)
+//   2. `FreeList`     (acyclic / sentinel singly-linked list, layout + chain check)
+//   3. `IntrusiveDll` (symmetric `prev`/`next` doubly-linked list, layout + link check)
+//   4. `BTreePage`    (non-overlapping cell-pointer table + content-top monotonicity)
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// 0. Pure Bit & Interval Overlap Primitives
+// ---------------------------------------------------------------------------
+
+fn shape_is_pow2(x: u64) -> u64
+    ensures result <= 1
+=
+    if x != 0 and (x & (x - 1)) == 0 { 1 } else { 0 }
+
+// Overflow-safe half-open interval overlap check: `[a0, a0 + a_len) ∩ [b0, b0 + b_len) != ∅`.
+// Returns 1 if intervals overlap OR either interval overflows u64 (fail-closed).
+fn shape_iv_overlap(a0: u64, a_len: u64, b0: u64, b_len: u64) -> u64
+    ensures result <= 1
+=
+    if a_len == 0 or b_len == 0 {
+        0
+    } else if a0 > 18446744073709551615 - a_len or b0 > 18446744073709551615 - b_len {
+        1
+    } else if a0 < b0 + b_len and b0 < a0 + a_len {
+        1
+    } else {
+        0
+    }
+
+// ---------------------------------------------------------------------------
+// 1. RingBuf (`tail == (head + cnt) % capacity`, `cnt <= capacity`)
+// ---------------------------------------------------------------------------
+
+modifier RingBufIndexStep() {
+    law step_in_bounds(idx: u64, capacity: u64)
+        requires capacity >= 1 and idx < capacity
+        : proceed(idx, capacity) < capacity
+}
+
+modifier RingBufPred() {
+    ensures result <= 1
+}
+
+// Wrap-safe ring index increment: `(idx + 1) % capacity` for `idx < capacity`, zero overflow!
+fn shape_ring_next(idx: u64, capacity: u64) with RingBufIndexStep -> u64 =
+    if capacity == 0 {
+        0
+    } else if idx >= capacity {
+        0
+    } else if idx == capacity - 1 {
+        0
+    } else {
+        idx + 1
+    }
+
+// Overflow-free modular `(head + cnt) % capacity` assuming `head < capacity` and `cnt <= capacity`.
+fn shape_ring_expected_tail(head: u64, cnt: u64, capacity: u64) -> u64
+    requires capacity >= 1 and head < capacity and cnt <= capacity
+    ensures result < capacity
+=
+    let rem_to_end: u64 = capacity - cnt
+    if head >= rem_to_end { head - rem_to_end } else { head + cnt }
+
+// Canonical RingBuf invariant: `capacity > 0`, `cnt <= capacity`, `head < capacity`, `tail < capacity`,
+// and `tail == (head + cnt) % capacity`.
+fn shape_ring_inv(head: u64, tail: u64, cnt: u64, capacity: u64) with RingBufPred -> u64 =
+    if capacity == 0 or cnt > capacity or head >= capacity or tail >= capacity {
+        0
+    } else {
+        let exp_tail: u64 = shape_ring_expected_tail(head, cnt, capacity)
+        if tail == exp_tail { 1 } else { 0 }
+    }
+
+// Checked RingBuf push transition: returns `(ok, new_tail, new_cnt)`.
+fn shape_ring_push(head: u64, tail: u64, cnt: u64, capacity: u64) -> (u64, u64, u64) =
+    if shape_ring_inv(head, tail, cnt, capacity) == 0 or cnt >= capacity {
+        return (0, tail, cnt)
+    } else {
+        let ntail: u64 = shape_ring_next(tail, capacity)
+        let ncnt: u64 = cnt + 1
+        return (1, ntail, ncnt)
+    }
+
+// Checked RingBuf pop transition: returns `(ok, new_head, new_cnt)`.
+fn shape_ring_pop(head: u64, tail: u64, cnt: u64, capacity: u64) -> (u64, u64, u64) =
+    if shape_ring_inv(head, tail, cnt, capacity) == 0 or cnt == 0 {
+        return (0, head, cnt)
+    } else {
+        let nhead: u64 = shape_ring_next(head, capacity)
+        let ncnt: u64 = cnt - 1
+        return (1, nhead, ncnt)
+    }
+
+law shape_ring_empty_is_valid(capacity: u64)
+    requires capacity >= 1
+    : shape_ring_inv(0, 0, 0, capacity) == 1
+
+law shape_ring_push_preserves_inv(head: u64, tail: u64, cnt: u64, capacity: u64)
+    requires capacity >= 1 and shape_ring_inv(head, tail, cnt, capacity) == 1 and cnt < capacity
+    : shape_ring_inv(head, shape_ring_next(tail, capacity), cnt + 1, capacity) == 1
+
+law shape_ring_pop_preserves_inv(head: u64, tail: u64, cnt: u64, capacity: u64)
+    requires capacity >= 1 and shape_ring_inv(head, tail, cnt, capacity) == 1 and cnt >= 1
+    : shape_ring_inv(shape_ring_next(head, capacity), tail, cnt - 1, capacity) == 1
+
+// ---------------------------------------------------------------------------
+// 2. FreeList (Acyclic / Sentinel Singly-Linked List)
+// ---------------------------------------------------------------------------
+
+modifier FreeListPred() {
+    ensures result <= 1
+}
+
+// Verify FreeList node memory layout: 8-byte aligned next pointer inside `node_sz`.
+fn shape_freelist_layout_ok(next_off: u64, node_sz: u64, align_req: u64) with FreeListPred -> u64 =
+    if align_req < 8 or shape_is_pow2(align_req) == 0 {
+        0
+    } else if node_sz < 8 or next_off > node_sz - 8 {
+        0
+    } else if (next_off & (align_req - 1)) != 0 {
+        0
+    } else {
+        1
+    }
+
+// Verify FreeList empty / non-empty head-tail consistency against `sentinel` (0 for NULL-terminated).
+fn shape_freelist_endpoints_ok(head: u64, tail: u64, cnt: u64, sentinel: u64) with FreeListPred -> u64 =
+    if cnt == 0 {
+        if head == sentinel and tail == sentinel { 1 } else { 0 }
+    } else if head == sentinel or tail == sentinel {
+        0
+    } else if cnt == 1 {
+        if head == tail { 1 } else { 0 }
+    } else {
+        if head != tail { 1 } else { 0 }
+    }
+
+// Verify FreeList push precondition (non-null, non-sentinel, non-self-cycle, bounded capacity).
+fn shape_freelist_push_ok(head: u64, cnt: u64, node_id: u64, sentinel: u64, max_nodes: u64) with FreeListPred -> u64 =
+    if node_id == 0 or node_id == sentinel or node_id == head or cnt >= max_nodes {
+        0
+    } else {
+        1
+    }
+
+// Verify FreeList pop precondition (explicit null check required!).
+fn shape_freelist_pop_ok(head: u64, cnt: u64, sentinel: u64, has_null_check: u64) with FreeListPred -> u64 =
+    if has_null_check == 0 or cnt == 0 or head == 0 or head == sentinel {
+        0
+    } else {
+        1
+    }
+
+// Zero-syscall chain verifier over caller-owned `next_arr: *u64` (`max_nodes` entries).
+// Verifies acyclicity (no duplicate visited node), valid indices, exact sentinel termination,
+// and exact node count `expected_cnt`. Returns 1 iff valid.
+fn shape_freelist_verify_chain(
+    next_arr: u64, max_nodes: u64, head: u64, sentinel: u64, expected_cnt: u64
+) cap(io) -> u64 =
+    if next_arr == 0 or max_nodes == 0 or max_nodes > 256 or expected_cnt > max_nodes { return 0 }
+    let seen: [u8; 256]
+    let z: u64 = 0
+    loop { if z >= max_nodes { break }; seen[z] = 0; z = z + 1 }
+    let cur: u64 = head
+    let cnt: u64 = 0
+    loop {
+        if cur == sentinel { break }
+        if cur >= max_nodes or cnt >= max_nodes { return 0 }
+        if seen[cur] != 0 { return 0 }
+        seen[cur] = 1
+        cur = ptr_read_u64(next_arr + cur * 8)
+        cnt = cnt + 1
+    }
+    if cnt == expected_cnt { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 3. IntrusiveDll (Symmetric `prev`/`next` Doubly-Linked List)
+// ---------------------------------------------------------------------------
+
+modifier IntrusiveDllPred() {
+    ensures result <= 1
+}
+
+// Verify IntrusiveDll node layout: non-overlapping aligned 8-byte `next` & `prev` slots.
+fn shape_dll_layout_ok(next_off: u64, prev_off: u64, node_sz: u64, align_req: u64) with IntrusiveDllPred -> u64 =
+    if align_req < 8 or shape_is_pow2(align_req) == 0 {
+        0
+    } else if node_sz < 16 or next_off > node_sz - 8 or prev_off > node_sz - 8 {
+        0
+    } else if shape_iv_overlap(next_off, 8, prev_off, 8) == 1 {
+        0
+    } else if (next_off & (align_req - 1)) != 0 or (prev_off & (align_req - 1)) != 0 {
+        0
+    } else {
+        1
+    }
+
+// Pure edge symmetry law: `a.next == b <=> b.prev == a` for non-zero distinct nodes `a != b`.
+fn shape_dll_edge_sym_ok(a: u64, a_next: u64, b: u64, b_prev: u64) with IntrusiveDllPred -> u64 =
+    if a == 0 or b == 0 or a == b {
+        0
+    } else if a_next == b {
+        if b_prev == a { 1 } else { 0 }
+    } else if b_prev == a {
+        0
+    } else {
+        1
+    }
+
+// Pure DLL endpoint invariant (0 = NULL sentinel).
+fn shape_dll_endpoints_ok(head: u64, tail: u64, cnt: u64) with IntrusiveDllPred -> u64 =
+    if cnt == 0 {
+        if head == 0 and tail == 0 { 1 } else { 0 }
+    } else if head == 0 or tail == 0 {
+        0
+    } else if cnt == 1 {
+        if head == tail { 1 } else { 0 }
+    } else {
+        if head != tail { 1 } else { 0 }
+    }
+
+// Zero-syscall full IntrusiveDll verifier over caller-owned `next_arr`, `prev_arr` (`*u64`, 0 = NULL).
+// Verifies acyclicity, `head.prev == 0`, `tail.next == 0`, bidirectional `cur.next.prev == cur`,
+// and exact count `expected_cnt`.
+fn shape_dll_verify_links(
+    next_arr: u64, prev_arr: u64, max_nodes: u64, head: u64, tail: u64, expected_cnt: u64
+) cap(io) -> u64 =
+    if next_arr == 0 or prev_arr == 0 or max_nodes == 0 or max_nodes > 256 { return 0 }
+    if shape_dll_endpoints_ok(head, tail, expected_cnt) == 0 { return 0 }
+    if head == 0 { return 1 }
+    let seen: [u8; 256]
+    let z: u64 = 0
+    loop { if z >= max_nodes { break }; seen[z] = 0; z = z + 1 }
+    let cur: u64 = head
+    let exp_prev: u64 = 0
+    let cnt: u64 = 0
+    loop {
+        if cur == 0 { break }
+        if cur >= max_nodes or cnt >= max_nodes { return 0 }
+        if seen[cur] != 0 { return 0 }
+        seen[cur] = 1
+        let pr: u64 = ptr_read_u64(prev_arr + cur * 8)
+        let nx: u64 = ptr_read_u64(next_arr + cur * 8)
+        if pr != exp_prev { return 0 }
+        if nx != 0 {
+            if nx >= max_nodes { return 0 }
+            if ptr_read_u64(prev_arr + nx * 8) != cur { return 0 }
+        }
+        exp_prev = cur
+        cur = nx
+        cnt = cnt + 1
+    }
+    if exp_prev == tail and cnt == expected_cnt { 1 } else { 0 }
+
+// ---------------------------------------------------------------------------
+// 4. BTreePage (Non-Overlapping Cell-Pointer Table + Content-Top Monotonicity)
+// ---------------------------------------------------------------------------
+
+modifier BTreePagePred() {
+    ensures result <= 1
+}
+
+// Verify B-Tree page header geometry.
+fn shape_btree_hdr_ok(page_size: u64, hdr_sz: u64, ptr_sz: u64, align_req: u64) with BTreePagePred -> u64 =
+    if page_size == 0 or hdr_sz == 0 or hdr_sz >= page_size or ptr_sz == 0 or align_req == 0 {
+        0
+    } else if shape_is_pow2(align_req) == 0 {
+        0
+    } else {
+        1
+    }
+
+// Verify B-Tree pointer-table / content-top separation & content-top monotonicity:
+//   `hdr_sz + n_cells * ptr_sz <= new_top <= old_top <= page_size`.
+// Uses exact overflow-free division equivalence: `n_cells * ptr_sz <= new_top - hdr_sz`
+// iff `n_cells <= (new_top - hdr_sz) / ptr_sz` for all `ptr_sz >= 1`, `new_top >= hdr_sz`.
+fn shape_btree_top_monotone_ok(
+    page_size: u64, hdr_sz: u64, ptr_sz: u64, n_cells: u64, old_top: u64, new_top: u64
+) with BTreePagePred -> u64 =
+    if page_size == 0 or hdr_sz >= page_size or ptr_sz == 0 or new_top < hdr_sz {
+        0
+    } else if new_top > old_top or old_top > page_size {
+        0
+    } else if n_cells > (new_top - hdr_sz) / ptr_sz {
+        0
+    } else {
+        1
+    }
+
+// Verify a single B-Tree cell placement `[cell_off, cell_off + cell_len)`.
+fn shape_btree_cell_ok(
+    page_size: u64, hdr_sz: u64, arr_end: u64, content_top: u64, align_req: u64, cell_off: u64, cell_len: u64
+) with BTreePagePred -> u64 =
+    if align_req == 0 or shape_is_pow2(align_req) == 0 {
+        0
+    } else if hdr_sz >= page_size or arr_end > content_top or content_top > page_size {
+        0
+    } else if cell_len == 0 or cell_off < content_top or cell_off >= page_size or cell_len > page_size - cell_off {
+        0
+    } else if (cell_off & (align_req - 1)) != 0 {
+        0
+    } else {
+        1
+    }
+
+law shape_btree_empty_page_valid(page_size: u64, hdr_sz: u64, ptr_sz: u64)
+    requires page_size >= 16 and hdr_sz >= 1 and hdr_sz < page_size and ptr_sz >= 1
+    : shape_btree_top_monotone_ok(page_size, hdr_sz, ptr_sz, 0, page_size, page_size) == 1
+
+// Zero-syscall full B-Tree page verifier over caller-owned `offs_arr`, `lens_arr` (`*u64`).
+// Verifies header, pointer-table vs content-top non-overlap, alignment, `oi >= content_top`,
+// and pairwise cell non-overlap. Returns 1 iff valid.
+fn shape_btree_verify_page(
+    offs_arr: u64, lens_arr: u64, n_cells: u64,
+    page_size: u64, hdr_sz: u64, ptr_sz: u64, content_top: u64, align_req: u64
+) cap(io) -> u64 =
+    if shape_btree_hdr_ok(page_size, hdr_sz, ptr_sz, align_req) == 0 { return 0 }
+    if n_cells > 128 or n_cells > (page_size - hdr_sz) / ptr_sz { return 0 }
+    let arr_end: u64 = hdr_sz + n_cells * ptr_sz
+    if arr_end > content_top or content_top > page_size { return 0 }
+    if n_cells > 0 and (offs_arr == 0 or lens_arr == 0) { return 0 }
+    let i: u64 = 0
+    loop {
+        if i >= n_cells { break }
+        let oi: u64 = ptr_read_u64(offs_arr + i * 8)
+        let li: u64 = ptr_read_u64(lens_arr + i * 8)
+        if shape_btree_cell_ok(page_size, hdr_sz, arr_end, content_top, align_req, oi, li) == 0 { return 0 }
+        let j: u64 = i + 1
+        loop {
+            if j >= n_cells { break }
+            let oj: u64 = ptr_read_u64(offs_arr + j * 8)
+            let lj: u64 = ptr_read_u64(lens_arr + j * 8)
+            if shape_iv_overlap(oi, li, oj, lj) == 1 { return 0 }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    1
+
+// ---------------------------------------------------------------------------
+// 5. Self-Test (0 Syscalls, returns 0 on pass)
+// ---------------------------------------------------------------------------
+
+fn mod_shapes_self_test() cap(io) -> u64 =
+    // 1. RingBuf wrap-around push/pop & invalid state rejection
+    if shape_ring_inv(0, 0, 0, 4) != 1 { return 1 }
+    let (ok1: u64, t1: u64, c1: u64) = shape_ring_push(3, 3, 0, 4)
+    if ok1 != 1 or t1 != 0 or c1 != 1 or shape_ring_inv(3, t1, c1, 4) != 1 { return 2 }
+    let (ok2: u64, t2: u64, c2: u64) = shape_ring_push(3, t1, c1, 4)
+    if ok2 != 1 or t2 != 1 or c2 != 2 or shape_ring_inv(3, t2, c2, 4) != 1 { return 3 }
+    let (ok3: u64, h3: u64, c3: u64) = shape_ring_pop(3, t2, c2, 4)
+    if ok3 != 1 or h3 != 0 or c3 != 1 or shape_ring_inv(h3, t2, c3, 4) != 1 { return 4 }
+    if shape_ring_inv(1, 3, 1, 4) != 0 { return 5 }
+
+    // 2. FreeList layout + acyclic chain + cycle rejection
+    if shape_freelist_layout_ok(0, 16, 8) != 1 { return 6 }
+    if shape_freelist_layout_ok(4, 16, 8) != 0 { return 7 }
+    let fl_nxt: [u64; 8]
+    fl_nxt[0] = 0; fl_nxt[1] = 2; fl_nxt[2] = 3; fl_nxt[3] = 0
+    if shape_freelist_verify_chain(ptr_of(fl_nxt), 8, 1, 0, 3) != 1 { return 8 }
+    fl_nxt[3] = 1
+    if shape_freelist_verify_chain(ptr_of(fl_nxt), 8, 1, 0, 3) != 0 { return 9 }
+
+    // 3. IntrusiveDll layout + symmetric prev/next + asymmetry rejection
+    if shape_dll_layout_ok(0, 8, 24, 8) != 1 { return 10 }
+    if shape_dll_layout_ok(0, 4, 24, 8) != 0 { return 11 }
+    let dll_nxt: [u64; 8]
+    let dll_prv: [u64; 8]
+    dll_nxt[1] = 2; dll_prv[1] = 0
+    dll_nxt[2] = 3; dll_prv[2] = 1
+    dll_nxt[3] = 0; dll_prv[3] = 2
+    if shape_dll_verify_links(ptr_of(dll_nxt), ptr_of(dll_prv), 8, 1, 3, 3) != 1 { return 12 }
+    dll_prv[2] = 0
+    if shape_dll_verify_links(ptr_of(dll_nxt), ptr_of(dll_prv), 8, 1, 3, 3) != 0 { return 13 }
+
+    // 4. BTreePage non-overlapping cells + content-top monotonicity + overlap rejection
+    if shape_btree_top_monotone_ok(4096, 16, 2, 2, 4096, 3968) != 1 { return 14 }
+    let bt_off: [u64; 4]
+    let bt_len: [u64; 4]
+    bt_off[0] = 4032; bt_len[0] = 64
+    bt_off[1] = 3968; bt_len[1] = 64
+    if shape_btree_verify_page(ptr_of(bt_off), ptr_of(bt_len), 2, 4096, 16, 2, 3968, 8) != 1 { return 15 }
+    bt_len[1] = 72
+    if shape_btree_verify_page(ptr_of(bt_off), ptr_of(bt_len), 2, 4096, 16, 2, 3968, 8) != 0 { return 16 }
+    0

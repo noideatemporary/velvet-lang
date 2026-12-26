@@ -16,7 +16,13 @@
 //      auto-reset on every browser invocation with ZERO syscalls!).
 // ===========================================================================
 
+include "std/calc_kern_tcb.vlv"
 include "velvetc/vlv_vcir_types.vlv"
+include "velvetc/vlv_vcir_xbus.vlv"
+include "velvetc/vlv_vcir_abduct.vlv"
+include "velvetc/vlv_vcir_fpdom.vlv"
+include "velvetc/vlv_vcir_cert.vlv"
+include "velvetc/vlv_vcir_ipa.vlv"
 include "velvetc/vlv_vcir_lattice.vlv"
 include "velvetc/vlv_vcir_opts.vlv"
 include "velvetc/vlv_vcir_lower.vlv"
@@ -33,18 +39,22 @@ fn vcir_set_mode(m: u64) cap(io) -> u64 =
     vcir_mode[3] = 1
     m
 
+fn vcir_set_target(t: u64) cap(io) -> u64 =
+    vcir_mode[4] = if t <= VC_TGT_PTX { t } else { VC_TGT_X86_64 }
+    vcir_mode[4]
+
 fn vcir_reset_stats() cap(io) -> u64 =
     let i: u64 = 0
     loop {
-        if i >= 16 { break }
+        if i >= 24 { break }
         vcir_stats[i] = 0
         i = i + 1
     }
     1
 
-// Compile function `fid` through the 5-pass VCIR calculus pipeline and emit VIR4.
-// Returns `1` if VCIR compiled & emitted VIR4 cleanly, or `0` to fall back
-// cleanly (with ZERO VIR4/local-table corruption) to `vir_emit_stmts_ex`.
+// Compile function `fid` through the Wave 38 2-round coupled VCIR calculus pipeline and emit VIR4.
+// Returns `1` if VCIR compiled & emitted VIR4 cleanly (or set `g[42]=76` on cert failure),
+// or `0` to fall back cleanly (with ZERO VIR4/local-table corruption) to `vir_emit_stmts_ex`.
 fn vcir_compile_fn(fid: u64) cap(io) -> u64 =
     if vcir_mode[3] == 0 { _ = vcir_init() }
     if vcir_mode[0] == 0 { return 0 }
@@ -53,35 +63,60 @@ fn vcir_compile_fn(fid: u64) cap(io) -> u64 =
         return 0
     }
     let fid32: u32 = u32(fid)
-    // Preserve `--cert` / strict-pure mode invariants (e.g. `vlv_x86_tv` lockstep loops)
-    let is_cert: u64 =
-        if fe_mode_cur[0] == 0 or fe_mode_cur[0] == 7 or fn_has_cap[fid32] == 0 { 1 } else { 0 }
+    // Preserve `--cert` mode invariants (e.g. `vlv_x86_tv` lockstep loops & standalone TV)
+    let is_cert: u64 = if vcir_mode[6] != 0 { 1 } else { 0 }
     vcir_mode[2] = is_cert
+    _ = vc_cert_reset_fn()
 
     // Stage 0: Build VCIR SSA-CFG from AST (zero VIR4 touched on bailout!)
     if vcir_build_from_ast(fid32) == 0 {
         vcir_stats[1] = vcir_stats[1] + 1
         return 0
     }
+    vc_meta[14] = fid
     _ = vc_compute_rpo_and_dom()
 
-    // Pass 1: Nelson-Oppen Reduced Product + Bounded Dual Simplex + Provenance/McCarthy
+    // Round 1: Coupled Calculus Pipeline
+    // Run lattice + gre_gvn FIRST so `max` clamps, dead branches, bounds checks & McCarthy loads
+    // simplify BEFORE LICM / LSR / LoopFuse / Vectorize inspect the loops!
     _ = vc_pass_lattice()
+    let r1_gre: u64 = vc_pass_gre_gvn()
+    let r1_hw: u64 = vc_pass_howell()
+    let r1_licm: u64 = vc_pass_licm()
+    let r1_lsr: u64 = vc_pass_lsr()
+    let r1_fuse: u64 = vc_pass_loop_fuse()
+    let r1_sel: u64 = vc_recognize_select_diamonds()
+    let r1_vec: u64 = vc_pass_vectorize(fid32)
+    let r1_eg: u64 = vc_pass_egraph()
+    let r1_ad: u64 = vc_pass_autodiff_fp_opt(fid32)
+    let r1_tot: u64 = r1_gre + r1_hw + r1_licm + r1_lsr + r1_fuse + r1_sel + r1_vec + r1_eg + r1_ad
 
-    // Pass 2: Howell mod 2^w Affine Collapse (materializes canonical 242 = ADD_SCALED)
-    _ = vc_pass_howell()
+    // Round 2: Re-run lattice -> Howell -> GRE/GVN -> E-Graph if Round 1 made >= 1 rewrite
+    if r1_tot > 0 {
+        _ = vc_pass_lattice()
+        _ = vc_pass_howell()
+        _ = vc_pass_gre_gvn()
+        _ = vc_pass_egraph()
+        _ = vc_pass_autodiff_fp_opt(fid32)
+    }
 
-    // Pass 3: Discrete Calculus Loop Strength Reduction (natural non-cert, non-autovec loops)
-    _ = vc_pass_lsr()
+    // Wave 39: Algebraic Law `ConstantTime ∘ Checked` — branchless masked clamping after bounds elision!
+    _ = vc_lower_ct_checked(fid32)
+    if g[42] != 0 { return 1 }
 
-    // Pass 4: Global Redundancy Elimination + Scoped Dominator-Tree GVN + CT Select (243)
-    _ = vc_pass_gre_gvn()
-
-    // Pass 5: Bounded E-Graph Cost Extraction (fact-conditioned + CT-safety cost guard)
-    _ = vc_pass_egraph()
-
-    // Final Pass 1 + DCE cleanup before emission
+    // Final DCE cleanup before certification & emission
     _ = vc_dce()
+
+    // Zero-Trust In-Compiler Rewrite Certificate TCB Check (fail-closed!)
+    if vc_cert_enabled[0] != 0 {
+        if vc_cert_verify_fn(fid32) == 0 {
+            g[42] = 77
+            return 1
+        }
+    }
+    if vc_cert_enabled[1] != 0 {
+        _ = vc_cert_append_fn(fid32)
+    }
 
     // Stage 6: Emit VIR4 (with full snapshot/rollback on any overflow or bailout!)
     if vcir_emit_vir4(fid32) == 0 {

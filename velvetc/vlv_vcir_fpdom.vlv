@@ -1,0 +1,1008 @@
+// ===========================================================================
+// Velvet Wave 42 (Track 42B-VCIR-New): Pure-Integer IEEE-754 Finite-Range
+// Domain (`vcfp_*`), Byte-Interval Separation Framing (`Interval-Coll`,
+// `vcic_*`), and Coinductive Struct-Ownership Coupling GFP (`vcrst_*`)
+// (`velvetc/vlv_vcir_fpdom.vlv`) — 100% Pure Velvet, ZERO Syscalls, Wasm-Safe!
+// ===========================================================================
+// Static `.bss` footprint: 20,480 bytes (20 KiB total):
+//   - `vcfp_slab`:  [u8; 8192]  (8 KiB — 64 IEEE-754 finite-range slots)
+//   - `vcic_slab`:  [u8; 8192]  (8 KiB — 64 provenance roots x K=8 intervals)
+//   - `vcrst_slab`: [u8; 4096]  (4 KiB — 64 coinductive struct invariants)
+// Auto-zeroed in `browser_frontend.wasm`, 0 bytes on disk in ELF, 0 syscalls.
+// All identifiers strictly prefixed with `vcfp_`/`VCFP_`, `vcic_`/`VCIC_`,
+// and `vcrst_`/`VCRST_`.
+// ===========================================================================
+
+// ---- IEEE-754 Finite-Range Constants ----
+const VCFP_SLAB_BYTES:     u64 = 8192
+const VCFP_MAGIC:          u64 = 0x56434650444F4D31   // "VCFPDOM1"
+const VCFP_MAX_SLOTS:      u64 = 64
+const VCFP_OFF_SLOTS:      u64 = 0x0100               // 64 * 64 B = 4096 B
+
+// Abstract float flags
+const VCFP_MAY_NAN:        u64 = 0x01
+const VCFP_MAY_NEG_INF:    u64 = 0x02
+const VCFP_MAY_POS_INF:    u64 = 0x04
+const VCFP_MAY_NEG_ZERO:   u64 = 0x08
+const VCFP_IS_TOP:         u64 = 0x10
+const VCFP_IS_BOT:         u64 = 0x20
+const VCFP_IS_FINITE:      u64 = 0x40
+const VCFP_PURE_FIN_MASK:  u64 = 0x77   // (flags & 0x77) == 0x40 => finite & NaN/Inf-free
+
+// ---- Interval-Coll Constants ----
+const VCIC_SLAB_BYTES:     u64 = 8192
+const VCIC_MAGIC:          u64 = 0x564349434F4C4C31   // "VCICOLL1"
+const VCIC_MAX_ROOTS:      u64 = 64
+const VCIC_MAX_K:          u64 = 8
+const VCIC_NONE:           u64 = 0xFFFFFFFF
+const VCIC_OFF_ROOTS:      u64 = 0x0100               // 64 * 96 B = 6144 B
+const VCIC_FLG_TOP:        u64 = 0x01
+const VCIC_FLG_DIRTY:      u64 = 0x02
+
+// ---- Coinductive Struct-Ownership GFP Constants ----
+const VCRST_SLAB_BYTES:    u64 = 4096
+const VCRST_MAGIC:         u64 = 0x5643525354474631   // "VCRSTGF1"
+const VCRST_MAX_ENTS:      u64 = 64
+const VCRST_NONE:          u64 = 0xFFFFFFFF
+const VCRST_OFF_ENTS:      u64 = 0x0080               // 64 * 56 B = 3584 B
+
+// 3 canonical struct-ownership invariant kinds
+const VCRST_KIND_PTR_LEN:  u64 = 0   // ptr != null => cap(ptr) >= len * esz + bias
+const VCRST_KIND_PTR_END:  u64 = 1   // ptr <= end && end - ptr <= cap(ptr)
+const VCRST_KIND_PTR_WH:   u64 = 2   // nowrap(w * h * esz) && cap(ptr) >= w * h * esz
+
+// Rejection codes
+const VCRST_REJ_NONE:      u64 = 0
+const VCRST_REJ_LEN_GROW:  u64 = 1
+const VCRST_REJ_SHRUNK:    u64 = 2
+const VCRST_REJ_MUL_OVF:   u64 = 3
+const VCRST_REJ_COLL:      u64 = 4
+const VCRST_REJ_UNPAIRED:  u64 = 5
+const VCRST_REJ_BAD_END:   u64 = 6
+const VCRST_REJ_UNK_CALL:  u64 = 7
+const VCRST_REJ_UNEST:     u64 = 8
+
+// ---- 20 KiB Static `.bss` Slabs (ZERO Syscalls, Wasm-Safe) ----
+state vcfp_slab:  [u8; 8192]
+state vcic_slab:  [u8; 8192]
+state vcrst_slab: [u8; 4096]
+
+// ===========================================================================
+// PART 1: Pure-Integer IEEE-754 Finite-Range & Exact `fptosi` (`vcfp_*`)
+// ===========================================================================
+
+fn vcfp_ctx() cap(io) -> u64 = ptr_of(vcfp_slab)
+fn vcfp_slot_ptr(s: u64, slot: u64) cap(io) -> u64 = s + VCFP_OFF_SLOTS + slot * 64
+
+fn vcfp_f64_is_nan(b: u64) -> u64 =
+    if (b & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000 { 1 } else { 0 }
+
+fn vcfp_f64_is_inf(b: u64) -> u64 =
+    if (b & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000 { 1 } else { 0 }
+
+fn vcfp_f64_is_finite(b: u64) -> u64 =
+    if (b & 0x7FF0000000000000) < 0x7FF0000000000000 { 1 } else { 0 }
+
+// Monotone ordered-key bijection (`sign==1 ? ~b : b ^ SIGN_BIT`)
+fn vcfp_f64_to_ord(b: u64) -> u64 =
+    if (b >> 63) != 0 { b ^ 0xFFFFFFFFFFFFFFFF } else { b ^ 0x8000000000000000 }
+
+fn vcfp_f32_is_nan(b: u64) -> u64 =
+    if (b & 0x7FFFFFFF) > 0x7F800000 { 1 } else { 0 }
+
+fn vcfp_f32_is_inf(b: u64) -> u64 =
+    if (b & 0x7FFFFFFF) == 0x7F800000 { 1 } else { 0 }
+
+fn vcfp_f32_is_finite(b: u64) -> u64 =
+    if (b & 0x7F800000) < 0x7F800000 { 1 } else { 0 }
+
+fn vcfp_f32_to_ord(b: u64) -> u64 =
+    let u: u64 = b & 0xFFFFFFFF
+    if (u >> 31) != 0 { (u ^ 0xFFFFFFFF) & 0xFFFFFFFF } else { (u ^ 0x80000000) & 0xFFFFFFFF }
+
+fn vcfp_is_fin(f64m: u64, u: u64) -> u64 =
+    if f64m == 1 { vcfp_f64_is_finite(u) } else { vcfp_f32_is_finite(u) }
+
+fn vcfp_to_ord(f64m: u64, u: u64) -> u64 =
+    if f64m == 1 { vcfp_f64_to_ord(u) } else { vcfp_f32_to_ord(u) }
+
+fn vcfp_neg_bits(f64m: u64, u: u64) -> u64 =
+    if f64m == 1 { u ^ 0x8000000000000000 } else { (u ^ 0x80000000) & 0xFFFFFFFF }
+
+fn vcfp_write_slot(fb: u64, f64m: u64, lo: u64, hi: u64, fl: u64,
+                   olo: u64, ohi: u64) cap(io) -> u64 =
+    _ = ptr_write_u64(fb, f64m)
+    _ = ptr_write_u64(fb + 8, lo)
+    _ = ptr_write_u64(fb + 16, hi)
+    _ = ptr_write_u64(fb + 24, fl)
+    _ = ptr_write_u64(fb + 32, olo)
+    _ = ptr_write_u64(fb + 40, ohi)
+    _ = ptr_write_u64(fb + 48, 0)
+    1
+
+fn vcfp_reset() cap(io) -> u64 =
+    let s: u64 = vcfp_ctx()
+    let i: u64 = 0
+    loop {
+        if i >= VCFP_SLAB_BYTES { break }
+        _ = ptr_write_u64(s + i, 0)
+        i = i + 8
+    }
+    _ = ptr_write_u64(s, VCFP_MAGIC)
+    let k: u64 = 0
+    loop {
+        if k >= VCFP_MAX_SLOTS { break }
+        _ = vcfp_write_slot(vcfp_slot_ptr(s, k), 1, 0, 0,
+                            VCFP_IS_TOP | VCFP_MAY_NAN | VCFP_MAY_NEG_INF | VCFP_MAY_POS_INF,
+                            0, 0xFFFFFFFFFFFFFFFF)
+        k = k + 1
+    }
+    1
+
+fn vcfp_set_top(slot: u64, is_f64: u64) cap(io) -> u64 =
+    if slot >= VCFP_MAX_SLOTS { return 0 }
+    let f64m: u64 = if is_f64 != 0 { 1 } else { 0 }
+    vcfp_write_slot(vcfp_slot_ptr(vcfp_ctx(), slot), f64m, 0, 0,
+                    VCFP_IS_TOP | VCFP_MAY_NAN | VCFP_MAY_NEG_INF | VCFP_MAY_POS_INF,
+                    0, if f64m == 1 { 0xFFFFFFFFFFFFFFFF } else { 0xFFFFFFFF })
+
+fn vcfp_set_bot(slot: u64, is_f64: u64) cap(io) -> u64 =
+    if slot >= VCFP_MAX_SLOTS { return 0 }
+    vcfp_write_slot(vcfp_slot_ptr(vcfp_ctx(), slot), if is_f64 != 0 { 1 } else { 0 },
+                    0, 0, VCFP_IS_BOT, 0, 0)
+
+fn vcfp_set_const(slot: u64, is_f64: u64, bits: u64) cap(io) -> u64 =
+    if slot >= VCFP_MAX_SLOTS { return 0 }
+    let f64m: u64 = if is_f64 != 0 { 1 } else { 0 }
+    let u: u64 = if f64m == 1 { bits } else { bits & 0xFFFFFFFF }
+    let is_nan: u64 = if f64m == 1 { vcfp_f64_is_nan(u) } else { vcfp_f32_is_nan(u) }
+    let is_inf: u64 = if f64m == 1 { vcfp_f64_is_inf(u) } else { vcfp_f32_is_inf(u) }
+    let is_neg: u64 = if f64m == 1 { u >> 63 } else { (u >> 31) & 1 }
+    let nz_pat: u64 = if f64m == 1 { 0x8000000000000000 } else { 0x80000000 }
+    let fl: u64 = if is_nan == 1 { VCFP_MAY_NAN }
+                  else if is_inf == 1 { if is_neg == 1 { VCFP_MAY_NEG_INF } else { VCFP_MAY_POS_INF } }
+                  else { VCFP_IS_FINITE | (if u == nz_pat { VCFP_MAY_NEG_ZERO } else { 0 }) }
+    let ord: u64 = if is_nan == 1 { 0 } else { vcfp_to_ord(f64m, u) }
+    vcfp_write_slot(vcfp_slot_ptr(vcfp_ctx(), slot), f64m, u, u, fl, ord, ord)
+
+fn vcfp_set_range(slot: u64, is_f64: u64, lo_bits: u64, hi_bits: u64) cap(io) -> u64 =
+    if slot >= VCFP_MAX_SLOTS { return 0 }
+    let f64m: u64 = if is_f64 != 0 { 1 } else { 0 }
+    let lo_u: u64 = if f64m == 1 { lo_bits } else { lo_bits & 0xFFFFFFFF }
+    let hi_u: u64 = if f64m == 1 { hi_bits } else { hi_bits & 0xFFFFFFFF }
+    if vcfp_is_fin(f64m, lo_u) == 0 or vcfp_is_fin(f64m, hi_u) == 0 {
+        return vcfp_set_top(slot, f64m)
+    }
+    let olo: u64 = vcfp_to_ord(f64m, lo_u)
+    let ohi: u64 = vcfp_to_ord(f64m, hi_u)
+    if olo > ohi { return vcfp_set_top(slot, f64m) }
+    let onz: u64 = vcfp_to_ord(f64m, if f64m == 1 { 0x8000000000000000 } else { 0x80000000 })
+    let fl: u64 = VCFP_IS_FINITE | (if olo <= onz and onz <= ohi { VCFP_MAY_NEG_ZERO } else { 0 })
+    vcfp_write_slot(vcfp_slot_ptr(vcfp_ctx(), slot), f64m, lo_u, hi_u, fl, olo, ohi)
+
+fn vcfp_get_flags(slot: u64) cap(io) -> u64 =
+    if slot >= VCFP_MAX_SLOTS { VCFP_IS_TOP | VCFP_MAY_NAN }
+    else { ptr_read_u64(vcfp_slot_ptr(vcfp_ctx(), slot) + 24) }
+
+fn vcfp_get_lo(slot: u64) cap(io) -> u64 =
+    if slot >= VCFP_MAX_SLOTS { 0 } else { ptr_read_u64(vcfp_slot_ptr(vcfp_ctx(), slot) + 8) }
+
+fn vcfp_get_hi(slot: u64) cap(io) -> u64 =
+    if slot >= VCFP_MAX_SLOTS { 0 } else { ptr_read_u64(vcfp_slot_ptr(vcfp_ctx(), slot) + 16) }
+
+fn vcfp_is_finite_slot(slot: u64) cap(io) -> u64 =
+    if slot >= VCFP_MAX_SLOTS { return 0 }
+    if (vcfp_get_flags(slot) & VCFP_PURE_FIN_MASK) == VCFP_IS_FINITE { 1 } else { 0 }
+
+// ---- Pure-Integer Directed-Rounding IEEE-754 Primitives (0 Host FP Ops!) ----
+
+// Portable Wasm-safe 64x64 -> 128-bit unsigned product `(lo, hi)`.
+fn vcfp_mul128(a: u64, b: u64) -> (u64, u64) =
+    let a0: u64 = a & 0xFFFFFFFF
+    let a1: u64 = a >> 32
+    let b0: u64 = b & 0xFFFFFFFF
+    let b1: u64 = b >> 32
+    let p00: u64 = a0 * b0
+    let p01: u64 = a0 * b1
+    let p10: u64 = a1 * b0
+    let p11: u64 = a1 * b1
+    let mid: u64 = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF)
+    let lo: u64 = (p00 & 0xFFFFFFFF) | ((mid & 0xFFFFFFFF) << 32)
+    let hi: u64 = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+    (lo, hi)
+
+// Unpack finite IEEE-754 float into `(sign, exp2, sig)` so value = (-1)^sign * sig * 2^exp2
+// with normalized MSB at `mbits` (52 for f64, 23 for f32), or `sig == 0` for zero.
+fn vcfp_unpack(f64m: u64, bits: u64) cap(io) -> (u64, i64, u64) =
+    let u: u64 = if f64m == 1 { bits } else { bits & 0xFFFFFFFF }
+    let mbits: u64 = if f64m == 1 { 52 } else { 23 }
+    let bias: i64 = if f64m == 1 { 1023 } else { 127 }
+    let emask: u64 = if f64m == 1 { 0x7FF } else { 0xFF }
+    let sign: u64 = if f64m == 1 { u >> 63 } else { u >> 31 }
+    let exp_f: u64 = (u >> mbits) & emask
+    let frac: u64 = u & ((u64(1) << mbits) - 1)
+    if exp_f == 0 {
+        if frac == 0 { return (sign, 0, 0) }
+        let sig: u64 = frac
+        let e2: i64 = 1 - bias - i64(mbits)
+        let top_b: u64 = u64(1) << mbits
+        loop {
+            if sig >= top_b { break }
+            sig = sig << 1
+            e2 = e2 - 1
+        }
+        return (sign, e2, sig)
+    }
+    (sign, i64(exp_f) - bias - i64(mbits), (u64(1) << mbits) | frac)
+
+// Pack `(-1)^sign * (sig + eps*sticky) * 2^exp2` with directed rounding:
+//   `rdir < 0`: round toward -inf (sound lower bound)
+//   `rdir > 0`: round toward +inf (sound upper bound)
+// Returns `(ok, bits)` where `ok == 0` signals overflow to infinity.
+fn vcfp_pack_dir(sign: u64, exp2_in: i64, sig_in: u64, sticky_in: u64,
+                 rdir: i64, f64m: u64) cap(io) -> (u64, u64) =
+    if sig_in == 0 and sticky_in == 0 { return (1, 0) }
+    let mbits: u64 = if f64m == 1 { 52 } else { 23 }
+    let bias: i64 = if f64m == 1 { 1023 } else { 127 }
+    let max_e: i64 = if f64m == 1 { 2047 } else { 255 }
+    let top_b: u64 = u64(1) << mbits
+    let lim_b: u64 = u64(1) << (mbits + 1)
+    let sig: u64 = sig_in
+    let e2: i64 = exp2_in
+    let st: u64 = sticky_in
+    if sig == 0 {
+        // Pure sticky tiny residual -> minimal subnormal if rounding away from zero
+        let away0: u64 = if (rdir > 0 and sign == 0) or (rdir < 0 and sign == 1) { 1 } else { 0 }
+        let sbit0: u64 = if f64m == 1 { sign << 63 } else { sign << 31 }
+        return if away0 == 1 { (1, sbit0 | 1) } else { (1, 0) }
+    }
+    loop {
+        if sig < lim_b { break }
+        if (sig & 1) != 0 { st = 1 }
+        sig = sig >> 1
+        e2 = e2 + 1
+    }
+    loop {
+        if sig >= top_b { break }
+        sig = sig << 1
+        e2 = e2 - 1
+    }
+    let ef: i64 = e2 + bias + i64(mbits)
+    if ef <= 0 {
+        let sh: i64 = 1 - ef
+        if sh >= 64 {
+            st = 1
+            sig = 0
+        } else {
+            let shu: u64 = u64(sh)
+            if (sig & ((u64(1) << shu) - 1)) != 0 { st = 1 }
+            sig = sig >> shu
+        }
+        ef = 0
+    }
+    let away: u64 = if (rdir > 0 and sign == 0) or (rdir < 0 and sign == 1) { 1 } else { 0 }
+    if st != 0 and away == 1 {
+        sig = sig + 1
+        if ef == 0 and sig == top_b {
+            ef = 1
+        } else if sig == lim_b {
+            sig = sig >> 1
+            ef = ef + 1
+        }
+    }
+    if ef >= max_e { return (0, 0) }
+    let sbit: u64 = if f64m == 1 { sign << 63 } else { sign << 31 }
+    let frac: u64 = sig & (top_b - 1)
+    (1, sbit | (u64(ef) << mbits) | frac)
+
+fn vcfp_add_one(f64m: u64, a: u64, b: u64, rdir: i64) cap(io) -> (u64, u64) =
+    let (sa0: u64, ea0: i64, ma0: u64) = vcfp_unpack(f64m, a)
+    let (sb0: u64, eb0: i64, mb0: u64) = vcfp_unpack(f64m, b)
+    if ma0 == 0 { return (1, if mb0 == 0 { 0 } else { b }) }
+    if mb0 == 0 { return (1, a) }
+    let sa: u64 = sa0
+    let ea: i64 = ea0
+    let ma: u64 = ma0
+    let sb: u64 = sb0
+    let eb: i64 = eb0
+    let mb: u64 = mb0
+    if eb > ea {
+        sa = sb0; ea = eb0; ma = mb0
+        sb = sa0; eb = ea0; mb = ma0
+    }
+    let diff: i64 = ea - eb
+    let ma_s: u64 = ma << 2
+    let mb_s: u64 = 0
+    let st: u64 = 0
+    if diff > 56 {
+        mb_s = 0
+        st = 1
+    } else if diff <= 2 {
+        mb_s = mb << u64(2 - diff)
+        st = 0
+    } else {
+        let rsh: u64 = u64(diff - 2)
+        if (mb & ((u64(1) << rsh) - 1)) != 0 { st = 1 }
+        mb_s = mb >> rsh
+    }
+    let eu: i64 = ea - 2
+    if sa == sb {
+        return vcfp_pack_dir(sa, eu, ma_s + mb_s, st, rdir, f64m)
+    }
+    if ma_s > mb_s {
+        let dm: u64 = ma_s - mb_s
+        if st != 0 { return vcfp_pack_dir(sa, eu, dm - 1, 1, rdir, f64m) }
+        return vcfp_pack_dir(sa, eu, dm, 0, rdir, f64m)
+    }
+    if mb_s > ma_s {
+        return vcfp_pack_dir(sb, eu, mb_s - ma_s, st, rdir, f64m)
+    }
+    (1, 0)
+
+fn vcfp_mul_one(f64m: u64, a: u64, b: u64, rdir: i64) cap(io) -> (u64, u64) =
+    let (sa: u64, ea: i64, ma: u64) = vcfp_unpack(f64m, a)
+    let (sb: u64, eb: i64, mb: u64) = vcfp_unpack(f64m, b)
+    if ma == 0 or mb == 0 { return (1, 0) }
+    let rs: u64 = sa ^ sb
+    if f64m == 0 {
+        let prod: u64 = ma * mb
+        return vcfp_pack_dir(rs, ea + eb, prod, 0, rdir, 0)
+    }
+    let (plo: u64, phi: u64) = vcfp_mul128(ma, mb)
+    let sig: u64 = (phi << 12) | (plo >> 52)
+    let st: u64 = if (plo & 0xFFFFFFFFFFFFF) != 0 { 1 } else { 0 }
+    vcfp_pack_dir(rs, ea + eb + 52, sig, st, rdir, 1)
+
+// ---- Sound Interval Transfers: Join, Clamp, FNeg, FAdd, FSub, FMul ----
+
+fn vcfp_join(dst: u64, src: u64) cap(io) -> u64 =
+    if dst >= VCFP_MAX_SLOTS or src >= VCFP_MAX_SLOTS { return 0 }
+    if dst == src { return 1 }
+    let s: u64 = vcfp_ctx()
+    let dfb: u64 = vcfp_slot_ptr(s, dst)
+    let sfb: u64 = vcfp_slot_ptr(s, src)
+    let df64: u64 = ptr_read_u64(dfb)
+    if df64 != ptr_read_u64(sfb) { return vcfp_set_top(dst, df64) }
+    let dfl: u64 = ptr_read_u64(dfb + 24)
+    let sfl: u64 = ptr_read_u64(sfb + 24)
+    if (dfl & VCFP_IS_BOT) != 0 {
+        return vcfp_write_slot(dfb, df64, ptr_read_u64(sfb + 8), ptr_read_u64(sfb + 16),
+                               sfl, ptr_read_u64(sfb + 32), ptr_read_u64(sfb + 40))
+    }
+    if (sfl & VCFP_IS_BOT) != 0 { return 1 }
+    if ((dfl | sfl) & VCFP_IS_TOP) != 0 { return vcfp_set_top(dst, df64) }
+    let nf: u64 = ((dfl | sfl) & 0x0F) | ((dfl | sfl) & VCFP_IS_FINITE)
+    if (dfl & sfl & VCFP_IS_FINITE) != 0 {
+        let d_lt: u64 = if ptr_read_u64(dfb + 32) < ptr_read_u64(sfb + 32) { 1 } else { 0 }
+        let d_gt: u64 = if ptr_read_u64(dfb + 40) > ptr_read_u64(sfb + 40) { 1 } else { 0 }
+        return vcfp_write_slot(dfb, df64,
+            if d_lt == 1 { ptr_read_u64(dfb + 8) } else { ptr_read_u64(sfb + 8) },
+            if d_gt == 1 { ptr_read_u64(dfb + 16) } else { ptr_read_u64(sfb + 16) },
+            nf,
+            if d_lt == 1 { ptr_read_u64(dfb + 32) } else { ptr_read_u64(sfb + 32) },
+            if d_gt == 1 { ptr_read_u64(dfb + 40) } else { ptr_read_u64(sfb + 40) })
+    }
+    if (sfl & VCFP_IS_FINITE) != 0 {
+        return vcfp_write_slot(dfb, df64, ptr_read_u64(sfb + 8), ptr_read_u64(sfb + 16),
+                               nf, ptr_read_u64(sfb + 32), ptr_read_u64(sfb + 40))
+    }
+    _ = ptr_write_u64(dfb + 24, nf)
+    1
+
+// Sound clamp `[min_bits, max_bits]` (STRICTLY fail-closed on MAY_NAN / TOP!).
+fn vcfp_clamp(dst: u64, src: u64, min_bits: u64, max_bits: u64, allow_inf_clamp: u64) cap(io) -> u64 =
+    if dst >= VCFP_MAX_SLOTS or src >= VCFP_MAX_SLOTS { return 0 }
+    let s: u64 = vcfp_ctx()
+    let sfb: u64 = vcfp_slot_ptr(s, src)
+    let f64m: u64 = ptr_read_u64(sfb)
+    let mn_u: u64 = if f64m == 1 { min_bits } else { min_bits & 0xFFFFFFFF }
+    let mx_u: u64 = if f64m == 1 { max_bits } else { max_bits & 0xFFFFFFFF }
+    if vcfp_is_fin(f64m, mn_u) == 0 or vcfp_is_fin(f64m, mx_u) == 0 {
+        return vcfp_set_top(dst, f64m)
+    }
+    let omn: u64 = vcfp_to_ord(f64m, mn_u)
+    let omx: u64 = vcfp_to_ord(f64m, mx_u)
+    let sfl: u64 = ptr_read_u64(sfb + 24)
+    if omn > omx or (sfl & (VCFP_IS_TOP | VCFP_MAY_NAN)) != 0
+       or (allow_inf_clamp == 0 and (sfl & (VCFP_MAY_NEG_INF | VCFP_MAY_POS_INF)) != 0) {
+        return vcfp_set_top(dst, f64m)
+    }
+    let lo_b: u64 = mn_u
+    let hi_b: u64 = mx_u
+    let olo: u64 = omn
+    let ohi: u64 = omx
+    if (sfl & VCFP_IS_FINITE) != 0 {
+        let solo: u64 = ptr_read_u64(sfb + 32)
+        let sohi: u64 = ptr_read_u64(sfb + 40)
+        if (sfl & VCFP_MAY_NEG_INF) == 0 and solo > olo { lo_b = ptr_read_u64(sfb + 8); olo = solo }
+        if (sfl & VCFP_MAY_POS_INF) == 0 and sohi < ohi { hi_b = ptr_read_u64(sfb + 16); ohi = sohi }
+        if olo > omx { lo_b = mx_u; olo = omx; hi_b = mx_u; ohi = omx }
+        if ohi < omn { lo_b = mn_u; olo = omn; hi_b = mn_u; ohi = omn }
+    }
+    vcfp_write_slot(vcfp_slot_ptr(s, dst), f64m, lo_b, hi_b, VCFP_IS_FINITE, olo, ohi)
+
+fn vcfp_fadd(dst: u64, lhs: u64, rhs: u64) cap(io) -> u64 =
+    if dst >= VCFP_MAX_SLOTS or lhs >= VCFP_MAX_SLOTS or rhs >= VCFP_MAX_SLOTS { return 0 }
+    let s: u64 = vcfp_ctx()
+    let lfb: u64 = vcfp_slot_ptr(s, lhs)
+    let rfb: u64 = vcfp_slot_ptr(s, rhs)
+    let f64m: u64 = ptr_read_u64(lfb)
+    if f64m != ptr_read_u64(rfb)
+       or (ptr_read_u64(lfb + 24) & VCFP_PURE_FIN_MASK) != VCFP_IS_FINITE
+       or (ptr_read_u64(rfb + 24) & VCFP_PURE_FIN_MASK) != VCFP_IS_FINITE {
+        return vcfp_set_top(dst, f64m)
+    }
+    let (okl: u64, nlo: u64) = vcfp_add_one(f64m, ptr_read_u64(lfb + 8), ptr_read_u64(rfb + 8), -1)
+    let (okh: u64, nhi: u64) = vcfp_add_one(f64m, ptr_read_u64(lfb + 16), ptr_read_u64(rfb + 16), 1)
+    if (okl & okh) == 0 { return vcfp_set_top(dst, f64m) }
+    vcfp_set_range(dst, f64m, nlo, nhi)
+
+fn vcfp_fsub(dst: u64, lhs: u64, rhs: u64) cap(io) -> u64 =
+    if dst >= VCFP_MAX_SLOTS or lhs >= VCFP_MAX_SLOTS or rhs >= VCFP_MAX_SLOTS { return 0 }
+    let s: u64 = vcfp_ctx()
+    let lfb: u64 = vcfp_slot_ptr(s, lhs)
+    let rfb: u64 = vcfp_slot_ptr(s, rhs)
+    let f64m: u64 = ptr_read_u64(lfb)
+    if f64m != ptr_read_u64(rfb)
+       or (ptr_read_u64(lfb + 24) & VCFP_PURE_FIN_MASK) != VCFP_IS_FINITE
+       or (ptr_read_u64(rfb + 24) & VCFP_PURE_FIN_MASK) != VCFP_IS_FINITE {
+        return vcfp_set_top(dst, f64m)
+    }
+    let (okl: u64, nlo: u64) = vcfp_add_one(f64m, ptr_read_u64(lfb + 8),
+                                            vcfp_neg_bits(f64m, ptr_read_u64(rfb + 16)), -1)
+    let (okh: u64, nhi: u64) = vcfp_add_one(f64m, ptr_read_u64(lfb + 16),
+                                            vcfp_neg_bits(f64m, ptr_read_u64(rfb + 8)), 1)
+    if (okl & okh) == 0 { return vcfp_set_top(dst, f64m) }
+    vcfp_set_range(dst, f64m, nlo, nhi)
+
+fn vcfp_fmul(dst: u64, lhs: u64, rhs: u64) cap(io) -> u64 =
+    if dst >= VCFP_MAX_SLOTS or lhs >= VCFP_MAX_SLOTS or rhs >= VCFP_MAX_SLOTS { return 0 }
+    let s: u64 = vcfp_ctx()
+    let lfb: u64 = vcfp_slot_ptr(s, lhs)
+    let rfb: u64 = vcfp_slot_ptr(s, rhs)
+    let f64m: u64 = ptr_read_u64(lfb)
+    if f64m != ptr_read_u64(rfb)
+       or (ptr_read_u64(lfb + 24) & VCFP_PURE_FIN_MASK) != VCFP_IS_FINITE
+       or (ptr_read_u64(rfb + 24) & VCFP_PURE_FIN_MASK) != VCFP_IS_FINITE {
+        return vcfp_set_top(dst, f64m)
+    }
+    let alo: u64 = ptr_read_u64(lfb + 8)
+    let ahi: u64 = ptr_read_u64(lfb + 16)
+    let blo: u64 = ptr_read_u64(rfb + 8)
+    let bhi: u64 = ptr_read_u64(rfb + 16)
+    let (ol0: u64, l0: u64) = vcfp_mul_one(f64m, alo, blo, -1)
+    let (ol1: u64, l1: u64) = vcfp_mul_one(f64m, alo, bhi, -1)
+    let (ol2: u64, l2: u64) = vcfp_mul_one(f64m, ahi, blo, -1)
+    let (ol3: u64, l3: u64) = vcfp_mul_one(f64m, ahi, bhi, -1)
+    let (oh0: u64, h0: u64) = vcfp_mul_one(f64m, alo, blo, 1)
+    let (oh1: u64, h1: u64) = vcfp_mul_one(f64m, alo, bhi, 1)
+    let (oh2: u64, h2: u64) = vcfp_mul_one(f64m, ahi, blo, 1)
+    let (oh3: u64, h3: u64) = vcfp_mul_one(f64m, ahi, bhi, 1)
+    if (ol0 & ol1 & ol2 & ol3 & oh0 & oh1 & oh2 & oh3) == 0 {
+        return vcfp_set_top(dst, f64m)
+    }
+    let mn_b: u64 = l0
+    let mn_o: u64 = vcfp_to_ord(f64m, l0)
+    if vcfp_to_ord(f64m, l1) < mn_o { mn_b = l1; mn_o = vcfp_to_ord(f64m, l1) }
+    if vcfp_to_ord(f64m, l2) < mn_o { mn_b = l2; mn_o = vcfp_to_ord(f64m, l2) }
+    if vcfp_to_ord(f64m, l3) < mn_o { mn_b = l3; mn_o = vcfp_to_ord(f64m, l3) }
+    let mx_b: u64 = h0
+    let mx_o: u64 = vcfp_to_ord(f64m, h0)
+    if vcfp_to_ord(f64m, h1) > mx_o { mx_b = h1; mx_o = vcfp_to_ord(f64m, h1) }
+    if vcfp_to_ord(f64m, h2) > mx_o { mx_b = h2; mx_o = vcfp_to_ord(f64m, h2) }
+    if vcfp_to_ord(f64m, h3) > mx_o { mx_b = h3; mx_o = vcfp_to_ord(f64m, h3) }
+    vcfp_set_range(dst, f64m, mn_b, mx_b)
+
+// ---- Pure-Integer Bit-Exact `fptosi` (`(ok, i_lo, i_hi)`) ----
+
+fn vcfp_trunc_mag_to_i64(sign: u64, mag: u64, is_i64: u64) -> (u64, i64) =
+    let pos_lim: u64 = if is_i64 != 0 { 0x7FFFFFFFFFFFFFFF } else { 0x7FFFFFFF }
+    if sign == 0 { return if mag > pos_lim { (0, 0) } else { (1, i64(mag)) } }
+    if mag > pos_lim + 1 { return (0, 0) }
+    if mag == 0 { return (1, 0) }
+    let neg: u64.wrap = (mag ^ 0xFFFFFFFFFFFFFFFF) + 1
+    (1, i64(neg))
+
+fn vcfp_trunc_one(b: u64, f64m: u64, is_i64: u64) -> (u64, i64) =
+    let u: u64 = if f64m == 1 { b } else { b & 0xFFFFFFFF }
+    if vcfp_is_fin(f64m, u) == 0 { return (0, 0) }
+    let mbits: u64 = if f64m == 1 { 52 } else { 23 }
+    let bias: u64 = if f64m == 1 { 1023 } else { 127 }
+    let sign: u64 = if f64m == 1 { u >> 63 } else { u >> 31 }
+    let exp: u64 = (u >> mbits) & (if f64m == 1 { 0x7FF } else { 0xFF })
+    let frac: u64 = u & ((u64(1) << mbits) - 1)
+    if exp < bias { return (1, 0) }
+    if exp == bias { return vcfp_trunc_mag_to_i64(sign, 1, is_i64) }
+    let e: u64 = exp - bias
+    let m_full: u64 = (u64(1) << mbits) | frac
+    if e <= mbits { return vcfp_trunc_mag_to_i64(sign, m_full >> (mbits - e), is_i64) }
+    if e <= 62 { return vcfp_trunc_mag_to_i64(sign, m_full << (e - mbits), is_i64) }
+    if e == 63 and is_i64 != 0 and sign == 1 and frac == 0 {
+        return (1, -9223372036854775808)
+    }
+    (0, 0)
+
+// Exact `fptosi` producing `(ok, i_lo, i_hi)` fed straight into VCIR's integer lattice.
+// Fails closed (`ok == 0`) on MAY_NAN, MAY_INF, TOP, BOT, or integer overflow.
+fn vcfp_fptosi(slot: u64, is_i64: u64) cap(io) -> (u64, i64, i64) =
+    if slot >= VCFP_MAX_SLOTS { return (0, 0, 0) }
+    let fb: u64 = vcfp_slot_ptr(vcfp_ctx(), slot)
+    let fl: u64 = ptr_read_u64(fb + 24)
+    if (fl & VCFP_PURE_FIN_MASK) != VCFP_IS_FINITE { return (0, 0, 0) }
+    let f64m: u64 = ptr_read_u64(fb)
+    let (ok1: u64, v1: i64) = vcfp_trunc_one(ptr_read_u64(fb + 8), f64m, is_i64)
+    let (ok2: u64, v2: i64) = vcfp_trunc_one(ptr_read_u64(fb + 16), f64m, is_i64)
+    if (ok1 & ok2) == 0 { return (0, 0, 0) }
+    _ = ptr_write_u64(fb + 48, 1)
+    (1, v1, v2)
+
+fn vcfp_fptosi_i32(slot: u64) cap(io) -> (u64, i64, i64) = vcfp_fptosi(slot, 0)
+fn vcfp_fptosi_i64(slot: u64) cap(io) -> (u64, i64, i64) = vcfp_fptosi(slot, 1)
+
+// ===========================================================================
+// PART 2: Byte-Interval Separation Framing (`Interval-Coll`, `vcic_*`, 8 KiB)
+// ===========================================================================
+// Per root slot (96 B):
+//   +0: u64 prov_id, +8: u64 cap_bytes, +16: u64 cnt, +24: u64 flags
+//   +32..+96: 8 sorted coalesced dirty byte intervals `{u32 lo, u32 hi}`
+// Widens root to Top (`VCIC_FLG_TOP`) on > 8 intervals, unbounded, or OOB write.
+
+fn vcic_ctx() cap(io) -> u64 = ptr_of(vcic_slab)
+fn vcic_rptr(s: u64, idx: u64) cap(io) -> u64 = s + VCIC_OFF_ROOTS + idx * 96
+
+fn vcic_reset() cap(io) -> u64 =
+    let s: u64 = vcic_ctx()
+    let i: u64 = 0
+    loop {
+        if i >= VCIC_SLAB_BYTES { break }
+        _ = ptr_write_u64(s + i, 0)
+        i = i + 8
+    }
+    _ = ptr_write_u64(s, VCIC_MAGIC)
+    1
+
+fn vcic_find_root(prov_id: u64) cap(io) -> u64 =
+    if prov_id == 0 { return VCIC_NONE }
+    let s: u64 = vcic_ctx()
+    let n: u64 = ptr_read_u64(s + 8)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if ptr_read_u64(vcic_rptr(s, i)) == prov_id { return i }
+        i = i + 1
+    }
+    VCIC_NONE
+
+fn vcic_register_root(prov_id: u64, cap_bytes: u64) cap(io) -> u64 =
+    if prov_id == 0 { return VCIC_NONE }
+    let ex: u64 = vcic_find_root(prov_id)
+    let s: u64 = vcic_ctx()
+    if ex != VCIC_NONE {
+        let rp0: u64 = vcic_rptr(s, ex)
+        if cap_bytes > ptr_read_u64(rp0 + 8) { _ = ptr_write_u64(rp0 + 8, cap_bytes) }
+        return ex
+    }
+    let n: u64 = ptr_read_u64(s + 8)
+    if n >= VCIC_MAX_ROOTS { return VCIC_NONE }
+    let rp: u64 = vcic_rptr(s, n)
+    _ = ptr_write_u64(rp, prov_id)
+    _ = ptr_write_u64(rp + 8, cap_bytes)
+    _ = ptr_write_u64(rp + 16, 0)
+    _ = ptr_write_u64(rp + 24, 0)
+    _ = ptr_write_u64(s + 8, n + 1)
+    n
+
+fn vcic_widen_root(prov_id: u64) cap(io) -> u64 =
+    let idx: u64 = vcic_find_root(prov_id)
+    if idx == VCIC_NONE { return 0 }
+    let rp: u64 = vcic_rptr(vcic_ctx(), idx)
+    _ = ptr_write_u64(rp + 16, 0xFF)
+    _ = ptr_write_u64(rp + 24, ptr_read_u64(rp + 24) | VCIC_FLG_TOP | VCIC_FLG_DIRTY)
+    1
+
+// Record a byte-interval write `[wlo, whi)` on `prov_id`.
+// Coalesces touching/overlapping sorted intervals; widens to Top on > 8 or unbounded write.
+fn vcic_record_write(prov_id: u64, wlo: u64, whi: u64, is_bounded: u64) cap(io) -> u64 =
+    let idx: u64 = vcic_find_root(prov_id)
+    if idx == VCIC_NONE { return 0 }
+    let rp: u64 = vcic_rptr(vcic_ctx(), idx)
+    let fl: u64 = ptr_read_u64(rp + 24)
+    if (fl & VCIC_FLG_TOP) != 0 { return 1 }
+    let cap_b: u64 = ptr_read_u64(rp + 8)
+    if is_bounded == 0 or cap_b == 0 or wlo > whi or whi > cap_b or whi > 0xFFFFFFFF {
+        return vcic_widen_root(prov_id)
+    }
+    if wlo == whi { return 0 }
+    let cnt: u64 = ptr_read_u64(rp + 16)
+    if cnt > VCIC_MAX_K { return vcic_widen_root(prov_id) }
+    let base: u64 = rp + 32
+    let nl: [u32; 9]
+    let nh: [u32; 9]
+    let mlo: u64 = wlo
+    let mhi: u64 = whi
+    let nn: u64 = 0
+    let ins: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let dlo: u64 = u64(ptr_read_u32(base + i * 8))
+        let dhi: u64 = u64(ptr_read_u32(base + i * 8 + 4))
+        if dhi < mlo {
+            nl[nn] = u32(dlo); nh[nn] = u32(dhi); nn = nn + 1
+        } else if mhi < dlo {
+            if ins == 0 {
+                nl[nn] = u32(mlo); nh[nn] = u32(mhi); nn = nn + 1; ins = 1
+            }
+            nl[nn] = u32(dlo); nh[nn] = u32(dhi); nn = nn + 1
+        } else {
+            if dlo < mlo { mlo = dlo }
+            if dhi > mhi { mhi = dhi }
+        }
+        i = i + 1
+    }
+    if ins == 0 {
+        nl[nn] = u32(mlo); nh[nn] = u32(mhi); nn = nn + 1
+    }
+    if nn > VCIC_MAX_K { return vcic_widen_root(prov_id) }
+    let w: u64 = 0
+    loop {
+        if w >= nn { break }
+        _ = ptr_write_u32(base + w * 8, nl[w])
+        _ = ptr_write_u32(base + w * 8 + 4, nh[w])
+        w = w + 1
+    }
+    _ = ptr_write_u64(rp + 16, nn)
+    _ = ptr_write_u64(rp + 24, fl | VCIC_FLG_DIRTY)
+    1
+
+// Returns 1 if `[foff, foff + fw)` may have been written (or root is Top/unknown),
+// or 0 if provably clean & framed disjoint from all dynamic writes!
+fn vcic_is_slice_dirty(prov_id: u64, foff: u64, fw: u64) cap(io) -> u64 =
+    let idx: u64 = vcic_find_root(prov_id)
+    if idx == VCIC_NONE { return 1 }
+    let rp: u64 = vcic_rptr(vcic_ctx(), idx)
+    if (ptr_read_u64(rp + 24) & VCIC_FLG_TOP) != 0 { return 1 }
+    let cnt: u64 = ptr_read_u64(rp + 16)
+    if cnt == 0 { return 0 }
+    if cnt > VCIC_MAX_K { return 1 }
+    let cap_b: u64 = ptr_read_u64(rp + 8)
+    if fw == 0 { return 0 }
+    if foff > cap_b or fw > cap_b - foff { return 1 }
+    let fend: u64 = foff + fw
+    let base: u64 = rp + 32
+    let i: u64 = 0
+    loop {
+        if i >= cnt { break }
+        let dlo: u64 = u64(ptr_read_u32(base + i * 8))
+        let dhi: u64 = u64(ptr_read_u32(base + i * 8 + 4))
+        if foff < dhi and dlo < fend { return 1 }
+        if dlo >= fend { break }
+        i = i + 1
+    }
+    0
+
+fn vcic_is_field_clean(prov_id: u64, foff: u64, fw: u64) cap(io) -> u64 =
+    if vcic_is_slice_dirty(prov_id, foff, fw) == 0 { 1 } else { 0 }
+
+fn vcic_interval_count(prov_id: u64) cap(io) -> u64 =
+    let idx: u64 = vcic_find_root(prov_id)
+    if idx == VCIC_NONE { 0xFF } else { ptr_read_u64(vcic_rptr(vcic_ctx(), idx) + 16) }
+
+fn vcic_get_interval(prov_id: u64, k: u64) cap(io) -> (u64, u64) =
+    let idx: u64 = vcic_find_root(prov_id)
+    if idx == VCIC_NONE or k >= VCIC_MAX_K { return (0, 0) }
+    let base: u64 = vcic_rptr(vcic_ctx(), idx) + 32 + k * 8
+    (u64(ptr_read_u32(base)), u64(ptr_read_u32(base + 4)))
+
+// ===========================================================================
+// PART 3: Coinductive Struct-Ownership Coupling GFP (`vcrst_*`, 4 KiB)
+// ===========================================================================
+// Per entry (56 B):
+//   +0: u64 prov_id
+//   +8: u32 kind, +12: u32 elem_sz
+//   +16: u32 ptr_off, +20: u32 len_off
+//   +24: u32 h_off, +28: u32 bias
+//   +32: u64 init_cap
+//   +40: u8 valid, +41: u8 established, +42: u8 rej_rsn, +43: u8 flags
+//   +44: u32 len_w, +48: u64 pad
+
+fn vcrst_ctx() cap(io) -> u64 = ptr_of(vcrst_slab)
+fn vcrst_ent(s: u64, idx: u64) cap(io) -> u64 = s + VCRST_OFF_ENTS + idx * 56
+
+fn vcrst_reset() cap(io) -> u64 =
+    let s: u64 = vcrst_ctx()
+    let i: u64 = 0
+    loop {
+        if i >= VCRST_SLAB_BYTES { break }
+        _ = ptr_write_u64(s + i, 0)
+        i = i + 8
+    }
+    _ = ptr_write_u64(s, VCRST_MAGIC)
+    1
+
+fn vcrst_u64_mul_ok(a: u64, b: u64) -> (u64, u64) =
+    if a == 0 or b == 0 { return (1, 0) }
+    if a > 0xFFFFFFFFFFFFFFFF / b { return (0, 0) }
+    let p: u64.wrap = a * b
+    (1, p)
+
+fn vcrst_off_overlaps(a_off: u64, a_w: u64, b_off: u64, b_w: u64) -> u64 =
+    if a_w == 0 or b_w == 0 { return 0 }
+    if (b_off <= a_off and a_off - b_off < b_w)
+       or (a_off <= b_off and b_off - a_off < a_w) { 1 } else { 0 }
+
+fn vcrst_reject(s: u64, idx: u64, rsn: u64) cap(io) -> u64 =
+    let eb: u64 = vcrst_ent(s, idx)
+    if ptr_read_u8(eb + 40) != 0 {
+        _ = ptr_write_u8(eb + 40, 0)
+        _ = ptr_write_u8(eb + 42, u8(rsn))
+        _ = ptr_write_u64(s + 16, ptr_read_u64(s + 16) + 1)
+    }
+    0
+
+// Register a candidate struct-ownership invariant (optimistically valid for GFP!).
+fn vcrst_add_cand(prov_id: u64, kind: u64, ptr_off: u64, len_off: u64, h_off: u64,
+                  elem_sz: u64, bias: u64, init_cap: u64, established: u64) cap(io) -> u64 =
+    let s: u64 = vcrst_ctx()
+    let n: u64 = ptr_read_u64(s + 8)
+    if prov_id == 0 or kind > VCRST_KIND_PTR_WH or elem_sz == 0 or n >= VCRST_MAX_ENTS {
+        return VCRST_NONE
+    }
+    let eb: u64 = vcrst_ent(s, n)
+    _ = ptr_write_u64(eb, prov_id)
+    _ = ptr_write_u32(eb + 8, u32(kind))
+    _ = ptr_write_u32(eb + 12, u32(elem_sz))
+    _ = ptr_write_u32(eb + 16, u32(ptr_off))
+    _ = ptr_write_u32(eb + 20, u32(len_off))
+    _ = ptr_write_u32(eb + 24, u32(h_off))
+    _ = ptr_write_u32(eb + 28, u32(bias))
+    _ = ptr_write_u64(eb + 32, init_cap)
+    _ = ptr_write_u8(eb + 40, 1)
+    _ = ptr_write_u8(eb + 41, u8(if established != 0 { 1 } else { 0 }))
+    _ = ptr_write_u8(eb + 42, 0)
+    _ = ptr_write_u8(eb + 43, 0)
+    _ = ptr_write_u32(eb + 44, 8)
+    _ = ptr_write_u64(s + 8, n + 1)
+    n
+
+// Verify paired `(alloc_bytes, len_val, h_val)` establishment or re-allocation update.
+fn vcrst_observe_alloc_pair(idx: u64, alloc_bytes: u64, len_val: u64, h_val: u64) cap(io) -> u64 =
+    let s: u64 = vcrst_ctx()
+    if idx >= ptr_read_u64(s + 8) { return 0 }
+    let eb: u64 = vcrst_ent(s, idx)
+    if ptr_read_u8(eb + 40) == 0 { return 0 }
+    let kind: u64 = u64(ptr_read_u32(eb + 8))
+    let esz: u64 = u64(ptr_read_u32(eb + 12))
+    let bias: u64 = u64(ptr_read_u32(eb + 28))
+    if kind == VCRST_KIND_PTR_LEN {
+        let (ok1: u64, prod: u64) = vcrst_u64_mul_ok(len_val, esz)
+        if ok1 == 0 or prod > 0xFFFFFFFFFFFFFFFF - bias {
+            return vcrst_reject(s, idx, VCRST_REJ_MUL_OVF)
+        }
+        if alloc_bytes < prod + bias { return vcrst_reject(s, idx, VCRST_REJ_SHRUNK) }
+        _ = ptr_write_u8(eb + 41, 1)
+        return 1
+    }
+    if kind == VCRST_KIND_PTR_END {
+        // `len_val` holds `end - ptr` span; must satisfy `span <= alloc_bytes`
+        if len_val > alloc_bytes { return vcrst_reject(s, idx, VCRST_REJ_BAD_END) }
+        _ = ptr_write_u8(eb + 41, 1)
+        return 1
+    }
+    // VCRST_KIND_PTR_WH: nowrap(w * h * esz) && cap(ptr) >= w * h * esz
+    let (okw: u64, wh: u64) = vcrst_u64_mul_ok(len_val, h_val)
+    let (okb: u64, tot: u64) = vcrst_u64_mul_ok(wh, esz)
+    if (okw & okb) == 0 { return vcrst_reject(s, idx, VCRST_REJ_MUL_OVF) }
+    if alloc_bytes < tot { return vcrst_reject(s, idx, VCRST_REJ_SHRUNK) }
+    _ = ptr_write_u8(eb + 41, 1)
+    1
+
+// Coinductive GFP step on a struct field write:
+//   - Disjoint sibling field writes leave the invariant intact!
+//   - Paired `ptr`+`len` realloc updates preserve; unpaired `ptr` write rejects.
+//   - Monotone shrink-only `len` update preserves; unconstrained growth rejects.
+fn vcrst_observe_field_write(prov_id: u64, w_off: u64, w_len: u64,
+                             is_paired: u64, is_shrink_only: u64) cap(io) -> u64 =
+    let s: u64 = vcrst_ctx()
+    let n: u64 = ptr_read_u64(s + 8)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let eb: u64 = vcrst_ent(s, i)
+        if ptr_read_u64(eb) == prov_id and ptr_read_u8(eb + 40) != 0 {
+            let kind: u64 = u64(ptr_read_u32(eb + 8))
+            let poff: u64 = u64(ptr_read_u32(eb + 16))
+            let loff: u64 = u64(ptr_read_u32(eb + 20))
+            let hoff: u64 = u64(ptr_read_u32(eb + 24))
+            let lw: u64 = u64(ptr_read_u32(eb + 44))
+            let ov_p: u64 = vcrst_off_overlaps(w_off, w_len, poff, 8)
+            let ov_l: u64 = vcrst_off_overlaps(w_off, w_len, loff, lw)
+            let ov_h: u64 = if kind == VCRST_KIND_PTR_WH {
+                vcrst_off_overlaps(w_off, w_len, hoff, lw)
+            } else { 0 }
+            if ov_p == 1 {
+                if is_paired == 0 { _ = vcrst_reject(s, i, VCRST_REJ_UNPAIRED) }
+            } else if ov_l == 1 or ov_h == 1 {
+                if is_paired == 0 and is_shrink_only == 0 {
+                    _ = vcrst_reject(s, i, VCRST_REJ_LEN_GROW)
+                }
+            }
+        }
+        i = i + 1
+    }
+    1
+
+fn vcrst_observe_unknown_call(prov_id: u64) cap(io) -> u64 =
+    let s: u64 = vcrst_ctx()
+    let n: u64 = ptr_read_u64(s + 8)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let eb: u64 = vcrst_ent(s, i)
+        if ptr_read_u64(eb) == prov_id and ptr_read_u8(eb + 40) != 0 {
+            _ = vcrst_reject(s, i, VCRST_REJ_UNK_CALL)
+        }
+        i = i + 1
+    }
+    1
+
+// Finalize GFP: cross-checks every candidate against `vcic_is_slice_dirty`
+// (framing check!) and verifies `established == 1`. Returns verified count.
+fn vcrst_finalize_gfp() cap(io) -> u64 =
+    let s: u64 = vcrst_ctx()
+    let n: u64 = ptr_read_u64(s + 8)
+    let ok_cnt: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let eb: u64 = vcrst_ent(s, i)
+        if ptr_read_u8(eb + 40) != 0 {
+            let pid: u64 = ptr_read_u64(eb)
+            let kind: u64 = u64(ptr_read_u32(eb + 8))
+            let poff: u64 = u64(ptr_read_u32(eb + 16))
+            let loff: u64 = u64(ptr_read_u32(eb + 20))
+            let hoff: u64 = u64(ptr_read_u32(eb + 24))
+            let lw: u64 = u64(ptr_read_u32(eb + 44))
+            if ptr_read_u8(eb + 41) == 0 {
+                _ = vcrst_reject(s, i, VCRST_REJ_UNEST)
+            } else if vcic_find_root(pid) != VCIC_NONE
+                      and (vcic_is_slice_dirty(pid, poff, 8) == 1
+                           or vcic_is_slice_dirty(pid, loff, lw) == 1
+                           or (kind == VCRST_KIND_PTR_WH and vcic_is_slice_dirty(pid, hoff, lw) == 1)) {
+                _ = vcrst_reject(s, i, VCRST_REJ_COLL)
+            } else {
+                ok_cnt = ok_cnt + 1
+            }
+        }
+        i = i + 1
+    }
+    _ = ptr_write_u64(s + 24, ok_cnt)
+    ok_cnt
+
+fn vcrst_is_valid(idx: u64) cap(io) -> u64 =
+    let s: u64 = vcrst_ctx()
+    if idx >= ptr_read_u64(s + 8) { 0 } else { u64(ptr_read_u8(vcrst_ent(s, idx) + 40)) }
+
+fn vcrst_rej_reason(idx: u64) cap(io) -> u64 =
+    let s: u64 = vcrst_ctx()
+    if idx >= ptr_read_u64(s + 8) { 0 } else { u64(ptr_read_u8(vcrst_ent(s, idx) + 42)) }
+
+// ===========================================================================
+// PART 4: Combined Self-Test (`vcfp_and_icoll_self_test() -> u64`, 0 = PASS)
+// ===========================================================================
+
+fn vcfp_and_icoll_self_test() cap(io) -> u64 =
+    // ---- Test 1: Pure-Integer IEEE-754 f64 clamp [0.0, 1.0] * 255.0 -> fptosi [0, 255] ----
+    _ = vcfp_reset()
+    // f64 bit constants: 0.0=0x0, 1.0=0x3FF0000000000000, 255.0=0x406FE00000000000,
+    //                    -10.5=0xC025000000000000, 3.25=0x400A000000000000, qNaN=0x7FF8000000000000
+    _ = vcfp_set_range(0, 1, 0xC025000000000000, 0x400A000000000000)  // [-10.5, 3.25]
+    _ = vcfp_clamp(1, 0, 0x0000000000000000, 0x3FF0000000000000, 0)   // clamp -> [0.0, 1.0]
+    _ = vcfp_set_const(2, 1, 0x406FE00000000000)                      // 255.0
+    _ = vcfp_fmul(3, 1, 2)                                            // [0.0, 255.0]
+    if vcfp_is_finite_slot(3) != 1
+       or vcfp_get_lo(3) != 0x0000000000000000
+       or vcfp_get_hi(3) != 0x406FE00000000000 { return 1 }
+    let (ok64: u64, ilo64: i64, ihi64: i64) = vcfp_fptosi_i32(3)
+    if ok64 != 1 or ilo64 != 0 or ihi64 != 255 { return 2 }
+
+    // ---- Test 2: Pure-Integer IEEE-754 f32 clamp + fadd + fsub + fptosi ----
+    // f32 bit constants: 0.0=0x0, 1.0=0x3F800000, 255.0=0x437F0000, 10.5=0x41280000, -2.5=0xC0200000
+    _ = vcfp_set_range(4, 0, 0xC0200000, 0x41280000)   // [-2.5f, 10.5f]
+    _ = vcfp_clamp(5, 4, 0x00000000, 0x3F800000, 0)    // [0.0f, 1.0f]
+    _ = vcfp_set_const(6, 0, 0x437F0000)               // 255.0f
+    _ = vcfp_fmul(7, 5, 6)                             // [0.0f, 255.0f]
+    let (ok32: u64, ilo32: i64, ihi32: i64) = vcfp_fptosi_i32(7)
+    if ok32 != 1 or ilo32 != 0 or ihi32 != 255 { return 3 }
+    // fadd & fsub: [-2.5f, 10.5f] + [0.0f, 1.0f] = [-2.5f, 11.5f] -> fptosi [-2, 11]
+    _ = vcfp_fadd(8, 4, 5)
+    let (oka: u64, loa: i64, hia: i64) = vcfp_fptosi_i32(8)
+    if oka != 1 or loa != -2 or hia != 11 { return 4 }
+    // fsub: [0.0f, 1.0f] - [-2.5f, 10.5f] = [-10.5f, 3.5f] -> fptosi [-10, 3]
+    _ = vcfp_fsub(9, 5, 4)
+    let (oks: u64, los: i64, his: i64) = vcfp_fptosi_i32(9)
+    if oks != 1 or los != -10 or his != 3 { return 5 }
+
+    // ---- Test 3: NaN fail-closed rejection on clamp, fmul, and fptosi ----
+    _ = vcfp_set_const(10, 1, 0x7FF8000000000000)      // qNaN
+    _ = vcfp_join(1, 10)                               // [0.0, 1.0] U {NaN} -> MAY_NAN set!
+    _ = vcfp_clamp(11, 1, 0x0000000000000000, 0x3FF0000000000000, 1)
+    if vcfp_is_finite_slot(11) != 0 { return 6 }
+    let (okn: u64, _ln: i64, _hn: i64) = vcfp_fptosi_i32(11)
+    if okn != 0 { return 7 }
+    _ = vcfp_fmul(12, 10, 2)
+    if vcfp_is_finite_slot(12) != 0 { return 8 }
+    // Directed-rounding sub-ULP enclosure: 1.0 + (-2^-100) in [prev_float(1.0), 1.0]
+    _ = vcfp_set_const(13, 1, 0x3FF0000000000000)      // 1.0
+    _ = vcfp_set_const(14, 1, 0xB9B0000000000000)      // -2^-100
+    _ = vcfp_fadd(15, 13, 14)
+    if vcfp_is_finite_slot(15) != 1
+       or vcfp_get_lo(15) != 0x3FEFFFFFFFFFFFFF
+       or vcfp_get_hi(15) != 0x3FF0000000000000 { return 21 }
+
+    // ---- Test 4: Interval-Coll coalescing, sibling-field framing & >8 widening ----
+    // Struct layout (prov_id = 100, cap = 256):
+    //   s.ptr @ [0..8), s.len @ [8..16), s.cap @ [16..24), s.buf @ [32..256)
+    _ = vcic_reset()
+    if vcic_register_root(100, 256) == VCIC_NONE { return 9 }
+    // Coalesce adjacent/overlapping writes into s.buf: [32, 64) + [64, 96) + [48, 128) -> single [32, 128)
+    _ = vcic_record_write(100, 32, 64, 1)
+    _ = vcic_record_write(100, 64, 96, 1)
+    _ = vcic_record_write(100, 48, 128, 1)
+    if vcic_interval_count(100) != 1 { return 10 }
+    let (il0: u64, ih0: u64) = vcic_get_interval(100, 0)
+    if il0 != 32 or ih0 != 128 { return 11 }
+    // Sibling fields s.ptr, s.len, s.cap MUST stay provably clean & framed!
+    if vcic_is_field_clean(100, 0, 8) != 1
+       or vcic_is_field_clean(100, 8, 8) != 1
+       or vcic_is_field_clean(100, 16, 8) != 1 { return 12 }
+    // Overlapping slice [60, 68) MUST be dirty!
+    if vcic_is_slice_dirty(100, 60, 8) != 1 { return 13 }
+    // >8 disjoint intervals on root 101 MUST widen to Top!
+    _ = vcic_register_root(101, 512)
+    let k: u64 = 0
+    loop {
+        if k >= 9 { break }
+        _ = vcic_record_write(101, k * 16, k * 16 + 4, 1)
+        k = k + 1
+    }
+    if vcic_is_slice_dirty(101, 400, 8) != 1 { return 14 }
+
+    // ---- Test 5: Coinductive Struct-Ownership Coupling GFP (`vcrst_*`) ----
+    _ = vcrst_reset()
+    // Candidate 0 (prov 100): PTR_LEN (ptr@0, len@8, esz=4, bias=0) — s.buf writes @ [32..128) are framed!
+    let r0: u64 = vcrst_add_cand(100, VCRST_KIND_PTR_LEN, 0, 8, 0, 4, 0, 64, 0)
+    if r0 == VCRST_NONE or vcrst_observe_alloc_pair(r0, 64, 16, 0) != 1 { return 15 }
+    // Disjoint sibling write @ [32..128) and shrink-only len write @ [8..16) preserve r0!
+    _ = vcrst_observe_field_write(100, 32, 96, 0, 0)
+    _ = vcrst_observe_field_write(100, 8, 8, 0, 1)
+
+    // Candidate 1 (prov 102): PTR_END (ptr@0, end@8) — valid span <= alloc
+    _ = vcic_register_root(102, 128)
+    let r1: u64 = vcrst_add_cand(102, VCRST_KIND_PTR_END, 0, 8, 0, 1, 0, 128, 0)
+    if r1 == VCRST_NONE or vcrst_observe_alloc_pair(r1, 128, 64, 0) != 1 { return 16 }
+
+    // Candidate 2 (prov 103): PTR_WH (ptr@0, w@8, h@16, esz=4) — valid 16*16*4 = 1024 <= 1024
+    _ = vcic_register_root(103, 128)
+    let r2: u64 = vcrst_add_cand(103, VCRST_KIND_PTR_WH, 0, 8, 16, 4, 0, 1024, 0)
+    if r2 == VCRST_NONE or vcrst_observe_alloc_pair(r2, 1024, 16, 16) != 1 { return 17 }
+
+    // Candidate 3 (prov 104): PTR_WH overflow (`w*h*esz` overflows u64) -> REJECTED with MUL_OVF!
+    _ = vcic_register_root(104, 128)
+    let r3: u64 = vcrst_add_cand(104, VCRST_KIND_PTR_WH, 0, 8, 16, 4, 0, 1024, 0)
+    if vcrst_observe_alloc_pair(r3, 1024, 0x100000000, 0x100000000) != 0
+       or vcrst_rej_reason(r3) != VCRST_REJ_MUL_OVF { return 18 }
+
+    // Candidate 4 (prov 105): Unpaired ptr overwrite -> REJECTED with UNPAIRED!
+    _ = vcic_register_root(105, 128)
+    let r4: u64 = vcrst_add_cand(105, VCRST_KIND_PTR_LEN, 0, 8, 0, 4, 0, 64, 1)
+    _ = vcrst_observe_field_write(105, 0, 8, 0, 0)
+    if vcrst_is_valid(r4) != 0 or vcrst_rej_reason(r4) != VCRST_REJ_UNPAIRED { return 19 }
+
+    // Finalize GFP: r0, r1, r2 survive (3 verified), r3 & r4 rejected!
+    let ok_gfp: u64 = vcrst_finalize_gfp()
+    if ok_gfp != 3 or vcrst_is_valid(r0) != 1 or vcrst_is_valid(r1) != 1 or vcrst_is_valid(r2) != 1 {
+        return 20
+    }
+
+    0

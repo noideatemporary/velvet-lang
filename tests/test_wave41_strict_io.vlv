@@ -1,0 +1,196 @@
+// ===========================================================================
+// Wave 41 — Zig-Inspired Exhaustive I/O & Error-State Discipline Test Suite
+// (`tests/test_wave41_strict_io.vlv`)
+// ---------------------------------------------------------------------------
+// Covers ALL 5 positive verification goals:
+//   1. Pure `T ! E` + `try`/`catch` + Wall-1 formal proof
+//   2. Live Linux pipe `io_read_once` + `with StrictIo, Checked(strict)` +
+//      `buf[n - 1]` / `ptr_sub(buf, 0, n)` / `cap(io) -> pure` `requires` guard elision
+//   3. `io_mmap_anon` 4096B alignment fold (`ptr_is_aligned(MmapPtr.raw(mem), 4096)`) + `io_munmap`
+//   4. `discard_err(...)` in non-StrictIo function
+//   5. Exhaustive nested `IoErr` match inside `catch |e|` + unit `() ! IoErr`
+// ===========================================================================
+
+include "std/io_safe.vlv"
+
+// --- Test 1: Pure `T ! E` + `try` / `catch` + Wall-1 Proof ---
+
+error enum MathErr {
+    DivZero,
+    Overflow,
+    NegInput
+}
+
+fn safe_div(a: u64, b: u64) with Pure -> u64 ! MathErr =
+    if b == 0 { return Err(MathErr.DivZero) }
+    if a > 1000000 { return Err(MathErr.Overflow) }
+    Ok(a / b)
+
+fn safe_add_bounded(a: u64, b: u64) with Pure -> u64 ! MathErr =
+    if a > 1000000 or b > 1000000 { return Err(MathErr.Overflow) }
+    Ok(a + b)
+
+fn safe_pipeline(a: u64, b: u64, c: u64) with Pure -> u64 ! MathErr =
+    let q: u64 = try safe_div(a, b)
+    let s: u64 = try safe_add_bounded(q, c)
+    Ok(s)
+
+fn safe_pipeline_or(a: u64, b: u64, c: u64, fb: u64) with Pure -> u64
+    requires fb <= 1000
+    ensures result <= 2000000
+=
+    safe_pipeline(a, b, c) catch |e| match e {
+        MathErr.DivZero  => fb,
+        MathErr.Overflow => fb,
+        MathErr.NegInput => fb
+    }
+
+// --- Test 2: Live Linux Pipe + `with StrictIo, Checked(strict)` + VCIR `Ok(v)` Fact Propagation ---
+
+fn sum_nonempty(s: Ptr[u8]) with Pure -> u64
+    requires s.len >= 1
+=
+    u64(ptr_read(s, 0)) + u64(ptr_read(s, s.len - 1))
+
+fn read_and_sum(fd: Fd, buf: MutPtr[u8]) with StrictIo, Checked(strict) cap(io) -> u64 ! IoErr =
+    match io_read_once(fd, buf) {
+        ReadState.Ok(n) => {
+            // VCIR proves `1 <= n <= buf.len` from `io_read_once` IPA `Ok` summary:
+            //   1) `buf[n - 1]` bounds check ELIDED!
+            //   2) `ptr_sub(buf, 0, n)` bounds check ELIDED!
+            //   3) `sum_nonempty(sub)` `requires s.len >= 1` guard ELIDED!
+            let last: u8 = buf[n - 1]
+            let sub: Ptr[u8] = ptr_sub(buf, 0, n)
+            Ok(sum_nonempty(sub) + u64(last))
+        },
+        ReadState.Eof => Ok(0),
+        ReadState.WouldBlock => Err(IoErr.WouldBlock),
+        ReadState.Interrupted => Err(IoErr.Interrupted),
+        ReadState.Err(e) => Err(e)
+    }
+
+fn run_pipe_test() with StrictIo cap(io) -> u64 ! IoErr =
+    let fds: [i64; 2]
+    fds[0] = -1; fds[1] = -1
+    try io_pipe(mut_ptr_from(fds))
+    let rfd: Fd = try io_fd_from_i64(fds[0])
+    let wfd: Fd = try io_fd_from_i64(fds[1])
+    let msg: [u8; 4]
+    msg[0] = 10; msg[1] = 20; msg[2] = 30; msg[3] = 40
+    try io_write_all(wfd, ptr_from(msg))
+    let rbuf: [u8; 16]
+    let got: u64 = try read_and_sum(rfd, mut_ptr_from(rbuf))
+    let c1_ok: u64 = match io_close(rfd) {
+        CloseState.Closed => 1,
+        CloseState.Interrupted => 1,
+        CloseState.Failed(_e) => 0
+    }
+    let c2_ok: u64 = match io_close(wfd) {
+        CloseState.Closed => 1,
+        CloseState.Interrupted => 1,
+        CloseState.Failed(_e) => 0
+    }
+    if c1_ok == 0 or c2_ok == 0 { return Err(IoErr.BadFd) }
+    // sum_nonempty([10,20,30,40]) = 10 + 40 = 50, plus last (40) = 90
+    Ok(got)
+
+// --- Test 3: `io_mmap_anon` 4096B Alignment Fold + `io_munmap` ---
+
+fn run_mmap_test() with StrictIo, Checked(strict) cap(io) trust(MmapPtr) -> u64 ! IoErr =
+    let mem: MmapPtr = try io_mmap_anon(4096)
+    let aligned: bool = ptr_is_aligned(MmapPtr.raw(mem), 4096)
+    try io_munmap(mem, 4096)
+    Ok(if aligned { 1 } else { 0 })
+
+// --- Test 4: `discard_err(...)` in Non-StrictIo Function ---
+
+fn non_strict_discard() -> u64 =
+    _ = discard_err(safe_div(100, 0))
+    discard_err(safe_add_bounded(1, 2))
+    1
+
+// --- Test 5: Exhaustive Nested `IoErr` Match Inside `catch |e|` ---
+
+fn io_err_tag(e: IoErr) with Pure -> u64 =
+    match e {
+        IoErr.Access           => 1,
+        IoErr.BadFd            => 2,
+        IoErr.Busy             => 3,
+        IoErr.Exist            => 4,
+        IoErr.Fault            => 5,
+        IoErr.InvalidArg       => 6,
+        IoErr.IoHardware       => 7,
+        IoErr.IsDir            => 8,
+        IoErr.Loop             => 9,
+        IoErr.NameTooLong      => 10,
+        IoErr.NoEnt            => 11,
+        IoErr.NoMem            => 12,
+        IoErr.NoSpace          => 13,
+        IoErr.NotDir           => 14,
+        IoErr.NotEmpty         => 15,
+        IoErr.Perm             => 16,
+        IoErr.PipeBroken       => 17,
+        IoErr.TooManyOpenFiles => 18,
+        IoErr.WouldBlock       => 19,
+        IoErr.Interrupted      => 20,
+        IoErr.Unsupported      => 21,
+        IoErr.Other            => 22
+    }
+
+fn run_catch_nested_test() with StrictIo cap(io) -> u64 =
+    let r: Fd = io_open(0, 0, 0) catch |e| {
+        let code: u64 = match e {
+            IoErr.Access           => 1,
+            IoErr.BadFd            => 2,
+            IoErr.Busy             => 3,
+            IoErr.Exist            => 4,
+            IoErr.Fault            => 5,
+            IoErr.InvalidArg       => 6,
+            IoErr.IoHardware       => 7,
+            IoErr.IsDir            => 8,
+            IoErr.Loop             => 9,
+            IoErr.NameTooLong      => 10,
+            IoErr.NoEnt            => 11,
+            IoErr.NoMem            => 12,
+            IoErr.NoSpace          => 13,
+            IoErr.NotDir           => 14,
+            IoErr.NotEmpty         => 15,
+            IoErr.Perm             => 16,
+            IoErr.PipeBroken       => 17,
+            IoErr.TooManyOpenFiles => 18,
+            IoErr.WouldBlock       => 19,
+            IoErr.Interrupted      => 20,
+            IoErr.Unsupported      => 21,
+            IoErr.Other            => 22
+        }
+        return code
+    }
+    // `io_open(0, ...)` always fails with IoErr.Fault (5); unreachable here
+    let _c: CloseState = io_close(r)
+    match _c {
+        CloseState.Closed => 99,
+        CloseState.Interrupted => 99,
+        CloseState.Failed(_e2) => 99
+    }
+
+fn main() cap(io) -> i64 =
+    // 1. Pure T ! E + try/catch + Wall-1 proof
+    if safe_pipeline_or(100, 5, 7, 999) != 27 { return 1 }
+    if safe_pipeline_or(100, 0, 7, 777) != 777 { return 2 }
+    if safe_pipeline_or(2000000, 1, 1, 555) != 555 { return 3 }
+
+    // 2. Live pipe io_read_once + StrictIo + Checked(strict) + requires guard elision
+    let p_sum: u64 = run_pipe_test() catch |e| { return i64(10 + io_err_tag(e)) }
+    if p_sum != 90 { return 4 }
+
+    // 3. io_mmap_anon 4096B alignment fold + io_munmap
+    let m_ok: u64 = run_mmap_test() catch |e| { return i64(40 + io_err_tag(e)) }
+    if m_ok != 1 { return 5 }
+
+    // 4. discard_err in non-StrictIo
+    if non_strict_discard() != 1 { return 6 }
+
+    // 5. Exhaustive nested IoErr match in catch |e|
+    if run_catch_nested_test() != 5 { return 7 }
+
+    0

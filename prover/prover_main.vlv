@@ -51,10 +51,167 @@ state seq_len:    [u64; 4096]
 state seq_rc:     [u8; 4096]
 
 // Phase 2E shared lock-free work-stealing arenas (zero pipes!)
-state wq_arena:   [u64; 4]   // [0]=next_work, [8]=res_cursor (atomic u64s)
-state res_arena:  [u64; 4]   // 8 MB MAP_SHARED result bytes
-state meta_arena: [u64; 4]   // 4096 * 24 bytes: (off: u64, len: u64, rc: u64) per line
-state w_pids:     [i64; 8]
+state wq_arena:      [u64; 4]   // [0]=next_work, [8]=res_cursor, [16]=pf_cursor (atomic u64s)
+state res_arena:     [u64; 4]   // 8 MB MAP_SHARED result bytes
+state meta_arena:    [u64; 4]   // 4096 * 24 bytes: (off: u64, len: u64, rc: u64) per line
+state pf_arena:      [u64; 4]   // 4 MiB MAP_SHARED/anon VPF2 per-query slice staging
+state pf_meta_arena: [u64; 4]   // 4096 * 16 bytes: (off: u64, nrec: u64) per line
+state seq_pf_off:    [u64; 4096]
+state seq_pf_nrec:   [u32; 4096]
+state pf_tmp_buf:    [u8; 32768]
+state pf_out_path:   [u8; 4096]
+state pf_out_mode:   [u64; 2]   // [0]=0 off, 1=--facts-out <path>, 2=--facts-out-fd <N>; [1]=fd
+state w_pids:        [i64; 8]
+
+const VPF2_ARENA_CAP: u64 = 4194304
+
+fn vpf2_fnv1a64_ptr(base: u64, ln: u64) cap(io) -> u64 =
+    let h: u64.wrap = 14695981039346656037
+    let i: u64 = 0
+    loop {
+        if i >= ln { break }
+        let b: u64 = u64(ptr_read_u8(base + i))
+        h = (h ^ b) * 1099511628211
+        i = i + 1
+    }
+    h
+
+fn vpf2_rec_lt(base: u64, i: u64, j: u64) cap(io) -> u64 =
+    let pi: u64 = base + (i << 5)
+    let pj: u64 = base + (j << 5)
+    let fi: u64 = u64(ptr_read_u32(pi))
+    let fj: u64 = u64(ptr_read_u32(pj))
+    if fi != fj { return if fi < fj { 1 } else { 0 } }
+    let ai: u64 = u64(ptr_read_u32(pi + 4))
+    let aj: u64 = u64(ptr_read_u32(pj + 4))
+    if ai != aj { return if ai < aj { 1 } else { 0 } }
+    let ki: u64 = u64(ptr_read_u8(pi + 8))
+    let kj: u64 = u64(ptr_read_u8(pj + 8))
+    if ki != kj { return if ki < kj { 1 } else { 0 } }
+    let x16i: u64 = u64(ptr_read_u16(pi + 10))
+    let x16j: u64 = u64(ptr_read_u16(pj + 10))
+    if x16i != x16j { return if x16i < x16j { 1 } else { 0 } }
+    let x8i: u64 = u64(ptr_read_u8(pi + 9))
+    let x8j: u64 = u64(ptr_read_u8(pj + 9))
+    if x8i != x8j { return if x8i < x8j { 1 } else { 0 } }
+    let v0i: u64 = ptr_read_u64(pi + 16)
+    let v0j: u64 = ptr_read_u64(pj + 16)
+    if v0i != v0j { return if v0i < v0j { 1 } else { 0 } }
+    let v1i: u64 = ptr_read_u64(pi + 24)
+    let v1j: u64 = ptr_read_u64(pj + 24)
+    if v1i < v1j { 1 } else { 0 }
+
+fn vpf2_rec_key_eq(base: u64, i: u64, j: u64) cap(io) -> u64 =
+    let pi: u64 = base + (i << 5)
+    let pj: u64 = base + (j << 5)
+    if ptr_read_u32(pi) != ptr_read_u32(pj) { return 0 }
+    if ptr_read_u32(pi + 4) != ptr_read_u32(pj + 4) { return 0 }
+    let ki: u8 = ptr_read_u8(pi + 8)
+    if ki != ptr_read_u8(pj + 8) { return 0 }
+    if ki == VPF2_DISJOINT and ptr_read_u16(pi + 10) != ptr_read_u16(pj + 10) { return 0 }
+    1
+
+fn vpf2_rec_swap(base: u64, i: u64, j: u64) cap(io) -> u64 =
+    if i == j { return 0 }
+    let pi: u64 = base + (i << 5)
+    let pj: u64 = base + (j << 5)
+    let a0: u64 = ptr_read_u64(pi);      let b0: u64 = ptr_read_u64(pj)
+    let a1: u64 = ptr_read_u64(pi + 8);  let b1: u64 = ptr_read_u64(pj + 8)
+    let a2: u64 = ptr_read_u64(pi + 16); let b2: u64 = ptr_read_u64(pj + 16)
+    let a3: u64 = ptr_read_u64(pi + 24); let b3: u64 = ptr_read_u64(pj + 24)
+    _ = ptr_write_u64(pi, b0);      _ = ptr_write_u64(pj, a0)
+    _ = ptr_write_u64(pi + 8, b1);  _ = ptr_write_u64(pj + 8, a1)
+    _ = ptr_write_u64(pi + 16, b2); _ = ptr_write_u64(pj + 16, a2)
+    _ = ptr_write_u64(pi + 24, b3); _ = ptr_write_u64(pj + 24, a3)
+    0
+
+fn vpf2_rec_copy(base: u64, dst_i: u64, src_i: u64) cap(io) -> u64 =
+    if dst_i == src_i { return 0 }
+    let pd: u64 = base + (dst_i << 5)
+    let ps: u64 = base + (src_i << 5)
+    _ = ptr_write_u64(pd, ptr_read_u64(ps))
+    _ = ptr_write_u64(pd + 8, ptr_read_u64(ps + 8))
+    _ = ptr_write_u64(pd + 16, ptr_read_u64(ps + 16))
+    _ = ptr_write_u64(pd + 24, ptr_read_u64(ps + 24))
+    0
+
+fn vpf2_sift_down(base: u64, start: u64, end_n: u64) cap(io) -> u64 =
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2 + 1
+        if child >= end_n { break }
+        let swp: u64 = root
+        if vpf2_rec_lt(base, swp, child) == 1 { swp = child }
+        if child + 1 < end_n and vpf2_rec_lt(base, swp, child + 1) == 1 { swp = child + 1 }
+        if swp == root { break }
+        _ = vpf2_rec_swap(base, root, swp)
+        root = swp
+    }
+    0
+
+// In-place O(N log N) heapsort + dedup on `n_rec` 32B VPF2 records at `base`. Returns deduped count.
+fn vpf2_sort_dedup(base: u64, n_rec: u64) cap(io) -> u64 =
+    if n_rec <= 1 { return n_rec }
+    let start: u64 = n_rec >> 1
+    loop {
+        if start == 0 { break }
+        start = start - 1
+        _ = vpf2_sift_down(base, start, n_rec)
+    }
+    let end_n: u64 = n_rec
+    loop {
+        if end_n <= 1 { break }
+        end_n = end_n - 1
+        _ = vpf2_rec_swap(base, 0, end_n)
+        _ = vpf2_sift_down(base, 0, end_n)
+    }
+    let out_n: u64 = 1
+    let i: u64 = 1
+    loop {
+        if i >= n_rec { break }
+        if vpf2_rec_key_eq(base, out_n - 1, i) == 0 {
+            _ = vpf2_rec_copy(base, out_n, i)
+            out_n = out_n + 1
+        }
+        i = i + 1
+    }
+    out_n
+
+fn vpf2_write_final_buf(buf: u64, n_rec_in: u64, in_len: u64) cap(io) -> u64 =
+    if pf_out_mode[0] == 0 or buf == 0 { return 1 }
+    let rec_base: u64 = buf + 24
+    let n_rec: u64 = vpf2_sort_dedup(rec_base, n_rec_in)
+    let src_fnv: u64 = vpf2_fnv1a64_ptr(in_arena[0], in_len)
+    // 24-byte LE header
+    _ = ptr_write_u8(buf, 86)      // 'V'
+    _ = ptr_write_u8(buf + 1, 80)  // 'P'
+    _ = ptr_write_u8(buf + 2, 70)  // 'F'
+    _ = ptr_write_u8(buf + 3, 50)  // '2'
+    _ = ptr_write_u16(buf + 4, 2)  // version = 2
+    _ = ptr_write_u16(buf + 6, 0)  // flags = 0
+    _ = ptr_write_u32(buf + 8, n_rec)
+    _ = ptr_write_u32(buf + 12, 0)
+    _ = ptr_write_u64(buf + 16, src_fnv)
+    let body_len: u64 = 24 + (n_rec << 5)
+    let ftr_fnv: u64 = vpf2_fnv1a64_ptr(buf, body_len)
+    _ = ptr_write_u64(buf + body_len, ftr_fnv)
+    let tot_len: u64 = body_len + 8
+    let fd: i64 =
+        if pf_out_mode[0] == 1 { sys_open_file(ptr_of(pf_out_path), 0x20241, 420) }
+        else { i64(pf_out_mode[1]) }
+    if fd < 0 { return 0 }
+    let off: u64 = 0
+    let ok: u64 = 1
+    loop {
+        if off >= tot_len { break }
+        let rem: u64 = tot_len - off
+        let chunk: u64 = if rem > 65536 { 65536 } else { rem }
+        let nw: i64 = sys_write_buf(fd, buf + off, 0, u32(chunk))
+        if nw <= 0 { ok = 0; break }
+        off = off + u64(nw)
+    }
+    if pf_out_mode[0] == 1 { _ = sys_close(fd) }
+    ok
 
 fn hash_line_bytes(s: u64, e: u64) cap(io) -> u64 =
     let h: u64.wrap = 14695981039346656037
@@ -196,6 +353,7 @@ fn write_arena_to_stdout(buf_a: slice[u64], total: u64) cap(io) -> u64 =
 fn solve_one_line(trim_s: u64, lend: u64) cap(io) -> u64 =
     let ok: u64 = json_parse_query_line(trim_s, lend)
     if ok == 0 or qm[11] != 0 {
+        pf_val_cnt[0] = 0
         let _ee: u64 = out_emit_error()
         return 2
     }
@@ -203,12 +361,17 @@ fn solve_one_line(trim_s: u64, lend: u64) cap(io) -> u64 =
     let sealed: CheckedVerdict = tcb_seal_verdict()
     let v: u64 = CheckedVerdict.raw(sealed)
     if v == VerdictKind.Proved {
+        if pf_out_mode[0] != 0 {
+            let _mf: u64 = vpf2_materialize_facts()
+        }
         let _e: u64 = out_emit_proved(qm[14])
         0
     } else if v == VerdictKind.Disproved {
+        pf_val_cnt[0] = 0
         let _e: u64 = out_emit_disproved()
         1
     } else {
+        pf_val_cnt[0] = 0
         let code: u64 = if cert[5] == 0 { 1 } else if cert[6] == 1 { 2 } else { 3 }
         let _e: u64 = out_emit_unknown(code)
         2
@@ -236,6 +399,30 @@ fn worker_steal(wq: slice[u64], res: slice[u64], meta: slice[u64], n_uniq: u64) 
             let _s0: u64 = mmap_store_u64(ptr_of(meta), moff, 0)
             let _s1: u64 = mmap_store_u64(ptr_of(meta), moff + 8, 0)
             let _s2: u64 = mmap_store_u64(ptr_of(meta), moff + 16, 2)
+        }
+        if pf_out_mode[0] != 0 and pf_arena[0] != 0 and pf_meta_arena[0] != 0 {
+            let pmoff: u64 = li * 16
+            if rc == 0 and pf_val_cnt[0] > 0 {
+                let nrec: u32 = vpf2_encode_query(ptr_of(pf_tmp_buf), 32768, pf_cur_fid[0])
+                let nb: u64 = u64(nrec) << 5
+                if nb > 0 {
+                    let poff: u64 = atomic_xadd_u64(wq, 16, nb)
+                    if poff <= VPF2_ARENA_CAP and nb <= VPF2_ARENA_CAP - poff {
+                        let _cp2: u64 = mmap_copy_from_bss(pf_arena, poff, pf_tmp_buf, nb)
+                        let _ps0: u64 = mmap_store_u64(pf_meta_arena, pmoff, poff)
+                        let _ps1: u64 = mmap_store_u64(pf_meta_arena, pmoff + 8, u64(nrec))
+                    } else {
+                        let _ps0: u64 = mmap_store_u64(pf_meta_arena, pmoff, 0)
+                        let _ps1: u64 = mmap_store_u64(pf_meta_arena, pmoff + 8, 0)
+                    }
+                } else {
+                    let _ps0: u64 = mmap_store_u64(pf_meta_arena, pmoff, 0)
+                    let _ps1: u64 = mmap_store_u64(pf_meta_arena, pmoff + 8, 0)
+                }
+            } else {
+                let _ps0: u64 = mmap_store_u64(pf_meta_arena, pmoff, 0)
+                let _ps1: u64 = mmap_store_u64(pf_meta_arena, pmoff + 8, 0)
+            }
         }
     }
     0
@@ -275,7 +462,7 @@ fn merge_results_ordered(res: slice[u64], meta: slice[u64], n_lines: u64) cap(io
 
 const ERR_WORKER_CRASH: [u8] = "{\"status\":\"error\",\"msg\":\"worker_crash\"}\n"
 
-fn run_parallel_batch(n_lines: u64, n_uniq: u64) cap(io) -> i64 =
+fn run_parallel_batch(n_lines: u64, n_uniq: u64, in_len: u64) cap(io) -> i64 =
     let nw: u64 = if n_uniq >= 48 { 8 } else { 4 }
     let p_wq: u64 = sys_mmap_shared_rw(4096)
     let p_res: u64 = sys_mmap_shared_rw(8388608)
@@ -288,6 +475,23 @@ fn run_parallel_batch(n_lines: u64, n_uniq: u64) cap(io) -> i64 =
     meta_arena[0] = p_meta; meta_arena[1] = 131072
     let _z0: u64 = mmap_store_u64(wq_arena, 0, 0)
     let _z1: u64 = mmap_store_u64(wq_arena, 8, 0)
+    let _z2: u64 = mmap_store_u64(wq_arena, 16, 0)
+    let p_pf: u64 = 0
+    let p_pfm: u64 = 0
+    pf_arena[0] = 0; pf_arena[1] = 0
+    pf_meta_arena[0] = 0; pf_meta_arena[1] = 0
+    if pf_out_mode[0] != 0 {
+        p_pf = sys_mmap_shared_rw(VPF2_ARENA_CAP)
+        p_pfm = sys_mmap_shared_rw(65536)
+        if p_pf == 0 or p_pf >= 0xFFFFFFFFFFFFF000 or p_pfm == 0 or p_pfm >= 0xFFFFFFFFFFFFF000 {
+            let _u0f: i64 = sys_munmap(p_wq, 4096)
+            let _u1f: i64 = sys_munmap(p_res, 8388608)
+            let _u2f: i64 = sys_munmap(p_meta, 131072)
+            return -1
+        }
+        pf_arena[0] = p_pf; pf_arena[1] = VPF2_ARENA_CAP
+        pf_meta_arena[0] = p_pfm; pf_meta_arena[1] = 65536
+    }
 
     // Fork nw - 1 children and run worker 0 inline in the parent (saves 1 fork + warm L1/L2 cache!)
     let n_child: u64 = nw - 1
@@ -342,26 +546,85 @@ fn run_parallel_batch(n_lines: u64, n_uniq: u64) cap(io) -> i64 =
         let _u0c: i64 = sys_munmap(p_wq, 4096)
         let _u1c: i64 = sys_munmap(p_res, 8388608)
         let _u2c: i64 = sys_munmap(p_meta, 131072)
+        if p_pf != 0 { _ = sys_munmap(p_pf, VPF2_ARENA_CAP) }
+        if p_pfm != 0 { _ = sys_munmap(p_pfm, 65536) }
         return child_failed
+    }
+
+    if pf_out_mode[0] != 0 and p_pf != 0 and p_pfm != 0 {
+        let p_out: u64 = sys_mmap_anon_rw(VPF2_ARENA_CAP + 4096)
+        if p_out != 0 {
+            let tot_rec: u64 = 0
+            let max_rec: u64 = VPF2_ARENA_CAP >> 5
+            let li: u64 = 0
+            loop {
+                if li >= n_lines { break }
+                let src_li: u64 = if dedup_src[li] == 4294967295 { li } else { u64(dedup_src[li]) }
+                let poff: u64 = mmap_load_u64(pf_meta_arena, src_li * 16)
+                let nrec: u64 = mmap_load_u64(pf_meta_arena, src_li * 16 + 8)
+                if nrec > 0 and tot_rec + nrec <= max_rec {
+                    let nb: u64 = nrec << 5
+                    if poff <= VPF2_ARENA_CAP and nb <= VPF2_ARENA_CAP - poff {
+                        let dst_p: u64 = p_out + 24 + (tot_rec << 5)
+                        let src_p: u64 = p_pf + poff
+                        let bi: u64 = 0
+                        loop {
+                            if bi >= nb { break }
+                            _ = ptr_write_u64(dst_p + bi, ptr_read_u64(src_p + bi))
+                            bi = bi + 8
+                        }
+                        tot_rec = tot_rec + nrec
+                    }
+                }
+                li = li + 1
+            }
+            let _wf: u64 = vpf2_write_final_buf(p_out, tot_rec, in_len)
+            _ = sys_munmap(p_out, VPF2_ARENA_CAP + 4096)
+        }
     }
 
     let rc: i64 = merge_results_ordered(slice(res_arena), slice(meta_arena), n_lines)
     let _u0: i64 = sys_munmap(p_wq, 4096)
     let _u1: i64 = sys_munmap(p_res, 8388608)
     let _u2: i64 = sys_munmap(p_meta, 131072)
+    if p_pf != 0 { _ = sys_munmap(p_pf, VPF2_ARENA_CAP) }
+    if p_pfm != 0 { _ = sys_munmap(p_pfm, 65536) }
     rc
 
-fn check_force_seq() cap(io) -> u64 =
-    let a: u32 = 1
+fn parse_math_flags() cap(io) -> u64 =
+    let force_seq: u64 = 0
+    pf_out_mode[0] = 0
+    pf_out_mode[1] = 0
+    let a: i64 = 1
     loop {
-        if a >= 5 { break }
-        let alen: i64 = sys_argv_copy(a, arg_buf, 64)
+        if a >= 16 { break }
+        let alen: i64 = sys_argv_copy(a, arg_buf, 63)
+        if alen < 0 { break }
         if alen == 3 and arg_buf[0] == 45 and arg_buf[1] == 106 and arg_buf[2] == 49 {
-            return 1
+            force_seq = 1
+            a = a + 1
+        } else if alen == 11 and s26_eq_str(ptr_of(arg_buf), 11, "--facts-out") == 1 {
+            let plen: i64 = sys_argv_copy(a + 1, pf_out_path, 4095)
+            if plen > 0 {
+                pf_out_path[u64(plen)] = 0
+                pf_out_mode[0] = 1
+            }
+            a = a + 2
+        } else if alen == 14 and s26_eq_str(ptr_of(arg_buf), 14, "--facts-out-fd") == 1 {
+            let flen: i64 = sys_argv_copy(a + 1, arg_buf, 63)
+            if flen > 0 {
+                let (fok: u64, fdv: u64) = s26_parse_u64(ptr_of(arg_buf), u64(flen))
+                if fok == 1 {
+                    pf_out_mode[0] = 2
+                    pf_out_mode[1] = fdv
+                }
+            }
+            a = a + 2
+        } else {
+            a = a + 1
         }
-        a = a + 1
     }
-    0
+    force_seq
 
 fn main() cap(io) -> i64 =
     let s26_rc: i64 = s26_maybe_dispatch()
@@ -371,7 +634,7 @@ fn main() cap(io) -> i64 =
     if qm[17] != 0 { return 2 }
     qm[10] = 0
     qm[18] = 0
-    let force_seq: u64 = check_force_seq()
+    let force_seq: u64 = parse_math_flags()
 
     let n_lines: u64 = 0
     let overflow_lines: u64 = 0
@@ -415,8 +678,13 @@ fn main() cap(io) -> i64 =
     if overflow_lines == 0 {
         let n_uniq: u64 = build_dedup_and_lpt(n_lines)
         if force_seq == 0 and n_uniq >= 16 {
-            let prc: i64 = run_parallel_batch(n_lines, n_uniq)
+            let prc: i64 = run_parallel_batch(n_lines, n_uniq, in_len)
             if prc >= 0 { return prc }
+        }
+        let seq_pf_buf: u64 = 0
+        let seq_pf_pos: u64 = 0
+        if pf_out_mode[0] != 0 {
+            seq_pf_buf = sys_mmap_anon_rw(VPF2_ARENA_CAP + 4096)
         }
         let any_disproved: u64 = 0
         let any_unknown: u64 = 0
@@ -430,6 +698,13 @@ fn main() cap(io) -> i64 =
                 seq_off[li] = s0
                 seq_len[li] = qm[10] - s0
                 seq_rc[li] = u8(r)
+                seq_pf_off[li] = seq_pf_pos
+                seq_pf_nrec[li] = 0
+                if seq_pf_buf != 0 and r == 0 and pf_val_cnt[0] > 0 and seq_pf_pos < VPF2_ARENA_CAP {
+                    let nrec: u32 = vpf2_encode_query(seq_pf_buf + 24 + seq_pf_pos, VPF2_ARENA_CAP - seq_pf_pos, pf_cur_fid[0])
+                    seq_pf_nrec[li] = nrec
+                    seq_pf_pos = seq_pf_pos + (u64(nrec) << 5)
+                }
                 if r == 1 { any_disproved = 1 }
                 else if r == 2 { any_unknown = 1 }
             } else {
@@ -448,6 +723,10 @@ fn main() cap(io) -> i64 =
             }
             li = li + 1
         }
+        if seq_pf_buf != 0 {
+            let _wf_s: u64 = vpf2_write_final_buf(seq_pf_buf, seq_pf_pos >> 5, in_len)
+            _ = sys_munmap(seq_pf_buf, VPF2_ARENA_CAP + 4096)
+        }
         let written: u64 = write_arena_to_stdout(slice(out_arena), qm[10])
         if qm[18] != 0 or written < qm[10] { return 2 }
         if any_disproved == 1 { return 1 }
@@ -455,6 +734,8 @@ fn main() cap(io) -> i64 =
         else { return 0 }
     }
 
+    let ov_pf_buf: u64 = if pf_out_mode[0] != 0 { sys_mmap_anon_rw(VPF2_ARENA_CAP + 4096) } else { 0 }
+    let ov_pf_pos: u64 = 0
     let any_disproved: u64 = 0
     let any_unknown: u64 = 0
     let p2: u64 = 0
@@ -477,9 +758,17 @@ fn main() cap(io) -> i64 =
         }
         if ts < le {
             let r: u64 = solve_one_line(ts, le)
+            if ov_pf_buf != 0 and r == 0 and pf_val_cnt[0] > 0 and ov_pf_pos < VPF2_ARENA_CAP {
+                let nrec: u32 = vpf2_encode_query(ov_pf_buf + 24 + ov_pf_pos, VPF2_ARENA_CAP - ov_pf_pos, pf_cur_fid[0])
+                ov_pf_pos = ov_pf_pos + (u64(nrec) << 5)
+            }
             if r == 1 { any_disproved = 1 }
             else if r == 2 { any_unknown = 1 }
         }
+    }
+    if ov_pf_buf != 0 {
+        let _wf_o: u64 = vpf2_write_final_buf(ov_pf_buf, ov_pf_pos >> 5, in_len)
+        _ = sys_munmap(ov_pf_buf, VPF2_ARENA_CAP + 4096)
     }
 
     let written: u64 = write_arena_to_stdout(slice(out_arena), qm[10])
