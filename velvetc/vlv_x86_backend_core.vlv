@@ -1017,7 +1017,7 @@ const OP_RD_KIND: [u8; 256] = [
     19, 19, 19, 19, 19, 19, 19, 14, 14, 14, 14, 15, 14, 14, 14, 14,
     15, 17, 15, 15, 15, 14, 14, 14, 15, 15,  0, 16,  0, 16, 14, 16,
      6,  0, 18, 15, 15, 14, 12, 18,  1,  0,  0,  0,  0,  6,  0,  0,
-     0,  0, 15, 15,  8,  0,  0,  0,  0,  3, 19,  3,  3, 19, 19, 19,
+     0,  0, 15, 15,  8,  0,  0,  0,  0,  3, 19, 24,  3, 19, 19, 19,
     19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
     19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
     19, 19, 21, 22,  0,  0,  1, 16, 23,  0, 19, 19, 19, 19, 19, 19
@@ -1106,6 +1106,9 @@ fn op_rd_mask(opc: u32, dst: u32, src: u32, imm8: u32, imm32: u32, fn_mask: u32)
         if sub248 == 0 { sm | rbm248 }
         else if sub248 == 4 { sm | rbm248 | (u32(1) << (imm8 & 15)) }
         else { sm }
+    }
+    else if k == 24 {
+        if imm8 != 0 { dm | sm } else { dm }
     }
     else { 0x17C7 }
 
@@ -6641,7 +6644,7 @@ fn compile_v4(n_insns: u32, insns_off: u32) cap(io) -> u32 =
                 } else if opc == 202 {
                     extra = 168
                 } else if opc == 203 {
-                    extra = if rt_flags[5] != 0 { 13 } else { 27 }
+                    extra = if imm8 != 0 { (if rt_flags[5] != 0 { 4 } else { 16 }) } else { (if rt_flags[5] != 0 { 13 } else { 27 }) }
                 } else if opc == 204 {
                     extra = if (ins[2] & 1) != 0 { 4 } else if (dst & 15) < 8 { 3 } else { 4 }
                 } else if opc >= 238 and opc <= 241 {
@@ -6816,8 +6819,9 @@ fn collect_all(n_insns: u32 in 0..=2097152, insns_off: u32 in 16..=2097176, bss_
                 if rt_flags[5] == 0 {
                     rt_flags[1] = 1
                     if p <= 14679040 and no < 65536 {
-                        let _po: u32 = patch_site_chk(i, p + 23)
-                        oob_patch_pos[no] = p + 23
+                        let opos: u32 = p + (if ir_r(off + 3) != 0 { 12 } else { 23 })
+                        let _po: u32 = patch_site_chk(i, opos)
+                        oob_patch_pos[no] = opos
                         no = no + 1
                     } else { hdr[11] = 1 }
                 }
@@ -7360,26 +7364,59 @@ fn emit_one_v4_alu(off: u32, p: u32, opc: u8) cap(io) -> u32 =
                 tmp[3] = 0x5A; tmp[4] = 0x59
                 _ = be_mem_copy(be_arena[1] + u64(p + 163), ptr_of(tmp), u64(5))
             } else if opc == 203 {
-                // Stage 23: BOUNDS_CHECK dst=idx_reg, imm32=arr_len (bare-x64: 13B, linux-x64: 27B)
+                // Stage 23 + W47-A3-1: BOUNDS_CHECK
+                //   imm8 == 0: dst=idx_reg, imm32=arr_len (bare-x64: 13B, linux-x64: 27B)
+                //   imm8 != 0: unconditional OOB trap with dynamic len in src=len_reg, dst=idx_reg
+                //              (bare-x64: 4B halt loop, linux-x64: 16B mov rdi/rsi/edx + call __vlv_oob_trap)
                 let dr: u8 = dst & 15
                 let dr_h: u8 = (dr >> 3) & 1
                 let dr_l: u8 = dr & 7
-                tmp[0] = 0x48 | dr_h; tmp[1] = 0x81; tmp[2] = 0xF8 | dr_l
-                tmp[3] = ins[4]; tmp[4] = ins[5]; tmp[5] = ins[6]; tmp[6] = ins[7]
-                if rt_flags[5] != 0 {
-                    tmp[7] = 0x72; tmp[8] = 0x04
-                    tmp[9] = 0xFA; tmp[10] = 0xF4; tmp[11] = 0xEB; tmp[12] = 0xFD
-                    _ = be_mem_copy(be_arena[1] + u64(p), ptr_of(tmp), u64(13))
+                if imm8 != 0 {
+                    if rt_flags[5] != 0 {
+                        tmp[0] = 0xFA; tmp[1] = 0xF4; tmp[2] = 0xEB; tmp[3] = 0xFD
+                        _ = be_mem_copy(be_arena[1] + u64(p), ptr_of(tmp), u64(4))
+                    } else {
+                        let sr: u8 = src & 15
+                        let sr_h: u8 = (sr >> 3) & 1
+                        let sr_l: u8 = sr & 7
+                        let cfid: u32 = cur_emit_fid[0]
+                        if sr == 7 and dr == 6 {
+                            // xchg rsi, rdi; nop; nop; nop (6B)
+                            tmp[0] = 0x48; tmp[1] = 0x87; tmp[2] = 0xFE
+                            tmp[3] = 0x90; tmp[4] = 0x90; tmp[5] = 0x90
+                        } else if sr == 7 {
+                            // mov rsi, rdi; mov rdi, dr (6B, preserves rdi before overwriting)
+                            tmp[0] = 0x48; tmp[1] = 0x89; tmp[2] = 0xFE
+                            tmp[3] = 0x48 | (dr_h << 2); tmp[4] = 0x89; tmp[5] = 0xC7 | (dr_l << 3)
+                        } else {
+                            // mov rdi, dr; mov rsi, sr (6B)
+                            tmp[0] = 0x48 | (dr_h << 2); tmp[1] = 0x89; tmp[2] = 0xC7 | (dr_l << 3)
+                            tmp[3] = 0x48 | (sr_h << 2); tmp[4] = 0x89; tmp[5] = 0xC6 | (sr_l << 3)
+                        }
+                        tmp[6] = 0xBA
+                        tmp[7] = u8(cfid & 255); tmp[8] = u8((cfid >> 8) & 255)
+                        tmp[9] = u8((cfid >> 16) & 255); tmp[10] = u8((cfid >> 24) & 255)
+                        tmp[11] = 0xE8; tmp[12] = 0x00; tmp[13] = 0x00; tmp[14] = 0x00; tmp[15] = 0x00
+                        _ = be_mem_copy(be_arena[1] + u64(p), ptr_of(tmp), u64(16))
+                    }
                 } else {
-                    let cfid: u32 = cur_emit_fid[0]
-                    tmp[7] = 0x72; tmp[8] = 0x12
-                    tmp[9] = 0x48 | (dr_h << 2); tmp[10] = 0x89; tmp[11] = 0xC7 | (dr_l << 3)
-                    tmp[12] = 0xBE; tmp[13] = ins[4]; tmp[14] = ins[5]; tmp[15] = ins[6]; tmp[16] = ins[7]
-                    tmp[17] = 0xBA
-                    tmp[18] = u8(cfid & 255); tmp[19] = u8((cfid >> 8) & 255)
-                    tmp[20] = u8((cfid >> 16) & 255); tmp[21] = u8((cfid >> 24) & 255)
-                    tmp[22] = 0xE8; tmp[23] = 0x00; tmp[24] = 0x00; tmp[25] = 0x00; tmp[26] = 0x00
-                    _ = be_mem_copy(be_arena[1] + u64(p), ptr_of(tmp), u64(27))
+                    tmp[0] = 0x48 | dr_h; tmp[1] = 0x81; tmp[2] = 0xF8 | dr_l
+                    tmp[3] = ins[4]; tmp[4] = ins[5]; tmp[5] = ins[6]; tmp[6] = ins[7]
+                    if rt_flags[5] != 0 {
+                        tmp[7] = 0x72; tmp[8] = 0x04
+                        tmp[9] = 0xFA; tmp[10] = 0xF4; tmp[11] = 0xEB; tmp[12] = 0xFD
+                        _ = be_mem_copy(be_arena[1] + u64(p), ptr_of(tmp), u64(13))
+                    } else {
+                        let cfid: u32 = cur_emit_fid[0]
+                        tmp[7] = 0x72; tmp[8] = 0x12
+                        tmp[9] = 0x48 | (dr_h << 2); tmp[10] = 0x89; tmp[11] = 0xC7 | (dr_l << 3)
+                        tmp[12] = 0xBE; tmp[13] = ins[4]; tmp[14] = ins[5]; tmp[15] = ins[6]; tmp[16] = ins[7]
+                        tmp[17] = 0xBA
+                        tmp[18] = u8(cfid & 255); tmp[19] = u8((cfid >> 8) & 255)
+                        tmp[20] = u8((cfid >> 16) & 255); tmp[21] = u8((cfid >> 24) & 255)
+                        tmp[22] = 0xE8; tmp[23] = 0x00; tmp[24] = 0x00; tmp[25] = 0x00; tmp[26] = 0x00
+                        _ = be_mem_copy(be_arena[1] + u64(p), ptr_of(tmp), u64(27))
+                    }
                 }
             } else if opc == 204 {
                 // PP-104: Register rotate `rol`/`ror` r32/r64, imm8

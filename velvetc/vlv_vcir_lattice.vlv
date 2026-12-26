@@ -754,7 +754,22 @@ fn vc_record_cond_facts_d(dom_blk: u16, cond_v0: u32, truth: u64, depth: u64) ca
             let l_imm: u64 = if l_is_c == 1 { vc_imm[u64(la)] } else { 0 }
             let r_is_c: u64 = if vc_op[u64(rb)] == VC_OP_CONST { 1 } else { 0 }
             let r_imm: u64 = if r_is_c == 1 { vc_imm[u64(rb)] } else { 0 }
-            _ = vc_add_fact(dom_blk, eff_op, la, rb, r_imm)
+            // W47-B1-2: Canonicalize `const cmp var` -> `var flip_cmp const` so RHS holds the constant
+            if l_is_c == 1 and r_is_c == 0 {
+                let flip_op: u8 =
+                    if eff_op == VC_OP_ULT { VC_OP_UGT }
+                    else if eff_op == VC_OP_UGT { VC_OP_ULT }
+                    else if eff_op == VC_OP_ULE { VC_OP_UGE }
+                    else if eff_op == VC_OP_UGE { VC_OP_ULE }
+                    else if eff_op == VC_OP_SLT { VC_OP_SGT }
+                    else if eff_op == VC_OP_SGT { VC_OP_SLT }
+                    else if eff_op == VC_OP_SLE { VC_OP_SGE }
+                    else if eff_op == VC_OP_SGE { VC_OP_SLE }
+                    else { eff_op }
+                _ = vc_add_fact(dom_blk, flip_op, rb, la, l_imm)
+            } else {
+                _ = vc_add_fact(dom_blk, eff_op, la, rb, r_imm)
+            }
             // Recognize `(x & m) == 0` -> MASK_ZERO fact
             if eff_op == VC_OP_EQ and r_is_c == 1 and r_imm == 0 and vc_op[u64(la)] == VC_OP_AND {
                 let xa: u32 = vc_resolve(vc_a[u64(la)])
@@ -817,6 +832,7 @@ fn vc_record_cond_facts_d(dom_blk: u16, cond_v0: u32, truth: u64, depth: u64) ca
                                 }
                             }
                         }
+                        return 1
                     }
                 } else {
                     let nz0: u64 = if vc_op[u64(iv0)] == VC_OP_CONST and vc_imm[u64(iv0)] != 0 { 1 } else { 0 }
@@ -839,6 +855,7 @@ fn vc_record_cond_facts_d(dom_blk: u16, cond_v0: u32, truth: u64, depth: u64) ca
                                 }
                             }
                         }
+                        return 1
                     }
                 }
             }
@@ -847,10 +864,12 @@ fn vc_record_cond_facts_d(dom_blk: u16, cond_v0: u32, truth: u64, depth: u64) ca
         // `(a & b) != 0` implies `a != 0` and `b != 0`
         _ = vc_record_cond_facts_d(dom_blk, vc_a[ci], 1, depth + 1)
         _ = vc_record_cond_facts_d(dom_blk, vc_b[ci], 1, depth + 1)
+        return 1
     } else if op == VC_OP_OR and truth == 0 {
         // `(a | b) == 0` implies `a == 0` and `b == 0`
         _ = vc_record_cond_facts_d(dom_blk, vc_a[ci], 0, depth + 1)
         _ = vc_record_cond_facts_d(dom_blk, vc_b[ci], 0, depth + 1)
+        return 1
     } else if op == VC_OP_SELECT {
         // `a ? b : c` (Round 2 after `vc_recognize_select_diamonds`)
         let sa: u32 = vc_resolve(vc_a[ci])
@@ -864,9 +883,11 @@ fn vc_record_cond_facts_d(dom_blk: u16, cond_v0: u32, truth: u64, depth: u64) ca
                 if sc_z == 1 and sb_z == 0 {
                     _ = vc_record_cond_facts_d(dom_blk, sa, 1, depth + 1)
                     _ = vc_record_cond_facts_d(dom_blk, sb, 1, depth + 1)
+                    return 1
                 } else if sb_z == 1 and sc_z == 0 {
                     _ = vc_record_cond_facts_d(dom_blk, sa, 0, depth + 1)
                     _ = vc_record_cond_facts_d(dom_blk, sc, 1, depth + 1)
+                    return 1
                 }
             } else {
                 let sb_nz: u64 = if vc_op[u64(sb)] == VC_OP_CONST and vc_imm[u64(sb)] != 0 { 1 } else { 0 }
@@ -874,9 +895,11 @@ fn vc_record_cond_facts_d(dom_blk: u16, cond_v0: u32, truth: u64, depth: u64) ca
                 if sb_nz == 1 and sc_nz == 0 {
                     _ = vc_record_cond_facts_d(dom_blk, sa, 0, depth + 1)
                     _ = vc_record_cond_facts_d(dom_blk, sc, 0, depth + 1)
+                    return 1
                 } else if sc_nz == 1 and sb_nz == 0 {
                     _ = vc_record_cond_facts_d(dom_blk, sa, 1, depth + 1)
                     _ = vc_record_cond_facts_d(dom_blk, sb, 0, depth + 1)
+                    return 1
                 }
             }
         }
@@ -910,51 +933,159 @@ fn vc_collect_branch_facts() cap(io) -> u64 =
     }
     1
 
-// Apply single-var dominating facts to tighten `(ulo, uhi, slo, shi, zm, om)` of `v` at `blk`.
-fn vc_apply_dom_facts_val(v: u32, blk: u16) cap(io) -> (u64, u64, i64, i64) =
+// W47-A2-6 / W47-B1-4: Structural equality on pure value expressions (depth <= 2)
+// so dominating facts match repeated compound guard expressions across short-circuit blocks.
+fn vc_vals_struct_eq(u0: u32, v0: u32, depth: u64) cap(io) -> u64 =
+    let u: u32 = vc_resolve(u0)
+    let v: u32 = vc_resolve(v0)
+    let n_vals: u64 = vc_meta[0]
+    if u == VC_NONE or v == VC_NONE or u64(u) >= n_vals or u64(v) >= n_vals { return 0 }
+    if u == v { return 1 }
+    let ui: u64 = u64(u)
+    let vi: u64 = u64(v)
+    let op: u8 = vc_op[ui]
+    if op != vc_op[vi] { return 0 }
+    if op == VC_OP_CONST { return if vc_imm[ui] == vc_imm[vi] { 1 } else { 0 } }
+    if depth >= 2 { return 0 }
+    if vc_ty[ui] != vc_ty[vi] or (vc_flags[ui] & VC_FLG_WRAP) != (vc_flags[vi] & VC_FLG_WRAP) { return 0 }
+    if vc_c[ui] != vc_c[vi] or vc_imm[ui] != vc_imm[vi] { return 0 }
+    if op == VC_OP_ZEXT or op == VC_OP_TRUNC {
+        if vc_b[ui] != vc_b[vi] { return 0 }
+        return vc_vals_struct_eq(vc_a[ui], vc_a[vi], depth + 1)
+    }
+    if op == VC_OP_ADD_SCALED {
+        let ua: u32 = vc_resolve(vc_a[ui])
+        let va: u32 = vc_resolve(vc_a[vi])
+        let a_eq: u64 = if ua == VC_NONE and va == VC_NONE { 1 } else { vc_vals_struct_eq(ua, va, depth + 1) }
+        if a_eq == 1 and vc_vals_struct_eq(vc_b[ui], vc_b[vi], depth + 1) == 1 { return 1 }
+        if vc_c[ui] == 0 and ua != VC_NONE and va != VC_NONE
+           and vc_vals_struct_eq(ua, vc_b[vi], depth + 1) == 1
+           and vc_vals_struct_eq(vc_b[ui], va, depth + 1) == 1 { return 1 }
+        return 0
+    }
+    let is_bin: u64 =
+        if op == VC_OP_ADD or op == VC_OP_SUB or op == VC_OP_MUL
+           or op == VC_OP_AND or op == VC_OP_OR or op == VC_OP_XOR
+           or op == VC_OP_SHL or op == VC_OP_LSHR { 1 } else { 0 }
+    if is_bin == 0 { return 0 }
+    if vc_vals_struct_eq(vc_a[ui], vc_a[vi], depth + 1) == 1
+       and vc_vals_struct_eq(vc_b[ui], vc_b[vi], depth + 1) == 1 {
+        return 1
+    }
+    if op == VC_OP_ADD or op == VC_OP_MUL or op == VC_OP_AND or op == VC_OP_OR or op == VC_OP_XOR {
+        if vc_vals_struct_eq(vc_a[ui], vc_b[vi], depth + 1) == 1
+           and vc_vals_struct_eq(vc_b[ui], vc_a[vi], depth + 1) == 1 {
+            return 1
+        }
+    }
+    0
+
+// Apply dominating facts (transitively up to depth 2, symmetrically on lhs/rhs)
+// to tighten `(ulo, uhi, slo, shi)` of `v` at `blk`.
+fn vc_apply_dom_facts_val_d(v: u32, blk: u16, depth: u64) cap(io) -> (u64, u64, i64, i64) =
     let rv: u32 = vc_resolve(v)
-    if rv == VC_NONE or u64(rv) >= vc_meta[0] { return (0, VC_U64_MAX, VC_I64_MIN, VC_I64_MAX) }
+    let n_vals: u64 = vc_meta[0]
+    if rv == VC_NONE or u64(rv) >= n_vals { return (0, VC_U64_MAX, VC_I64_MIN, VC_I64_MAX) }
     let vi: u64 = u64(rv)
+    if vc_op[vi] == VC_OP_CONST {
+        let cv: u64 = vc_imm[vi]
+        return (cv, cv, i64(cv), i64(cv))
+    }
     let ulo: u64 = vc_ulo[vi]
     let uhi: u64 = vc_uhi[vi]
     let slo: i64 = vc_slo[vi]
     let shi: i64 = vc_shi[vi]
+    if depth >= 3 { return (ulo, uhi, slo, shi) }
     let nf: u64 = vc_meta[5]
     let fi: u64 = 0
     loop {
         if fi >= nf { break }
-        let fl: u32 = vc_resolve(vc_fact_lhs[fi])
-        if fl == rv and vc_dominates(vc_fact_blk[fi], blk) == 1 {
+        let fop: u8 = vc_fact_op[fi]
+        if fop >= VC_OP_EQ and fop <= VC_OP_SGE and vc_dominates(vc_fact_blk[fi], blk) == 1 {
+            let fl: u32 = vc_resolve(vc_fact_lhs[fi])
             let fr: u32 = vc_resolve(vc_fact_rhs[fi])
-            let fop: u8 = vc_fact_op[fi]
-            if fl == rv {
-                let r_uhi: u64 = if fr != VC_NONE and u64(fr) < vc_meta[0] { vc_uhi[u64(fr)] } else { vc_fact_imm[fi] }
-                let r_ulo: u64 = if fr != VC_NONE and u64(fr) < vc_meta[0] { vc_ulo[u64(fr)] } else { vc_fact_imm[fi] }
-                let r_shi: i64 = if fr != VC_NONE and u64(fr) < vc_meta[0] { vc_shi[u64(fr)] } else { i64(vc_fact_imm[fi]) }
-                let r_slo: i64 = if fr != VC_NONE and u64(fr) < vc_meta[0] { vc_slo[u64(fr)] } else { i64(vc_fact_imm[fi]) }
-                if fop == VC_OP_EQ {
-                    if r_ulo > ulo { ulo = r_ulo }
-                    if r_uhi < uhi { uhi = r_uhi }
-                    if r_slo > slo { slo = r_slo }
-                    if r_shi < shi { shi = r_shi }
-                } else if fop == VC_OP_NE and r_ulo == 0 and r_uhi == 0 {
-                    if ulo == 0 { ulo = 1 }
-                } else if fop == VC_OP_ULT {
-                    if r_uhi > 0 and (r_uhi - 1) < uhi { uhi = r_uhi - 1 }
-                } else if fop == VC_OP_ULE {
-                    if r_uhi < uhi { uhi = r_uhi }
-                } else if fop == VC_OP_UGT {
-                    if r_ulo < VC_U64_MAX and (r_ulo + 1) > ulo { ulo = r_ulo + 1 }
-                } else if fop == VC_OP_UGE {
-                    if r_ulo > ulo { ulo = r_ulo }
-                } else if fop == VC_OP_SLT {
-                    if r_shi > VC_I64_MIN and (r_shi - 1) < shi { shi = r_shi - 1 }
-                } else if fop == VC_OP_SLE {
-                    if r_shi < shi { shi = r_shi }
-                } else if fop == VC_OP_SGT {
-                    if r_slo < VC_I64_MAX and (r_slo + 1) > slo { slo = r_slo + 1 }
-                } else if fop == VC_OP_SGE {
-                    if r_slo > slo { slo = r_slo }
+            let eq_l: u64 = if fl == rv or (fl != VC_NONE and vc_vals_struct_eq(fl, rv, 0) == 1) { 1 } else { 0 }
+            let eq_r: u64 = if eq_l == 0 and (fr == rv or (fr != VC_NONE and vc_vals_struct_eq(fr, rv, 0) == 1)) { 1 } else { 0 }
+            if eq_l == 1 or eq_r == 1 {
+                if eq_l == 1 {
+                    let r_ulo: u64 = vc_fact_imm[fi]
+                    let r_uhi: u64 = vc_fact_imm[fi]
+                    let r_slo: i64 = i64(vc_fact_imm[fi])
+                    let r_shi: i64 = i64(vc_fact_imm[fi])
+                    if fr != VC_NONE and u64(fr) < n_vals {
+                        let fri: u64 = u64(fr)
+                        if vc_op[fri] == VC_OP_CONST {
+                            let rc: u64 = vc_imm[fri]
+                            r_ulo = rc; r_uhi = rc; r_slo = i64(rc); r_shi = i64(rc)
+                        } else if fr != rv and depth < 2 {
+                            let (tu_lo: u64, tu_hi: u64, ts_lo: i64, ts_hi: i64) = vc_apply_dom_facts_val_d(fr, blk, depth + 1)
+                            r_ulo = tu_lo; r_uhi = tu_hi; r_slo = ts_lo; r_shi = ts_hi
+                        } else {
+                            r_ulo = vc_ulo[fri]; r_uhi = vc_uhi[fri]
+                            r_slo = vc_slo[fri]; r_shi = vc_shi[fri]
+                        }
+                    }
+                    if fop == VC_OP_EQ {
+                        if r_ulo > ulo { ulo = r_ulo }
+                        if r_uhi < uhi { uhi = r_uhi }
+                        if r_slo > slo { slo = r_slo }
+                        if r_shi < shi { shi = r_shi }
+                    } else if fop == VC_OP_NE and r_ulo == 0 and r_uhi == 0 {
+                        if ulo == 0 { ulo = 1 }
+                    } else if fop == VC_OP_ULT {
+                        if r_uhi > 0 and (r_uhi - 1) < uhi { uhi = r_uhi - 1 }
+                    } else if fop == VC_OP_ULE {
+                        if r_uhi < uhi { uhi = r_uhi }
+                    } else if fop == VC_OP_UGT {
+                        if r_ulo < VC_U64_MAX and (r_ulo + 1) > ulo { ulo = r_ulo + 1 }
+                    } else if fop == VC_OP_UGE {
+                        if r_ulo > ulo { ulo = r_ulo }
+                    } else if fop == VC_OP_SLT {
+                        if r_shi > VC_I64_MIN and (r_shi - 1) < shi { shi = r_shi - 1 }
+                    } else if fop == VC_OP_SLE {
+                        if r_shi < shi { shi = r_shi }
+                    } else if fop == VC_OP_SGT {
+                        if r_slo < VC_I64_MAX and (r_slo + 1) > slo { slo = r_slo + 1 }
+                    } else if fop == VC_OP_SGE {
+                        if r_slo > slo { slo = r_slo }
+                    }
+                } else if eq_r == 1 and fl != VC_NONE and u64(fl) < n_vals {
+                    let fli: u64 = u64(fl)
+                    let l_ulo: u64 = vc_ulo[fli]
+                    let l_uhi: u64 = vc_uhi[fli]
+                    let l_slo: i64 = vc_slo[fli]
+                    let l_shi: i64 = vc_shi[fli]
+                    if vc_op[fli] == VC_OP_CONST {
+                        let lc: u64 = vc_imm[fli]
+                        l_ulo = lc; l_uhi = lc; l_slo = i64(lc); l_shi = i64(lc)
+                    } else if depth < 2 {
+                        let (tu_lo: u64, tu_hi: u64, ts_lo: i64, ts_hi: i64) = vc_apply_dom_facts_val_d(fl, blk, depth + 1)
+                        l_ulo = tu_lo; l_uhi = tu_hi; l_slo = ts_lo; l_shi = ts_hi
+                    }
+                    if fop == VC_OP_EQ {
+                        if l_ulo > ulo { ulo = l_ulo }
+                        if l_uhi < uhi { uhi = l_uhi }
+                        if l_slo > slo { slo = l_slo }
+                        if l_shi < shi { shi = l_shi }
+                    } else if fop == VC_OP_NE and l_ulo == 0 and l_uhi == 0 {
+                        if ulo == 0 { ulo = 1 }
+                    } else if fop == VC_OP_UGT {
+                        if l_uhi > 0 and (l_uhi - 1) < uhi { uhi = l_uhi - 1 }
+                    } else if fop == VC_OP_UGE {
+                        if l_uhi < uhi { uhi = l_uhi }
+                    } else if fop == VC_OP_ULT {
+                        if l_ulo < VC_U64_MAX and (l_ulo + 1) > ulo { ulo = l_ulo + 1 }
+                    } else if fop == VC_OP_ULE {
+                        if l_ulo > ulo { ulo = l_ulo }
+                    } else if fop == VC_OP_SGT {
+                        if l_shi > VC_I64_MIN and (l_shi - 1) < shi { shi = l_shi - 1 }
+                    } else if fop == VC_OP_SGE {
+                        if l_shi < shi { shi = l_shi }
+                    } else if fop == VC_OP_SLT {
+                        if l_slo < VC_I64_MAX and (l_slo + 1) > slo { slo = l_slo + 1 }
+                    } else if fop == VC_OP_SLE {
+                        if l_slo > slo { slo = l_slo }
+                    }
                 }
             }
         }
@@ -963,6 +1094,9 @@ fn vc_apply_dom_facts_val(v: u32, blk: u16) cap(io) -> (u64, u64, i64, i64) =
     if ulo > uhi { ulo = vc_ulo[vi]; uhi = vc_uhi[vi] }
     if slo > shi { slo = vc_slo[vi]; shi = vc_shi[vi] }
     (ulo, uhi, slo, shi)
+
+fn vc_apply_dom_facts_val(v: u32, blk: u16) cap(io) -> (u64, u64, i64, i64) =
+    vc_apply_dom_facts_val_d(v, blk, 0)
 
 // Helper: map SSA vid to simplex column index (0..23), registering box bounds.
 fn vc_spx_get_var(vid0: u32, nv_cur: u64) cap(io) -> (u64, u64) =
@@ -1055,18 +1189,24 @@ fn vc_spx_prove_lt(lhs_v0: u32, rhs_v0: u32, static_len: u64, dom_blk: u16) cap(
         nr = nr1; nv = nv1
     }
 
-    // Collect dominating linear facts
+    // Collect dominating linear facts (W47-B1-1/B1-2: innermost/nearest dominating blocks
+    // first, skip boolean const-RHS facts, and reserve >= 8 rows for affine ADD/SUB defs).
     let nf: u64 = vc_meta[5]
-    let fi: u64 = 0
+    let fi_rem: u64 = nf
     loop {
-        if fi >= nf or nr + 2 >= VC_SPX_MAX_R { break }
+        if fi_rem == 0 or nr + 8 >= VC_SPX_MAX_R { break }
+        fi_rem = fi_rem - 1
+        let fi: u64 = fi_rem
         if vc_dominates(vc_fact_blk[fi], dom_blk) == 1 {
             let fop: u8 = vc_fact_op[fi]
             let fl: u32 = vc_resolve(vc_fact_lhs[fi])
             let fr: u32 = vc_resolve(vc_fact_rhs[fi])
             let f_imm: u64 = vc_fact_imm[fi]
             if fl != VC_NONE and u64(fl) < vc_meta[0] {
-                if fr != VC_NONE and vc_op[u64(fr)] != VC_OP_CONST {
+                if vc_ty[u64(fl)] == 4 and (fr == VC_NONE or (u64(fr) < vc_meta[0] and vc_op[u64(fr)] == VC_OP_CONST)) {
+                    continue
+                }
+                if fr != VC_NONE and u64(fr) < vc_meta[0] and vc_op[u64(fr)] != VC_OP_CONST {
                     if fop == VC_OP_ULT or fop == VC_OP_SLT {
                         let (nr2: u64, nv2: u64) = vc_spx_add_row2(nr, nv, fl, 1, fr, -1, -1)
                         nr = nr2; nv = nv2
@@ -1079,7 +1219,7 @@ fn vc_spx_prove_lt(lhs_v0: u32, rhs_v0: u32, static_len: u64, dom_blk: u16) cap(
                     } else if fop == VC_OP_UGE or fop == VC_OP_SGE {
                         let (nr2: u64, nv2: u64) = vc_spx_add_row2(nr, nv, fr, 1, fl, -1, 0)
                         nr = nr2; nv = nv2
-                    } else if fop == VC_OP_EQ and nr + 2 <= VC_SPX_MAX_R {
+                    } else if fop == VC_OP_EQ and nr + 9 < VC_SPX_MAX_R {
                         let (nr2: u64, nv2: u64) = vc_spx_add_row2(nr, nv, fl, 1, fr, -1, 0)
                         let (nr3: u64, nv3: u64) = vc_spx_add_row2(nr2, nv2, fr, 1, fl, -1, 0)
                         nr = nr3; nv = nv3
@@ -1098,7 +1238,7 @@ fn vc_spx_prove_lt(lhs_v0: u32, rhs_v0: u32, static_len: u64, dom_blk: u16) cap(
                     } else if fop == VC_OP_UGE or fop == VC_OP_SGE {
                         let (nr2: u64, nv2: u64) = vc_spx_add_row2(nr, nv, fl, -1, VC_NONE, 0, 0 - ci)
                         nr = nr2; nv = nv2
-                    } else if fop == VC_OP_EQ and nr + 2 <= VC_SPX_MAX_R {
+                    } else if fop == VC_OP_EQ and nr + 9 < VC_SPX_MAX_R {
                         let (nr2: u64, nv2: u64) = vc_spx_add_row2(nr, nv, fl, 1, VC_NONE, 0, ci)
                         let (nr3: u64, nv3: u64) = vc_spx_add_row2(nr2, nv2, fl, -1, VC_NONE, 0, 0 - ci)
                         nr = nr3; nv = nv3
@@ -1106,7 +1246,6 @@ fn vc_spx_prove_lt(lhs_v0: u32, rhs_v0: u32, static_len: u64, dom_blk: u16) cap(
                 }
             }
         }
-        fi = fi + 1
     }
 
     // Add non-wrapping affine definitions `v = a + b` / `v = a - b` / `v = a + c` for active vars
@@ -1228,6 +1367,128 @@ fn vc_ipa_ret_is_sound(cfi: u32) cap(io) -> u64 =
     vc_ipa_ret_safe[cfi] = 1
     1
 
+// Returns 1 iff unsigned `0 <= iv <= phi_v` holds inductively on every execution.
+fn vc_is_monotone_le_of(iv0: u32, phi_v: u32, depth: u64) cap(io) -> u64 =
+    let iv: u32 = vc_resolve(iv0)
+    let n_vals: u64 = vc_meta[0]
+    if iv == VC_NONE or u64(iv) >= n_vals { return 0 }
+    if iv == phi_v { return 1 }
+    if depth > 2 { return 0 }
+    let ii: u64 = u64(iv)
+    let op: u8 = vc_op[ii]
+    if op == VC_OP_COPY {
+        let ca: u32 = vc_resolve(vc_a[ii])
+        if ca == phi_v { return 1 }
+        if depth < 2 { return vc_is_monotone_le_of(ca, phi_v, depth + 1) }
+        return 0
+    }
+    if op == VC_OP_SUB {
+        let lhs: u32 = vc_resolve(vc_a[ii])
+        let rhs: u32 = vc_resolve(vc_b[ii])
+        if rhs == VC_NONE or u64(rhs) >= n_vals { return 0 }
+        let lhs_ok: u64 = if lhs == phi_v { 1 } else if depth < 2 { vc_is_monotone_le_of(lhs, phi_v, depth + 1) } else { 0 }
+        if lhs_ok == 0 { return 0 }
+        let iblk: u16 = vc_blk[ii]
+        let (a_ulo: u64, _a_uhi: u64, _a_slo: i64, _a_shi: i64) = vc_apply_dom_facts_val(lhs, iblk)
+        if lhs != phi_v and vc_op[u64(lhs)] == VC_OP_COPY and vc_resolve(vc_a[u64(lhs)]) == phi_v {
+            let (p_ulo: u64, _p_uhi: u64, _p_slo: i64, _p_shi: i64) = vc_apply_dom_facts_val(phi_v, iblk)
+            if p_ulo > a_ulo { a_ulo = p_ulo }
+        }
+        let (_b_ulo: u64, b_uhi: u64, _b_slo: i64, _b_shi: i64) = vc_apply_dom_facts_val(rhs, iblk)
+        if a_ulo >= b_uhi { return 1 }
+        // Direct dominating relational fact proving `lhs >=u rhs` at `iblk`
+        let nf: u64 = vc_meta[5]
+        let fi: u64 = 0
+        loop {
+            if fi >= nf { break }
+            let fop: u8 = vc_fact_op[fi]
+            if fop >= VC_OP_EQ and fop <= VC_OP_UGE and vc_dominates(vc_fact_blk[fi], iblk) == 1 {
+                let fl: u32 = vc_resolve(vc_fact_lhs[fi])
+                let fr: u32 = vc_resolve(vc_fact_rhs[fi])
+                if (fl == lhs or fl == phi_v) and fr == rhs
+                   and (fop == VC_OP_UGE or fop == VC_OP_UGT or fop == VC_OP_EQ) {
+                    if fl == lhs or lhs == phi_v or (vc_op[u64(lhs)] == VC_OP_COPY and vc_resolve(vc_a[u64(lhs)]) == phi_v) {
+                        return 1
+                    }
+                }
+                if fl == rhs and (fr == lhs or fr == phi_v)
+                   and (fop == VC_OP_ULE or fop == VC_OP_ULT or fop == VC_OP_EQ) {
+                    if fr == lhs or lhs == phi_v or (vc_op[u64(lhs)] == VC_OP_COPY and vc_resolve(vc_a[u64(lhs)]) == phi_v) {
+                        return 1
+                    }
+                }
+            }
+            fi = fi + 1
+        }
+        // `rhs == min_u(lhs, _)` unconditionally guarantees `rhs <=u lhs`
+        let ri_s: u64 = u64(rhs)
+        if vc_op[ri_s] == VC_OP_SELECT {
+            let sc: u32 = vc_resolve(vc_a[ri_s])
+            let st: u32 = vc_resolve(vc_b[ri_s])
+            let sf: u32 = vc_resolve(vc_c[ri_s])
+            if sc != VC_NONE and u64(sc) < n_vals and (st == lhs or sf == lhs) {
+                let sop: u8 = vc_op[u64(sc)]
+                if sop >= VC_OP_ULT and sop <= VC_OP_UGE {
+                    let sl: u32 = vc_resolve(vc_a[u64(sc)])
+                    let sr: u32 = vc_resolve(vc_b[u64(sc)])
+                    let is_min: u64 =
+                        if ((sop == VC_OP_ULT or sop == VC_OP_ULE) and sl == st and sr == sf)
+                           or ((sop == VC_OP_UGT or sop == VC_OP_UGE) and sl == sf and sr == st) { 1 } else { 0 }
+                    if is_min == 1 { return 1 }
+                }
+            }
+        }
+        return 0
+    }
+    if op == VC_OP_LSHR {
+        let lhs: u32 = vc_resolve(vc_a[ii])
+        if lhs == phi_v { return 1 }
+        if depth < 2 { return vc_is_monotone_le_of(lhs, phi_v, depth + 1) }
+        return 0
+    }
+    if op == VC_OP_UDIV {
+        let lhs: u32 = vc_resolve(vc_a[ii])
+        let rhs: u32 = vc_resolve(vc_b[ii])
+        if rhs == VC_NONE or u64(rhs) >= n_vals { return 0 }
+        let lhs_ok: u64 = if lhs == phi_v { 1 } else if depth < 2 { vc_is_monotone_le_of(lhs, phi_v, depth + 1) } else { 0 }
+        if lhs_ok == 0 { return 0 }
+        let (b_ulo: u64, _b_uhi: u64, _b_slo: i64, _b_shi: i64) = vc_apply_dom_facts_val(rhs, vc_blk[ii])
+        if b_ulo >= 1 { return 1 }
+        return 0
+    }
+    if op == VC_OP_SELECT {
+        if depth >= 2 { return 0 }
+        let tv: u32 = vc_resolve(vc_b[ii])
+        let fv: u32 = vc_resolve(vc_c[ii])
+        if vc_is_monotone_le_of(tv, phi_v, depth + 1) == 1
+           and vc_is_monotone_le_of(fv, phi_v, depth + 1) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if op == VC_OP_PHI and vc_blk[ii] != vc_blk[u64(phi_v)] {
+        if depth >= 2 { return 0 }
+        let pid: u64 = u64(vc_a[ii])
+        if pid >= vc_meta[2] { return 0 }
+        let pc: u64 = u64(vc_phi_cnt[pid])
+        if pc == 0 { return 0 }
+        let seen: u64 = 0
+        let k: u64 = 0
+        loop {
+            if k >= pc { break }
+            let pb: u16 = vc_phi_in_b[pid * VC_MAX_PREDS + k]
+            if pb != VC_BLK_NONE and vc_blk_reach[u64(pb)] != 0 {
+                let av: u32 = vc_resolve(vc_phi_in_v[pid * VC_MAX_PREDS + k])
+                if av == iv { return 0 }
+                if vc_is_monotone_le_of(av, phi_v, depth + 1) == 0 { return 0 }
+                seen = seen + 1
+            }
+            k = k + 1
+        }
+        return if seen > 0 { 1 } else { 0 }
+    }
+    0
+
 fn vc_transfer_val(v: u32) cap(io) -> u64 =
     let vi: u64 = u64(v)
     if (vc_flags[vi] & VC_FLG_DEAD) != 0 { return 0 }
@@ -1322,6 +1583,8 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
         let j_root: u32 = 0
         let j_plo: i64 = 0
         let j_phi: i64 = 0
+        let is_u_phi: u64 = if (vc_flags[vi] & VC_FLG_SIGNED) == 0 and vc_ty[vi] != 7 and vc_ty[vi] != 10 { 1 } else { 0 }
+        let saw_dec: u64 = 0
         let k: u64 = 0
         loop {
             if k >= pc { break }
@@ -1329,32 +1592,44 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
             let iv: u32 = vc_resolve(vc_phi_in_v[pid * VC_MAX_PREDS + k])
             if pb != VC_BLK_NONE and vc_blk_reach[u64(pb)] != 0 and iv != VC_NONE and u64(iv) < vc_meta[0] and iv != v {
                 let ii: u64 = u64(iv)
-                let (p_ulo: u64, p_uhi: u64, p_slo: i64, p_shi: i64) = vc_apply_dom_facts_val(iv, pb)
-                if first == 1 {
-                    j_ulo = p_ulo; j_uhi = p_uhi
-                    j_slo = p_slo; j_shi = p_shi
-                    j_zm = vc_zm[ii]; j_om = vc_om[ii]
-                    j_root = vc_prov_root[ii]
-                    j_plo = vc_prov_lo[ii]; j_phi = vc_prov_hi[ii]
-                    first = 0
+                j_sec = j_sec | (vc_flags[ii] & VC_FLG_SECRET)
+                if is_u_phi == 1 and vc_is_monotone_le_of(iv, v, 0) == 1 {
+                    saw_dec = 1
                 } else {
-                    if p_ulo < j_ulo { j_ulo = p_ulo }
-                    if p_uhi > j_uhi { j_uhi = p_uhi }
-                    if p_slo < j_slo { j_slo = p_slo }
-                    if p_shi > j_shi { j_shi = p_shi }
-                    j_zm = j_zm & vc_zm[ii]
-                    j_om = j_om & vc_om[ii]
-                    if vc_prov_root[ii] != j_root { j_root = 0 }
-                    else if j_root != 0 {
-                        if vc_prov_lo[ii] < j_plo { j_plo = vc_prov_lo[ii] }
-                        if vc_prov_hi[ii] > j_phi { j_phi = vc_prov_hi[ii] }
+                    let (p_ulo: u64, p_uhi: u64, p_slo: i64, p_shi: i64) = vc_apply_dom_facts_val(iv, pb)
+                    if first == 1 {
+                        j_ulo = p_ulo; j_uhi = p_uhi
+                        j_slo = p_slo; j_shi = p_shi
+                        j_zm = vc_zm[ii]; j_om = vc_om[ii]
+                        j_root = vc_prov_root[ii]
+                        j_plo = vc_prov_lo[ii]; j_phi = vc_prov_hi[ii]
+                        first = 0
+                    } else {
+                        if p_ulo < j_ulo { j_ulo = p_ulo }
+                        if p_uhi > j_uhi { j_uhi = p_uhi }
+                        if p_slo < j_slo { j_slo = p_slo }
+                        if p_shi > j_shi { j_shi = p_shi }
+                        j_zm = j_zm & vc_zm[ii]
+                        j_om = j_om & vc_om[ii]
+                        if vc_prov_root[ii] != j_root { j_root = 0 }
+                        else if j_root != 0 {
+                            if vc_prov_lo[ii] < j_plo { j_plo = vc_prov_lo[ii] }
+                            if vc_prov_hi[ii] > j_phi { j_phi = vc_prov_hi[ii] }
+                        }
                     }
                 }
-                j_sec = j_sec | (vc_flags[ii] & VC_FLG_SECRET)
             }
             k = k + 1
         }
         if first == 0 {
+            if saw_dec == 1 {
+                j_ulo = 0
+                j_slo = VC_I64_MIN
+                j_shi = VC_I64_MAX
+                j_zm = 0
+                j_om = 0
+                j_root = 0
+            }
             vc_ulo[vi] = j_ulo; vc_uhi[vi] = j_uhi
             vc_slo[vi] = j_slo; vc_shi[vi] = j_shi
             vc_zm[vi] = j_zm; vc_om[vi] = j_om
@@ -1581,23 +1856,25 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
         }
     } else if op == VC_OP_SELECT and has_a == 1 and has_b == 1 and has_c == 1 {
         if a_ulo >= 1 {
-            vc_ulo[vi] = vc_ulo[bi]; vc_uhi[vi] = vc_uhi[bi]
-            vc_slo[vi] = vc_slo[bi]; vc_shi[vi] = vc_shi[bi]
+            vc_ulo[vi] = b_ulo; vc_uhi[vi] = b_uhi
+            vc_slo[vi] = b_slo; vc_shi[vi] = b_shi
             vc_zm[vi] = vc_zm[bi]; vc_om[vi] = vc_om[bi]
         } else if a_uhi == 0 {
-            vc_ulo[vi] = vc_ulo[ci]; vc_uhi[vi] = vc_uhi[ci]
-            vc_slo[vi] = vc_slo[ci]; vc_shi[vi] = vc_shi[ci]
+            let (c_ulo: u64, c_uhi: u64, c_slo: i64, c_shi: i64) = vc_apply_dom_facts_val(c, blk)
+            vc_ulo[vi] = c_ulo; vc_uhi[vi] = c_uhi
+            vc_slo[vi] = c_slo; vc_shi[vi] = c_shi
             vc_zm[vi] = vc_zm[ci]; vc_om[vi] = vc_om[ci]
         } else {
-            let t_ulo: u64 = vc_ulo[bi]; let t_uhi: u64 = vc_uhi[bi]
-            let f_ulo: u64 = vc_ulo[ci]; let f_uhi: u64 = vc_uhi[ci]
+            let t_ulo: u64 = b_ulo; let t_uhi: u64 = b_uhi
+            let t_slo: i64 = b_slo; let t_shi: i64 = b_shi
+            let (f_ulo: u64, f_uhi: u64, f_slo: i64, f_shi: i64) = vc_apply_dom_facts_val(c, blk)
             vc_ulo[vi] = if t_ulo < f_ulo { t_ulo } else { f_ulo }
             vc_uhi[vi] = if t_uhi > f_uhi { t_uhi } else { f_uhi }
-            vc_slo[vi] = if vc_slo[bi] < vc_slo[ci] { vc_slo[bi] } else { vc_slo[ci] }
-            vc_shi[vi] = if vc_shi[bi] > vc_shi[ci] { vc_shi[bi] } else { vc_shi[ci] }
+            vc_slo[vi] = if t_slo < f_slo { t_slo } else { f_slo }
+            vc_shi[vi] = if t_shi > f_shi { t_shi } else { f_shi }
             vc_zm[vi] = vc_zm[bi] & vc_zm[ci]
             vc_om[vi] = vc_om[bi] & vc_om[ci]
-            // Unsigned `min_u(b, c)` / `max_u(b, c)` clamp tightening (e.g., `for ... max K`)
+            // Unsigned `min_u(b, c)` / `max_u(b, c)` & non-zero-start `for`-clamp tightening
             if vc_ty[vi] != 7 and vc_ty[vi] != 10 and t_ulo <= t_uhi and f_ulo <= f_uhi {
                 let aop: u8 = vc_op[ai]
                 if aop >= VC_OP_ULT and aop <= VC_OP_UGE {
@@ -1612,9 +1889,56 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
                     if is_min_u == 1 {
                         vc_ulo[vi] = if t_ulo < f_ulo { t_ulo } else { f_ulo }
                         vc_uhi[vi] = if t_uhi < f_uhi { t_uhi } else { f_uhi }
+                        // W47-A2-7: Emit symbolic relational bounds `v <= b` and `v <= c`
+                        _ = vc_add_fact(blk, VC_OP_ULE, v, b, if vc_op[bi] == VC_OP_CONST { vc_imm[bi] } else { 0 })
+                        _ = vc_add_fact(blk, VC_OP_ULE, v, c, if vc_op[ci] == VC_OP_CONST { vc_imm[ci] } else { 0 })
                     } else if is_max_u == 1 {
                         vc_ulo[vi] = if t_ulo > f_ulo { t_ulo } else { f_ulo }
                         vc_uhi[vi] = if t_uhi > f_uhi { t_uhi } else { f_uhi }
+                        // W47-A2-7: Emit symbolic relational bounds `v >= b` and `v >= c`
+                        _ = vc_add_fact(blk, VC_OP_UGE, v, b, if vc_op[bi] == VC_OP_CONST { vc_imm[bi] } else { 0 })
+                        _ = vc_add_fact(blk, VC_OP_UGE, v, c, if vc_op[ci] == VC_OP_CONST { vc_imm[ci] } else { 0 })
+                    }
+                } else if aop == VC_OP_AND and vc_op[bi] == VC_OP_ADD {
+                    // 6-op `for` clamp: SELECT(AND(ULT(lo, hi), UGT(SUB(hi, lo), max)), ADD(lo, max), hi)
+                    let n_vs: u64 = vc_meta[0]
+                    let and0: u32 = vc_resolve(vc_a[ai])
+                    let and1: u32 = vc_resolve(vc_b[ai])
+                    if and0 != VC_NONE and and1 != VC_NONE and u64(and0) < n_vs and u64(and1) < n_vs {
+                        let lt_v: u32 = VC_NONE
+                        let gt_v: u32 = VC_NONE
+                        if vc_op[u64(and0)] == VC_OP_ULT and vc_op[u64(and1)] == VC_OP_UGT {
+                            lt_v = and0; gt_v = and1
+                        } else if vc_op[u64(and1)] == VC_OP_ULT and vc_op[u64(and0)] == VC_OP_UGT {
+                            lt_v = and1; gt_v = and0
+                        }
+                        if lt_v != VC_NONE and gt_v != VC_NONE {
+                            let lo_v: u32 = vc_resolve(vc_a[u64(lt_v)])
+                            let hi_chk: u32 = vc_resolve(vc_b[u64(lt_v)])
+                            let span_v: u32 = vc_resolve(vc_a[u64(gt_v)])
+                            let max_v: u32 = vc_resolve(vc_b[u64(gt_v)])
+                            if hi_chk == c and lo_v != VC_NONE and u64(lo_v) < n_vs
+                               and span_v != VC_NONE and u64(span_v) < n_vs and vc_op[u64(span_v)] == VC_OP_SUB
+                               and max_v != VC_NONE and u64(max_v) < n_vs {
+                                if vc_resolve(vc_a[u64(span_v)]) == c and vc_resolve(vc_b[u64(span_v)]) == lo_v {
+                                    let add_l: u32 = vc_resolve(vc_a[bi])
+                                    let add_r: u32 = vc_resolve(vc_b[bi])
+                                    if (add_l == lo_v and add_r == max_v) or (add_l == max_v and add_r == lo_v) {
+                                        if f_uhi < vc_uhi[vi] and f_uhi >= vc_ulo[vi] {
+                                            vc_uhi[vi] = f_uhi
+                                        }
+                                        let (_lo_lo: u64, lo_uhi: u64, _lo_sl: i64, _lo_sh: i64) = vc_apply_dom_facts_val(lo_v, blk)
+                                        let (_mx_lo: u64, mx_uhi: u64, _mx_sl: i64, _mx_sh: i64) = vc_apply_dom_facts_val(max_v, blk)
+                                        if lo_uhi <= VC_U64_MAX - mx_uhi {
+                                            let cap_hi: u64 = lo_uhi + mx_uhi
+                                            if cap_hi < vc_uhi[vi] and cap_hi >= vc_ulo[vi] {
+                                                vc_uhi[vi] = cap_hi
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1751,6 +2075,12 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
             }
             vcir_stats[19] = vcir_stats[19] + 1
         }
+        // W47-A2-5: Inherit call-site `ensures` / dominating facts into CALL interval
+        let (d_ulo: u64, d_uhi: u64, d_slo: i64, d_shi: i64) = vc_apply_dom_facts_val(v, blk)
+        if d_ulo > vc_ulo[vi] and d_ulo <= vc_uhi[vi] { vc_ulo[vi] = d_ulo }
+        if d_uhi < vc_uhi[vi] and d_uhi >= vc_ulo[vi] { vc_uhi[vi] = d_uhi }
+        if d_slo > vc_slo[vi] and d_slo <= vc_shi[vi] { vc_slo[vi] = d_slo }
+        if d_shi < vc_shi[vi] and d_shi >= vc_slo[vi] { vc_shi[vi] = d_shi }
     } else if op == VC_OP_FCMP {
         vc_ulo[vi] = 0; vc_uhi[vi] = 1
         vc_slo[vi] = 0; vc_shi[vi] = 1
@@ -1815,7 +2145,7 @@ fn vc_transfer_val(v: u32) cap(io) -> u64 =
 
     // Wave 38 (Leap #1): Apply proved Wall-1 VPF2 facts attached to `vc_ast[vi]` (RT5B-01 safe!)
     let ast_id: u32 = vc_ast[vi]
-    if ast_id != 0 and vpf_is_ready() == 1 {
+    if vcir_mode[2] == 0 and ast_id != 0 and vpf_is_ready() == 1 {
         let fid_cur: u32 = u32(vc_meta[14])
         let p3: u64 = vpf_lookup(fid_cur, ast_id, 3)
         if p3 != 0 {
@@ -2122,7 +2452,7 @@ fn vc_pass_lattice() cap(io) -> u64 =
     let nr: u64 = vc_meta[8]
     let iter: u64 = 0
     loop {
-        if iter >= 4 { break }
+        if iter >= 6 { break }
         let changed: u64 = 0
         let ri: u64 = 0
         loop {

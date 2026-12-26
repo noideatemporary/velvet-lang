@@ -104,6 +104,9 @@ state of_busy:     [u64; 2]
 state of_stk:      [u64; 128]
 state of_sh:       [u64; 128]
 state pc_stk:      [u64; 32]
+state sb_and_stk:  [u64; 16]
+state sb_and_pty:  [u64; 16]
+state sb_and_busy: [u64; 2]
 
 // ---------------------------------------------------------------------------
 // 1. Known-Bits & Bit-Packing Helpers
@@ -450,6 +453,59 @@ fn match_shift_pack_cancel(f: u64, nd: u64) cap(io) -> u64 =
 // 2. Affine Linear Form Extractor (Exact + Sound Nonlinear Product Bounds!)
 // ---------------------------------------------------------------------------
 
+// P2-2 Pattern 5: Prove unsigned `b_nd <= a_nd` when `b_nd` is a `BitAnd` tree containing a leaf
+// structurally equal (`expr_eq_f`) to `a_nd` (uses top-level `.bss` `sb_and_stk`/`sb_and_pty`, zero local arrays!).
+fn sub_bitand_le_ok(f: u64, a_nd: u64, b_nd: u64, ty: u64) cap(io) -> u64 =
+    if f >= 64 or a_nd == 0 or b_nd == 0 or ft_flt(ty) != 0 or ft_sig(ty) != 0 { return 0 }
+    if sb_and_busy[0] != 0 { return 0 }
+    sb_and_busy[0] = 1
+    let found: u64 = 0
+    if edge_ok(f, a_nd, ty) == 1 and edge_ok(f, b_nd, ty) == 1 {
+        let a_p: u64 = peel_expr(f, a_nd)
+        let b_p: u64 = peel_expr(f, b_nd)
+        if a_p != 0 and b_p != 0 and edge_ok(f, a_p, ty) == 1 and edge_ok(f, b_p, ty) == 1
+           and ExprNode.get(expr_arena, b_p, op) == OpKind.BitAnd {
+            sb_and_stk[0] = b_p
+            sb_and_pty[0] = ty
+            let sp: u64 = 1
+            let steps: u64 = 0
+            loop {
+                if sp == 0 or steps >= 16 or found == 1 { break }
+                steps = steps + 1
+                sp = sp - 1
+                let cur: u64 = sb_and_stk[sp]
+                let pty: u64 = sb_and_pty[sp]
+                if cur != 0 {
+                    let cur_p0: u64 = peel_expr(f, cur)
+                    let cur_p: u64 = if cur_p0 != 0 and edge_ok(f, cur_p0, pty) == 1 { cur_p0 } else { cur }
+                    if edge_ok(f, cur_p, pty) == 1 {
+                        if edge_ok(f, cur_p, ty) == 1 and expr_eq_f(f, cur_p, a_p) == 1 {
+                            found = 1
+                        } else if ExprNode.get(expr_arena, cur_p, op) == OpKind.BitAnd {
+                            let cty: u64 = ExprNode.get(expr_arena, cur_p, ty)
+                            if ft_flt(cty) == 0 and ft_sig(cty) == 0 {
+                                let ca: u64 = ExprNode.get(expr_arena, cur_p, a)
+                                let cb: u64 = ExprNode.get(expr_arena, cur_p, b)
+                                if ca != 0 and edge_ok(f, ca, cty) == 1 and sp < 16 {
+                                    sb_and_stk[sp] = ca
+                                    sb_and_pty[sp] = cty
+                                    sp = sp + 1
+                                }
+                                if cb != 0 and edge_ok(f, cb, cty) == 1 and sp < 16 {
+                                    sb_and_stk[sp] = cb
+                                    sb_and_pty[sp] = cty
+                                    sp = sp + 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sb_and_busy[0] = 0
+    found
+
 // Prove whether a `.wrap` arithmetic node (`Add`, `Sub`, `Mul`) cannot wrap on frame `f`.
 // Non-reentrant wrt linearizer (`sp_out[1]` is forced to 1 during `abs_eval_expr`).
 fn wrap_op_no_ovf(f: u64, nd: u64) cap(io) -> u64 =
@@ -568,6 +624,9 @@ fn wrap_op_no_ovf(f: u64, nd: u64) cap(io) -> u64 =
                     if sub_ge_ok == 1 { return 1 }
                 }
             }
+            if ahi <= tmax and bhi <= tmax and f < 64 and sub_bitand_le_ok(f, a, b, nty) == 1 {
+                return 1
+            }
             // Exact unsigned identity: `a - (a - c)` never underflows when `a - c` does not underflow!
             if ahi <= tmax and bhi <= tmax and ExprNode.get(expr_arena, b, op) == OpKind.Sub {
                 let ba: u64 = ExprNode.get(expr_arena, b, a)
@@ -611,7 +670,14 @@ fn wrap_op_no_ovf(f: u64, nd: u64) cap(io) -> u64 =
         } else {
             let hi_p: u64 = mul_hi_u64(ahi, bhi)
             let lo_p: u64.wrap = ahi * bhi
-            return if hi_p == 0 and lo_p <= tmax { 1 } else { 0 }
+            if hi_p == 0 and lo_p <= tmax { return 1 }
+            if sp_out[12] == 0 {
+                sp_out[12] = 1
+                let (ok_mh, _mhi_h) = mul_no_ovf_from_div_hyp(f, a, b, nty, tmax)
+                sp_out[12] = 0
+                if ok_mh == 1 { return 1 }
+            }
+            return 0
         }
     }
     0
@@ -1231,42 +1297,76 @@ fn expr_to_lin_dir_locked(f: u64, root: u64, buf_id: u64, bound_dir: i64) cap(io
             else {
             let a_op: u64 = ExprNode.get(expr_arena, a, op)
             let b_op: u64 = ExprNode.get(expr_arena, b, op)
-            // Sound unsigned Euclidean bounds: `x - (d - 1) <= (x / d) * d <= x` for constant `1 <= d <= 1048576`.
+            // Sound unsigned Euclidean & shift-scale bounds (`W47-A1-9`):
+            // - `(x / d) * d` and `(x >> k) * 2^k`: `x - (d - 1) <= ... <= x`
+            // - `(x / d) * C` and `(x >> k) * C` (upper bound): `<= ceil(C / d) * x` for `1 <= C <= 1048576`
             let euc_done: u64 = 0
             if bound_dir != 0 and ft_sig(nty) == 0 and ft_flt(nty) == 0 and sp < 127 {
+                let a_q: u64 =
+                    if a_op == OpKind.Var and ExprNode.get(expr_arena, a, a) < 32
+                       and let_expr_r[ExprNode.get(expr_arena, a, a)] != 0
+                       and edge_ok(f, a, nty) == 1 { let_expr_r[ExprNode.get(expr_arena, a, a)] }
+                    else { a }
+                let b_q: u64 =
+                    if b_op == OpKind.Var and ExprNode.get(expr_arena, b, a) < 32
+                       and let_expr_r[ExprNode.get(expr_arena, b, a)] != 0
+                       and edge_ok(f, b, nty) == 1 { let_expr_r[ExprNode.get(expr_arena, b, a)] }
+                    else { b }
+                let aq_op: u64 = if a_q != 0 { ExprNode.get(expr_arena, a_q, op) } else { 0 }
+                let bq_op: u64 = if b_q != 0 { ExprNode.get(expr_arena, b_q, op) } else { 0 }
                 let d_nd_e: u64 = 0
                 let div_nd_e: u64 = 0
-                if b_op == OpKind.ConstInt and a_op == OpKind.Div { d_nd_e = b; div_nd_e = a }
-                else if a_op == OpKind.ConstInt and b_op == OpKind.Div { d_nd_e = a; div_nd_e = b }
+                if b_op == OpKind.ConstInt and (aq_op == OpKind.Div or aq_op == OpKind.Shr) { d_nd_e = b; div_nd_e = a_q }
+                else if a_op == OpKind.ConstInt and (bq_op == OpKind.Div or bq_op == OpKind.Shr) { d_nd_e = a; div_nd_e = b_q }
                 if d_nd_e != 0 and div_nd_e != 0
-                   and ExprNode.get(expr_arena, div_nd_e, ty) == nty
-                   and ExprNode.get(expr_arena, div_nd_e, mode) != ArithMode.Sat {
-                    let dv_e: u64 = ExprNode.get(expr_arena, d_nd_e, val) & ft_mask(nty)
+                   and ExprNode.get(expr_arena, div_nd_e, ty) == nty {
+                    let qop_e: u64 = ExprNode.get(expr_arena, div_nd_e, op)
+                    let cv_e: u64 = ExprNode.get(expr_arena, d_nd_e, val) & ft_mask(nty)
                     let dx_e: u64 = ExprNode.get(expr_arena, div_nd_e, a)
                     let dd_e: u64 = ExprNode.get(expr_arena, div_nd_e, b)
-                    if dv_e >= 1 and dv_e <= 1048576 and dx_e != 0 and dd_e != 0
-                       and ExprNode.get(expr_arena, dd_e, op) == OpKind.ConstInt
-                       and (ExprNode.get(expr_arena, dd_e, val) & ft_mask(nty)) == dv_e
+                    let d_val_e: u64 = 0
+                    if cv_e >= 1 and cv_e <= 1048576 and dx_e != 0 and dd_e != 0
+                       and ExprNode.get(expr_arena, dd_e, op) == OpKind.ConstInt {
+                        if qop_e == OpKind.Div and ExprNode.get(expr_arena, div_nd_e, mode) != ArithMode.Sat {
+                            let dv0: u64 = ExprNode.get(expr_arena, dd_e, val) & ft_mask(nty)
+                            if dv0 >= 1 and dv0 <= 1048576 { d_val_e = dv0 }
+                        } else if qop_e == OpKind.Shr {
+                            let sh_k_e: u64 = ExprNode.get(expr_arena, dd_e, val) & ft_mask(nty)
+                            if sh_k_e >= 1 and sh_k_e <= 20 and sh_k_e < ft_bits(nty) {
+                                d_val_e = u64(1) << sh_k_e
+                            }
+                        }
+                    }
+                    if d_val_e >= 1
                        and ty_edge_preserving(node_val_ty(dx_e), nty) == 1
                        and edge_ok(f, dx_e, nty) == 1
                        and edge_ok(f, div_nd_e, nty) == 1 {
                         let need_ub_e: u64 = if (mult > 0 and bound_dir > 0) or (mult < 0 and bound_dir < 0) { 1 } else { 0 }
-                        ln_n[sp] = dx_e; ln_k[sp] = mult; ln_pt[sp] = nty; sp = sp + 1
-                        if need_ub_e == 0 and dv_e > 1 {
-                            let (ce_d: i64, ce_ok: u64) = dom_i64_add_safe(0, -mult * i64(dv_e - 1))
-                            if ce_ok == 0 { ok = 0 }
-                            else if buf_id == 0 {
-                                let (s: i64, sok: u64) = dom_i64_add_safe(lin_a[32], ce_d)
-                                if sok == 0 { ok = 0 } else { lin_a[32] = s }
-                            } else if buf_id == 1 {
-                                let (s: i64, sok: u64) = dom_i64_add_safe(lin_b[32], ce_d)
-                                if sok == 0 { ok = 0 } else { lin_b[32] = s }
-                            } else {
-                                let (s: i64, sok: u64) = dom_i64_add_safe(lin_h[32], ce_d)
-                                if sok == 0 { ok = 0 } else { lin_h[32] = s }
+                        if cv_e == d_val_e {
+                            ln_n[sp] = dx_e; ln_k[sp] = mult; ln_pt[sp] = nty; sp = sp + 1
+                            if need_ub_e == 0 and d_val_e > 1 {
+                                let (ce_d: i64, ce_ok: u64) = hw_i64_mul_exact(mult, -i64(d_val_e - 1))
+                                if ce_ok == 0 { ok = 0 }
+                                else if buf_id == 0 {
+                                    let (s: i64, sok: u64) = dom_i64_add_safe(lin_a[32], ce_d)
+                                    if sok == 0 { ok = 0 } else { lin_a[32] = s }
+                                } else if buf_id == 1 {
+                                    let (s: i64, sok: u64) = dom_i64_add_safe(lin_b[32], ce_d)
+                                    if sok == 0 { ok = 0 } else { lin_b[32] = s }
+                                } else {
+                                    let (s: i64, sok: u64) = dom_i64_add_safe(lin_h[32], ce_d)
+                                    if sok == 0 { ok = 0 } else { lin_h[32] = s }
+                                }
+                            }
+                            euc_done = 1
+                        } else if need_ub_e == 1 {
+                            let q_ceil: u64 = (cv_e + d_val_e - 1) / d_val_e
+                            let (mk_e: i64, mk_ok: u64) = hw_i64_mul_exact(mult, i64(q_ceil))
+                            if mk_ok == 1 {
+                                ln_n[sp] = dx_e; ln_k[sp] = mk_e; ln_pt[sp] = nty; sp = sp + 1
+                                euc_done = 1
                             }
                         }
-                        euc_done = 1
                     }
                 }
             }
@@ -1790,6 +1890,12 @@ state rw_a:         [u64; 33]
 state rw_b:         [u64; 33]
 state rw_n:         [u64; 128]
 state rw_k:         [u64; 128]
+
+// P2-2 Pattern 2: Equality congruence closure state (top-level .bss, zero stack arrays!)
+state eqc_ep:       [u64; 96]
+state eqc_ty:       [u64; 96]
+state eqc_par:      [u64; 96]
+state eqc_meta:     [u64; 4]   // [0]=n_ep, [1]=frame, [2]=env_gen, [3]=valid
 
 fn build_assume_atoms() cap(io) -> u64 =
     let n: u64 = 0
@@ -3427,11 +3533,42 @@ fn abs_eval_expr_impl(f: u64, root: u64) cap(io) -> (u64, u64, u64, u64) =
                                 if ft_sig(VarSlot.get(var_arena, vi_c, ty)) == 0 and env_hi[vbase + vi_c] <= tmax {
                                     sp_out[1] = 1
                                     sp_out[8] = sp; sp_out[9] = vp
+                                    let has_lin_ab: u64 = 0
                                     if expr_to_lin(f, nd, 0) == 1 {
+                                        has_lin_ab = 1
+                                    } else if edge_ok(f, a, ty) == 1 and edge_ok(f, b, ty) == 1 and expr_to_lin(f, a, 0) == 1 and expr_to_lin(f, b, 1) == 1 {
+                                        let sum_ok_c: u64 = 1
+                                        let k_c: u64 = 0
+                                        loop {
+                                            if k_c >= 33 or sum_ok_c == 0 { break }
+                                            let (sd_c: i64, sok_c: u64) = dom_i64_add_safe(lin_a[k_c], lin_b[k_c])
+                                            if sok_c == 0 { sum_ok_c = 0 } else { lin_a[k_c] = sd_c }
+                                            k_c = k_c + 1
+                                        }
+                                        if sum_ok_c == 1 { has_lin_ab = 1 }
+                                    }
+                                    if has_lin_ab == 1 {
                                         let zc: u64 = 0
                                         loop { if zc >= 33 { break }; lin_b[zc] = 0; zc = zc + 1 }
                                         lin_b[vi_c] = 1
-                                        if lin_try_pair(f, 0, 0) == 1 { add_ok = 1 }
+                                        if lin_try_pair(f, 0, 0) == 1 {
+                                            add_ok = 1
+                                        } else {
+                                            let nv_spx: u64 = if nv_c <= 32 { nv_c } else { 32 }
+                                            let sg_ok: u64 = 1
+                                            let ks: u64 = 0
+                                            loop {
+                                                if ks >= nv_spx { break }
+                                                let (sd_s: i64, dok_s: u64) = dom_i64_add_safe(lin_a[ks], -lin_b[ks])
+                                                if dok_s == 0 { sg_ok = 0; break }
+                                                spx_goal[ks] = sd_s
+                                                ks = ks + 1
+                                            }
+                                            loop { if ks >= 32 { break }; spx_goal[ks] = 0; ks = ks + 1 }
+                                            let (sc_s: i64, cok_s: u64) = dom_i64_add_safe(lin_a[32], -lin_b[32])
+                                            if cok_s == 0 { sg_ok = 0 } else { spx_goal[32] = sc_s }
+                                            if sg_ok == 1 and spx_try_prove_lin_le(f, nv_spx, 0) == 1 { add_ok = 1 }
+                                        }
                                     }
                                     sp_out[8] = sp_base; sp_out[9] = vp_base
                                     sp_out[1] = 0
@@ -3552,6 +3689,40 @@ fn abs_eval_expr_impl(f: u64, root: u64) cap(io) -> (u64, u64, u64, u64) =
                                     sp_out[8] = sp_base; sp_out[9] = vp_base
                                 }
                             }
+                        }
+                        if rel_ok == 0 and rovf == 0 {
+                            sp_out[8] = sp; sp_out[9] = vp
+                            let bp_sd: u64 = peel_expr(f, b)
+                            if bp_sd != 0 {
+                                let bop_sd: u64 = ExprNode.get(expr_arena, bp_sd, op)
+                                if bop_sd == OpKind.Shr or bop_sd == OpKind.Div {
+                                    let bty_sd: u64 = ExprNode.get(expr_arena, bp_sd, ty)
+                                    let ba_sd: u64 = ExprNode.get(expr_arena, bp_sd, a)
+                                    let bb_sd: u64 = ExprNode.get(expr_arena, bp_sd, b)
+                                    if ft_sig(bty_sd) == 0 and ft_flt(bty_sd) == 0
+                                       and edge_ok(f, bp_sd, ty) == 1 and edge_ok(f, a, ty) == 1
+                                       and edge_ok(f, ba_sd, bty_sd) == 1
+                                       and expr_eq_f(f, peel_expr(f, ba_sd), peel_expr(f, a)) == 1 {
+                                        if bop_sd == OpKind.Shr {
+                                            rel_ok = 1
+                                        } else if edge_ok(f, bb_sd, bty_sd) == 1 {
+                                            let (dv_lo_s, _dv_hi_s, dv_ov_s, dv_sp_s) = abs_eval_expr(f, bb_sd)
+                                            if dv_ov_s == 0 and dv_sp_s == 0 and dv_lo_s >= 1 {
+                                                rel_ok = 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if rel_ok == 0 and f < 64 and sub_bitand_le_ok(f, a, b, ty) == 1 {
+                                rel_ok = 1
+                            }
+                            if rel_ok == 0 and f < 64 and sp_out[10] == 0 {
+                                sp_out[10] = 1
+                                if bitand_zero_cmpl_le(f, b, a, ty) == 1 { rel_ok = 1 }
+                                sp_out[10] = 0
+                            }
+                            sp_out[8] = sp_base; sp_out[9] = vp_base
                         }
                         if rel_ok == 0 {
                             sp_out[8] = sp; sp_out[9] = vp
@@ -3816,10 +3987,24 @@ fn abs_eval_expr_impl(f: u64, root: u64) cap(io) -> (u64, u64, u64, u64) =
                         let lo_prod_lo: u64.wrap = alo * blo
                         let (mzm_t, mom_t) = kb_tnum_mul(azm, aom, bzm, bom, ft_bits(ty), tmask)
                         if mode == ArithMode.Checked {
-                            if hi_prod_hi != 0 or hi_prod_lo > tmax {
+                            let mul_ok: u64 = if hi_prod_hi == 0 and hi_prod_lo <= tmax { 1 } else { 0 }
+                            let mul_hi: u64 = hi_prod_lo
+                            if mul_ok == 0 and rovf == 0 and f < 64 and sp_out[10] == 0 {
+                                sp_out[8] = sp; sp_out[9] = vp
+                                sp_out[10] = 1
+                                let (mok_d, mhi_d) = mul_no_ovf_from_div_hyp(f, a, b, ty, tmax)
+                                sp_out[10] = 0
+                                sp_out[8] = sp_base; sp_out[9] = vp_base
+                                if mok_d == 1 {
+                                    mul_ok = 1
+                                    mul_hi = mhi_d
+                                }
+                            }
+                            if mul_ok == 0 {
                                 rovf = 1; rlo = 0; rhi = tmax
                             } else {
-                                rlo = lo_prod_lo; rhi = hi_prod_lo
+                                rlo = if lo_prod_hi == 0 and lo_prod_lo <= mul_hi { lo_prod_lo } else { 0 }
+                                rhi = mul_hi
                                 rzm = rzm | mzm_t; rom = rom | mom_t
                                 let (cm_m, cr_m) = dom_cong_mul(acm, acr, bcm, bcr)
                                 rcm = cm_m; rcr = cr_m
@@ -4581,6 +4766,16 @@ fn cmpl_operand(nd: u64) cap(io) -> u64 =
     }
     if opk == OpKind.Sub and x_m == 1 { return y }
     0
+
+// P2-2 Pattern 4: unsigned complement operand including unary `OpKind.Not` as well as `x ^ M` / `M - x`.
+fn cmpl_operand_any(nd: u64) cap(io) -> u64 =
+    if nd == 0 { return 0 }
+    let ty: u64 = ExprNode.get(expr_arena, nd, ty)
+    if ft_sig(ty) == 1 or ft_flt(ty) == 1 { return 0 }
+    if ExprNode.get(expr_arena, nd, op) == OpKind.Not {
+        return ExprNode.get(expr_arena, nd, a)
+    }
+    cmpl_operand(nd)
 
 // Stage 17b (T9-P5): value of `nd` when it is a single constant of unsigned type `nty`: a literal, or (only when
 // a frame is attached via `eq_frame`) an operand whose abstract value in that frame is one point. Returns
@@ -7218,6 +7413,71 @@ fn bv_bit_horn_check(f: u64, goal_a: u64, goal_b: u64, ty: u64) cap(io) -> u64 =
     }
     1
 
+// P2-2 Pattern 4: prove unsigned `lo_nd <= ~hi_x` from active hypothesis `(lo_nd & hi_x) == 0`
+// with strict unsigned `edge_ok` on all operands (including `lo_nd -> cty`, `hi_x -> cty`, `ba/bb -> bty`).
+fn bitand_zero_cmpl_le(f: u64, lo_nd: u64, hi_cmpl_nd: u64, ty: u64) cap(io) -> u64 =
+    if f >= 64 or lo_nd == 0 or hi_cmpl_nd == 0 or ft_flt(ty) != 0 or ft_sig(ty) != 0 { return 0 }
+    if edge_ok(f, lo_nd, ty) == 0 or edge_ok(f, hi_cmpl_nd, ty) == 0 { return 0 }
+    let lo_p: u64 = peel_expr(f, lo_nd)
+    let hi_p: u64 = peel_expr(f, hi_cmpl_nd)
+    if lo_p == 0 or hi_p == 0 or edge_ok(f, lo_p, ty) == 0 or edge_ok(f, hi_p, ty) == 0 { return 0 }
+    let hi_x: u64 = cmpl_operand_any(hi_p)
+    if hi_x == 0 { return 0 }
+    let cty: u64 = ExprNode.get(expr_arena, hi_p, ty)
+    if ft_flt(cty) != 0 or ft_sig(cty) != 0 { return 0 }
+    if edge_ok(f, lo_p, cty) == 0 or edge_ok(f, hi_x, cty) == 0 { return 0 }
+    let hi_xp: u64 = peel_expr(f, hi_x)
+    if hi_xp == 0 or edge_ok(f, hi_xp, cty) == 0 { return 0 }
+    let na: u64 = if qm[20] <= 64 { qm[20] } else { 64 }
+    let dc: u64 = if env_dec_cnt[f] <= 32 { env_dec_cnt[f] } else { 32 }
+    let tot: u64 = na + dc
+    let hi: u64 = 0
+    loop {
+        if hi >= tot { break }
+        let hnd: u64 = if hi < na { asm_atom_nd[hi] } else { env_dec_nd[f * 32 + (hi - na)] }
+        let hv: u8 = if hi < na { asm_atom_val[hi] } else { env_dec_val[f * 32 + (hi - na)] }
+        if hnd != 0 {
+            let hop: u64 = ExprNode.get(expr_arena, hnd, op)
+            let hty: u64 = ExprNode.get(expr_arena, hnd, ty)
+            if ft_flt(hty) == 0 and ft_sig(hty) == 0
+               and ((hop == OpKind.Eq and hv == 1) or (hop == OpKind.Ne and hv == 0)) {
+                let ha: u64 = ExprNode.get(expr_arena, hnd, a)
+                let hb: u64 = ExprNode.get(expr_arena, hnd, b)
+                let htm: u64 = ft_mask(hty)
+                let cand: u64 = 0
+                if hb != 0 and ExprNode.get(expr_arena, hb, op) == OpKind.ConstInt
+                   and (ExprNode.get(expr_arena, hb, val) & htm) == 0 and edge_ok(f, hb, hty) == 1 {
+                    cand = ha
+                } else if ha != 0 and ExprNode.get(expr_arena, ha, op) == OpKind.ConstInt
+                          and (ExprNode.get(expr_arena, ha, val) & htm) == 0 and edge_ok(f, ha, hty) == 1 {
+                    cand = hb
+                }
+                if cand != 0 and edge_ok(f, cand, hty) == 1 {
+                    let band: u64 = peel_expr(f, cand)
+                    if band != 0 and ExprNode.get(expr_arena, band, op) == OpKind.BitAnd
+                       and edge_ok(f, band, hty) == 1 {
+                        let bty: u64 = ExprNode.get(expr_arena, band, ty)
+                        if ft_flt(bty) == 0 and ft_sig(bty) == 0 {
+                            let ba: u64 = ExprNode.get(expr_arena, band, a)
+                            let bb: u64 = ExprNode.get(expr_arena, band, b)
+                            if ba != 0 and bb != 0 and edge_ok(f, ba, bty) == 1 and edge_ok(f, bb, bty) == 1 {
+                                let bap: u64 = peel_expr(f, ba)
+                                let bbp: u64 = peel_expr(f, bb)
+                                if bap != 0 and bbp != 0
+                                   and ((expr_eq_f(f, bap, lo_p) == 1 and expr_eq_f(f, bbp, hi_xp) == 1)
+                                        or (expr_eq_f(f, bbp, lo_p) == 1 and expr_eq_f(f, bap, hi_xp) == 1)) {
+                                    return 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        hi = hi + 1
+    }
+    0
+
 // Rule 2: prove unsigned Checked `a + b <= tmax` from an active hypothesis `u <= T - v` or `u < T - v`
 // where `T <= tmax` is a constant and `v <= T` is guaranteed (Checked, or T == ft_max(rty), or no-ovf Wrap).
 fn add_no_ovf_from_sub_hyp(f: u64, a: u64, b: u64, ty: u64, tmax: u64) cap(io) -> u64 =
@@ -7299,6 +7559,180 @@ fn add_no_ovf_from_sub_hyp(f: u64, a: u64, b: u64, ty: u64, tmax: u64) cap(io) -
         hi = hi + 1
     }
     0
+
+// P2-2 Pattern 3: prove unsigned `Shl(v, sh)` shifts out zero high bits (so `v << sh >= v` holds).
+fn shl_no_ovf_proved(f: u64, shl_nd: u64, ty: u64) cap(io) -> u64 =
+    if f >= 64 or shl_nd == 0 or ft_flt(ty) != 0 or ft_sig(ty) != 0 { return 0 }
+    if ExprNode.get(expr_arena, shl_nd, op) != OpKind.Shl { return 0 }
+    let sty: u64 = ExprNode.get(expr_arena, shl_nd, ty)
+    if ft_flt(sty) != 0 or ft_sig(sty) != 0 or edge_ok(f, shl_nd, ty) == 0 { return 0 }
+    let v_in: u64 = ExprNode.get(expr_arena, shl_nd, a)
+    let sh_in: u64 = ExprNode.get(expr_arena, shl_nd, b)
+    if v_in == 0 or sh_in == 0 or edge_ok(f, v_in, sty) == 0 { return 0 }
+    let w: u64 = ft_bits(sty)
+    let mw: u64 = ft_mask(sty)
+    let saved_l1: u64 = sp_out[1]
+    let saved_ijm: u64 = if_join_mode[0]
+    sp_out[1] = 1
+    if_join_mode[0] = 1
+    let (v_lo0, v_hi0, v_ov, v_sp) = abs_eval_expr(f, v_in)
+    let (sh_lo0, sh_hi0, sh_ov, sh_sp) = abs_eval_expr(f, sh_in)
+    if_join_mode[0] = saved_ijm
+    sp_out[1] = saved_l1
+    if v_ov != 0 or v_sp != 0 or sh_ov != 0 or sh_sp != 0 { return 0 }
+    let (_v_lo, v_hi, v_ex) = iv_conv(v_lo0, v_hi0, node_val_ty(v_in), sty)
+    let (sh_lo, sh_hi, sh_ex) = iv_conv(sh_lo0, sh_hi0, node_val_ty(sh_in), sty)
+    if v_ex == 0 or sh_ex == 0 or sh_lo > sh_hi or sh_hi >= w { return 0 }
+    if sh_hi == 0 or (v_hi <= mw and (v_hi >> (w - sh_hi)) == 0) { return 1 }
+    let vp_in: u64 = peel_expr(f, v_in)
+    let shp_in: u64 = peel_expr(f, sh_in)
+    let na: u64 = if qm[20] <= 64 { qm[20] } else { 64 }
+    let dc: u64 = if env_dec_cnt[f] <= 32 { env_dec_cnt[f] } else { 32 }
+    let tot: u64 = na + dc
+    let hi: u64 = 0
+    loop {
+        if hi >= tot { break }
+        let hnd: u64 = if hi < na { asm_atom_nd[hi] } else { env_dec_nd[f * 32 + (hi - na)] }
+        let hv: u8 = if hi < na { asm_atom_val[hi] } else { env_dec_val[f * 32 + (hi - na)] }
+        if hnd != 0 {
+            let hty: u64 = ExprNode.get(expr_arena, hnd, ty)
+            let hop: u64 = ExprNode.get(expr_arena, hnd, op)
+            if ft_flt(hty) == 0 and ft_sig(hty) == 0 and (hop == OpKind.Eq or (hop >= OpKind.Lt and hop <= OpKind.Ge)) {
+                let eff: u64 = hop
+                if hv == 0 {
+                    if hop == OpKind.Lt { eff = OpKind.Ge }
+                    else if hop == OpKind.Le { eff = OpKind.Gt }
+                    else if hop == OpKind.Gt { eff = OpKind.Le }
+                    else if hop == OpKind.Ge { eff = OpKind.Lt }
+                    else { eff = OpKind.Ne }
+                }
+                if eff == OpKind.Le or eff == OpKind.Lt or eff == OpKind.Ge or eff == OpKind.Gt or eff == OpKind.Eq {
+                    let ha: u64 = peel_expr(f, ExprNode.get(expr_arena, hnd, a))
+                    let hb: u64 = peel_expr(f, ExprNode.get(expr_arena, hnd, b))
+                    let hl0: u64 = if eff == OpKind.Ge or eff == OpKind.Gt { hb } else { ha }
+                    let hr0: u64 = if eff == OpKind.Ge or eff == OpKind.Gt { ha } else { hb }
+                    let n_try: u64 = if eff == OpKind.Eq { 2 } else { 1 }
+                    let ti: u64 = 0
+                    loop {
+                        if ti >= n_try { break }
+                        let hl: u64 = if ti == 0 { hl0 } else { hr0 }
+                        let hr: u64 = if ti == 0 { hr0 } else { hl0 }
+                        if hr != 0 and ExprNode.get(expr_arena, hr, op) == OpKind.Shr {
+                            let rty: u64 = ExprNode.get(expr_arena, hr, ty)
+                            if ft_flt(rty) == 0 and ft_sig(rty) == 0 {
+                                let t_nd: u64 = ExprNode.get(expr_arena, hr, a)
+                                let hsh: u64 = ExprNode.get(expr_arena, hr, b)
+                                if t_nd != 0 and hsh != 0
+                                   and edge_ok(f, hl, hty) == 1 and edge_ok(f, hr, hty) == 1
+                                   and edge_ok(f, hl, sty) == 1 and edge_ok(f, hr, sty) == 1
+                                   and edge_ok(f, t_nd, rty) == 1
+                                   and expr_eq_f(f, hl, vp_in) == 1
+                                   and expr_eq_f(f, peel_expr(f, hsh), shp_in) == 1 {
+                                    let saved_l1t: u64 = sp_out[1]
+                                    let saved_ijmt: u64 = if_join_mode[0]
+                                    sp_out[1] = 1
+                                    if_join_mode[0] = 1
+                                    let (t_lo0, t_hi0, t_ov, t_sp) = abs_eval_expr(f, t_nd)
+                                    if_join_mode[0] = saved_ijmt
+                                    sp_out[1] = saved_l1t
+                                    if t_ov == 0 and t_sp == 0 {
+                                        let (_tlo_c, t_hi_c, t_ex) = iv_conv(t_lo0, t_hi0, node_val_ty(t_nd), rty)
+                                        if t_ex == 1 and t_hi_c <= mw {
+                                            return 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ti = ti + 1
+                    }
+                }
+            }
+        }
+        hi = hi + 1
+    }
+    0
+
+// P2-2 Pattern 6: prove unsigned `a * b <= t_val <= tmax` from an active hypothesis `u <= T / v`
+// (or `<` or `==`) with `v_lo >= 1` and `t_val <= tmax`. Returns `(1, t_val)` on success, `(0, 0)` otherwise.
+fn mul_no_ovf_from_div_hyp(f: u64, a: u64, b: u64, ty: u64, tmax: u64) cap(io) -> (u64, u64) =
+    if f >= 64 or ft_flt(ty) != 0 or ft_sig(ty) != 0 { return (0, 0) }
+    if edge_ok(f, a, ty) == 0 or edge_ok(f, b, ty) == 0 { return (0, 0) }
+    let pa: u64 = peel_expr(f, a)
+    let pb: u64 = peel_expr(f, b)
+    let na: u64 = if qm[20] <= 64 { qm[20] } else { 64 }
+    let dc: u64 = if env_dec_cnt[f] <= 32 { env_dec_cnt[f] } else { 32 }
+    let tot: u64 = na + dc
+    let hi: u64 = 0
+    loop {
+        if hi >= tot { break }
+        let hnd: u64 = if hi < na { asm_atom_nd[hi] } else { env_dec_nd[f * 32 + (hi - na)] }
+        let hv: u8 = if hi < na { asm_atom_val[hi] } else { env_dec_val[f * 32 + (hi - na)] }
+        if hnd != 0 {
+            let hty: u64 = ExprNode.get(expr_arena, hnd, ty)
+            let hop: u64 = ExprNode.get(expr_arena, hnd, op)
+            if ft_flt(hty) == 0 and ft_sig(hty) == 0 and (hop == OpKind.Eq or (hop >= OpKind.Lt and hop <= OpKind.Ge)) {
+                let eff: u64 = hop
+                if hv == 0 {
+                    if hop == OpKind.Lt { eff = OpKind.Ge }
+                    else if hop == OpKind.Le { eff = OpKind.Gt }
+                    else if hop == OpKind.Gt { eff = OpKind.Le }
+                    else if hop == OpKind.Ge { eff = OpKind.Lt }
+                    else { eff = OpKind.Ne }
+                }
+                if eff == OpKind.Le or eff == OpKind.Lt or eff == OpKind.Ge or eff == OpKind.Gt or eff == OpKind.Eq {
+                    let ha: u64 = peel_expr(f, ExprNode.get(expr_arena, hnd, a))
+                    let hb: u64 = peel_expr(f, ExprNode.get(expr_arena, hnd, b))
+                    let hl: u64 = if eff == OpKind.Ge or eff == OpKind.Gt { hb } else { ha }
+                    let hr: u64 = if eff == OpKind.Ge or eff == OpKind.Gt { ha } else { hb }
+                    let n_try: u64 = if eff == OpKind.Eq { 2 } else { 1 }
+                    let ti: u64 = 0
+                    loop {
+                        if ti >= n_try { break }
+                        let u_nd: u64 = if ti == 0 { hl } else { hr }
+                        let div_nd: u64 = if ti == 0 { hr } else { hl }
+                        if div_nd != 0 and ExprNode.get(expr_arena, div_nd, op) == OpKind.Div {
+                            let rty: u64 = ExprNode.get(expr_arena, div_nd, ty)
+                            let rmd: u64 = ExprNode.get(expr_arena, div_nd, mode)
+                            if ft_flt(rty) == 0 and ft_sig(rty) == 0 and rmd != ArithMode.Sat {
+                                let t_nd: u64 = ExprNode.get(expr_arena, div_nd, a)
+                                let v_nd: u64 = ExprNode.get(expr_arena, div_nd, b)
+                                if t_nd != 0 and v_nd != 0
+                                   and edge_ok(f, t_nd, rty) == 1 and edge_ok(f, v_nd, rty) == 1
+                                   and edge_ok(f, u_nd, hty) == 1 and edge_ok(f, div_nd, hty) == 1
+                                   and edge_ok(f, u_nd, ty) == 1 and edge_ok(f, v_nd, ty) == 1 {
+                                    let vp_nd: u64 = peel_expr(f, v_nd)
+                                    if (expr_eq_f(f, u_nd, pa) == 1 and expr_eq_f(f, vp_nd, pb) == 1)
+                                       or (expr_eq_f(f, u_nd, pb) == 1 and expr_eq_f(f, vp_nd, pa) == 1) {
+                                        let is_tc: u64 = if ExprNode.get(expr_arena, t_nd, op) == OpKind.ConstInt { 1 } else { 0 }
+                                        let saved_l1m: u64 = sp_out[1]
+                                        let saved_ijmm: u64 = if_join_mode[0]
+                                        sp_out[1] = 1
+                                        if_join_mode[0] = 1
+                                        let (tlo0, thi0, tov, tsp) = abs_eval_expr(f, t_nd)
+                                        let (vlo0, vhi0, vov, vsp) = abs_eval_expr(f, v_nd)
+                                        if_join_mode[0] = saved_ijmm
+                                        sp_out[1] = saved_l1m
+                                        let (_tlo_c, thi_c, tex) = iv_conv(tlo0, thi0, node_val_ty(t_nd), rty)
+                                        let (vlo_c, _vhi_c, vex) = iv_conv(vlo0, vhi0, node_val_ty(v_nd), rty)
+                                        let t_val: u64 = if is_tc == 1 { ExprNode.get(expr_arena, t_nd, val) & ft_mask(rty) } else { thi_c }
+                                        let t_ok: u64 = if is_tc == 1 { 1 } else if tov == 0 and tsp == 0 and tex == 1 { 1 } else { 0 }
+                                        let v_ok: u64 = if vov == 0 and vsp == 0 and vex == 1 and vlo_c >= 1 { 1 } else { 0 }
+                                        if t_ok == 1 and v_ok == 1 and t_val <= tmax {
+                                            return (1, t_val)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ti = ti + 1
+                    }
+                }
+            }
+        }
+        hi = hi + 1
+    }
+    (0, 0)
 
 // Rule 2s: prove one signed mathematical bound on Checked `a + b` (want_sub_rhs=1, from `u <= K - v`
 // or `u >= K - v`) or Checked `a - b` (want_sub_rhs=0, from `u <= K + v` or `u >= K + v`), where `K`
@@ -9847,6 +10281,16 @@ fn abs_check_pred_nosplit_impl(f: u64, pred: u64) cap(io) -> u64 =
                 if opk == OpKind.Eq or opk == OpKind.Le or opk == OpKind.Ge { return 1 }
                 if opk == OpKind.Ne or opk == OpKind.Lt or opk == OpKind.Gt { return 2 }
             }
+            // P2-2 Pattern 2: Equality congruence closure fallback for composed bitwise/summary equalities
+            if is_flt == 0 and eqc_meta[3] == 1 and eqc_meta[1] == f and sp_out[3] == 0 {
+                sp_out[3] = 1
+                let eqc_hit: u64 = eqc_check_eq(f, pa_peel, pb_peel, ty)
+                sp_out[3] = 0
+                if eqc_hit == 1 {
+                    if opk == OpKind.Eq or opk == OpKind.Le or opk == OpKind.Ge { return 1 }
+                    if opk == OpKind.Ne or opk == OpKind.Lt or opk == OpKind.Gt { return 2 }
+                }
+            }
             // PP-54: Unsigned Checked `Add(x, y) >= x` and `Add(x, y) >= y` (sound since `ao == 0, bo == 0` guarantees no overflow)
             if is_flt == 0 and is_sig == 0 and (opk == OpKind.Le or opk == OpKind.Ge) {
                 let lo_p: u64 = if opk == OpKind.Le { pa_peel } else { pb_peel }
@@ -9861,6 +10305,36 @@ fn abs_check_pred_nosplit_impl(f: u64, pred: u64) cap(io) -> u64 =
                    and (expr_eq_f(f, lo_p, peel_expr(f, ExprNode.get(expr_arena, hi_p, a))) == 1
                         or expr_eq_f(f, lo_p, peel_expr(f, ExprNode.get(expr_arena, hi_p, b))) == 1) {
                     return 1
+                }
+                // P2-2 Pattern 6: Non-overflowing unsigned `Mul(x, y) >= x` (when `y_lo >= 1`) and `Mul(x, y) >= y` (when `x_lo >= 1`)
+                if hi_p != 0 and ExprNode.get(expr_arena, hi_p, op) == OpKind.Mul {
+                    let mty_p: u64 = ExprNode.get(expr_arena, hi_p, ty)
+                    let mmd_p: u64 = ExprNode.get(expr_arena, hi_p, mode)
+                    if ft_sig(mty_p) == 0 and ft_flt(mty_p) == 0
+                       and (mmd_p == ArithMode.Checked or (mmd_p == ArithMode.Wrap and wrap_op_no_ovf(f, hi_p) == 1))
+                       and edge_ok(f, hi_p, ty) == 1 and edge_ok(f, lo_p, ty) == 1 {
+                        let mx_p: u64 = ExprNode.get(expr_arena, hi_p, a)
+                        let my_p: u64 = ExprNode.get(expr_arena, hi_p, b)
+                        if mx_p != 0 and my_p != 0 and edge_ok(f, mx_p, mty_p) == 1 and edge_ok(f, my_p, mty_p) == 1 {
+                            let oth_mul: u64 =
+                                if expr_eq_f(f, lo_p, peel_expr(f, mx_p)) == 1 { my_p }
+                                else if expr_eq_f(f, lo_p, peel_expr(f, my_p)) == 1 { mx_p }
+                                else { 0 }
+                            if oth_mul != 0 {
+                                let saved_l1_mp: u64 = sp_out[1]
+                                let saved_ijm_mp: u64 = if_join_mode[0]
+                                sp_out[1] = 1
+                                if_join_mode[0] = 1
+                                let (olo_m0, ohi_m0, oov_m, osp_m) = abs_eval_expr(f, oth_mul)
+                                if_join_mode[0] = saved_ijm_mp
+                                sp_out[1] = saved_l1_mp
+                                if oov_m == 0 and osp_m == 0 {
+                                    let (olo_mc, _ohi_mc, oex_m) = iv_conv(olo_m0, ohi_m0, node_val_ty(oth_mul), mty_p)
+                                    if oex_m == 1 and olo_mc >= 1 { return 1 }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if is_flt == 1 {
@@ -10043,35 +10517,121 @@ fn abs_check_pred_nosplit_impl(f: u64, pred: u64) cap(io) -> u64 =
                     }
                 }
             }
-            // PP-56: Unsigned monotonicity for Shr/Div/Shl/Mul with the same constant RHS
+            // PP-56 + W47-A1-9: Multi-layer unsigned monotonicity (depth < 4) for matching outer
+            // Shr(_, k), Div(_, d>=1), checked Shl(_, k), checked Mul(_, c), checked Add(_, c),
+            // checked Sub(_, c), and alignment BitAnd(_, hm) (`pow2_align_mask >= 2`), peeling `let`s!
             if is_flt == 0 and is_sig == 0 and (opk == OpKind.Le or opk == OpKind.Ge) and sp_out[3] == 0 {
-                let lo_m: u64 = if opk == OpKind.Le { pa_peel } else { pb_peel }
-                let hi_m: u64 = if opk == OpKind.Le { pb_peel } else { pa_peel }
-                if lo_m != 0 and hi_m != 0 {
+                let cur_lo: u64 = if opk == OpKind.Le { pa_peel } else { pb_peel }
+                let cur_hi: u64 = if opk == OpKind.Le { pb_peel } else { pa_peel }
+                let cur_ty: u64 = ty
+                let depth_m: u64 = 0
+                loop {
+                    if depth_m >= 4 or cur_lo == 0 or cur_hi == 0 { break }
+                    if edge_ok(f, cur_lo, cur_ty) == 0 or edge_ok(f, cur_hi, cur_ty) == 0 { break }
+                    let lo_m: u64 = peel_expr(f, cur_lo)
+                    let hi_m: u64 = peel_expr(f, cur_hi)
+                    if lo_m == 0 or hi_m == 0 or edge_ok(f, lo_m, cur_ty) == 0 or edge_ok(f, hi_m, cur_ty) == 0 { break }
                     let lop_m: u64 = ExprNode.get(expr_arena, lo_m, op)
                     let hop_m: u64 = ExprNode.get(expr_arena, hi_m, op)
                     let lty_m: u64 = ExprNode.get(expr_arena, lo_m, ty)
                     let hty_m: u64 = ExprNode.get(expr_arena, hi_m, ty)
-                    if lop_m == hop_m and lty_m == hty_m and ft_sig(lty_m) == 0 and ft_flt(lty_m) == 0
-                       and (lop_m == OpKind.Shr or lop_m == OpKind.Div
-                            or (lop_m == OpKind.Shl and ExprNode.get(expr_arena, lo_m, mode) == ArithMode.Checked and ExprNode.get(expr_arena, hi_m, mode) == ArithMode.Checked)
-                            or (lop_m == OpKind.Mul and ExprNode.get(expr_arena, lo_m, mode) == ArithMode.Checked and ExprNode.get(expr_arena, hi_m, mode) == ArithMode.Checked))
-                       and edge_ok(f, lo_m, ty) == 1 and edge_ok(f, hi_m, ty) == 1 {
+                    if lop_m != hop_m or lty_m != hty_m or ft_sig(lty_m) != 0 or ft_flt(lty_m) != 0 { break }
+                    let la_m: u64 = 0
+                    let ha_m: u64 = 0
+                    let step_ok_m: u64 = 0
+                    if lop_m == OpKind.Shr or lop_m == OpKind.Div
+                       or (lop_m == OpKind.Shl and ExprNode.get(expr_arena, lo_m, mode) == ArithMode.Checked and ExprNode.get(expr_arena, hi_m, mode) == ArithMode.Checked)
+                       or (lop_m == OpKind.Sub and ExprNode.get(expr_arena, lo_m, mode) == ArithMode.Checked and ExprNode.get(expr_arena, hi_m, mode) == ArithMode.Checked) {
                         let lb_m: u64 = ExprNode.get(expr_arena, lo_m, b)
                         let hb_m: u64 = ExprNode.get(expr_arena, hi_m, b)
                         let (lbc_ok, lbc_v) = eq_const_uint_val(lb_m)
                         let (hbc_ok, hbc_v) = eq_const_uint_val(hb_m)
-                        if lbc_ok == 1 and hbc_ok == 1 and lbc_v == hbc_v and (lop_m != OpKind.Div or lbc_v >= 1) {
-                            let la_m: u64 = ExprNode.get(expr_arena, lo_m, a)
-                            let ha_m: u64 = ExprNode.get(expr_arena, hi_m, a)
-                            if edge_ok(f, la_m, lty_m) == 1 and edge_ok(f, ha_m, hty_m) == 1 {
-                                sp_out[3] = 1
-                                let mono_ok: u64 = lin_check_le(f, la_m, ha_m, 0)
-                                sp_out[3] = 0
-                                if mono_ok == 1 { return 1 }
-                            }
+                        if lbc_ok == 1 and hbc_ok == 1 and lbc_v == hbc_v
+                           and edge_ok(f, lb_m, lty_m) == 1 and edge_ok(f, hb_m, hty_m) == 1
+                           and (lop_m != OpKind.Div or lbc_v >= 1)
+                           and ((lop_m != OpKind.Shr and lop_m != OpKind.Shl) or lbc_v < ft_bits(lty_m)) {
+                            la_m = ExprNode.get(expr_arena, lo_m, a)
+                            ha_m = ExprNode.get(expr_arena, hi_m, a)
+                            step_ok_m = 1
+                        }
+                    } else if (lop_m == OpKind.Mul or lop_m == OpKind.Add)
+                              and ExprNode.get(expr_arena, lo_m, mode) == ArithMode.Checked
+                              and ExprNode.get(expr_arena, hi_m, mode) == ArithMode.Checked {
+                        let la0_m: u64 = ExprNode.get(expr_arena, lo_m, a)
+                        let lb0_m: u64 = ExprNode.get(expr_arena, lo_m, b)
+                        let ha0_m: u64 = ExprNode.get(expr_arena, hi_m, a)
+                        let hb0_m: u64 = ExprNode.get(expr_arena, hi_m, b)
+                        let (lb_ok, lb_v) = eq_const_uint_val(lb0_m)
+                        let (la_ok, la_v) = eq_const_uint_val(la0_m)
+                        let (hb_ok, hb_v) = eq_const_uint_val(hb0_m)
+                        let (ha_ok, ha_v) = eq_const_uint_val(ha0_m)
+                        let lc_nd: u64 = if lb_ok == 1 { lb0_m } else if la_ok == 1 { la0_m } else { 0 }
+                        let lc_v: u64 = if lb_ok == 1 { lb_v } else { la_v }
+                        let lx_nd: u64 = if lb_ok == 1 { la0_m } else { lb0_m }
+                        let hc_nd: u64 = if hb_ok == 1 { hb0_m } else if ha_ok == 1 { ha0_m } else { 0 }
+                        let hc_v: u64 = if hb_ok == 1 { hb_v } else { ha_v }
+                        let hx_nd: u64 = if hb_ok == 1 { ha0_m } else { hb0_m }
+                        if lc_nd != 0 and hc_nd != 0 and lc_v == hc_v
+                           and edge_ok(f, lc_nd, lty_m) == 1 and edge_ok(f, hc_nd, hty_m) == 1 {
+                            la_m = lx_nd
+                            ha_m = hx_nd
+                            step_ok_m = 1
+                        }
+                    } else if lop_m == OpKind.BitAnd {
+                        let tm_m: u64 = ft_mask(lty_m)
+                        let bw_m: u64 = ft_bits(lty_m)
+                        let la0_m: u64 = ExprNode.get(expr_arena, lo_m, a)
+                        let lb0_m: u64 = ExprNode.get(expr_arena, lo_m, b)
+                        let ha0_m: u64 = ExprNode.get(expr_arena, hi_m, a)
+                        let hb0_m: u64 = ExprNode.get(expr_arena, hi_m, b)
+                        let lhm_ok: u64 = 0
+                        let lhm_v: u64 = 0
+                        let lx_m: u64 = 0
+                        if lb0_m != 0 and edge_ok(f, lb0_m, lty_m) == 1 {
+                            let (c_ok, c_v) = if ExprNode.get(expr_arena, lb0_m, op) == OpKind.ConstInt { eq_const_uint_val(lb0_m) }
+                                else if ExprNode.get(expr_arena, lb0_m, ty) == lty_m { lin_const_bit_u64(lb0_m, tm_m) }
+                                else { (0, 0) }
+                            if c_ok == 1 and pow2_align_mask(c_v, tm_m, bw_m) >= 2 { lhm_ok = 1; lhm_v = c_v & tm_m; lx_m = la0_m }
+                        }
+                        if lhm_ok == 0 and la0_m != 0 and edge_ok(f, la0_m, lty_m) == 1 {
+                            let (c_ok, c_v) = if ExprNode.get(expr_arena, la0_m, op) == OpKind.ConstInt { eq_const_uint_val(la0_m) }
+                                else if ExprNode.get(expr_arena, la0_m, ty) == lty_m { lin_const_bit_u64(la0_m, tm_m) }
+                                else { (0, 0) }
+                            if c_ok == 1 and pow2_align_mask(c_v, tm_m, bw_m) >= 2 { lhm_ok = 1; lhm_v = c_v & tm_m; lx_m = lb0_m }
+                        }
+                        let hhm_ok: u64 = 0
+                        let hhm_v: u64 = 0
+                        let hx_m: u64 = 0
+                        if lhm_ok == 1 and hb0_m != 0 and edge_ok(f, hb0_m, hty_m) == 1 {
+                            let (c_ok, c_v) = if ExprNode.get(expr_arena, hb0_m, op) == OpKind.ConstInt { eq_const_uint_val(hb0_m) }
+                                else if ExprNode.get(expr_arena, hb0_m, ty) == hty_m { lin_const_bit_u64(hb0_m, tm_m) }
+                                else { (0, 0) }
+                            if c_ok == 1 and pow2_align_mask(c_v, tm_m, bw_m) >= 2 { hhm_ok = 1; hhm_v = c_v & tm_m; hx_m = ha0_m }
+                        }
+                        if lhm_ok == 1 and hhm_ok == 0 and ha0_m != 0 and edge_ok(f, ha0_m, hty_m) == 1 {
+                            let (c_ok, c_v) = if ExprNode.get(expr_arena, ha0_m, op) == OpKind.ConstInt { eq_const_uint_val(ha0_m) }
+                                else if ExprNode.get(expr_arena, ha0_m, ty) == hty_m { lin_const_bit_u64(ha0_m, tm_m) }
+                                else { (0, 0) }
+                            if c_ok == 1 and pow2_align_mask(c_v, tm_m, bw_m) >= 2 { hhm_ok = 1; hhm_v = c_v & tm_m; hx_m = hb0_m }
+                        }
+                        if lhm_ok == 1 and hhm_ok == 1 and lhm_v == hhm_v {
+                            la_m = lx_m
+                            ha_m = hx_m
+                            step_ok_m = 1
                         }
                     }
+                    if step_ok_m == 0 or la_m == 0 or ha_m == 0
+                       or edge_ok(f, la_m, lty_m) == 0 or edge_ok(f, ha_m, hty_m) == 0 {
+                        break
+                    }
+                    cur_lo = la_m
+                    cur_hi = ha_m
+                    cur_ty = lty_m
+                    depth_m = depth_m + 1
+                    sp_out[3] = 1
+                    let mono_ok: u64 = if expr_eq_f(f, peel_expr(f, cur_lo), peel_expr(f, cur_hi)) == 1 { 1 } else { lin_check_le(f, cur_lo, cur_hi, 0) }
+                    sp_out[3] = 0
+                    if mono_ok == 1 { return 1 }
                 }
             }
         }
@@ -10115,6 +10675,39 @@ fn abs_check_pred_nosplit_impl(f: u64, pred: u64) cap(io) -> u64 =
                 let ox: u64 = ExprNode.get(expr_arena, or_nd, a)
                 let oy: u64 = ExprNode.get(expr_arena, or_nd, b)
                 if expr_eq_f(f, ox, lo_or) == 1 or expr_eq_f(f, oy, lo_or) == 1 { return 1 }
+            }
+            // P2-2 Pattern 3: Unsigned symbolic shift monotonicity (`v >> sh <= v` and `v << sh >= v`)
+            let lo_sh: u64 = if opk == OpKind.Le { pa_peel } else { pb_peel }
+            let hi_sh: u64 = if opk == OpKind.Le { pb_peel } else { pa_peel }
+            if lo_sh != 0 and hi_sh != 0 and ExprNode.get(expr_arena, lo_sh, op) == OpKind.Shr {
+                let sty_r: u64 = ExprNode.get(expr_arena, lo_sh, ty)
+                let sv_r: u64 = ExprNode.get(expr_arena, lo_sh, a)
+                if ft_flt(sty_r) == 0 and ft_sig(sty_r) == 0
+                   and edge_ok(f, lo_sh, ty) == 1 and edge_ok(f, hi_sh, ty) == 1
+                   and sv_r != 0 and edge_ok(f, sv_r, sty_r) == 1
+                   and expr_eq_f(f, peel_expr(f, sv_r), hi_sh) == 1 {
+                    return 1
+                }
+            }
+            if lo_sh != 0 and hi_sh != 0 and ExprNode.get(expr_arena, hi_sh, op) == OpKind.Shl and sp_out[3] == 0 {
+                let sty_l: u64 = ExprNode.get(expr_arena, hi_sh, ty)
+                let sv_l: u64 = ExprNode.get(expr_arena, hi_sh, a)
+                if ft_flt(sty_l) == 0 and ft_sig(sty_l) == 0
+                   and edge_ok(f, lo_sh, ty) == 1 and edge_ok(f, hi_sh, ty) == 1
+                   and sv_l != 0 and edge_ok(f, sv_l, sty_l) == 1
+                   and expr_eq_f(f, peel_expr(f, sv_l), lo_sh) == 1 {
+                    sp_out[3] = 1
+                    let shl_ok: u64 = shl_no_ovf_proved(f, hi_sh, ty)
+                    sp_out[3] = 0
+                    if shl_ok == 1 { return 1 }
+                }
+            }
+            // P2-2 Pattern 4: Tnum disjointness `(zm & om) == 0 => om <= ~zm`
+            if lo_sh != 0 and hi_sh != 0 and sp_out[3] == 0 {
+                sp_out[3] = 1
+                let bz_ok: u64 = bitand_zero_cmpl_le(f, lo_sh, hi_sh, ty)
+                sp_out[3] = 0
+                if bz_ok == 1 { return 1 }
             }
         }
         // 5d. PP-64.1: Bitwise XOR zero/nonzero <=> equality/distinctness (`(a ^ b) != 0` iff `a != b`)
@@ -10800,6 +11393,35 @@ fn env_propagate_bitand_ne(f: u64) cap(io) -> u64 =
     }
     1
 
+// P2-2 Pattern 1: Append derived atomic comparison `(pred, truth)` into `asm_atom_nd[0..64)`
+// (dedupes identical pairs, sets `env_bot[f] = 1` on opposite truth, bumps `env_gen[0]` on insertion;
+// NEVER touches `env_dec_nd`!).
+fn asm_record_derived_atom(f: u64, pred: u64, truth: u64) cap(io) -> u64 =
+    if f >= 64 or pred == 0 or env_bot[f] != 0 { return 0 }
+    let opk: u64 = ExprNode.get(expr_arena, pred, op)
+    if opk < OpKind.Eq or opk > OpKind.Ge { return 0 }
+    let tv: u8 = if truth != 0 { 1 } else { 0 }
+    let n: u64 = if qm[20] <= 64 { qm[20] } else { 64 }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if asm_atom_nd[i] == pred {
+            if asm_atom_val[i] == tv { return 0 }
+            env_bot[f] = 1
+            env_gen[0] = env_gen[0] + 1
+            return 1
+        }
+        i = i + 1
+    }
+    if n < 64 {
+        asm_atom_nd[n] = pred
+        asm_atom_val[n] = tv
+        qm[20] = n + 1
+        env_gen[0] = env_gen[0] + 1
+        return 1
+    }
+    0
+
 fn env_assume_pred(f: u64, pred: u64, truth: u64) cap(io) -> u64 =
     env_assume_pred_d(f, pred, truth, 0)
 
@@ -10847,12 +11469,14 @@ fn env_assume_pred_d(f: u64, pred: u64, truth: u64, depth: u64) cap(io) -> u64 =
     if opk == OpKind.BAnd {
         if truth == 1 {
             let _r1: u64 = env_assume_pred_d(f, a, 1, depth + 1)
+            if env_bot[f] != 0 { return 1 }
             let _r2: u64 = env_assume_pred_d(f, b, 1, depth + 1)
         } else {
             let pa: u64 = abs_check_pred_nosplit(f, a)
-            let pb: u64 = abs_check_pred_nosplit(f, b)
-            if pa == 2 or pb == 2 { return 1 }
+            if pa == 2 { return 1 }
             if pa == 1 { return env_assume_pred_d(f, b, 0, depth + 1) }
+            let pb: u64 = abs_check_pred_nosplit(f, b)
+            if pb == 2 { return 1 }
             if pb == 1 { return env_assume_pred_d(f, a, 0, depth + 1) }
             if sp_out[0] == 0 { sp_out[0] = a }
         }
@@ -10861,12 +11485,14 @@ fn env_assume_pred_d(f: u64, pred: u64, truth: u64, depth: u64) cap(io) -> u64 =
     if opk == OpKind.BOr {
         if truth == 0 {
             let _r1: u64 = env_assume_pred_d(f, a, 0, depth + 1)
+            if env_bot[f] != 0 { return 1 }
             let _r2: u64 = env_assume_pred_d(f, b, 0, depth + 1)
         } else {
             let pa: u64 = abs_check_pred_nosplit(f, a)
-            let pb: u64 = abs_check_pred_nosplit(f, b)
-            if pa == 1 or pb == 1 { return 1 }
+            if pa == 1 { return 1 }
             if pa == 2 { return env_assume_pred_d(f, b, 1, depth + 1) }
+            let pb: u64 = abs_check_pred_nosplit(f, b)
+            if pb == 1 { return 1 }
             if pb == 2 { return env_assume_pred_d(f, a, 1, depth + 1) }
             if sp_out[0] == 0 { sp_out[0] = a }
         }
@@ -10875,12 +11501,14 @@ fn env_assume_pred_d(f: u64, pred: u64, truth: u64, depth: u64) cap(io) -> u64 =
     if opk == OpKind.Implies {
         if truth == 0 {
             let _r1: u64 = env_assume_pred_d(f, a, 1, depth + 1)
+            if env_bot[f] != 0 { return 1 }
             let _r2: u64 = env_assume_pred_d(f, b, 0, depth + 1)
         } else {
             let pa: u64 = abs_check_pred_nosplit(f, a)
-            let pb: u64 = abs_check_pred_nosplit(f, b)
-            if pa == 2 or pb == 1 { return 1 }
+            if pa == 2 { return 1 }
             if pa == 1 { return env_assume_pred_d(f, b, 1, depth + 1) }
+            let pb: u64 = abs_check_pred_nosplit(f, b)
+            if pb == 1 { return 1 }
             if pb == 2 { return env_assume_pred_d(f, a, 0, depth + 1) }
             if sp_out[0] == 0 { sp_out[0] = a }
         }
@@ -10908,6 +11536,10 @@ fn env_assume_pred_d(f: u64, pred: u64, truth: u64, depth: u64) cap(io) -> u64 =
     if (truth == 1 and cur_p == 2) or (truth == 0 and cur_p == 1) {
         env_bot[f] = 1
         return 1
+    }
+    if qm[24] == 1 and depth > 0 and opk >= OpKind.Eq and opk <= OpKind.Ge {
+        let _ra: u64 = asm_record_derived_atom(f, pred, truth)
+        if env_bot[f] != 0 { return 1 }
     }
 
     let is_flt: u64 = ft_flt(ty)
@@ -11642,8 +12274,7 @@ fn env_record_bitand_dbm(f: u64, vid: u64, root: u64, lvty: u64) cap(io) -> u64 
                 }
             } else if edge_ok(f, cur, lvty) == 1 {
                 let (mf: u64, mv: u64, moff: i64) = extract_var_off(f, cur)
-                if mf == 1 and mv < 32 and mv != vid and var_flt_c[mv] == 0 and var_sig_c[mv] == 0
-                   and env_hi[f * 32 + mv] <= 9223372036854775807 {
+                if mf == 1 and mv < 32 and mv != vid and var_flt_c[mv] == 0 and var_sig_c[mv] == 0 {
                     let _dba: u64 = env_add_dbm(f, vid, mv, moff)
                     added = 1
                 }
@@ -11652,8 +12283,263 @@ fn env_record_bitand_dbm(f: u64, vid: u64, root: u64, lvty: u64) cap(io) -> u64 
     }
     added
 
+// P2-2 Pattern 2: Union-Find equality congruence closure over active integer equality hypotheses.
+fn eqc_find(x_in: u64) cap(io) -> u64 =
+    let r: u64 = x_in
+    let st: u64 = 0
+    loop {
+        if r >= 96 or st >= 96 { break }
+        let p: u64 = eqc_par[r]
+        if p == r { break }
+        r = p
+        st = st + 1
+    }
+    let cur: u64 = x_in
+    st = 0
+    loop {
+        if cur >= 96 or cur == r or st >= 96 { break }
+        let nxt: u64 = eqc_par[cur]
+        eqc_par[cur] = r
+        cur = nxt
+        st = st + 1
+    }
+    r
+
+fn eqc_in_same_class(f: u64, a_nd: u64, b_nd: u64, sig: u64) cap(io) -> u64 =
+    let n_ep: u64 = if eqc_meta[0] <= 96 { eqc_meta[0] } else { 96 }
+    let ia: u64 = 0
+    loop {
+        if ia >= n_ep { break }
+        if ft_sig(eqc_ty[ia]) == sig and (eqc_ep[ia] == a_nd or expr_eq_f(f, eqc_ep[ia], a_nd) == 1) {
+            let ra: u64 = eqc_find(ia)
+            let ib: u64 = 0
+            loop {
+                if ib >= n_ep { break }
+                if eqc_find(ib) == ra and ft_sig(eqc_ty[ib]) == sig
+                   and (eqc_ep[ib] == b_nd or expr_eq_f(f, eqc_ep[ib], b_nd) == 1) {
+                    return 1
+                }
+                ib = ib + 1
+            }
+        }
+        ia = ia + 1
+    }
+    0
+
+fn eqc_check_eq(f: u64, a_nd: u64, b_nd: u64, ty: u64) cap(io) -> u64 =
+    if f >= 64 or a_nd == 0 or b_nd == 0 or ft_flt(ty) != 0 { return 0 }
+    if eqc_meta[3] != 1 or eqc_meta[1] != f { return 0 }
+    if edge_ok(f, a_nd, ty) == 0 or edge_ok(f, b_nd, ty) == 0 { return 0 }
+    let sig: u64 = ft_sig(ty)
+    if eqc_in_same_class(f, a_nd, b_nd, sig) == 1 { return 1 }
+    // 1-step congruence for matching integer pure ops
+    let aop: u64 = ExprNode.get(expr_arena, a_nd, op)
+    let bop: u64 = ExprNode.get(expr_arena, b_nd, op)
+    let aty: u64 = ExprNode.get(expr_arena, a_nd, ty)
+    let bty: u64 = ExprNode.get(expr_arena, b_nd, ty)
+    if aop == bop and aty == bty and ft_flt(aty) == 0
+       and ExprNode.get(expr_arena, a_nd, mode) == ExprNode.get(expr_arena, b_nd, mode) {
+        let osig: u64 = ft_sig(aty)
+        if aop == OpKind.Not or aop == OpKind.Neg {
+            let aa: u64 = peel_expr(f, ExprNode.get(expr_arena, a_nd, a))
+            let ba: u64 = peel_expr(f, ExprNode.get(expr_arena, b_nd, a))
+            if aa != 0 and ba != 0 and edge_ok(f, aa, aty) == 1 and edge_ok(f, ba, bty) == 1
+               and (expr_eq_f(f, aa, ba) == 1 or eqc_in_same_class(f, aa, ba, osig) == 1) {
+                return 1
+            }
+        } else if (aop >= OpKind.Add and aop <= OpKind.Shr) or aop == OpKind.Min or aop == OpKind.Max {
+            let aa: u64 = peel_expr(f, ExprNode.get(expr_arena, a_nd, a))
+            let ab: u64 = peel_expr(f, ExprNode.get(expr_arena, a_nd, b))
+            let ba: u64 = peel_expr(f, ExprNode.get(expr_arena, b_nd, a))
+            let bb: u64 = peel_expr(f, ExprNode.get(expr_arena, b_nd, b))
+            if aa != 0 and ab != 0 and ba != 0 and bb != 0
+               and edge_ok(f, aa, aty) == 1 and edge_ok(f, ab, aty) == 1
+               and edge_ok(f, ba, bty) == 1 and edge_ok(f, bb, bty) == 1 {
+                let eq_a: u64 = if expr_eq_f(f, aa, ba) == 1 or eqc_in_same_class(f, aa, ba, osig) == 1 { 1 } else { 0 }
+                let eq_b: u64 = if eq_a == 1 and (expr_eq_f(f, ab, bb) == 1 or eqc_in_same_class(f, ab, bb, osig) == 1) { 1 } else { 0 }
+                if eq_b == 1 { return 1 }
+            }
+        }
+    }
+    0
+
+fn eq_close_frame(f: u64, nv_in: u64) cap(io) -> u64 =
+    eqc_meta[3] = 0
+    eqc_meta[0] = 0
+    eqc_meta[1] = f
+    if f >= 64 or env_bot[f] != 0 { return 0 }
+    let na: u64 = if qm[20] <= 64 { qm[20] } else { 64 }
+    let dc: u64 = if env_dec_cnt[f] <= 32 { env_dec_cnt[f] } else { 32 }
+    let tot: u64 = na + dc
+    let n_ep: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= tot or n_ep + 2 > 96 { break }
+        let hnd: u64 = if i < na { asm_atom_nd[i] } else { env_dec_nd[f * 32 + (i - na)] }
+        let hv: u8 = if i < na { asm_atom_val[i] } else { env_dec_val[f * 32 + (i - na)] }
+        if hnd != 0 {
+            let hop: u64 = ExprNode.get(expr_arena, hnd, op)
+            let hty: u64 = ExprNode.get(expr_arena, hnd, ty)
+            if ft_flt(hty) == 0 and hty != TyKind.Bool
+               and ((hop == OpKind.Eq and hv == 1) or (hop == OpKind.Ne and hv == 0)) {
+                let ha0: u64 = ExprNode.get(expr_arena, hnd, a)
+                let hb0: u64 = ExprNode.get(expr_arena, hnd, b)
+                if ha0 != 0 and hb0 != 0 and edge_ok(f, ha0, hty) == 1 and edge_ok(f, hb0, hty) == 1 {
+                    let saved_l1: u64 = sp_out[1]
+                    let saved_ijm: u64 = if_join_mode[0]
+                    sp_out[1] = 1
+                    if_join_mode[0] = 1
+                    let (_alo, _ahi, aov, asp) = abs_eval_expr(f, ha0)
+                    let (_blo, _bhi, bov, bsp) = abs_eval_expr(f, hb0)
+                    if_join_mode[0] = saved_ijm
+                    sp_out[1] = saved_l1
+                    if asp == 0 and bsp == 0 and (i < na or (aov == 0 and bov == 0)) {
+                        let ha: u64 = peel_expr(f, ha0)
+                        let hb: u64 = peel_expr(f, hb0)
+                        if ha != 0 and hb != 0 and edge_ok(f, ha, hty) == 1 and edge_ok(f, hb, hty) == 1 {
+                            eqc_ep[n_ep] = ha
+                            eqc_ty[n_ep] = hty
+                            eqc_par[n_ep] = n_ep
+                            eqc_ep[n_ep + 1] = hb
+                            eqc_ty[n_ep + 1] = hty
+                            eqc_par[n_ep + 1] = n_ep
+                            n_ep = n_ep + 2
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    eqc_meta[0] = n_ep
+    if n_ep < 4 { return 0 }
+    // Merge matching endpoints across classes
+    let p: u64 = 0
+    loop {
+        if p >= n_ep { break }
+        let q: u64 = p + 1
+        loop {
+            if q >= n_ep { break }
+            let rp: u64 = eqc_find(p)
+            let rq: u64 = eqc_find(q)
+            if rp != rq and ft_sig(eqc_ty[p]) == ft_sig(eqc_ty[q]) {
+                if eqc_ep[p] == eqc_ep[q] or expr_eq_f(f, eqc_ep[p], eqc_ep[q]) == 1 {
+                    if rp < rq { eqc_par[rq] = rp } else { eqc_par[rp] = rq }
+                }
+            }
+            q = q + 1
+        }
+        p = p + 1
+    }
+    // Propagate ConstInt conflicts, ConstInt->Var bounds, and Var==Var DBM/interval/kb/cong intersections
+    let fb: u64 = f * 32
+    let changed: u64 = 0
+    let r: u64 = 0
+    loop {
+        if r >= n_ep or env_bot[f] != 0 { break }
+        if eqc_find(r) == r {
+            let has_c: u64 = 0
+            let c0: u64 = 0
+            let v0: u64 = 999
+            let k: u64 = 0
+            loop {
+                if k >= n_ep or env_bot[f] != 0 { break }
+                if eqc_find(k) == r {
+                    let ep: u64 = eqc_ep[k]
+                    let kty: u64 = eqc_ty[k]
+                    let kop: u64 = ExprNode.get(expr_arena, ep, op)
+                    if kop == OpKind.ConstInt {
+                        let cv: u64 =
+                            if ft_sig(kty) == 1 { u64(ce_sign_ext(ExprNode.get(expr_arena, ep, val), node_val_ty(ep))) }
+                            else { ExprNode.get(expr_arena, ep, val) & ft_mask(kty) }
+                        if has_c == 1 and cv != c0 {
+                            env_bot[f] = 1
+                            env_gen[0] = env_gen[0] + 1
+                            return 1
+                        }
+                        has_c = 1
+                        c0 = cv
+                    } else if kop == OpKind.Var {
+                        let vi: u64 = ExprNode.get(expr_arena, ep, a)
+                        if vi < 32 and var_flt_c[vi] == 0 and u64(var_sig_c[vi]) == ft_sig(kty) {
+                            if v0 == 999 {
+                                v0 = vi
+                            } else if vi != v0 and var_sig_c[v0] == var_sig_c[vi] {
+                                let _ti1: u64 = env_tighten_iv(f, v0, env_lo[fb + vi], env_hi[fb + vi])
+                                let _ti2: u64 = env_tighten_iv(f, vi, env_lo[fb + v0], env_hi[fb + v0])
+                                let _tk1: u64 = env_tighten_kb(f, v0, env_zm[fb + vi], env_om[fb + vi])
+                                let _tk2: u64 = env_tighten_kb(f, vi, env_zm[fb + v0], env_om[fb + v0])
+                                let _tc1: u64 = env_tighten_cong(f, v0, env_cm[fb + vi], env_cr[fb + vi])
+                                let _tc2: u64 = env_tighten_cong(f, vi, env_cm[fb + v0], env_cr[fb + v0])
+                                changed = 1
+                            }
+                        }
+                    }
+                }
+                k = k + 1
+            }
+            if env_bot[f] == 0 and (has_c == 1 or v0 < 32) {
+                let k2: u64 = 0
+                loop {
+                    if k2 >= n_ep or env_bot[f] != 0 { break }
+                    if eqc_find(k2) == r {
+                        let ep2: u64 = eqc_ep[k2]
+                        let kty2: u64 = eqc_ty[k2]
+                        if ExprNode.get(expr_arena, ep2, op) == OpKind.Var {
+                            let vi2: u64 = ExprNode.get(expr_arena, ep2, a)
+                            if vi2 < 32 and var_flt_c[vi2] == 0 and u64(var_sig_c[vi2]) == ft_sig(kty2) {
+                                if has_c == 1 {
+                                    let _tci: u64 = env_tighten_iv(f, vi2, c0, c0)
+                                    changed = 1
+                                } else if env_bot[f] == 0 and v0 < 32 and vi2 != v0 and var_sig_c[v0] == var_sig_c[vi2] {
+                                    if env_lo[fb + v0] != env_hi[fb + v0] and env_lo[fb + vi2] != env_hi[fb + vi2] {
+                                        let _d1: u64 = env_add_dbm(f, v0, vi2, 0)
+                                        let _d2: u64 = env_add_dbm(f, vi2, v0, 0)
+                                        changed = 1
+                                    }
+                                    let _ti3: u64 = env_tighten_iv(f, vi2, env_lo[fb + v0], env_hi[fb + v0])
+                                    let _tk3: u64 = env_tighten_kb(f, vi2, env_zm[fb + v0], env_om[fb + v0])
+                                    let _tc3: u64 = env_tighten_cong(f, vi2, env_cm[fb + v0], env_cr[fb + v0])
+                                }
+                            }
+                        }
+                    }
+                    k2 = k2 + 1
+                }
+            }
+        }
+        r = r + 1
+    }
+    if env_bot[f] != 0 { return 1 }
+    if changed == 1 {
+        let _cl_eq: u64 = env_close(f, nv_in)
+        if env_bot[f] != 0 { return 1 }
+    }
+    eqc_meta[0] = n_ep
+    eqc_meta[1] = f
+    eqc_meta[2] = env_gen[0]
+    eqc_meta[3] = 1
+    1
+
+// W47-A2-4: Short-circuit overflow split helper for BOr/BAnd/Implies.
+// Splits on the leftmost undecided fault-free atom before failing on an overflow in a later operand.
+fn try_split_sc_ovf(f: u64, nd: u64) cap(io) -> u64 =
+    if nd == 0 { return 0 }
+    let opk: u64 = ExprNode.get(expr_arena, nd, op)
+    if opk == OpKind.BOr or opk == OpKind.BAnd or opk == OpKind.Implies {
+        let gso: u64 = goal_split_atom(f, nd)
+        if gso != 0 {
+            let (_glo, _ghi, govf, gsp) = abs_eval_expr(f, gso)
+            if govf == 0 and gsp == 0 { return gso }
+        }
+    }
+    0
+
 fn check_frame_complete(f: u64) cap(io) -> u64 =
     hr_active_ok[0] = 0
+    qm[20] = qm[23]
+    qm[24] = 0
+    eqc_meta[3] = 0
     sp_out[0] = 0
     env_gen[0] = env_gen[0] + 1
     let nv: u64 = qm[1]
@@ -11673,7 +12559,9 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
         if ai >= na or env_bot[f] != 0 { break }
         let sc: u64 = find_split_cond(f, q_assumes[ai])
         if sc != 0 { sp_out[0] = sc; return 3 }
+        qm[24] = 1
         let _as: u64 = env_assume_pred(f, q_assumes[ai], 1)
+        qm[24] = 0
         if env_bot[f] != 0 { cert_cur_just[0] = 2; return 2 }
         if sp_out[0] != 0 { return 3 }
         ai = ai + 1
@@ -11682,6 +12570,8 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
     if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
     let _nh0: u64 = env_apply_ne_holes(f)
     let _cl0: u64 = env_close(f, nv)
+    if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
+    let _eq0: u64 = eq_close_frame(f, nv)
     if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
     let _hs0: u64 = hr_sync_frame(f, nv, 0)
     if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
@@ -11816,6 +12706,14 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                             let _dsx: u64 = env_add_dbm(f, vid, sv_l, soff_l)
                         }
                     }
+                } else if lex_op == OpKind.Shr and ft_flt(lex_ty) == 0 and ft_sig(lex_ty) == 0 {
+                    let sx_n: u64 = ExprNode.get(expr_arena, lex, a)
+                    if edge_ok(f, sx_n, lex_ty) == 1 and edge_ok(f, sx_n, lvty) == 1 {
+                        let (sf_l: u64, sv_l: u64, soff_l: i64) = extract_var_off(f, sx_n)
+                        if sf_l == 1 and sv_l < 32 and ft_sig(VarSlot.get(var_arena, sv_l, ty)) == 0 {
+                            let _dshr: u64 = env_add_dbm(f, vid, sv_l, soff_l)
+                        }
+                    }
                 } else {
                     let lex_u: u64 = peel_expr(f, lex)
                     if lex_u != 0 and ExprNode.get(expr_arena, lex_u, op) == OpKind.BitAnd and edge_ok(f, lex_u, lvty) == 1 {
@@ -11829,6 +12727,8 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
         }
         li = li + 1
     }
+    let _eq1: u64 = eq_close_frame(f, nv)
+    if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
     let _hs1: u64 = hr_sync_frame(f, nv, 1)
     if env_bot[f] != 0 { cert_cur_just[0] = 3; return 2 }
     let _mc1: u64 = mc_sync_frame(f, nv)
@@ -11861,6 +12761,8 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                 let ga_ovf_nd: u64 = fail_diag[4]
                 if gsplit != 0 { sp_out[0] = gsplit; return 3 }
                 if govf != 0 {
+                    let gso_ga: u64 = try_split_sc_ovf(f, ga)
+                    if gso_ga != 0 { sp_out[0] = gso_ga; return 3 }
                     if try_refute_on_frame(f) == 1 { return 4 }
                     fail_diag[0] = 2; fail_diag[1] = si
                     fail_diag[2] = if ga_ovf_nd != 0 { ga_ovf_nd } else { ga }
@@ -11872,60 +12774,156 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                     si = si + 1
                 } else {
                     let gb: u64 = ExprNode.get(expr_arena, ax, b)
-                    let scb: u64 = find_split_cond(f, gb)
-                    if scb != 0 { sp_out[0] = scb; return 3 }
-                    fail_diag[4] = 0
-                    let (_alo, _ahi, aovf, asplit) = abs_eval_expr(f, gb)
-                    let gb_ovf_nd: u64 = fail_diag[4]
-                    if asplit != 0 { sp_out[0] = asplit; return 3 }
-                    if aovf != 0 {
-                        if try_refute_on_frame(f) == 1 { return 4 }
-                        fail_diag[0] = 2; fail_diag[1] = si
-                        fail_diag[2] = if gb_ovf_nd != 0 { gb_ovf_nd } else { gb }
-                        fail_diag[3] = 9999
-                        return 0
+                    let gb_op: u64 = ExprNode.get(expr_arena, gb, op)
+                    let gb_sc_done: u64 = 0
+                    if gb_op == OpKind.BOr {
+                        let gba: u64 = ExprNode.get(expr_arena, gb, a)
+                        if abs_check_pred_nosplit(f, gba) == 1 {
+                            let sc_gba: u64 = find_split_cond(f, gba)
+                            if sc_gba != 0 { sp_out[0] = sc_gba; return 3 }
+                            fail_diag[4] = 0
+                            let (_gbalo, _gbahi, gbaovf, gbasp) = abs_eval_expr(f, gba)
+                            let gba_ovf_nd: u64 = fail_diag[4]
+                            if gbasp != 0 { sp_out[0] = gbasp; return 3 }
+                            if gbaovf == 0 {
+                                gb_sc_done = 1
+                                si = si + 1
+                            } else {
+                                let gso_gba: u64 = try_split_sc_ovf(f, gba)
+                                if gso_gba != 0 { sp_out[0] = gso_gba; return 3 }
+                                if try_refute_on_frame(f) == 1 { return 4 }
+                                fail_diag[0] = 2; fail_diag[1] = si
+                                fail_diag[2] = if gba_ovf_nd != 0 { gba_ovf_nd } else { gba }
+                                fail_diag[3] = 9999
+                                return 0
+                            }
+                        }
+                    } else if gb_op == OpKind.BAnd {
+                        let gba: u64 = ExprNode.get(expr_arena, gb, a)
+                        if abs_check_pred_nosplit(f, gba) == 2 {
+                            let sc_gba: u64 = find_split_cond(f, gba)
+                            if sc_gba != 0 { sp_out[0] = sc_gba; return 3 }
+                            fail_diag[4] = 0
+                            let (_gbalo, _gbahi, gbaovf, gbasp) = abs_eval_expr(f, gba)
+                            let gba_ovf_nd: u64 = fail_diag[4]
+                            if gbasp != 0 { sp_out[0] = gbasp; return 3 }
+                            if gbaovf == 0 {
+                                if try_refute_on_frame(f) == 1 { return 4 }
+                                fail_diag[0] = 3; fail_diag[1] = si; fail_diag[2] = gb; fail_diag[3] = 9999
+                                return 0
+                            } else {
+                                let gso_gba: u64 = try_split_sc_ovf(f, gba)
+                                if gso_gba != 0 { sp_out[0] = gso_gba; return 3 }
+                                if try_refute_on_frame(f) == 1 { return 4 }
+                                fail_diag[0] = 2; fail_diag[1] = si
+                                fail_diag[2] = if gba_ovf_nd != 0 { gba_ovf_nd } else { gba }
+                                fail_diag[3] = 9999
+                                return 0
+                            }
+                        }
                     }
-                    let prb: u64 = abs_check_pred_nosplit(f, gb)
-                    if prb != 1 {
-                        if prb == 0 { let gsb: u64 = goal_split_atom(f, gb); if gsb != 0 { sp_out[0] = gsb; return 3 } }
-                        if try_refute_on_frame(f) == 1 { return 4 }
-                        fail_diag[0] = 3; fail_diag[1] = si; fail_diag[2] = gb; fail_diag[3] = 9999
-                        return 0
+                    if gb_sc_done == 0 {
+                        let scb: u64 = find_split_cond(f, gb)
+                        if scb != 0 { sp_out[0] = scb; return 3 }
+                        fail_diag[4] = 0
+                        let (_alo, _ahi, aovf, asplit) = abs_eval_expr(f, gb)
+                        let gb_ovf_nd: u64 = fail_diag[4]
+                        if asplit != 0 { sp_out[0] = asplit; return 3 }
+                        if aovf != 0 {
+                            let gso_gb: u64 = try_split_sc_ovf(f, gb)
+                            if gso_gb != 0 { sp_out[0] = gso_gb; return 3 }
+                            if try_refute_on_frame(f) == 1 { return 4 }
+                            fail_diag[0] = 2; fail_diag[1] = si
+                            fail_diag[2] = if gb_ovf_nd != 0 { gb_ovf_nd } else { gb }
+                            fail_diag[3] = 9999
+                            return 0
+                        }
+                        let prb: u64 = abs_check_pred_nosplit(f, gb)
+                        if prb != 1 {
+                            if prb == 0 { let gsb: u64 = goal_split_atom(f, gb); if gsb != 0 { sp_out[0] = gsb; return 3 } }
+                            if try_refute_on_frame(f) == 1 { return 4 }
+                            fail_diag[0] = 3; fail_diag[1] = si; fail_diag[2] = gb; fail_diag[3] = 9999
+                            return 0
+                        }
+                        si = si + 1
                     }
-                    si = si + 1
                 }
             }
         } else {
-            let sc: u64 = find_split_cond(f, ax)
-            if sc != 0 { sp_out[0] = sc; return 3 }
-            fail_diag[4] = 0
-            let (_alo, _ahi, aovf, asplit) = abs_eval_expr(f, ax)
-            let ax_ovf_nd: u64 = fail_diag[4]
-            if asplit != 0 { sp_out[0] = asplit; return 3 }
-            if aovf != 0 {
-                // Stage 17c (S16-04): short-circuit `A or B` where LHS `A` is undecided and fault-free
-                // (e.g. `(a != 3) or (b != 5) or (a + b == 8)`): split on the leftmost fault-free atom first!
-                if ExprNode.get(expr_arena, ax, op) == OpKind.BOr {
-                    let gso: u64 = goal_split_atom(f, ax)
-                    if gso != 0 {
-                        let (_glo2, _ghi2, govf2, gsp2) = abs_eval_expr(f, gso)
-                        if govf2 == 0 and gsp2 == 0 { sp_out[0] = gso; return 3 }
+            let ax_op: u64 = ExprNode.get(expr_arena, ax, op)
+            let ax_sc_done: u64 = 0
+            if ax_op == OpKind.BOr {
+                let axa: u64 = ExprNode.get(expr_arena, ax, a)
+                if abs_check_pred_nosplit(f, axa) == 1 {
+                    let sc_axa: u64 = find_split_cond(f, axa)
+                    if sc_axa != 0 { sp_out[0] = sc_axa; return 3 }
+                    fail_diag[4] = 0
+                    let (_axalo, _axahi, axaovf, axasp) = abs_eval_expr(f, axa)
+                    let axa_ovf_nd: u64 = fail_diag[4]
+                    if axasp != 0 { sp_out[0] = axasp; return 3 }
+                    if axaovf == 0 {
+                        ax_sc_done = 1
+                        si = si + 1
+                    } else {
+                        let gso_axa: u64 = try_split_sc_ovf(f, axa)
+                        if gso_axa != 0 { sp_out[0] = gso_axa; return 3 }
+                        if try_refute_on_frame(f) == 1 { return 4 }
+                        fail_diag[0] = 2; fail_diag[1] = si
+                        fail_diag[2] = if axa_ovf_nd != 0 { axa_ovf_nd } else { axa }
+                        fail_diag[3] = 9999
+                        return 0
                     }
                 }
-                if try_refute_on_frame(f) == 1 { return 4 }
-                fail_diag[0] = 2; fail_diag[1] = si
-                fail_diag[2] = if ax_ovf_nd != 0 { ax_ovf_nd } else { ax }
-                fail_diag[3] = 9999
-                return 0
+            } else if ax_op == OpKind.BAnd {
+                let axa: u64 = ExprNode.get(expr_arena, ax, a)
+                if abs_check_pred_nosplit(f, axa) == 2 {
+                    let sc_axa: u64 = find_split_cond(f, axa)
+                    if sc_axa != 0 { sp_out[0] = sc_axa; return 3 }
+                    fail_diag[4] = 0
+                    let (_axalo, _axahi, axaovf, axasp) = abs_eval_expr(f, axa)
+                    let axa_ovf_nd: u64 = fail_diag[4]
+                    if axasp != 0 { sp_out[0] = axasp; return 3 }
+                    if axaovf == 0 {
+                        if try_refute_on_frame(f) == 1 { return 4 }
+                        fail_diag[0] = 3; fail_diag[1] = si; fail_diag[2] = ax; fail_diag[3] = 9999
+                        return 0
+                    } else {
+                        let gso_axa: u64 = try_split_sc_ovf(f, axa)
+                        if gso_axa != 0 { sp_out[0] = gso_axa; return 3 }
+                        if try_refute_on_frame(f) == 1 { return 4 }
+                        fail_diag[0] = 2; fail_diag[1] = si
+                        fail_diag[2] = if axa_ovf_nd != 0 { axa_ovf_nd } else { axa }
+                        fail_diag[3] = 9999
+                        return 0
+                    }
+                }
             }
-            let pr: u64 = abs_check_pred_nosplit(f, ax)
-            if pr != 1 {
-                if pr == 0 { let gsa: u64 = goal_split_atom(f, ax); if gsa != 0 { sp_out[0] = gsa; return 3 } }
-                if try_refute_on_frame(f) == 1 { return 4 }
-                fail_diag[0] = 3; fail_diag[1] = si; fail_diag[2] = ax; fail_diag[3] = 9999
-                return 0
+            if ax_sc_done == 0 {
+                let sc: u64 = find_split_cond(f, ax)
+                if sc != 0 { sp_out[0] = sc; return 3 }
+                fail_diag[4] = 0
+                let (_alo, _ahi, aovf, asplit) = abs_eval_expr(f, ax)
+                let ax_ovf_nd: u64 = fail_diag[4]
+                if asplit != 0 { sp_out[0] = asplit; return 3 }
+                if aovf != 0 {
+                    // Stage 17c (S16-04) + W47-A2-4: short-circuit BOr/BAnd/Implies where leftmost atom is undecided & fault-free
+                    let gso: u64 = try_split_sc_ovf(f, ax)
+                    if gso != 0 { sp_out[0] = gso; return 3 }
+                    if try_refute_on_frame(f) == 1 { return 4 }
+                    fail_diag[0] = 2; fail_diag[1] = si
+                    fail_diag[2] = if ax_ovf_nd != 0 { ax_ovf_nd } else { ax }
+                    fail_diag[3] = 9999
+                    return 0
+                }
+                let pr: u64 = abs_check_pred_nosplit(f, ax)
+                if pr != 1 {
+                    if pr == 0 { let gsa: u64 = goal_split_atom(f, ax); if gsa != 0 { sp_out[0] = gsa; return 3 } }
+                    if try_refute_on_frame(f) == 1 { return 4 }
+                    fail_diag[0] = 3; fail_diag[1] = si; fail_diag[2] = ax; fail_diag[3] = 9999
+                    return 0
+                }
+                si = si + 1
             }
-            si = si + 1
         }
     }
 
@@ -11949,6 +12947,8 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                 let fa_ovf_nd: u64 = fail_diag[4]
                 if fasplit != 0 { sp_out[0] = fasplit; return 3 }
                 if faovf != 0 {
+                    let gso_fa: u64 = try_split_sc_ovf(f, fa_nd)
+                    if gso_fa != 0 { sp_out[0] = gso_fa; return 3 }
                     if try_refute_on_frame(f) == 1 { return 4 }
                     fail_diag[0] = 4; fail_diag[1] = fi
                     fail_diag[2] = if fa_ovf_nd != 0 { fa_ovf_nd } else { fa_nd }
@@ -11966,6 +12966,8 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
                     let fb_ovf_nd: u64 = fail_diag[4]
                     if fsplit != 0 { sp_out[0] = fsplit; return 3 }
                     if fovf != 0 {
+                        let gso_fb: u64 = try_split_sc_ovf(f, fb_nd)
+                        if gso_fb != 0 { sp_out[0] = gso_fb; return 3 }
                         if try_refute_on_frame(f) == 1 { return 4 }
                         fail_diag[0] = 4; fail_diag[1] = fi
                         fail_diag[2] = if fb_ovf_nd != 0 { fb_ovf_nd } else { fb_nd }
@@ -11988,6 +12990,8 @@ fn check_frame_complete(f: u64) cap(io) -> u64 =
             let fx_ovf_nd: u64 = fail_diag[4]
             if fsplit != 0 { sp_out[0] = fsplit; return 3 }
             if fovf != 0 {
+                let gso_fx: u64 = try_split_sc_ovf(f, fx)
+                if gso_fx != 0 { sp_out[0] = gso_fx; return 3 }
                 if try_refute_on_frame(f) == 1 { return 4 }
                 fail_diag[0] = 4; fail_diag[1] = fi
                 fail_diag[2] = if fx_ovf_nd != 0 { fx_ovf_nd } else { fx }
@@ -12274,6 +13278,8 @@ fn solve_current_query() cap(io) -> u64 =
     qm[20] = 0
     eq_frame[0] = 0
     let _ba: u64 = build_assume_atoms()
+    qm[23] = qm[20]
+    qm[24] = 0
     let paths: u64 = 0
     let pass: u64 = 0
     loop {
@@ -12300,6 +13306,8 @@ fn solve_current_query() cap(io) -> u64 =
         sp_out[8] = 0
         sp_out[9] = 0
         sp_out[10] = 0
+        sp_out[12] = 0
+        sb_and_busy[0] = 0
         bvar_depth[0] = 0
         const_eq_busy[0] = 0
         eq_ac_busy[0] = 0
@@ -12390,6 +13398,8 @@ fn solve_current_query() cap(io) -> u64 =
     }
     if_join_mode[0] = 0
     qm[14] = paths
+    qm[20] = qm[23]
+    qm[24] = 0
     if cert[4] == 0 and (cert[3] != 0 or cert[6] != 0) {
         let _td: u64 = td_fallback(nv)
     }

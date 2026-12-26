@@ -93,3 +93,219 @@ fn munmap_lin(consume buf: LinBuf) with RawIo, Linear cap(io) -> () ! IoErr =
     let r: i64 = sys_munmap(p, n)
     if r < 0 { return Err(io_err_from_neg(r)) }
     Ok
+
+// ===========================================================================
+// Wave 48 P1-C: Linear Process, Pipe, Buffer View & Whole-File I/O Primitives
+// ===========================================================================
+
+linear struct LinChild {
+    pid: i64
+}
+
+linear struct LinPipe {
+    rfd: i64,
+    wfd: i64
+}
+
+must_use enum ForkState {
+    Parent(LinChild),
+    Child,
+    Err(IoErr)
+}
+
+must_use enum WaitState {
+    Exited(u64),
+    Signaled(u64),
+    Err(IoErr)
+}
+
+// Audited `pipe2(2)` returning a linear `LinPipe ! IoErr` handle pair.
+fn pipe_lin() with RawIo, Linear cap(io) -> LinPipe ! IoErr =
+    let fds: [i64; 2]
+    fds[0] = -1
+    fds[1] = -1
+    let r: i64 = sys_pipe(ptr_of(fds))
+    if r < 0 { return Err(io_err_from_neg(r)) }
+    if fds[0] < 0 or fds[1] < 0 { return Err(IoErr.BadFd) }
+    Ok(LinPipe { rfd: fds[0], wfd: fds[1] })
+
+// Consume a `LinPipe` and split it into its `(read_fd, write_fd)` linear handles.
+fn pipe_split(consume p: LinPipe) with Linear -> (LinFd, LinFd) =
+    let r: i64 = p.rfd
+    let w: i64 = p.wfd
+    _ = linear_consume(p)
+    (LinFd { raw_fd: r }, LinFd { raw_fd: w })
+
+// Audited `fork(2)` returning an exhaustive linear `ForkState`.
+fn fork_lin() with RawIo, Linear cap(io) -> ForkState =
+    let r: i64 = sys_fork()
+    if r < 0 { return ForkState.Err(io_err_from_neg(r)) }
+    if r == 0 { return ForkState.Child }
+    ForkState.Parent(LinChild { pid: r })
+
+// Consuming `wait4(2)` — reaps `child` exactly once (retrying `EINTR`).
+fn wait_lin(consume child: LinChild) with RawIo, Linear cap(io) -> WaitState =
+    let pid: i64 = child.pid
+    _ = linear_consume(child)
+    if pid <= 0 { return WaitState.Err(IoErr.InvalidArg) }
+    let wst: [u32; 1]
+    wst[0] = 0
+    loop {
+        let r: i64 = sys_wait4(pid, ptr_of(wst), 0, 0)
+        if r == -4 { continue }
+        if r < 0 { return WaitState.Err(io_err_from_neg(r)) }
+        let st: u64 = u64(wst[0])
+        let sig: u64 = st & 0x7F
+        if sig == 0 { return WaitState.Exited((st >> 8) & 0xFF) }
+        if sig != 0x7F { return WaitState.Signaled(sig) }
+        return WaitState.Err(IoErr.Other)
+    }
+    WaitState.Err(IoErr.Other)
+
+// Diverging process exit callable from `StrictIo` / `Linear` contexts.
+fn exit_lin(code: u64) with RawIo, Linear cap(io) -> i64 =
+    sys_exit(code)
+
+// Borrow a read-only `Ptr[u8]` view of the entire `LinBuf` (does NOT consume `buf`).
+fn lin_buf_as_ptr(buf: LinBuf) with RawIo, Linear cap(io) -> Ptr[u8] =
+    let s: slice[u8] = slice_raw(buf.ptr, buf.len)
+    ptr_from(s)
+
+// Borrow a mutable `MutPtr[u8]` view of the entire `LinBuf` (does NOT consume `buf`).
+fn lin_buf_as_mut_ptr(buf: LinBuf) with RawIo, Linear cap(io) -> MutPtr[u8] =
+    let s: slice[u8] = slice_raw(buf.ptr, buf.len)
+    mut_ptr_from(s)
+
+// Borrow a bounds-checked read-only sub-view `Ptr[u8]` into `buf` (does NOT consume `buf`).
+fn lin_buf_ptr(buf: LinBuf, off: u64, len: u64) with RawIo, Linear cap(io) -> Ptr[u8] ! IoErr =
+    if buf.ptr == 0 or off > buf.len or len > buf.len - off { return Err(IoErr.InvalidArg) }
+    let s: slice[u8] = slice_raw(buf.ptr + off, len)
+    Ok(ptr_from(s))
+
+// Borrow a bounds-checked mutable sub-view `MutPtr[u8]` into `buf` (does NOT consume `buf`).
+fn lin_buf_mut_ptr(buf: LinBuf, off: u64, len: u64) with RawIo, Linear cap(io) -> MutPtr[u8] ! IoErr =
+    if buf.ptr == 0 or off > buf.len or len > buf.len - off { return Err(IoErr.InvalidArg) }
+    let s: slice[u8] = slice_raw(buf.ptr + off, len)
+    Ok(mut_ptr_from(s))
+
+// Write every byte of `buf` to borrowed `fd` (retrying `EINTR`).
+fn write_lin_all(fd: LinFd, buf: Ptr[u8]) with RawIo, Linear cap(io) -> () ! IoErr =
+    if fd.raw_fd < 0 { return Err(IoErr.BadFd) }
+    let off: u64 = 0
+    loop {
+        if off >= buf.len { break }
+        let rem: u64 = buf.len - off
+        let chunk: Ptr[u8] = ptr_sub(buf, off, rem)
+        match write_lin(fd, chunk) {
+            WriteState.Ok(n) => {
+                if n == 0 { return Err(IoErr.Other) }
+                off = off + n
+            },
+            WriteState.Interrupted => { continue },
+            WriteState.WouldBlock => { return Err(IoErr.WouldBlock) },
+            WriteState.BrokenPipe => { return Err(IoErr.PipeBroken) },
+            WriteState.Err(e) => { return Err(e) }
+        }
+    }
+    Ok
+
+// Read from borrowed `fd` into `buf` until full or `Eof` (retrying `EINTR`), returning bytes read.
+fn read_lin_all(fd: LinFd, buf: MutPtr[u8]) with RawIo, Linear cap(io) -> u64 ! IoErr =
+    if fd.raw_fd < 0 { return Err(IoErr.BadFd) }
+    let off: u64 = 0
+    loop {
+        if off >= buf.len { break }
+        let rem: u64 = buf.len - off
+        let chunk: MutPtr[u8] = mut_ptr_sub(buf, off, rem)
+        match read_lin(fd, chunk) {
+            ReadState.Ok(n) => {
+                if n == 0 { break }
+                off = off + n
+            },
+            ReadState.Eof => { break },
+            ReadState.Interrupted => { continue },
+            ReadState.WouldBlock => { return Err(IoErr.WouldBlock) },
+            ReadState.Err(e) => { return Err(e) }
+        }
+    }
+    Ok(off)
+
+// Read exactly `buf.len` bytes from borrowed `fd` (retrying `EINTR`), failing on premature `Eof`.
+fn read_lin_exact(fd: LinFd, buf: MutPtr[u8]) with RawIo, Linear cap(io) -> () ! IoErr =
+    if fd.raw_fd < 0 { return Err(IoErr.BadFd) }
+    let off: u64 = 0
+    loop {
+        if off >= buf.len { break }
+        let rem: u64 = buf.len - off
+        let chunk: MutPtr[u8] = mut_ptr_sub(buf, off, rem)
+        match read_lin(fd, chunk) {
+            ReadState.Ok(n) => {
+                if n == 0 { return Err(IoErr.Other) }
+                off = off + n
+            },
+            ReadState.Eof => { return Err(IoErr.Other) },
+            ReadState.Interrupted => { continue },
+            ReadState.WouldBlock => { return Err(IoErr.WouldBlock) },
+            ReadState.Err(e) => { return Err(e) }
+        }
+    }
+    Ok
+
+// Audited `fstat(2)` file byte length for a borrowed `LinFd`.
+fn fsize_lin(fd: LinFd) with RawIo, Linear cap(io) -> u64 ! IoErr =
+    if fd.raw_fd < 0 { return Err(IoErr.BadFd) }
+    let r: i64 = sys_file_size(fd.raw_fd)
+    if r < 0 { return Err(io_err_from_neg(r)) }
+    Ok(u64(r))
+
+// Read an entire file into a linear `LinBuf`, guaranteeing zero fd/mapping leaks on every path.
+fn read_file_lin(path: u64, max_bytes: u64) with RawIo, Linear cap(io) -> LinBuf ! IoErr =
+    let fd: LinFd = try open_lin(path, 0, 0)
+    let sz: u64 = fsize_lin(fd) catch |e| {
+        let _c1: u64 = match close_lin(fd) {
+            CloseState.Closed => 0,
+            CloseState.Interrupted => 0,
+            CloseState.Failed(_ce) => 0
+        }
+        return Err(e)
+    }
+    if sz == 0 or (max_bytes != 0 and sz > max_bytes) {
+        let _c2: u64 = match close_lin(fd) {
+            CloseState.Closed => 0,
+            CloseState.Interrupted => 0,
+            CloseState.Failed(_ce) => 0
+        }
+        return Err(IoErr.InvalidArg)
+    }
+    let buf: LinBuf = mmap_lin(sz) catch |e| {
+        let _c3: u64 = match close_lin(fd) {
+            CloseState.Closed => 0,
+            CloseState.Interrupted => 0,
+            CloseState.Failed(_ce) => 0
+        }
+        return Err(e)
+    }
+    read_lin_exact(fd, lin_buf_as_mut_ptr(buf)) catch |e| {
+        let _c4: u64 = match close_lin(fd) {
+            CloseState.Closed => 0,
+            CloseState.Interrupted => 0,
+            CloseState.Failed(_ce) => 0
+        }
+        let _m1: u64 = match munmap_lin(buf) {
+            Ok => 0,
+            Err(_me) => 0
+        }
+        return Err(e)
+    }
+    match close_lin(fd) {
+        CloseState.Closed => {},
+        CloseState.Interrupted => {},
+        CloseState.Failed(ce) => {
+            let _m2: u64 = match munmap_lin(buf) {
+                Ok => 0,
+                Err(_me) => 0
+            }
+            return Err(ce)
+        }
+    }
+    Ok(buf)

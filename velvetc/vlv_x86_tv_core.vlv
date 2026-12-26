@@ -60,6 +60,10 @@ state bss_width:  [u8; 16]     // element byte width recorded per __arr_ read in
 state bss_scale:  [u8; 16]     // SIB scale recorded per __arr_ read index (0..3)
 state bss_idx:    [u32; 16]    // index sym_id recorded per __arr_ read index (0xFFFFFFFF if unindexed)
 state bss_dry:    [u8; 2]      // [0]=1 only during analyze_x86_loop Phase 1.5 body dry-run (allows omitted __arr_k params)
+state pm_bind_cnt:  [u32; 2]   // [0]=number of bound Wall-1 _pm<tid> loads in current region
+state pm_bind_addr: [u32; 32]  // address sym_id bound to pm_bind_pidx[j]
+state pm_bind_w:    [u32; 32]  // load byte width (1, 2, 4, 8) bound to pm_bind_pidx[j]
+state pm_bind_pidx: [u32; 32]  // parameter index of bound _pm<tid> param
 
 // Discovered .text function table (1-to-1 with fn_vir_id!)
 state fn_start: [u32; 16384]
@@ -2474,6 +2478,44 @@ fn is_call_param(idx: u32) cap(io) -> u32 =
         and jbuf[o + 3] == 97 and jbuf[o + 4] == 108 and jbuf[o + 5] == 108 and jbuf[o + 6] == 95
     { 1 } else { 0 }
 
+// Check if parameter `idx` is a Wall-1 pointer-memory synthetic param `_pm<digit>...`.
+fn is_pm_param(idx: u32) cap(io) -> u32 =
+    if idx >= 32 or idx >= cur_ret_ty_off[2] or p_len[idx] < 4 { return 0 }
+    let o: u32 = p_off[idx]
+    if o + p_len[idx] > 2097152 { return 0 }
+    if jbuf[o] == 95 and jbuf[o + 1] == 112 and jbuf[o + 2] == 109
+        and jbuf[o + 3] >= 48 and jbuf[o + 3] <= 57
+    { 1 } else { 0 }
+
+// Check if parameter `idx` is `<name>__addr` with exact type `"u64"`.
+fn is_ptr_addr_param(idx: u32) cap(io) -> u32 =
+    if idx >= 32 or idx >= cur_ret_ty_off[2] { return 0 }
+    let pl: u32 = p_len[idx]
+    let po: u32 = p_off[idx]
+    if pl < 7 or po + pl > 2097152 { return 0 }
+    if jbuf[po + pl - 6] != 95 or jbuf[po + pl - 5] != 95 or jbuf[po + pl - 4] != 97
+        or jbuf[po + pl - 3] != 100 or jbuf[po + pl - 2] != 100 or jbuf[po + pl - 1] != 114
+    { return 0 }
+    let tl: u32 = p_ty_len[idx]
+    let to: u32 = p_ty_off[idx]
+    if tl != 3 or to + 3 > 2097152 { return 0 }
+    if jbuf[to] == 117 and jbuf[to + 1] == 54 and jbuf[to + 2] == 52 { 1 } else { 0 }
+
+// Find the `k_want`-th `_pm*` parameter (0-indexed in param order), or `999999`.
+fn find_pm_param_idx(k_want: u32) cap(io) -> u32 =
+    let np: u32 = cur_ret_ty_off[2]
+    let seen: u32 = 0
+    let i: u32 = 0
+    loop {
+        if i >= np or i >= 32 { break }
+        if is_pm_param(i) == 1 {
+            if seen == k_want { return i }
+            seen = seen + 1
+        }
+        i = i + 1
+    }
+    999999
+
 // Parse numeric offset from parameter literally named `__arr_<num>`; 0xFFFFFFFF if not valid.
 fn parse_arr_param_num(idx: u32) cap(io) -> u32 =
     if idx >= 32 or is_arr_param(idx) == 0 or p_len[idx] <= 6 { return 0xFFFFFFFF }
@@ -2590,6 +2632,9 @@ fn p_ty_width(idx: u32) cap(io) -> u32 =
             if c1 == 49 and c2 == 54 { return 2 }
             if c1 == 51 and c2 == 50 { return 4 }
             if c1 == 54 and c2 == 52 { return 8 }
+        } else if c0 == 102 {
+            if c1 == 51 and c2 == 50 { return 4 }
+            if c1 == 54 and c2 == 52 { return 8 }
         }
     }
     0
@@ -2675,6 +2720,56 @@ fn bss_check_and_bind(bss_k: u32, base_r: u32, idx_r: u32, idx_sym: u32, base_sy
         bss_idx[bss_k] = cur_idx
     }
     apidx
+
+// True iff `nd` is rooted at a `*__addr` u64 parameter via `s_var(p)` or nested `Add` (depth <= 4).
+fn pm_addr_is_ptr_rooted(nd: u32, depth: u32) cap(io) -> u32 =
+    if nd == 0 or nd >= 65536 or depth > 4 { return 0 }
+    let k: u8 = sym_op[nd]
+    if k == 1 { return is_ptr_addr_param(sym_a[nd]) }
+    if k == 3 {
+        if pm_addr_is_ptr_rooted(sym_a[nd], depth + 1) == 1 { return 1 }
+        if pm_addr_is_ptr_rooted(sym_b[nd], depth + 1) == 1 { return 1 }
+    }
+    0
+
+// Build symbolic SIB address `base + (idx << scale) + disp` matching `0x8D` (`lea`) DAG form.
+fn pm_build_sib_addr(base_sym: u32, idx_r: u32, idx_sym: u32, scale: u32, disp: u64) -> u32 =
+    if base_sym == 0 { return 0 }
+    let a: u32 = base_sym
+    if idx_r != 4 {
+        if idx_sym == 0 { return 0 }
+        let iv: u32 = if scale == 0 { idx_sym } else { s_bin(11, idx_sym, s_const(u64(scale))) }
+        a = s_bin(3, a, iv)
+    }
+    if disp != 0 {
+        a = s_bin(3, a, s_const(disp))
+    }
+    a
+
+// Strict validation & binding for Wall-1 `Ptr[T]` memory loads to `_pm<tid>` params (with reuse).
+// Returns `s_var(pidx)` on success, or `0` to fail closed.
+fn pm_check_and_bind(addr_sym: u32, width: u32) cap(io) -> u32 =
+    if addr_sym == 0 or (width != 1 and width != 2 and width != 4 and width != 8) { return 0 }
+    if pm_addr_is_ptr_rooted(addr_sym, 0) == 0 { return 0 }
+    let cnt: u32 = pm_bind_cnt[0]
+    let j: u32 = 0
+    loop {
+        if j >= cnt or j >= 32 { break }
+        if pm_bind_w[j] == width and sym_eq(pm_bind_addr[j], addr_sym, 0) == 1 {
+            return s_var(pm_bind_pidx[j])
+        }
+        j = j + 1
+    }
+    if cnt >= 32 { return 0 }
+    let np: u32 = cur_ret_ty_off[2]
+    let pidx: u32 = find_pm_param_idx(cnt)
+    if pidx >= np or pidx >= 32 { return 0 }
+    if p_ty_width(pidx) != width { return 0 }
+    pm_bind_addr[cnt] = addr_sym
+    pm_bind_w[cnt] = width
+    pm_bind_pidx[cnt] = pidx
+    pm_bind_cnt[0] = cnt + 1
+    s_var(pidx)
 
 // Exact non-negative offset `off` in `0..65535` if `nd == SLICE_PTR(0) + off`, else `0xFFFFFFFFFFFFFFFF`.
 fn slice_ptr_off(nd: u32, depth: u32) -> u64 =
@@ -3427,6 +3522,13 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
         if bi >= 16 { break }
         bss_dset[bi] = 0; bss_disp[bi] = 0; bss_base[bi] = 0; bss_width[bi] = 0; bss_scale[bi] = 0; bss_idx[bi] = 0xFFFFFFFF
         bi = bi + 1
+    }
+    pm_bind_cnt[0] = 0
+    let pbi: u32 = 0
+    loop {
+        if pbi >= 32 { break }
+        pm_bind_addr[pbi] = 0; pm_bind_w[pbi] = 0; pm_bind_pidx[pbi] = 0
+        pbi = pbi + 1
     }
     reg_hdr[0] = 0; reg_hdr[1] = 0; reg_hdr[2] = 0; reg_hdr[3] = 0
     fl_hdr_w32[0] = 0
@@ -4452,7 +4554,7 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                     }
                     pc = pc + ilen
                 } else if b == 0x8B and md == 2 and rm_raw == 4 {
-                    // Symbolic BSS state read: `mov reg, [r12 + disp32]` or `[r12 + ridx*scale + disp32]`!
+                    // Symbolic BSS state read `[r12 + (ridx*scale +) disp32]` or Wall-1 Ptr[T] SIB+disp32 load!
                     if pc + 7 > f1 { ok = 0; break }
                     let sib: u8 = elf[pc + 2]
                     let scale_b: u32 = u32((sib >> 6) & 3)
@@ -4461,38 +4563,78 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                     let disp: u32 = tv_rd32(pc + 3)
                     let w_b: u32 = if rex_w == 1 { 8 } else { 4 }
                     let idx_sym: u32 = if idx_r != 4 { regs[idx_r] } else { 0xFFFFFFFF }
-                    if base_r != 12 { ok = 0; break }
-                    let apidx: u32 = bss_check_and_bind(bss_k, base_r, idx_r, idx_sym, regs[base_r], scale_b, w_b, disp, 0, 1)
-                    if apidx == 32 and bss_dry[0] == 1 {
-                        bss_k = bss_k + 1
-                        regs[reg] = s_new(32, 0, 0, 0, 0)
-                    } else if apidx >= 32 { ok = 0; break }
-                    else {
-                        bss_k = bss_k + 1
-                        regs[reg] = zext32_if(rex_w, s_var(apidx))
-                    }
+                    if base_r == 12 {
+                        let apidx: u32 = bss_check_and_bind(bss_k, base_r, idx_r, idx_sym, regs[base_r], scale_b, w_b, disp, 0, 1)
+                        if apidx == 32 and bss_dry[0] == 1 {
+                            bss_k = bss_k + 1
+                            regs[reg] = s_new(32, 0, 0, 0, 0)
+                        } else if apidx >= 32 { ok = 0; break }
+                        else {
+                            bss_k = bss_k + 1
+                            regs[reg] = zext32_if(rex_w, s_var(apidx))
+                        }
+                    } else if base_r != 11 {
+                        let pm_a: u32 = pm_build_sib_addr(regs[base_r], idx_r, regs[idx_r], scale_b, sext32(disp))
+                        let pm_v: u32 = pm_check_and_bind(pm_a, w_b)
+                        if pm_v == 0 { ok = 0; break }
+                        regs[reg] = zext32_if(rex_w, pm_v)
+                    } else { ok = 0; break }
                     if reg == 0 or reg == 2 { rdx_sf = 0 }
                     pc = pc + 7
-                } else if b == 0x8B and md == 0 and rm_raw == 4 {
-                    if pc + 3 > f1 { ok = 0; break }
+                } else if b == 0x8B and md == 1 and rm_raw == 4 {
+                    // Wall-1 Ptr[T] SIB+disp8 load: `mov reg, [base + ridx*scale + disp8]`
+                    if pc + 4 > f1 { ok = 0; break }
                     let sib: u8 = elf[pc + 2]
                     let scale_b: u32 = u32((sib >> 6) & 3)
                     let base_r: u32 = u32(sib & 7) | rex_b
                     let idx_r: u32 = u32((sib >> 3) & 7) | rex_x
                     let w_b: u32 = if rex_w == 1 { 8 } else { 4 }
+                    if base_r == 11 or base_r == 12 { ok = 0; break }
+                    let pm_a: u32 = pm_build_sib_addr(regs[base_r], idx_r, regs[idx_r], scale_b, sext8(elf[pc + 3]))
+                    let pm_v: u32 = pm_check_and_bind(pm_a, w_b)
+                    if pm_v == 0 { ok = 0; break }
+                    regs[reg] = zext32_if(rex_w, pm_v)
+                    if reg == 0 or reg == 2 { rdx_sf = 0 }
+                    pc = pc + 4
+                } else if b == 0x8B and md == 0 and rm_raw == 4 {
+                    if pc + 3 > f1 { ok = 0; break }
+                    let sib: u8 = elf[pc + 2]
+                    let scale_b: u32 = u32((sib >> 6) & 3)
+                    let base_raw: u32 = u32(sib & 7)
+                    let base_r: u32 = base_raw | rex_b
+                    let idx_r: u32 = u32((sib >> 3) & 7) | rex_x
+                    let w_b: u32 = if rex_w == 1 { 8 } else { 4 }
                     let idx_sym: u32 = if idx_r != 4 { regs[idx_r] } else { 0xFFFFFFFF }
-                    if base_r != 11 and base_r != 12 { ok = 0; break }
-                    let apidx: u32 = bss_check_and_bind(bss_k, base_r, idx_r, idx_sym, regs[base_r], scale_b, w_b, 0, 0, 0)
-                    if apidx == 32 and bss_dry[0] == 1 {
-                        bss_k = bss_k + 1
-                        regs[reg] = s_new(32, 0, 0, 0, 0)
-                    } else if apidx >= 32 { ok = 0; break }
-                    else {
-                        bss_k = bss_k + 1
-                        regs[reg] = zext32_if(rex_w, s_var(apidx))
-                    }
+                    if base_r == 11 or base_r == 12 {
+                        let apidx: u32 = bss_check_and_bind(bss_k, base_r, idx_r, idx_sym, regs[base_r], scale_b, w_b, 0, 0, 0)
+                        if apidx == 32 and bss_dry[0] == 1 {
+                            bss_k = bss_k + 1
+                            regs[reg] = s_new(32, 0, 0, 0, 0)
+                        } else if apidx >= 32 { ok = 0; break }
+                        else {
+                            bss_k = bss_k + 1
+                            regs[reg] = zext32_if(rex_w, s_var(apidx))
+                        }
+                    } else if base_raw != 5 {
+                        let pm_a: u32 = pm_build_sib_addr(regs[base_r], idx_r, regs[idx_r], scale_b, 0)
+                        let pm_v: u32 = pm_check_and_bind(pm_a, w_b)
+                        if pm_v == 0 { ok = 0; break }
+                        regs[reg] = zext32_if(rex_w, pm_v)
+                    } else { ok = 0; break }
                     if reg == 0 or reg == 2 { rdx_sf = 0 }
                     pc = pc + 3
+                } else if b == 0x8B and ((md == 0 and rm_raw != 4 and rm_raw != 5) or (md == 1 and rm_raw != 4) or (md == 2 and rm_raw != 4)) {
+                    // Wall-1 Ptr[u32/i32/f32/u64/i64/f64] load: `mov r32/r64, [base_r + disp]`
+                    let ilen_p: u32 = if md == 0 { 2 } else if md == 1 { 3 } else { 6 }
+                    if pc + ilen_p > f1 { ok = 0; break }
+                    let w_p: u32 = if rex_w == 1 { 8 } else { 4 }
+                    let dsp_p: u64 = if md == 0 { 0 } else if md == 1 { sext8(elf[pc + 2]) } else { sext32(tv_rd32(pc + 2)) }
+                    let pm_a: u32 = if dsp_p == 0 { regs[rm] } else { s_bin(3, regs[rm], s_const(dsp_p)) }
+                    let pm_v: u32 = pm_check_and_bind(pm_a, w_p)
+                    if pm_v == 0 { ok = 0; break }
+                    regs[reg] = zext32_if(rex_w, pm_v)
+                    if reg == 0 or reg == 2 { rdx_sf = 0 }
+                    pc = pc + ilen_p
                 } else { ok = 0 }
                 if pc > sym_err[1] { sym_err[1] = pc }
             } else if b == 0x8D {
@@ -5104,18 +5246,26 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                             pc = pc + ilen_m
                         } else {
                             let rbase: u64 = ro_ptr_off(regs[base_m], 0)
-                            if rbase == 0xFFFFFFFFFFFFFFFF { ok = 0; break }
-                            let eff_r: u64.wrap = rbase + dsp_m
-                            let rx_lo: u64 = u64(rx_meta[0])
-                            let rx_hi: u64 = rx_lo + u64(rx_meta[1])
-                            if rx_meta[1] == 0 or eff_r < rx_lo or eff_r > rx_hi - u64(width_m) { ok = 0; break }
-                            let rv_m: u64 = if width_m == 1 { u64(elf[u32(eff_r)]) } else { u64(tv_rd16(u32(eff_r))) }
-                            regs[dst] = s_const(rv_m)
-                            if dst == 0 or dst == 2 { rdx_sf = 0 }
-                            pc = pc + ilen_m
+                            if rbase != 0xFFFFFFFFFFFFFFFF {
+                                let eff_r: u64.wrap = rbase + dsp_m
+                                let rx_lo: u64 = u64(rx_meta[0])
+                                let rx_hi: u64 = rx_lo + u64(rx_meta[1])
+                                if rx_meta[1] == 0 or eff_r < rx_lo or eff_r > rx_hi - u64(width_m) { ok = 0; break }
+                                let rv_m: u64 = if width_m == 1 { u64(elf[u32(eff_r)]) } else { u64(tv_rd16(u32(eff_r))) }
+                                regs[dst] = s_const(rv_m)
+                                if dst == 0 or dst == 2 { rdx_sf = 0 }
+                                pc = pc + ilen_m
+                            } else {
+                                let pm_a: u32 = if dsp_m == 0 { regs[base_m] } else { s_bin(3, regs[base_m], s_const(dsp_m)) }
+                                let pm_v: u32 = pm_check_and_bind(pm_a, width_m)
+                                if pm_v == 0 { ok = 0; break }
+                                regs[dst] = pm_v
+                                if dst == 0 or dst == 2 { rdx_sf = 0 }
+                                pc = pc + ilen_m
+                            }
                         }
                     } else if md == 2 and rm_raw == 4 {
-                        // `movzx dst, byte/word [r12 + ridx*scale + disp32]`
+                        // `movzx dst, byte/word [r12 + ridx*scale + disp32]` or Wall-1 Ptr[u8/u16] SIB+disp32 load
                         if pc + 8 > f1 { ok = 0; break }
                         let width_m: u32 = if b2 == 0xB6 { 1 } else { 2 }
                         let sib: u8 = elf[pc + 3]
@@ -5124,37 +5274,65 @@ fn exec_x86_region(start_pc: u32, f1: u32, stop_pc: u32, stop_mode: u32) cap(io)
                         let idx_r: u32 = u32((sib >> 3) & 7) | rex_x
                         let disp: u32 = tv_rd32(pc + 4)
                         let idx_sym: u32 = if idx_r != 4 { regs[idx_r] } else { 0xFFFFFFFF }
-                        if base_r != 12 { ok = 0; break }
-                        let apidx: u32 = bss_check_and_bind(bss_k, base_r, idx_r, idx_sym, regs[base_r], scale_m, width_m, disp, 1, 1)
-                        if apidx == 32 and bss_dry[0] == 1 {
-                            bss_k = bss_k + 1
-                            regs[dst] = s_new(32, 0, 0, 0, 0)
-                        } else if apidx >= 32 { ok = 0; break }
-                        else {
-                            bss_k = bss_k + 1
-                            regs[dst] = s_var(apidx)
-                        }
+                        if base_r == 12 {
+                            let apidx: u32 = bss_check_and_bind(bss_k, base_r, idx_r, idx_sym, regs[base_r], scale_m, width_m, disp, 1, 1)
+                            if apidx == 32 and bss_dry[0] == 1 {
+                                bss_k = bss_k + 1
+                                regs[dst] = s_new(32, 0, 0, 0, 0)
+                            } else if apidx >= 32 { ok = 0; break }
+                            else {
+                                bss_k = bss_k + 1
+                                regs[dst] = s_var(apidx)
+                            }
+                        } else if base_r != 11 {
+                            let pm_a: u32 = pm_build_sib_addr(regs[base_r], idx_r, regs[idx_r], scale_m, sext32(disp))
+                            let pm_v: u32 = pm_check_and_bind(pm_a, width_m)
+                            if pm_v == 0 { ok = 0; break }
+                            regs[dst] = pm_v
+                        } else { ok = 0; break }
                         if dst == 0 or dst == 2 { rdx_sf = 0 }
                         pc = pc + 8
-                    } else if md == 0 and rm_raw == 4 {
-                        // `movzx dst, byte/word [r11/r12 + ridx*scale]` (rodata/BSS table read!)
-                        if pc + 4 > f1 { ok = 0; break }
+                    } else if md == 1 and rm_raw == 4 {
+                        // `movzx dst, byte/word [base + ridx*scale + disp8]` (Wall-1 Ptr[u8/u16] SIB+disp8 load)
+                        if pc + 5 > f1 { ok = 0; break }
                         let width_m: u32 = if b2 == 0xB6 { 1 } else { 2 }
                         let sib: u8 = elf[pc + 3]
                         let scale_m: u32 = u32((sib >> 6) & 3)
                         let base_r: u32 = u32(sib & 7) | rex_b
                         let idx_r: u32 = u32((sib >> 3) & 7) | rex_x
+                        if base_r == 11 or base_r == 12 { ok = 0; break }
+                        let pm_a: u32 = pm_build_sib_addr(regs[base_r], idx_r, regs[idx_r], scale_m, sext8(elf[pc + 4]))
+                        let pm_v: u32 = pm_check_and_bind(pm_a, width_m)
+                        if pm_v == 0 { ok = 0; break }
+                        regs[dst] = pm_v
+                        if dst == 0 or dst == 2 { rdx_sf = 0 }
+                        pc = pc + 5
+                    } else if md == 0 and rm_raw == 4 {
+                        // `movzx dst, byte/word [r11/r12 + ridx*scale]` (rodata/BSS table) or Wall-1 Ptr[u8/u16] SIB load
+                        if pc + 4 > f1 { ok = 0; break }
+                        let width_m: u32 = if b2 == 0xB6 { 1 } else { 2 }
+                        let sib: u8 = elf[pc + 3]
+                        let scale_m: u32 = u32((sib >> 6) & 3)
+                        let base_raw: u32 = u32(sib & 7)
+                        let base_r: u32 = base_raw | rex_b
+                        let idx_r: u32 = u32((sib >> 3) & 7) | rex_x
                         let idx_sym: u32 = if idx_r != 4 { regs[idx_r] } else { 0xFFFFFFFF }
-                        if base_r != 11 and base_r != 12 { ok = 0; break }
-                        let apidx: u32 = bss_check_and_bind(bss_k, base_r, idx_r, idx_sym, regs[base_r], scale_m, width_m, 0, 1, 0)
-                        if apidx == 32 and bss_dry[0] == 1 {
-                            bss_k = bss_k + 1
-                            regs[dst] = s_new(32, 0, 0, 0, 0)
-                        } else if apidx >= 32 { ok = 0; break }
-                        else {
-                            bss_k = bss_k + 1
-                            regs[dst] = s_var(apidx)
-                        }
+                        if base_r == 11 or base_r == 12 {
+                            let apidx: u32 = bss_check_and_bind(bss_k, base_r, idx_r, idx_sym, regs[base_r], scale_m, width_m, 0, 1, 0)
+                            if apidx == 32 and bss_dry[0] == 1 {
+                                bss_k = bss_k + 1
+                                regs[dst] = s_new(32, 0, 0, 0, 0)
+                            } else if apidx >= 32 { ok = 0; break }
+                            else {
+                                bss_k = bss_k + 1
+                                regs[dst] = s_var(apidx)
+                            }
+                        } else if base_raw != 5 {
+                            let pm_a: u32 = pm_build_sib_addr(regs[base_r], idx_r, regs[idx_r], scale_m, 0)
+                            let pm_v: u32 = pm_check_and_bind(pm_a, width_m)
+                            if pm_v == 0 { ok = 0; break }
+                            regs[dst] = pm_v
+                        } else { ok = 0; break }
                         if dst == 0 or dst == 2 { rdx_sf = 0 }
                         pc = pc + 4
                     } else { ok = 0 }
@@ -5814,7 +5992,7 @@ fn set_sysv_params(nparams: u32) cap(io) -> u32 =
     let real_np: u32 = 0
     loop {
         if real_np >= nparams or real_np >= 32 { break }
-        if is_arr_param(real_np) == 1 or is_call_param(real_np) == 1 { break }
+        if is_arr_param(real_np) == 1 or is_call_param(real_np) == 1 or is_pm_param(real_np) == 1 { break }
         real_np = real_np + 1
     }
     if real_np > 16 { tv_stk_arg[1] = 1 }

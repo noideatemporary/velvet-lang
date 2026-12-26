@@ -1455,6 +1455,131 @@ fn vcm_pass_xblk_forward(fid: u32) cap(io) -> u64 =
     }
     forwarded
 
+// ---- Cross-Block Dominating Load-Load CSE (`vcm_pass_load_cse`) ----
+// Replaces redundant `VC_OP_LOAD` `ld1` with an earlier dominating `VC_OP_LOAD` `ld0`
+// when either their MemSSA versions match (`m1 == m0`, O(1) fast path sound in all CFGs
+// including loops) or walking `vcm_mn_prev` from `m1` to `m0` (<= 32 steps, never crossing
+// `VCM_MK_PHI` / `VCM_MK_ENTRY`) passes only dominated disjoint stores / non-clobbering calls.
+fn vcm_pass_load_cse(fid: u32) cap(io) -> u64 =
+    if vcir_mode[2] != 0 or vcm_m_meta[2] != 0 { return 0 }
+    let nr: u64 = vc_meta[8]
+    let nb: u64 = vc_meta[1]
+    let n_mn: u64 = vcm_m_meta[0]
+    let lce: u64 = 0
+    let ri: u64 = 0
+    loop {
+        if ri >= nr { break }
+        let blk: u16 = vc_rpo_list[ri]
+        let ld1: u32 = vc_blk_head[u64(blk)]
+        loop {
+            if ld1 == VC_NONE { break }
+            let i1: u64 = u64(ld1)
+            let nxt: u32 = vc_next[i1]
+            if i1 < 4096 and (vc_flags[i1] & VC_FLG_DEAD) == 0 and vc_op[i1] == VC_OP_LOAD {
+                let m1: u16 = vcm_val_mdef[i1]
+                if m1 != VCM_NONE_U16 and u64(m1) < n_mn {
+                    let la1: u32 = vc_resolve(vc_a[i1])
+                    let li1: u32 = vc_resolve(vc_b[i1])
+                    let c1: u32 = vc_c[i1]
+                    let imm1: u64 = vc_imm[i1]
+                    let ty1: u8 = vc_ty[i1]
+                    let sec1: u8 = vc_flags[i1] & VC_FLG_SECRET
+                    let esz: u8 = u8(c1 & 15)
+                    let sgn: u8 = u8((c1 >> 4) & 1)
+                    let lkind: u32 = (c1 >> 8) & 15
+                    let lsid: u32 = if lkind == 0 or lkind == 4 { u32(imm1 & 0xFFFFFFFF) } else { VCM_NONE_U32 }
+                    let (lroot_raw: u32, llo: i64, lhi: i64) = vc_mem_access_span(la1, li1, esz)
+                    let lroot: u32 = if lkind >= 6 { 0 } else { lroot_raw }
+                    if lroot != 0 {
+                        let lpts: u64 = vcm_root_to_pts(fid, lroot)
+                        let hit_ld: u32 = VC_NONE
+                        let b: u16 = blk
+                        let bsteps: u64 = 0
+                        loop {
+                            if b == VC_BLK_NONE or u64(b) >= nb or bsteps >= 32 { break }
+                            bsteps = bsteps + 1
+                            let ld0: u32 = vc_blk_head[u64(b)]
+                            loop {
+                                if ld0 == VC_NONE { break }
+                                if b == blk and ld0 == ld1 { break }
+                                let i0: u64 = u64(ld0)
+                                if i0 < 4096 and ld0 != ld1 and (vc_flags[i0] & VC_FLG_DEAD) == 0
+                                   and vc_op[i0] == VC_OP_LOAD and vc_ty[i0] == ty1
+                                   and vc_c[i0] == c1 and vc_imm[i0] == imm1
+                                   and (vc_flags[i0] & VC_FLG_SECRET) == sec1 {
+                                    let m0: u16 = vcm_val_mdef[i0]
+                                    if m0 != VCM_NONE_U16 and u64(m0) < n_mn {
+                                        let la0: u32 = vc_resolve(vc_a[i0])
+                                        let li0: u32 = vc_resolve(vc_b[i0])
+                                        let (r0: u32, lo0: i64, hi0: i64) = vc_mem_access_span(la0, li0, esz)
+                                        if vcm_spans_exact_match(la1, li1, lroot, llo, lhi, esz, sgn,
+                                                                 la0, li0, r0, lo0, hi0, esz, sgn, 1, 1) == 1
+                                           and vcm_fwd_val_safe(ld0, ld1, esz, sgn) == 1 {
+                                            let m_ok: u64 = 0
+                                            if m1 == m0 {
+                                                m_ok = 1
+                                            } else {
+                                                let m: u16 = m1
+                                                let msteps: u64 = 0
+                                                loop {
+                                                    if m == m0 { m_ok = 1; break }
+                                                    if msteps >= 32 or m == VCM_NONE_U16 or u64(m) >= n_mn { break }
+                                                    msteps = msteps + 1
+                                                    let mi: u64 = u64(m)
+                                                    let mk: u8 = vcm_mn_kind[mi]
+                                                    if mk == VCM_MK_ENTRY or mk == VCM_MK_PHI { break }
+                                                    if vc_dominates(b, vcm_mn_blk[mi]) == 0 { break }
+                                                    if mk == VCM_MK_CALL {
+                                                        let cv: u32 = vcm_mn_def_vid[mi]
+                                                        if cv != VC_NONE and u64(cv) < vc_meta[0] and (vc_flags[u64(cv)] & VC_FLG_DEAD) == 0 {
+                                                            if vc_op[u64(cv)] == VC_OP_INTRINSIC { break }
+                                                            if vcm_call_clobbers(vc_a[u64(cv)], cv, lroot, lsid, lpts, 0) == 1 { break }
+                                                        }
+                                                    } else {
+                                                        let sv: u32 = vcm_mn_def_vid[mi]
+                                                        if sv != VC_NONE and u64(sv) < vc_meta[0] and (vc_flags[u64(sv)] & VC_FLG_DEAD) == 0 {
+                                                            let svi: u64 = u64(sv)
+                                                            let sa: u32 = vc_resolve(vc_a[svi])
+                                                            let si: u32 = vc_resolve(vc_b[svi])
+                                                            let spk: u64 = vc_imm[svi]
+                                                            let skind_w: u32 = u32((spk >> 8) & 15)
+                                                            if skind_w >= 6 { break }
+                                                            let sesz: u8 = u8(spk & 15)
+                                                            let (sroot: u32, slo: i64, shi: i64) = vc_mem_access_span(sa, si, sesz)
+                                                            if vcm_spans_disjoint(fid, lroot, llo, lhi, esz, sroot, slo, shi, sesz) == 0 { break }
+                                                        }
+                                                    }
+                                                    m = vcm_mn_prev[mi]
+                                                }
+                                            }
+                                            if m_ok == 1 {
+                                                hit_ld = ld0
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                                ld0 = vc_next[i0]
+                            }
+                            if hit_ld != VC_NONE { break }
+                            let pb: u16 = vc_blk_idom[u64(b)]
+                            if pb == b or pb == VC_BLK_NONE { break }
+                            b = pb
+                        }
+                        if hit_ld != VC_NONE and hit_ld != ld1 {
+                            _ = vc_replace_val(ld1, hit_ld)
+                            vcir_stats[20] = vcir_stats[20] + 1
+                            lce = lce + 1
+                        }
+                    }
+                }
+            }
+            ld1 = nxt
+        }
+        ri = ri + 1
+    }
+    lce
+
 // ---- Post-Dominators Rooted at Synthetic `VCM_EXIT_BLK = 512` ----
 // Connects `VCM_EXIT_BLK` to ALL reachable `VC_TERM_RET` and `VC_TERM_TRAP` blocks
 // so trapping paths are NEVER skipped by post-dominance!
@@ -1939,8 +2064,9 @@ fn vcm_pass_memssa(fid: u32) cap(io) -> u64 =
     if vc_meta[0] > 4096 or vc_meta[1] > 512 { return 0 }
     if vcm_build_memssa(fid) == 0 { return 0 }
     let fwd: u64 = vcm_pass_xblk_forward(fid)
+    let lce: u64 = vcm_pass_load_cse(fid)
     let dse: u64 = vcm_pass_dse(fid)
-    fwd + dse
+    fwd + lce + dse
 
 // ===========================================================================
 // PART 3: Built-in 7-Test Soundness Verification Suite (`vcm_self_test`)

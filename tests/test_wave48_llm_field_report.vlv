@@ -1,0 +1,315 @@
+// ===========================================================================
+// Wave 48 Comprehensive Regression Suite: velvet-llm v2 Field Report Fixes
+// Covers: W47-A2-1/2 (AutoDiff f32 factoring + --cert), W47-A3-1 (128-bit
+//         Vec[u8, 16] simd_load_ptr + dynamic OOB len), W47-A3-2 & B1-3
+//         (VCIR vec>0 + FMA + 0-load splat fill), W47-A1-1 (20 else-if chain
+//         with linear struct in file), W47-A2-3 (pure std/math.vlv),
+//         W47-A2-4 (short-circuit or/and in ensures), W47-A2-5/6/7, A1-8,
+//         B1-1/2/4, B2-5 (Checked(strict) VCIR), W47-A1-2 & B2-4 (3-slot
+//         Struct!E & LinFd in VCIR), W47-A1-9 (shift/align32 prover),
+//         W47-A3-3 (pm_eval_expr FP builtins), W47-A3-4 (4-ptr NoAlias),
+//         W47-A3-7 (ptr_prefetch_t0), W47-B2-1 (if/else inside catch).
+// ===========================================================================
+
+include "std/math.vlv"
+include "std/linear_io.vlv"
+include "std/mod_shapes.vlv"
+
+error enum LlmW48Err {
+    BadLen,
+    BadData,
+    IoFail
+}
+
+// W47-A2-1 & W47-A2-2: AutoDiff f32 factoring (0.5 * x * x -> grad(3.0) == 3.0!)
+fn ad_half_sq(x: f32) with Pure, AutoDiff -> f32 =
+    0.5 * x * x
+
+// W47-A2-4: Short-circuit `or` / `and` with `sub` in `ensures`
+fn sc_or_sub(a: u64, b: u64) with Pure -> u64
+    ensures a == 0 or result != a - 1
+=
+    if a == 0 { 0 } else if b == a - 1 { a } else { b }
+
+fn sc_and_sub(a: u64) with Pure -> u64
+    requires a >= 1
+    ensures a != 0 and result == a - 1
+=
+    a - 1
+
+// W47-A1-9: `(cols >> 5) * 34 <= cols * 4` & `a <= b => align32(a) <= align32(b)`
+fn align32_shr(x: u64) with Pure -> u64
+    requires x <= 0xFFFFFFFFFFFFFF00
+=
+    ((x + 31) >> 5) << 5
+
+fn a19_shr_mul(cols: u64) with Pure -> u64
+    requires cols <= 1000000
+    ensures result <= cols * 4
+=
+    (cols >> 5) * 34
+
+fn a19_align32_mono(a: u64, b: u64) with Pure -> u64
+    requires a <= b and b <= 1000000
+    ensures result == 1
+=
+    if align32_shr(a) <= align32_shr(b) { 1 } else { 0 }
+
+// W47-A3-3 + W47-A3-7: Pure FP builtins + ptr_prefetch_t0 in Pure Ptr[f32] fn
+fn a33_pure_fp_ptr(p: Ptr[f32], n: u64) with Pure, Checked(strict) -> f32
+    requires n >= 1 and p.len >= n
+=
+    let _pf: u64 = ptr_prefetch_t0(p, 0)
+    let x: f32 = p[0]
+    let bits: u32 = f32_to_bits(x)
+    let x2: f32 = bits_to_f32(bits)
+    if finite(x2) and not is_nan(x2) and x2 >= 0.0 { f32_sqrt(x2) } else { 0.0 }
+
+// W47-A3-4: 4-pointer `with NoAlias` (`MutPtr` + `MutPtr` + `Ptr` + `Ptr`) without split_budget_exhausted
+fn a34_4ptr_noalias(out: MutPtr[f32], res: MutPtr[f32], x: Ptr[f32], w: Ptr[f32], n: u64) with Pure, NoAlias, Checked(strict) -> u64
+    requires n <= 64 and out.len >= n and res.len >= n and x.len >= n and w.len >= n
+=
+    for i in 0..n max 64 {
+        let v: f32 = x[i] + res[i]
+        res[i] = v
+        out[i] = v * w[i]
+    }
+    n
+
+// W47-A3-2 & W47-B1-3: Vectorize(strict|fma) dot product, axpy, AND 0-load constant splat fill!
+mod VecFmaStrict = Pure + NoAlias + Checked(strict) + Vectorize(strict) + Vectorize(fma)
+
+fn a32_dot_f32(a: Ptr[f32], b: Ptr[f32], n: u64) with VecFmaStrict -> f32
+    requires n <= 64 and a.len >= n and b.len >= n
+=
+    let acc: f32 = 0.0
+    for i in 0..n max 64 {
+        acc = acc + a[i] * b[i]
+    }
+    acc
+
+fn b13_zero_fill_f32(dst: MutPtr[f32], n: u64) with VecFmaStrict -> u64
+    requires n <= 64 and dst.len >= n
+=
+    for i in 0..n max 64 {
+        dst[i] = 0.0
+    }
+    n
+
+// W47-A3-1: 128-bit Vec[u8, 16] simd_load_ptr on exact 16-byte Ptr[u8]!
+fn a31_load_16b(p: Ptr[u8]) cap(io) -> u64 =
+    let v: Vec[u8, 16] = 0
+    let _s: u64 = simd_load_ptr(v, p)
+    u64(p[0]) + u64(p[15])
+
+// W47-A1-1: 20 chained `else if` branches inside a loop in a non-linear fn (with LinFd in module!)
+fn a11_20_elif(k: u64) cap(io) -> u64 =
+    let acc: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 2 { break }
+        if k == 0 { acc = acc + 1 }
+        else if k == 1 { acc = acc + 2 }
+        else if k == 2 { acc = acc + 3 }
+        else if k == 3 { acc = acc + 4 }
+        else if k == 4 { acc = acc + 5 }
+        else if k == 5 { acc = acc + 6 }
+        else if k == 6 { acc = acc + 7 }
+        else if k == 7 { acc = acc + 8 }
+        else if k == 8 { acc = acc + 9 }
+        else if k == 9 { acc = acc + 10 }
+        else if k == 10 { acc = acc + 11 }
+        else if k == 11 { acc = acc + 12 }
+        else if k == 12 { acc = acc + 13 }
+        else if k == 13 { acc = acc + 14 }
+        else if k == 14 { acc = acc + 15 }
+        else if k == 15 { acc = acc + 16 }
+        else if k == 16 { acc = acc + 17 }
+        else if k == 17 { acc = acc + 18 }
+        else if k == 18 { acc = acc + 19 }
+        else if k == 19 { acc = acc + 20 }
+        else { acc = acc + 99 }
+        i = i + 1
+    }
+    acc
+
+// W47-A2-5/6/7, A1-8, B1-1/2/4, B2-5: Checked(strict) VCIR bounds elision suite
+state w48_tbl: [u64; 32]
+
+fn a25_slot(s: u64, b: u64) with Pure -> u64
+    requires s < 4 and b < 8
+    ensures result < 32
+=
+    s * 8 + b
+
+fn a25_callee_ensures(s: u64, b: u64) with Checked(strict) cap(io) -> u64 =
+    if s >= 4 or b >= 8 { return 0 }
+    w48_tbl[a25_slot(s, b)]
+
+fn a26_compound_guard(poff: u64, k: u64) with Checked(strict) cap(io) -> u64 =
+    if poff <= 100 and k <= 100 and poff + k < 32 {
+        return w48_tbl[poff + k]
+    }
+    0
+
+fn a27_sym_min_ptr(out: MutPtr[u64], n: u64) with Checked(strict) cap(io) -> u64 =
+    let m: u64 = if n > out.len { out.len } else { n }
+    for j in 0..m max 32 {
+        out[j] = j + 1
+    }
+    m
+
+fn b12_disj_ret(n: u64) with Checked(strict) cap(io) -> u64 =
+    if n == 0 or n > 32 { return 0 }
+    let acc: u64 = 0
+    for i in 0..n max 32 {
+        acc = acc + w48_tbl[i]
+    }
+    acc
+
+fn a18_eq_len_and_subrange(lit: Ptr[u8], buf: Ptr[u8], off: u64, len: u64) with Checked(strict) cap(io) -> u64 =
+    if len != lit.len { return 0 }
+    let s1: u64 = 0
+    for i in 0..len max 32 {
+        s1 = s1 + u64(ptr_read(lit, i))
+    }
+    if off <= buf.len and len <= buf.len - off {
+        for j in 0..len max 32 {
+            s1 = s1 + u64(ptr_read(buf, off + j))
+        }
+    }
+    s1
+
+fn b25_sub_ge2(dst: MutPtr[u8], cur: u64) with Checked(strict) cap(io) -> u64 =
+    if cur <= dst.len and dst.len - cur >= 2 {
+        dst[cur + 1] = 42
+        return 1
+    }
+    0
+
+state b11_backing: [u8; 32]
+
+fn b11_make_view() cap(io) -> Ptr[u8] =
+    ptr_from(b11_backing)
+
+fn b11_local_ret_ptr(n: u64) with Checked(strict) cap(io) -> u64 =
+    let w: Ptr[u8] = b11_make_view()
+    let acc: u64 = 0
+    if n <= w.len {
+        for i in 0..n max 32 {
+            acc = acc + u64(w[i])
+        }
+    }
+    acc
+
+// W47-A1-2 & W47-B2-4: 3-slot `Struct ! E` and 1-field `LinFd` param inside `Checked(strict)`
+struct Hdr3 {
+    magic: u64,
+    ver: u64,
+    cnt: u64
+}
+
+fn a12_make_hdr3(ok: u64) with Checked(strict) cap(io) -> Hdr3 ! LlmW48Err =
+    if ok == 0 { return Err(LlmW48Err.BadData) }
+    Ok(Hdr3 { magic: 11, ver: 22, cnt: 33 })
+
+fn a12_use_hdr3(ok: u64) with Checked(strict) cap(io) -> u64 ! LlmW48Err =
+    let h: Hdr3 = try a12_make_hdr3(ok)
+    Ok(h.magic + h.ver + h.cnt)
+
+fn b24_linfd_checked(fd: LinFd, idx: u64) with Checked(strict), Linear cap(io) -> u64 =
+    let _f: i64 = fd.raw_fd
+    if idx < 32 { return w48_tbl[idx] }
+    0
+
+// W47-B2-1: statement-position `if ... else ...` and 1-armed `if` inside `catch |e| { ... }`
+fn b21_fail_u(k: u64) cap(io) -> () ! LlmW48Err =
+    if k == 0 { return Err(LlmW48Err.BadLen) }
+    Ok
+
+fn b21_if_in_catch(flag: u64) cap(io) -> u64 =
+    let out: u64 = 0
+    b21_fail_u(0) catch |_e| {
+        if flag == 1 { out = 10 } else { out = 20 }
+        if flag == 1 { out = out + 5 }
+    }
+    out
+
+// W47-A1-4: pure Ptr[u8] reader for `--cert` Layer-3 TV
+fn a14_read_u8(buf: Ptr[u8]) with Pure -> u64
+    requires buf.len >= 1
+=
+    u64(ptr_read(buf, 0))
+
+const PASS_MSG: [u8; _] = "WAVE48_LLM_FIELD_REPORT PASS\n"
+const FAIL_MSG: [u8; _] = "WAVE48_LLM_FIELD_REPORT FAIL\n"
+
+fn main() cap(io) -> i64 =
+    let fail: u64 = 0
+
+    // W47-A2-1: ad_half_sq_grad(3.0) == 3.0 (0x40400000)!
+    let g3: f32 = ad_half_sq_grad(3.0)
+    if f32_to_bits(g3) != 0x40400000 { fail = fail | 1 }
+
+    // W47-A2-4 & W47-A1-9 & W47-A2-8 (FreeList sentinel!=0 allows node_id==0!)
+    if sc_or_sub(5, 4) != 5 { fail = fail | 2 }
+    if sc_and_sub(5) != 4 { fail = fail | 4 }
+    if a19_shr_mul(64) != 68 { fail = fail | 8 }
+    if a19_align32_mono(33, 64) != 1 { fail = fail | 16 }
+    if shape_freelist_push_ok(5, 1, 0, 1024, 1024) != 1 { fail = fail | 32 }
+
+    // W47-A3-3 & A3-4 & A3-2 & B1-3
+    let fa: [f32; 8] = [9.0, 2.0, 3.0, 4.0, 1.0, 1.0, 1.0, 1.0]
+    let fb: [f32; 8] = [2.0, 3.0, 4.0, 5.0, 1.0, 1.0, 1.0, 1.0]
+    let fr: [f32; 8] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let fo: [f32; 8] = [7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0]
+    if f32_to_bits(a33_pure_fp_ptr(ptr_from(fa), 8)) != 0x40400000 { fail = fail | 64 }
+    if a34_4ptr_noalias(mut_ptr_from(fo), mut_ptr_from(fr), ptr_from(fa), ptr_from(fb), 8) != 8 { fail = fail | 128 }
+    let d: f32 = a32_dot_f32(ptr_from(fa), ptr_from(fb), 8)
+    // 18 + 6 + 12 + 20 + 4 = 60.0 (0x42700000)
+    if f32_to_bits(d) != 0x42700000 { fail = fail | 256 }
+    let _zf: u64 = b13_zero_fill_f32(mut_ptr_from(fo), 8)
+    if f32_to_bits(fo[0]) != 0 or f32_to_bits(fo[7]) != 0 { fail = fail | 512 }
+
+    // W47-A3-1: exact 16-byte Ptr[u8] with Vec[u8, 16]
+    let buf16: [u8; 16] = [5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    if a31_load_16b(ptr_from(buf16)) != 20 { fail = fail | 1024 }
+
+    // W47-A1-1
+    if a11_20_elif(19) != 40 { fail = fail | 2048 }
+
+    // W47-A2-5/6/7, A1-8, B1-1/2, B2-5, A1-2, B2-1, A1-4
+    w48_tbl[10] = 77
+    if a25_callee_ensures(1, 2) != 77 { fail = fail | 4096 }
+    if a26_compound_guard(4, 6) != 77 { fail = fail | 8192 }
+    let outu: [u64; 4] = [0, 0, 0, 0]
+    if a27_sym_min_ptr(mut_ptr_from(outu), 10) != 4 or outu[3] != 4 { fail = fail | 16384 }
+    if b12_disj_ret(12) != 77 { fail = fail | 32768 }
+    b11_backing[0] = 3
+    b11_backing[1] = 4
+    if a18_eq_len_and_subrange(ptr_sub(ptr_from(b11_backing), 0, 2), ptr_from(b11_backing), 0, 2) != 14 { fail = fail | 65536 }
+    let dst8: [u8; 4] = [0, 0, 0, 0]
+    if b25_sub_ge2(mut_ptr_from(dst8), 1) != 1 or dst8[2] != 42 { fail = fail | 131072 }
+    if b11_local_ret_ptr(2) != 7 { fail = fail | 262144 }
+    let h3: u64 = a12_use_hdr3(1) catch |_e| 0
+    if h3 != 66 { fail = fail | 524288 }
+    if b21_if_in_catch(1) != 15 or b21_if_in_catch(0) != 20 { fail = fail | 1048576 }
+    if a14_read_u8(ptr_from(buf16)) != 5 { fail = fail | 2097152 }
+
+    // W47-B2-4: call b24_linfd_checked with real LinFd
+    let pfd: LinPipe = pipe_lin() catch |_e| {
+        _ = sys_write_buf(1, ptr_of(FAIL_MSG), 0, 29)
+        return 1
+    }
+    let (rfd, wfd) = pipe_split(pfd)
+    if b24_linfd_checked(rfd, 10) != 77 { fail = fail | 4194304 }
+    let _c1: u64 = match close_lin(rfd) { CloseState.Closed => 0, CloseState.Interrupted => 0, CloseState.Failed(_e) => 0 }
+    let _c2: u64 = match close_lin(wfd) { CloseState.Closed => 0, CloseState.Interrupted => 0, CloseState.Failed(_e) => 0 }
+
+    if fail == 0 {
+        _ = sys_write_buf(1, ptr_of(PASS_MSG), 0, 29)
+        return 0
+    }
+    _ = sys_write_buf(1, ptr_of(FAIL_MSG), 0, 29)
+    let code: u64 = if fail <= 127 { fail } else if (fail >> 7) <= 127 { 128 + (fail >> 7) } else { 99 }
+    i64(code)

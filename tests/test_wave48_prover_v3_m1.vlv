@@ -1,0 +1,594 @@
+// ===========================================================================
+// Wave 48 Comprehensive Regression Suite: Prover v3 Milestone 1
+// Covers: P0-1, P0-3, P1-A, P1-B (4 Checked(strict) patterns), P1-C (Linear
+//         IPC/fork/pipe/wait/LinBuf views/read_file_lin), P2-1 (catch/match/
+//         arrays/SoA slot reuse), P2-2 (all 6 Wall-1 abstract domain rules).
+// ===========================================================================
+
+include "std/linear_io.vlv"
+
+error enum W48Err {
+    BadLen,
+    BadIdx,
+    Overflow,
+    IoFail
+}
+
+// ---------------------------------------------------------------------------
+// P0-1: Explicit `with Pure` + early `return` + block-scoped `let` tuple ret
+// ---------------------------------------------------------------------------
+
+fn p01_pure_early_ok(a: u64, b: u64) with Pure -> u64
+    requires a <= 1000 and b <= 1000
+    ensures result <= 2000
+=
+    if a == 0 { return b }
+    let s: u64 = a + b
+    s
+
+fn p01_pure_tuple_let(a: u64, b: u64) with Pure -> (u64, u64)
+    requires a <= 500 and b <= 500
+=
+    if a < b {
+        let diff: u64 = b - a
+        (a, diff)
+    } else {
+        let diff2: u64 = a - b
+        (b, diff2)
+    }
+
+// ---------------------------------------------------------------------------
+// P1-A: 6-layer stacked `WithFailClosed + FullProverBus` over `StoreFact`
+//       (guarded `sc_fld_alias` keeps params < 32!) + multi-proceed fusion
+// ---------------------------------------------------------------------------
+
+struct StoreFact {
+    lo: u64,
+    hi: u64,
+    eff_cap: u64,
+    status: u64
+}
+
+struct QueryCtx7 {
+    is_ext: u64,
+    pbd_cap: u64,
+    zm: u64,
+    om: u64,
+    m: u64,
+    r: u64,
+    sw: u64
+}
+
+fn p1a_step_pbd(f: StoreFact, q: QueryCtx7) with Pure, Summary -> StoreFact
+    requires f.status <= 2
+    ensures result.lo == f.lo
+    ensures result.hi == f.hi
+    ensures q.is_ext == 0 or result.eff_cap == 0
+    ensures result.eff_cap <= f.eff_cap or result.eff_cap <= q.pbd_cap
+    ensures result.status == f.status
+=
+    let c: u64 = if q.is_ext != 0 { 0 } else if q.pbd_cap > f.eff_cap { q.pbd_cap } else { f.eff_cap }
+    StoreFact { lo: f.lo, hi: f.hi, eff_cap: c, status: f.status }
+
+fn p1a_step_tnum(f: StoreFact, q: QueryCtx7) with Pure, Summary -> StoreFact
+    requires f.status <= 2
+    ensures result.lo >= f.lo
+    ensures result.hi == f.hi
+    ensures result.eff_cap == f.eff_cap
+    ensures result.status == f.status
+=
+    let nlo: u64 = if q.om > f.lo { q.om } else { f.lo }
+    StoreFact { lo: nlo, hi: f.hi, eff_cap: f.eff_cap, status: f.status }
+
+fn p1a_step_cong(f: StoreFact, q: QueryCtx7) with Pure, Summary -> StoreFact
+    requires f.status <= 2
+    ensures result.lo >= f.lo
+    ensures result.hi <= f.hi
+    ensures result.eff_cap == f.eff_cap
+    ensures result.status == f.status
+=
+    let nhi: u64 = if q.m > 0 and q.m < f.hi and q.m >= f.lo { q.m } else { f.hi }
+    StoreFact { lo: f.lo, hi: nhi, eff_cap: f.eff_cap, status: f.status }
+
+fn p1a_step_align(f: StoreFact, q: QueryCtx7) with Pure, Summary -> StoreFact
+    requires f.status <= 2
+    ensures result.lo >= f.lo
+    ensures result.hi <= f.hi
+    ensures result.eff_cap == f.eff_cap
+    ensures result.status == f.status
+=
+    let nlo: u64 = if q.r > f.lo and q.r <= f.hi { q.r } else { f.lo }
+    StoreFact { lo: nlo, hi: f.hi, eff_cap: f.eff_cap, status: f.status }
+
+fn p1a_step_cap_trim(f: StoreFact, q: QueryCtx7) with Pure, Summary -> StoreFact
+    requires f.status <= 2
+    ensures result.lo == f.lo
+    ensures result.hi == f.hi
+    ensures result.eff_cap == f.eff_cap
+    ensures result.status == f.status
+=
+    StoreFact { lo: f.lo, hi: f.hi, eff_cap: f.eff_cap, status: f.status }
+
+mod W48FailClosed(f: StoreFact, q: QueryCtx7) -> StoreFact =
+    if f.status == 2 or q.is_ext != 0 or (q.zm & q.om) != 0 or f.lo > f.hi or q.sw == 0 {
+        StoreFact { lo: f.lo, hi: f.hi, eff_cap: 0, status: 2 }
+    } else {
+        proceed(f, q)
+    }
+
+mod W48Pbd(f: StoreFact, q: QueryCtx7) -> StoreFact =
+    let f1: StoreFact = p1a_step_pbd(f, q)
+    proceed(f1, q)
+
+mod W48Tnum(f: StoreFact, q: QueryCtx7) -> StoreFact =
+    let f1: StoreFact = p1a_step_tnum(f, q)
+    proceed(f1, q)
+
+mod W48Cong(f: StoreFact, q: QueryCtx7) -> StoreFact =
+    let f1: StoreFact = p1a_step_cong(f, q)
+    proceed(f1, q)
+
+mod W48Align(f: StoreFact, q: QueryCtx7) -> StoreFact =
+    let f1: StoreFact = p1a_step_align(f, q)
+    proceed(f1, q)
+
+mod W48CapTrim(f: StoreFact, q: QueryCtx7) -> StoreFact =
+    let f1: StoreFact = p1a_step_cap_trim(f, q)
+    proceed(f1, q)
+
+// 6-layer stacked bus: WithFailClosed + 5 domain modifiers!
+mod FullBus6 = Pure + Checked(strict) + W48FailClosed + W48Pbd + W48Tnum + W48Cong + W48Align + W48CapTrim
+
+fn p1a_solve_6layer(f: StoreFact, q: QueryCtx7) with FullBus6 -> StoreFact
+    requires f.status <= 2
+    ensures result.status <= 2
+    ensures q.is_ext == 0 or result.status == 2
+    ensures (q.zm & q.om) == 0 or result.status == 2
+=
+    if f.lo <= f.hi and q.is_ext == 0 and q.sw >= 1 and f.eff_cap >= q.sw and f.hi <= f.eff_cap - q.sw {
+        StoreFact { lo: f.lo, hi: f.hi, eff_cap: f.eff_cap, status: 1 }
+    } else {
+        StoreFact { lo: f.lo, hi: f.hi, eff_cap: f.eff_cap, status: 2 }
+    }
+
+// Multi-proceed `WithTwoRounds` over 4-field `StoreFact` (ty == 12)
+mod W48TwoRounds(f: StoreFact, q: QueryCtx7) -> StoreFact =
+    let r1: StoreFact = proceed(f, q)
+    if r1.status == 1 { r1 } else { proceed(r1, q) }
+
+fn p1a_two_rounds_fn(f: StoreFact, q: QueryCtx7) with Pure, W48TwoRounds -> StoreFact
+    requires f.status <= 2
+    ensures result.status <= 2
+=
+    if f.lo <= f.hi and q.sw >= 1 and f.eff_cap >= q.sw and f.hi <= f.eff_cap - q.sw {
+        StoreFact { lo: f.lo, hi: f.hi, eff_cap: f.eff_cap, status: 1 }
+    } else {
+        StoreFact { lo: f.lo, hi: f.hi, eff_cap: f.eff_cap, status: 2 }
+    }
+
+// ---------------------------------------------------------------------------
+// P1-B: All 4 `Checked(strict)` VCIR Bounds-Elision Patterns
+// ---------------------------------------------------------------------------
+
+state p1b_arr: [u64; 32]
+state p1b_scalar_sp: u64 = 0
+
+// P1-B.1: `for 0..n max 16` after `if n > 16 { return Err(...) }` in `-> u64 ! W48Err`
+fn p1b_1_err_union_guard(n: u64) with Checked(strict) cap(io) -> u64 ! W48Err =
+    if n > 16 { return Err(W48Err.BadLen) }
+    let acc: u64 = 0
+    for i in 0..n max 16 {
+        acc = acc + p1b_arr[i]
+    }
+    Ok(acc)
+
+// P1-B.2: scalar `state` counter across `if sp < 16 { arr[sp] = v; sp = sp + 1 }`
+fn p1b_2_scalar_state_cse(v: u64) with Checked(strict) cap(io) -> u64 =
+    if p1b_scalar_sp < 16 {
+        p1b_arr[p1b_scalar_sp] = v
+        p1b_scalar_sp = p1b_scalar_sp + 1
+        return 1
+    }
+    0
+
+// P1-B.3a: non-zero-start `for i in 1..n max 15`
+fn p1b_3a_nonzero_start(n: u64) with Checked(strict) cap(io) -> u64 =
+    let acc: u64 = 0
+    for i in 1..n max 15 {
+        acc = acc + p1b_arr[i]
+    }
+    acc
+
+// P1-B.3b: symbolic start `for i in start_i..lim max 32` with `lim <= 32`
+fn p1b_3b_sym_start(start_i: u64, lim: u64) with Checked(strict) cap(io) -> u64 =
+    if lim > 32 { return 0 }
+    let acc: u64 = 0
+    for i in start_i..lim max 32 {
+        acc = acc + p1b_arr[i]
+    }
+    acc
+
+// P1-B.4a: unbounded `loop` with `if nf >= 16 { return acc }`
+fn p1b_4a_loop_inc(limit: u64) with Checked(strict) cap(io) -> u64 =
+    let nf: u64 = 0
+    let acc: u64 = 0
+    loop {
+        if nf >= limit or nf >= 16 { break }
+        acc = acc + p1b_arr[nf]
+        nf = nf + 1
+    }
+    acc
+
+// P1-B.4b: downward-counting `loop`: `k = n; loop { if k == 0 { break }; k = k - 1; tmp[k] = ... }`
+fn p1b_4b_loop_down(n: u64) with Checked(strict) cap(io) -> u64 =
+    if n > 16 { return 0 }
+    let tmp: [u64; 16]
+    let k: u64 = n
+    let sum: u64 = 0
+    loop {
+        if k == 0 { break }
+        k = k - 1
+        tmp[k] = k + 1
+        sum = sum + tmp[k]
+    }
+    sum
+
+// ---------------------------------------------------------------------------
+// P2-1: `catch` ergonomics, 3-slot nested `match e`, local arrays, SoA reuse
+// ---------------------------------------------------------------------------
+
+fn p21_may_fail_unit(x: u64) cap(io) -> () ! W48Err =
+    if x == 0 { return Err(W48Err.BadIdx) }
+    Ok
+
+fn p21_may_fail(x: u64) cap(io) -> u64 ! W48Err =
+    if x == 0 { return Err(W48Err.BadIdx) }
+    Ok(x * 2)
+
+fn p21_catch_ergonomics() cap(io) -> u64 =
+    let fail: u64 = 0
+    p21_may_fail_unit(0) catch |_e| { fail = 1 }
+    p21_may_fail_unit(0) catch |_e| {}
+    let hits: u64 = 0
+    let idx: u64 = 0
+    loop {
+        if idx >= 4 { break }
+        idx = idx + 1
+        if idx == 2 {
+            let _x: u64 = p21_may_fail(0) catch |_e| { continue }
+            hits = hits + 100
+        }
+        if idx == 4 {
+            let _y: u64 = p21_may_fail(0) catch |_e| break
+            hits = hits + 100
+        }
+        hits = hits + 1
+    }
+    fail * 10 + hits
+
+struct Audit3 {
+    a: u64,
+    b: u64,
+    c: u64
+}
+
+fn p21_mk_audit3(ok: u64) cap(io) -> Audit3 ! W48Err =
+    if ok == 0 { return Err(W48Err.Overflow) }
+    Ok(Audit3 { a: 7, b: 8, c: 9 })
+
+fn p21_nested_match_3slot(ok: u64) cap(io) -> u64 =
+    match p21_mk_audit3(ok) {
+        Ok(r) => r.a + r.b + r.c,
+        Err(e) => match e {
+            W48Err.BadLen   => 101,
+            W48Err.BadIdx   => 102,
+            W48Err.Overflow => 103,
+            W48Err.IoFail   => 104
+        }
+    }
+
+const P21_BANNER: [u8; _] = "wave48"
+
+fn p21_local_arrays() cap(io) -> u64 =
+    let code: [u8; 3] = [0x48, 0x01, 0xD8]
+    let inf: [u8; _] = [10, 20, 30, 40]
+    let rep: [u8; 4] = [7; 4]
+    u64(code[0]) + u64(code[2]) + u64(inf[0]) + u64(inf[3]) + u64(rep[2]) + u64(P21_BANNER[0]) + u64(P21_BANNER[5])
+
+struct Row3 {
+    x: u64,
+    y: u64,
+    z: u64
+}
+
+state p21_soa: [Row3; 40] with SoA
+
+// 36 sequential whole-row SoA struct writes in a single function (0 `too_many_locals`!)
+fn p21_soa_36_writes() cap(io) -> u64 =
+    p21_soa[0]  = Row3 { x: 1,  y: 2,  z: 3 }
+    p21_soa[1]  = Row3 { x: 2,  y: 3,  z: 4 }
+    p21_soa[2]  = Row3 { x: 3,  y: 4,  z: 5 }
+    p21_soa[3]  = Row3 { x: 4,  y: 5,  z: 6 }
+    p21_soa[4]  = Row3 { x: 5,  y: 6,  z: 7 }
+    p21_soa[5]  = Row3 { x: 6,  y: 7,  z: 8 }
+    p21_soa[6]  = Row3 { x: 7,  y: 8,  z: 9 }
+    p21_soa[7]  = Row3 { x: 8,  y: 9,  z: 10 }
+    p21_soa[8]  = Row3 { x: 9,  y: 10, z: 11 }
+    p21_soa[9]  = Row3 { x: 10, y: 11, z: 12 }
+    p21_soa[10] = Row3 { x: 11, y: 12, z: 13 }
+    p21_soa[11] = Row3 { x: 12, y: 13, z: 14 }
+    p21_soa[12] = Row3 { x: 13, y: 14, z: 15 }
+    p21_soa[13] = Row3 { x: 14, y: 15, z: 16 }
+    p21_soa[14] = Row3 { x: 15, y: 16, z: 17 }
+    p21_soa[15] = Row3 { x: 16, y: 17, z: 18 }
+    p21_soa[16] = Row3 { x: 17, y: 18, z: 19 }
+    p21_soa[17] = Row3 { x: 18, y: 19, z: 20 }
+    p21_soa[18] = Row3 { x: 19, y: 20, z: 21 }
+    p21_soa[19] = Row3 { x: 20, y: 21, z: 22 }
+    p21_soa[20] = Row3 { x: 21, y: 22, z: 23 }
+    p21_soa[21] = Row3 { x: 22, y: 23, z: 24 }
+    p21_soa[22] = Row3 { x: 23, y: 24, z: 25 }
+    p21_soa[23] = Row3 { x: 24, y: 25, z: 26 }
+    p21_soa[24] = Row3 { x: 25, y: 26, z: 27 }
+    p21_soa[25] = Row3 { x: 26, y: 27, z: 28 }
+    p21_soa[26] = Row3 { x: 27, y: 28, z: 29 }
+    p21_soa[27] = Row3 { x: 28, y: 29, z: 30 }
+    p21_soa[28] = Row3 { x: 29, y: 30, z: 31 }
+    p21_soa[29] = Row3 { x: 30, y: 31, z: 32 }
+    p21_soa[30] = Row3 { x: 31, y: 32, z: 33 }
+    p21_soa[31] = Row3 { x: 32, y: 33, z: 34 }
+    p21_soa[32] = Row3 { x: 33, y: 34, z: 35 }
+    p21_soa[33] = Row3 { x: 34, y: 35, z: 36 }
+    p21_soa[34] = Row3 { x: 35, y: 36, z: 37 }
+    p21_soa[35] = Row3 { x: 36, y: 37, z: 38 }
+    p21_soa[0].x + p21_soa[35].z
+
+// ---------------------------------------------------------------------------
+// P2-2: All 6 Wall-1 Abstract Domain Prover Rules
+// ---------------------------------------------------------------------------
+
+// P2-2.1: Disjunctive `!=` in `ensures`
+fn p22_1_disj_ne(is_ext: u64, ok: u64) with Pure -> u64
+    ensures is_ext == 0 or result != 1
+=
+    if is_ext != 0 { 2 } else if ok != 0 { 1 } else { 0 }
+
+// P2-2.2: Composed `Summary` bitwise subterms
+fn p22_2_base(x: u64) with Pure, Summary -> u64 =
+    x ^ 0x5A5A
+
+fn p22_2_low8(y: u64) with Pure, Summary -> u64
+    ensures result == (y & 255)
+=
+    y & 255
+
+fn p22_2_compose(x: u64) with Pure -> u64
+    ensures result <= 255
+=
+    let v: u64 = p22_2_base(x)
+    let lo: u64 = p22_2_low8(v)
+    if lo == (v & 255) { lo } else { 999 }
+
+// P2-2.3: Symbolic shift monotonicity (`v >> sh <= v` and `v << sh >= v`)
+fn p22_3_shr_mono(v: u64, sh: u64) with Pure -> u64
+    requires sh < 64
+    ensures result <= v
+=
+    v >> sh
+
+fn p22_3_shl_mono(v: u64, sh: u64) with Pure -> u64
+    requires sh < 64 and v <= (0xFFFFFFFFFFFFFFFF >> sh)
+    ensures result >= v
+=
+    v << sh
+
+// P2-2.4: Tnum disjointness `(zm & om) == 0 => om <= ~zm`
+fn p22_4_tnum_disjoint(zm: u64, om: u64) with Pure -> u64
+    requires (zm & om) == 0
+    ensures result == 1
+=
+    if om <= (zm ^ 0xFFFFFFFFFFFFFFFF) { 1 } else { 0 }
+
+// P2-2.5: Bitwise mask `x - (x & mask)` non-underflow
+fn p22_5_mask_sub(x: u64, mask: u64) with Pure -> u64
+    ensures result <= x
+=
+    x - (x & mask)
+
+// P2-2.6: Nonlinear `a <= MAX / b => a * b <= MAX` and `a * b >= a`
+fn p22_6_mul_div_guard(a: u64, b: u64) with Pure -> u64
+    requires b >= 1 and a <= (0xFFFFFFFFFFFFFFFF / b)
+    ensures result >= a
+=
+    a * b
+
+// ---------------------------------------------------------------------------
+// P1-C: Linear IPC (`pipe_lin`/`pipe_split`/`fork_lin`/`exit_lin`/`wait_lin`)
+//       + `LinBuf` views (`lin_buf_ptr`/`lin_buf_mut_ptr`) + `read_file_lin`
+// ---------------------------------------------------------------------------
+
+fn p1c_close_fd_ignore(consume fd: LinFd) with StrictIo, Linear cap(io) -> u64 =
+    match close_lin(fd) {
+        CloseState.Closed => 0,
+        CloseState.Interrupted => 0,
+        CloseState.Failed(_e) => 1
+    }
+
+fn p1c_munmap_ignore(consume b: LinBuf) with StrictIo, Linear cap(io) -> u64 =
+    match munmap_lin(b) {
+        Ok => 0,
+        Err(_e) => 1
+    }
+
+fn p1c_child_work(consume rfd: LinFd, consume wfd: LinFd) with StrictIo, Linear cap(io) -> u64 =
+    _ = p1c_close_fd_ignore(rfd)
+    let mb: LinBuf = mmap_lin(16) catch |_e| {
+        _ = p1c_close_fd_ignore(wfd)
+        return 2
+    }
+    let mp: MutPtr[u8] = lin_buf_mut_ptr(mb, 0, 4) catch |_e| {
+        _ = p1c_munmap_ignore(mb)
+        _ = p1c_close_fd_ignore(wfd)
+        return 3
+    }
+    _ = ptr_write(mp, 0, 0x57)
+    _ = ptr_write(mp, 1, 0x34)
+    _ = ptr_write(mp, 2, 0x38)
+    _ = ptr_write(mp, 3, 0x21)
+    let rp: Ptr[u8] = lin_buf_ptr(mb, 0, 4) catch |_e| {
+        _ = p1c_munmap_ignore(mb)
+        _ = p1c_close_fd_ignore(wfd)
+        return 4
+    }
+    let _w: u64 = match write_lin_all(wfd, rp) {
+        Ok => 0,
+        Err(_e) => 1
+    }
+    _ = p1c_munmap_ignore(mb)
+    _ = p1c_close_fd_ignore(wfd)
+    _w
+
+fn p1c_err_close2(consume a: LinFd, consume b: LinFd, _e: IoErr) with StrictIo, Linear cap(io) -> u64 =
+    _ = p1c_close_fd_ignore(a)
+    _ = p1c_close_fd_ignore(b)
+    99
+
+fn p1c_ipc_roundtrip() with StrictIo, Linear cap(io) -> u64 ! IoErr =
+    let p: LinPipe = try pipe_lin()
+    let (rfd, wfd) = pipe_split(p)
+    let child: LinChild = match fork_lin() {
+        ForkState.Child => exit_lin(p1c_child_work(rfd, wfd)),
+        ForkState.Parent(ch) => ch,
+        ForkState.Err(e) => exit_lin(p1c_err_close2(rfd, wfd, e))
+    }
+    _ = p1c_close_fd_ignore(wfd)
+    let rbuf: LinBuf = mmap_lin(16) catch |e| {
+        _ = p1c_close_fd_ignore(rfd)
+        let _wt0: u64 = match wait_lin(child) {
+            WaitState.Exited(c) => c,
+            WaitState.Signaled(s) => s,
+            WaitState.Err(_e2) => 99
+        }
+        return Err(e)
+    }
+    let dst: MutPtr[u8] = lin_buf_mut_ptr(rbuf, 0, 4) catch |e| {
+        _ = p1c_munmap_ignore(rbuf)
+        _ = p1c_close_fd_ignore(rfd)
+        let _wt1: u64 = match wait_lin(child) {
+            WaitState.Exited(c) => c,
+            WaitState.Signaled(s) => s,
+            WaitState.Err(_e2) => 99
+        }
+        return Err(e)
+    }
+    read_lin_exact(rfd, dst) catch |e| {
+        _ = p1c_munmap_ignore(rbuf)
+        _ = p1c_close_fd_ignore(rfd)
+        let _wt2: u64 = match wait_lin(child) {
+            WaitState.Exited(c) => c,
+            WaitState.Signaled(s) => s,
+            WaitState.Err(_e2) => 99
+        }
+        return Err(e)
+    }
+    let src: Ptr[u8] = lin_buf_ptr(rbuf, 0, 4) catch |e| {
+        _ = p1c_munmap_ignore(rbuf)
+        _ = p1c_close_fd_ignore(rfd)
+        let _wt3: u64 = match wait_lin(child) {
+            WaitState.Exited(c) => c,
+            WaitState.Signaled(s) => s,
+            WaitState.Err(_e2) => 99
+        }
+        return Err(e)
+    }
+    let b0: u64 = u64(ptr_read(src, 0))
+    let b1: u64 = u64(ptr_read(src, 1))
+    let b2: u64 = u64(ptr_read(src, 2))
+    let b3: u64 = u64(ptr_read(src, 3))
+    _ = p1c_munmap_ignore(rbuf)
+    _ = p1c_close_fd_ignore(rfd)
+    let wcode: u64 = match wait_lin(child) {
+        WaitState.Exited(c) => c,
+        WaitState.Signaled(s) => 100 + s,
+        WaitState.Err(_e2) => 200
+    }
+    if wcode != 0 { return Err(IoErr.Other) }
+    Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+
+const P1C_SELF_PATH: [u8; _] = "tests/test_wave48_prover_v3_m1.vlv\0"
+const P1C_PASS_MSG: [u8; _] = "WAVE48_PROVER_V3_M1 PASS\n"
+const P1C_FAIL_MSG: [u8; _] = "WAVE48_PROVER_V3_M1 FAIL\n"
+
+fn p1c_read_self() with StrictIo, Linear cap(io) -> u64 ! IoErr =
+    let fbuf: LinBuf = try read_file_lin(ptr_of(P1C_SELF_PATH), 1048576)
+    let n: u64 = fbuf.len
+    let head: Ptr[u8] = lin_buf_ptr(fbuf, 0, 2) catch |e| {
+        let _m: u64 = match munmap_lin(fbuf) { Ok => 0, Err(_e2) => 0 }
+        return Err(e)
+    }
+    let c0: u64 = u64(ptr_read(head, 0))
+    let c1: u64 = u64(ptr_read(head, 1))
+    let _m2: u64 = match munmap_lin(fbuf) { Ok => 0, Err(_e2) => 0 }
+    if c0 == 0x2F and c1 == 0x2F and n > 100 { Ok(1) } else { Ok(0) }
+
+fn main() cap(io) -> i64 =
+    let fail: u64 = 0
+
+    // P0-1
+    if p01_pure_early_ok(10, 20) != 30 { fail = fail + 1 }
+    let (ta, tb) = p01_pure_tuple_let(12, 30)
+    if ta != 12 or tb != 18 { fail = fail + 1 }
+
+    // P1-A: 6-layer stacked bus + 2-round multi-proceed
+    let f0: StoreFact = StoreFact { lo: 0, hi: 8, eff_cap: 16, status: 0 }
+    let q_ok: QueryCtx7 = QueryCtx7 { is_ext: 0, pbd_cap: 32, zm: 0, om: 0, m: 0, r: 0, sw: 4 }
+    let q_ext: QueryCtx7 = QueryCtx7 { is_ext: 1, pbd_cap: 32, zm: 0, om: 0, m: 0, r: 0, sw: 4 }
+    let r6_ok: StoreFact = p1a_solve_6layer(f0, q_ok)
+    let r6_ext: StoreFact = p1a_solve_6layer(f0, q_ext)
+    if r6_ok.status != 1 or r6_ext.status != 2 { fail = fail + 1 }
+    let r2_ok: StoreFact = p1a_two_rounds_fn(f0, q_ok)
+    if r2_ok.status != 1 { fail = fail + 1 }
+
+    // P1-B: all 4 Checked(strict) patterns
+    p1b_arr[0] = 5
+    p1b_arr[1] = 10
+    p1b_arr[2] = 15
+    p1b_arr[3] = 20
+    let b1: u64 = p1b_1_err_union_guard(4) catch |_e| 999
+    if b1 != 50 { fail = fail + 1 }
+    if p1b_2_scalar_state_cse(77) != 1 { fail = fail + 1 }
+    if p1b_arr[0] != 77 or p1b_scalar_sp != 1 { fail = fail + 1 }
+    if p1b_3a_nonzero_start(4) != 45 { fail = fail + 1 }
+    if p1b_3b_sym_start(1, 4) != 45 { fail = fail + 1 }
+    if p1b_4a_loop_inc(4) != 122 { fail = fail + 1 }
+    if p1b_4b_loop_down(5) != 15 { fail = fail + 1 }
+
+    // P2-1
+    if p21_catch_ergonomics() != 12 { fail = fail + 1 }
+    if p21_nested_match_3slot(1) != 24 { fail = fail + 1 }
+    if p21_nested_match_3slot(0) != 103 { fail = fail + 1 }
+    // 0x48(72) + 0xD8(216) + 10 + 40 + 7 + 'w'(119) + '8'(56) = 520
+    if p21_local_arrays() != 520 { fail = fail + 1 }
+    if p21_soa_36_writes() != 39 { fail = fail + 1 }
+
+    // P2-2
+    if p22_1_disj_ne(1, 1) != 2 { fail = fail + 1 }
+    if p22_2_compose(0x1234) != (0x1234 ^ 0x5A5A) & 255 { fail = fail + 1 }
+    if p22_3_shr_mono(100, 2) != 25 { fail = fail + 1 }
+    if p22_3_shl_mono(10, 3) != 80 { fail = fail + 1 }
+    if p22_4_tnum_disjoint(0xF0, 0x0F) != 1 { fail = fail + 1 }
+    if p22_5_mask_sub(0x1234, 0xFF) != 0x1200 { fail = fail + 1 }
+    if p22_6_mul_div_guard(7, 9) != 63 { fail = fail + 1 }
+
+    // P1-C
+    let ipc: u64 = p1c_ipc_roundtrip() catch |_e| 0
+    if ipc != 0x57343821 { fail = fail + 1 }
+    let rf: u64 = p1c_read_self() catch |_e| 0
+    if rf != 1 { fail = fail + 1 }
+
+    if fail == 0 {
+        _ = sys_write_buf(1, ptr_of(P1C_PASS_MSG), 0, 25)
+        return 0
+    }
+    _ = sys_write_buf(1, ptr_of(P1C_FAIL_MSG), 0, 25)
+    1
